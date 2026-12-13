@@ -28,6 +28,8 @@ GBA 支持 `Halt`、`IntrWait` 和 `VBlankIntrWait` 三个 BIOS 调用。后两�
 
 `Div`、`DivArm` 和 `Sqrt` 提供整数运算。`CpuSet` 按半字或字复制和填充，`CpuFastSet` 将长度向上取整到 8 个字的整数倍。传输期间每次 `step()` 推进一个批次，周期数为近似值。
 
+ARM 核心支持 ARM7TDMI 七种模式的寄存器分组、访问用户寄存器的 `LDM`/`STM`，以及通过包含 PC 的 `LDM` 从异常返回。部分异常的触发机制尚未实现。
+
 ## 核心接口
 
 - `Core.init(model, rom)` 借用 ROM，使用期间必须保持其有效。建议在堆上分配 `Core`。

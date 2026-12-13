@@ -4,8 +4,9 @@ const std = @import("std");
 const Cpu = @This();
 r: [16]u32 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x03007f00, 0, 0x08000000 },
 cpsr: u32 = 0x1f,
-saved: [3]u32 = @splat(0),
-banks: [3][2]u32 = .{ .{ 0, 0 }, .{ 0x03007fa0, 0 }, .{ 0x03007fe0, 0 } },
+saved: [6]u32 = @splat(0),
+banks: [6][2]u32 = .{ .{ 0, 0 }, .{ 0, 0 }, .{ 0x03007fa0, 0 }, .{ 0x03007fe0, 0 }, .{ 0, 0 }, .{ 0, 0 } },
+inactive_high: [5]u32 = @splat(0),
 
 const N: u32 = 1 << 31;
 const Z: u32 = 1 << 30;
@@ -107,8 +108,19 @@ fn transfer(s: *Cpu, bus: anytype, kind: u3, d: u32, a: u32) u8 {
     if (kind >= 3 and d == 15) s.r[d] &= 0xfffffffc;
     return if (kind >= 3) 3 else 2;
 }
-fn block(s: *Cpu, bus: anytype, n: u32, list: u16, load: bool, up: bool, pre: bool, wb: bool) !u8 {
+fn userRegister(s: *Cpu, d: usize) *u32 {
+    const mode = s.cpsr & 31;
+    if (mode == 0x11 and d >= 8 and d <= 12) return &s.inactive_high[d - 8];
+    if (mode != 0x10 and mode != 0x1f and (d == 13 or d == 14)) return &s.banks[0][d - 13];
+    return &s.r[d];
+}
+
+fn block(s: *Cpu, bus: anytype, n: u32, list: u16, load: bool, up: bool, pre: bool, wb: bool, special: bool) !u8 {
     if (list == 0 or n == 15) return unsupported;
+    const restore = special and load and bit(list, 15);
+    const saved = if (restore) (try s.spsr()).* else 0;
+    if (restore) _ = try bank(saved);
+    const user = special and !restore;
     const count: u8 = @popCount(list);
     const size = @as(u32, count) * 4;
     const base = s.r[n];
@@ -118,23 +130,27 @@ fn block(s: *Cpu, bus: anytype, n: u32, list: u16, load: bool, up: bool, pre: bo
     var left = list;
     while (left != 0) : (left &= left - 1) {
         const d = @ctz(left);
+        const reg = if (user) s.userRegister(d) else &s.r[d];
         if (load) {
-            s.r[d] = bus.read32(a & 0xfffffffc);
+            reg.* = bus.read32(a & 0xfffffffc);
         } else {
-            const value = if (d == 15) s.r[15] +% 8 else if (wb and d == n and left != list) end else s.r[d];
+            const value = if (d == 15) s.r[15] +% 8 else if (wb and reg == &s.r[n] and left != list) end else reg.*;
             bus.write32(a & 0xfffffffc, value);
         }
         a +%= 4;
     }
-    if (wb and !(load and bit(list, @truncate(n)))) s.r[n] = end;
+    const loads_base = load and bit(list, @truncate(n)) and (!user or s.userRegister(n) == &s.r[n]);
+    if (wb and !loads_base) s.r[n] = end;
+    if (restore) try s.switchStatus(saved);
     if (load and bit(list, 15)) s.r[15] &= if (s.cpsr & T != 0) @as(u32, 0xfffffffe) else @as(u32, 0xfffffffc);
     return count + @as(u8, if (load) 2 else 1);
 }
 fn bank(mode: u32) !usize {
     return switch (mode & 31) {
         0x10, 0x1f => 0,
-        0x12 => 1,
-        0x13 => 2,
+        0x11...0x13 => (mode & 31) - 0x10,
+        0x17 => 4,
+        0x1b => 5,
         else => unsupported,
     };
 }
@@ -143,6 +159,7 @@ fn switchStatus(s: *Cpu, value: u32) !void {
     const old = try bank(s.cpsr);
     const next = try bank(value);
     if (old != next) {
+        if (old == 1 or next == 1) std.mem.swap([5]u32, s.r[8..13], &s.inactive_high);
         s.banks[old] = s.r[13..15].*;
         s.r[13..15].* = s.banks[next];
     }
@@ -200,8 +217,7 @@ fn arm(s: *Cpu, bus: anytype, o: u32) !u8 {
         return 3;
     }
     if (group == 4) {
-        if (bit(o, 22)) return unsupported;
-        return s.block(bus, n, @truncate(o), set, up, pre, wb);
+        return s.block(bus, n, @truncate(o), set, up, pre, wb, bit(o, 22));
     }
     if (group == 7 and pre) return s.swi(bus, @truncate(o >> 16));
     if (group >= 6) return unsupported;
@@ -382,9 +398,9 @@ fn thumb(s: *Cpu, bus: anytype, o: u32) !u8 {
             const pop = bit(o, 11);
             var list: u16 = @truncate(imm);
             if (bit(o, 8)) list |= if (pop) @as(u16, 0x8000) else @as(u16, 0x4000);
-            return s.block(bus, 13, list, pop, pop, !pop, true);
+            return s.block(bus, 13, list, pop, pop, !pop, true, false);
         },
-        24, 25 => return s.block(bus, h, @truncate(imm), bit(o, 11), true, false, true),
+        24, 25 => return s.block(bus, h, @truncate(imm), bit(o, 11), true, false, true, false),
         26, 27 => {
             const k: u4 = @truncate(o >> 8);
             if (k == 15) return s.swi(bus, @truncate(o));
@@ -442,6 +458,73 @@ const TestBus = struct {
         b.write16(a +% 2, @truncate(v >> 16));
     }
 };
+
+test "FIQ swaps r8-r12; exception modes isolate SP, LR and SPSR" {
+    var s: Cpu = .{};
+    s.r[8] = 88;
+    s.r[12] = 12;
+    const modes = [_]u32{ 0x11, 0x12, 0x13, 0x17, 0x1b };
+    for (modes) |mode| {
+        try s.switchStatus(mode);
+        s.r[13] = mode;
+        s.r[14] = mode + 1;
+        (try s.spsr()).* = mode + 2;
+        if (mode == 0x11) s.r[8] = 99;
+    }
+    for (modes) |mode| {
+        try s.switchStatus(mode);
+        try std.testing.expect(s.r[13] == mode and s.r[14] == mode + 1);
+        try std.testing.expect((try s.spsr()).* == mode + 2);
+        try std.testing.expect(s.r[8] == (if (mode == 0x11) @as(u32, 99) else 88));
+    }
+    try s.switchStatus(0x10);
+    try std.testing.expect(s.r[12] == 12 and s.r[13] == 0x03007f00);
+    try std.testing.expectError(unsupported, s.spsr());
+}
+
+test "privileged transfers use user registers but retain the FIQ base" {
+    var s: Cpu = .{};
+    var bus: TestBus = .{};
+    s.r[8] = 42;
+    try s.switchStatus(0x11);
+    s.r[13] = 0x80;
+    bus.write32(0, 0xe8cd2100); // stmia sp, {r8,sp}^
+    bus.write32(4, 0xe8dd2100); // ldmia sp, {r8,sp}^
+    _ = try s.step(&bus);
+    try std.testing.expect(bus.read32(0x80) == 42 and bus.read32(0x84) == 0x03007f00);
+    bus.write32(0x80, 7);
+    bus.write32(0x84, 8);
+    _ = try s.step(&bus);
+    try std.testing.expect(s.r[8] == 0 and s.r[13] == 0x80);
+    try s.switchStatus(0x1f);
+    try std.testing.expect(s.r[8] == 7 and s.r[13] == 8);
+}
+
+test "LDM exception return writes back IRQ SP before restoring Thumb state" {
+    var s: Cpu = .{};
+    var bus: TestBus = .{};
+    s.cpsr |= T | Z;
+    try s.irq();
+    s.r[13] = 0x80;
+    bus.write32(0x18, 0xe8fd8001); // ldmia sp!, {r0,pc}^
+    bus.write32(0x80, 42);
+    bus.write32(0x84, 0x08000007);
+    _ = try s.step(&bus);
+    try std.testing.expect(s.cpsr == (T | Z | 0x1f) and s.r[15] == 0x08000006);
+    try std.testing.expect(s.r[0] == 42 and s.r[13] == 0x03007f00);
+    try s.switchStatus(0x12);
+    try std.testing.expectEqual(0x88, s.r[13]);
+}
+
+test "unaligned word rotates, odd signed halfword sign extends the byte" {
+    var s: Cpu = .{};
+    var bus: TestBus = .{};
+    bus.write32(0x80, 0x1234fe78);
+    _ = s.transfer(&bus, 4, 0, 0x81);
+    _ = s.transfer(&bus, 5, 1, 0x81);
+    _ = s.transfer(&bus, 7, 2, 0x81);
+    try std.testing.expectEqualSlices(u32, &.{ 0x781234fe, 0x780000fe, 0xfffffffe }, s.r[0..3]);
+}
 
 test "ARM literal BX, Thumb stack and ALU, unsupported SWI" {
     var s: Cpu = .{};

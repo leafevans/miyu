@@ -28,6 +28,8 @@ GBA BIOS emulation supports `Halt`, `IntrWait` and `VBlankIntrWait`. For the lat
 
 `Div`, `DivArm` and `Sqrt` provide integer math. `CpuSet` copies or fills halfwords or words. `CpuFastSet` rounds up to groups of eight words. A `step()` can advance one transfer batch; timings are approximate.
 
+The ARM core supports banked registers for all seven ARM7TDMI modes, user-bank `LDM`/`STM` and exception return via `LDM` with PC. Register banking does not imply full exception delivery.
+
 ## Core API
 
 - `Core.init(model, rom)` borrows the ROM for the lifetime of the core. Prefer heap allocation for `Core`.
