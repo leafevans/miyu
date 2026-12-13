@@ -150,4 +150,5 @@ test "RGB24 preserves channel order and expands five-bit components" {
 
 test {
     _ = @import("integration.zig");
+    _ = @import("video_test.zig");
 }

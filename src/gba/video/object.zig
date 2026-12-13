@@ -1,0 +1,196 @@
+// SPDX-License-Identifier: MPL-2.0
+// Reference: mGBA software-obj.c (c) 2013-2015 Jeffrey Pfau.
+
+const std = @import("std");
+
+pub const Pixel = struct { color: u16, priority: u2, semi: bool };
+
+const sizes = [3][4][2]i32{
+    .{ .{ 8, 8 }, .{ 16, 16 }, .{ 32, 32 }, .{ 64, 64 } },
+    .{ .{ 16, 8 }, .{ 32, 8 }, .{ 32, 16 }, .{ 64, 32 } },
+    .{ .{ 8, 16 }, .{ 8, 32 }, .{ 16, 32 }, .{ 32, 64 } },
+};
+
+fn half(bytes: []const u8, at: usize) u16 {
+    return std.mem.readInt(u16, bytes[at..][0..2], .little);
+}
+
+fn coeff(oam: []const u8, at: usize) i32 {
+    return @as(i16, @bitCast(half(oam, at)));
+}
+
+const Tiles = struct {
+    base: usize,
+    stride: usize,
+    bank: usize,
+    wide: bool,
+
+    fn sample(self: Tiles, vram: []const u8, x: usize, y: usize) usize {
+        // 2D rows wrap horizontally within 32 tile units.
+        const mask: usize = if (self.stride == 32) 31 else 1023;
+        const col = (x / 8) * @as(usize, if (self.wide) 2 else 1);
+        const tile = ((self.base & ~mask) + ((self.base + col) & mask) + y / 8 * self.stride) & 1023;
+        const pos = y % 8 * 8 + x % 8;
+        const offset = (tile * 32 + (if (self.wide) pos else pos / 2)) & 0x7fff;
+        const packed_pair = vram[0x10000 + offset];
+        if (self.wide) return packed_pair;
+        const index = if (pos & 1 == 0) packed_pair & 15 else packed_pair >> 4;
+        return if (index == 0) 0 else self.bank + index;
+    }
+};
+
+pub fn draw(bus: anytype, y: usize, pixels: *[240]?Pixel, window: *[240]bool) void {
+    const control = half(&bus.io, 0);
+    const linear = control & 0x40 != 0;
+    const mosaic = bus.io[0x4d];
+    for (0..128) |i| {
+        const a = half(&bus.oam, i * 8);
+        const affine = a & 0x100 != 0;
+        const double = a & 0x200 != 0;
+        if (!affine and double) continue;
+        const mode = (a >> 10) & 3;
+        if (mode == 3 or (mode == 2 and control & 0x8000 == 0) or a >> 14 == 3) continue;
+        const b = half(&bus.oam, i * 8 + 2);
+        const width, const height = sizes[a >> 14][b >> 14];
+        const scale: i32 = if (double) 2 else 1;
+        const line: i32 = @intCast((y -% (a & 255)) & 255);
+        if (line >= height * scale) continue;
+        const left: i32 = @as(i9, @bitCast(@as(u9, @truncate(b))));
+        const right = @min(240, left + width * scale);
+        if (left >= 240 or right <= 0) continue;
+
+        const c = half(&bus.oam, i * 8 + 4);
+        if (control & 7 >= 3 and c & 1023 < 512) continue;
+        const wide = a & 0x2000 != 0;
+        const tiles: Tiles = .{
+            .base = c & @as(u16, if (wide and !linear) 1022 else 1023),
+            .stride = if (linear) @intCast(@divExact(width, @as(i32, if (wide) 4 else 8))) else 32,
+            .wide = wide,
+            .bank = (c >> 8) & 0xf0,
+        };
+        const priority: u2 = @truncate(c >> 10);
+        const mx: i32 = if (a & 0x1000 != 0) (mosaic & 15) + 1 else 1;
+        const my: usize = if (a & 0x1000 != 0) (mosaic >> 4) + 1 else 1;
+        const row = @max(0, line - @as(i32, @intCast(y % my)));
+        const matrix: usize = (b >> 9 & 31) * 32 + 6;
+        const pa = if (affine) coeff(&bus.oam, matrix) else 0;
+        const pb = if (affine) coeff(&bus.oam, matrix + 8) else 0;
+        const pc = if (affine) coeff(&bus.oam, matrix + 16) else 0;
+        const pd = if (affine) coeff(&bus.oam, matrix + 24) else 0;
+
+        var x: i32 = @max(left, 0);
+        while (x < right) : (x += 1) {
+            const out: usize = @intCast(x);
+            // Earlier OAM entries win priority ties. OBJ windows are independent.
+            if (mode != 2) {
+                if (pixels[out]) |old| {
+                    if (old.priority <= priority) continue;
+                }
+            }
+            var u: i32 = @max(0, x - left - @mod(x, mx));
+            var v: i32 = row;
+            if (affine) {
+                const dx = u - (width * scale >> 1);
+                const dy = v - (height * scale >> 1);
+                u = (width >> 1) + ((pa * dx + pb * dy) >> 8);
+                v = (height >> 1) + ((pc * dx + pd * dy) >> 8);
+                if (u < 0 or v < 0 or u >= width or v >= height) continue;
+            } else {
+                if (b & 0x1000 != 0) u = width - 1 - u;
+                if (b & 0x2000 != 0) v = height - 1 - v;
+            }
+            const index = tiles.sample(&bus.vram, @intCast(u), @intCast(v));
+            if (index == 0) continue;
+            if (mode == 2) {
+                window[out] = true;
+            } else {
+                pixels[out] = .{
+                    .color = half(&bus.palette, 0x200 + index * 2) & 0x7fff,
+                    .priority = priority,
+                    .semi = mode == 1,
+                };
+            }
+        }
+    }
+}
+
+const Fixture = struct {
+    oam: [1024]u8 = @splat(0),
+    palette: [1024]u8 = @splat(0),
+    io: [1024]u8 = @splat(0),
+    vram: [0x18000]u8 = @splat(0),
+    pixels: [240]?Pixel = @splat(null),
+    window: [240]bool = @splat(false),
+
+    fn init() Fixture {
+        var f: Fixture = .{};
+        f.io[1] = 0x10;
+        for (0..128) |i| f.oam[i * 8 + 1] = 2;
+        return f;
+    }
+
+    fn render(f: *Fixture, y: usize) void {
+        f.pixels = @splat(null);
+        f.window = @splat(false);
+        draw(f, y, &f.pixels, &f.window);
+    }
+};
+
+test "4bpp flips, wrapped coordinates, palette bank and semi-transparent priority" {
+    var f = Fixture.init();
+    f.oam[0..6].* = .{ 255, 4, 255, 0x31, 0, 0x28 };
+    f.vram[0x10000 + 27] = 3;
+    f.palette[0x246] = 42;
+    f.render(0);
+    try std.testing.expectEqual(Pixel{ .color = 42, .priority = 2, .semi = true }, f.pixels[0].?);
+    try std.testing.expect(f.pixels[1] == null);
+}
+
+test "8bpp 2D aligns odd base, 1D retains it and uses sprite stride" {
+    var f = Fixture.init();
+    f.oam[0..6].* = .{ 0, 0x20, 0, 0x40, 1, 0 };
+    f.vram[0x10400] = 1;
+    f.vram[0x100a0] = 2;
+    f.palette[0x202] = 17;
+    f.palette[0x204] = 18;
+    f.render(8);
+    try std.testing.expectEqual(17, f.pixels[0].?.color);
+    f.io[0] = 0x40;
+    f.render(8);
+    try std.testing.expectEqual(18, f.pixels[0].?.color);
+    f.io[0] |= 3;
+    f.render(8);
+    try std.testing.expect(f.pixels[0] == null);
+}
+
+test "1D 8bpp last odd tile wraps within OBJ VRAM" {
+    var f = Fixture.init();
+    f.io[0] = 0x40;
+    f.oam[0..6].* = .{ 0, 0x20, 0, 0, 255, 3 };
+    f.vram[0x10000] = 1;
+    f.render(4);
+    try std.testing.expect(f.pixels[0] != null);
+}
+
+test "affine double size rotates around expanded center using signed coefficients" {
+    var f = Fixture.init();
+    f.oam[1] = 3;
+    f.oam[15] = 1;
+    f.oam[23] = 0xff;
+    f.vram[0x10000] = 1;
+    f.render(4);
+    try std.testing.expect(f.pixels[12] != null and f.pixels[11] == null);
+}
+
+test "OBJ window respects display enable, transparent texels and both mosaic axes" {
+    var f = Fixture.init();
+    f.oam[1] = 0x18;
+    f.io[0x4d] = 0x11;
+    f.vram[0x10000] = 1;
+    f.render(1);
+    try std.testing.expect(!f.window[0]);
+    f.io[1] |= 0x80;
+    f.render(1);
+    try std.testing.expect(f.window[0] and f.window[1] and !f.window[2]);
+    try std.testing.expect(f.pixels[0] == null);
+}

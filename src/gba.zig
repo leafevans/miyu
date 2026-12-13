@@ -6,6 +6,7 @@ const Timing = @import("gba/timing.zig");
 const Self = @This();
 
 rom: []const u8,
+last_keys: ?u16 = null,
 firmware: ?[]const u8 = null,
 timing: Timing = .{},
 ewram: [0x40000]u8 = @splat(0),
@@ -43,10 +44,18 @@ fn half(data: []const u8, i: usize) u16 {
 pub fn setKeys(self: *Self, keys: u16) void {
     self.io[0x130] = @truncate(~keys);
     self.io[0x131] = @truncate((~keys >> 8) & 3);
+    self.checkKeys();
+}
+
+fn checkKeys(self: *Self) void {
     const cnt = half(&self.io, 0x132);
+    if (cnt & 0x4000 == 0) return;
+    const keys = ~half(&self.io, 0x130) & 0x3ff;
     const mask = cnt & 0x3ff;
-    const hit = if (cnt & 0x8000 != 0) keys & mask == mask else keys & mask != 0;
-    if (cnt & 0x4000 != 0 and hit) self.io[0x203] |= 0x10;
+    const all = cnt & 0x8000 != 0;
+    const hit = if (all) keys & mask == mask else keys & mask != 0;
+    if (hit and (!all or self.last_keys != keys)) self.io[0x203] |= 0x10;
+    self.last_keys = if (hit) keys else null;
 }
 
 fn videoOffset(self: *Self, addr: u32) ?usize {
@@ -172,6 +181,10 @@ fn store(self: *Self, addr: u32, v: u8) void {
                     self.compareLine();
                 },
                 6, 7, 0x130, 0x131 => {},
+                0x133 => {
+                    self.io[i] = v & 0xc3;
+                    self.checkKeys();
+                },
                 0x100...0x10f => {
                     const ch = (i - 0x100) / 4;
                     const offset = ch * 2;
@@ -285,7 +298,7 @@ pub fn tick(self: *Self, cycles: u8) void {
         self.io[4] |= 2;
         if (self.io[4] & 0x10 != 0) self.io[0x202] |= 2;
         if (self.io[6] < 160) {
-            self.draw(self.io[6]);
+            @import("gba/video.zig").draw(self, self.io[6]);
             self.dma.trigger(self, .hblank);
         }
     }
@@ -294,6 +307,7 @@ pub fn tick(self: *Self, cycles: u8) void {
     self.io[6] = (self.io[6] + 1) % 228;
     self.io[4] &= 0xfd;
     self.compareLine();
+    if (self.io[6] == 0) self.checkKeys();
     if (self.io[6] == 160) {
         self.io[4] |= 1;
         if (self.io[4] & 8 != 0) self.io[0x202] |= 1;
@@ -301,42 +315,20 @@ pub fn tick(self: *Self, cycles: u8) void {
     } else if (self.io[6] == 227) self.io[4] &= 0xfe;
 }
 
-fn signed(data: []const u8, i: usize) i32 {
-    return @as(i16, @bitCast(half(data, i)));
-}
-
-fn reference(data: []const u8, i: usize) i32 {
-    const bits = @as(u32, half(data, i + 2)) << 16 | half(data, i);
-    return @as(i28, @bitCast(@as(u28, @truncate(bits))));
-}
-
-fn draw(self: *Self, y: usize) void {
-    const row = self.pixels[y * 240 ..][0..240];
-    const mode = self.io[0] & 7;
-    if (self.io[0] & 0x80 != 0) return @memset(row, 0x7fff);
-    @memset(row, half(&self.palette, 0) & 0x7fff);
-    if (mode < 3 or mode > 5 or self.io[1] & 4 == 0) return;
-    const page: usize = if (mode != 3 and self.io[0] & 16 != 0) 0xa000 else 0;
-    const w: usize = if (mode == 5) 160 else 240;
-    const h: usize = if (mode == 5) 128 else 160;
-    const line: i32 = @intCast(y);
-    var fx = reference(&self.io, 0x28) + line * signed(&self.io, 0x22);
-    var fy = reference(&self.io, 0x2c) + line * signed(&self.io, 0x26);
-    const dx = signed(&self.io, 0x20);
-    const dy = signed(&self.io, 0x24);
-    for (row) |*pixel| {
-        const x = @as(u32, @bitCast(fx)) >> 8;
-        const v = @as(u32, @bitCast(fy)) >> 8;
-        fx += dx;
-        fy += dy;
-        if (x >= w or v >= h) continue;
-        const p = v * w + x;
-        const color = if (mode == 4) half(&self.palette, @as(usize, self.vram[page + p]) * 2) else half(&self.vram, page + p * 2);
-        pixel.* = color & 0x7fff;
-    }
-}
-
 const expect = std.testing.expectEqual;
+test "KEYCNT recognizes held keys and does not retrigger a held chord" {
+    var b = try init(&.{ 0, 0, 0, 0 });
+    b.setKeys(3);
+    b.write16(0x04000132, 0xc003);
+    try expect(0x1000, b.read16(0x04000202));
+    b.write16(0x04000202, 0x1000);
+    b.setKeys(3);
+    try expect(0, b.read16(0x04000202));
+    b.setKeys(1);
+    b.setKeys(3);
+    try expect(0x1000, b.read16(0x04000202));
+}
+
 test "memory, keys and immediate DMA3" {
     var b = try init(&.{ 1, 2, 3, 4 });
     try expect(@as(u32, 0x04030201), b.read32(0x0c000000));

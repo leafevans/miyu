@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: MPL-2.0
+
+const std = @import("std");
+
+fn half(data: []const u8, i: usize) u16 {
+    return data[i] | (@as(u16, data[i + 1]) << 8);
+}
+
+fn signed(data: []const u8, i: usize) i32 {
+    return @as(i16, @bitCast(half(data, i)));
+}
+
+fn reference(data: []const u8, i: usize) i32 {
+    const bits = @as(u32, half(data, i + 2)) << 16 | half(data, i);
+    return @as(i28, @bitCast(@as(u28, @truncate(bits))));
+}
+
+fn indexed(bus: anytype, index: usize) ?u16 {
+    if (index == 0) return null;
+    return half(&bus.palette, index * 2) & 0x7fff;
+}
+
+fn text(bus: anytype, bg: usize, cnt: usize, x: usize, y: usize) ?u16 {
+    const u = x + half(&bus.io, 0x10 + bg * 4);
+    const v = y + half(&bus.io, 0x12 + bg * 4);
+    // Each screen block contains 32x32 entries, even on a wide map.
+    const wide = (cnt >> 14) & 1;
+    const tall = cnt >> 15;
+    const block = ((u >> 8) & wide) + ((v >> 8) & tall) * (1 + wide);
+    const screen = ((cnt >> 8) & 31) + block;
+    const offset = ((v >> 3) & 31) * 32 + ((u >> 3) & 31);
+    const entry: usize = half(&bus.vram, (screen & 31) * 2048 + offset * 2);
+    const px = (u & 7) ^ (if (entry & 0x400 != 0) @as(usize, 7) else 0);
+    const py = (v & 7) ^ (if (entry & 0x800 != 0) @as(usize, 7) else 0);
+    const base = ((cnt >> 2) & 3) * 0x4000;
+    const pixel = (entry & 0x3ff) * 64 + py * 8 + px;
+    if (cnt & 0x80 != 0) return indexed(bus, bus.vram[(base + pixel) & 0xffff]);
+    const pair = bus.vram[(base + pixel / 2) & 0xffff];
+    const nibble = if (px & 1 == 0) pair & 15 else pair >> 4;
+    if (nibble == 0) return null;
+    return indexed(bus, (entry >> 12) * 16 + nibble);
+}
+
+fn affine(bus: anytype, cnt: usize, x: usize, y: usize) ?u16 {
+    const size = @as(usize, 128) << @as(u2, @truncate(cnt >> 14));
+    if (cnt & 0x2000 == 0 and (x >= size or y >= size)) return null;
+    const u = x & (size - 1);
+    const v = y & (size - 1);
+    const screen = ((cnt >> 8) & 31) * 2048;
+    const tile: usize = bus.vram[(screen + (v / 8) * (size / 8) + u / 8) & 0xffff];
+    const base = ((cnt >> 2) & 3) * 0x4000;
+    return indexed(bus, bus.vram[base + tile * 64 + (v & 7) * 8 + (u & 7)]);
+}
+
+fn bitmap(bus: anytype, mode: u8, x: usize, y: usize) ?u16 {
+    const w: usize = if (mode == 5) 160 else 240;
+    const h: usize = if (mode == 5) 128 else 160;
+    if (x >= w or y >= h) return null;
+    const page: usize = if (mode != 3 and bus.io[0] & 16 != 0) 0xa000 else 0;
+    const p = y * w + x;
+    if (mode == 4) return indexed(bus, bus.vram[page + p]);
+    return half(&bus.vram, page + p * 2) & 0x7fff;
+}
+
+/// Caller selects a valid background for the display mode.
+pub fn sample(bus: anytype, mode: u8, bg: usize, x: usize, y: usize) ?u16 {
+    const cnt: usize = half(&bus.io, 8 + bg * 2);
+    var sx = x;
+    var sy = y;
+    if (cnt & 0x40 != 0) {
+        const mosaic: usize = bus.io[0x4c];
+        sx -= sx % ((mosaic & 15) + 1);
+        sy -= sy % ((mosaic >> 4) + 1);
+    }
+    if (mode == 0 or (mode == 1 and bg < 2)) return text(bus, bg, cnt, sx, sy);
+
+    const r = 0x20 + (bg - 2) * 16;
+    const col: i32 = @intCast(sx);
+    const row: i32 = @intCast(sy);
+    const fx = reference(&bus.io, r + 8) + col * signed(&bus.io, r) + row * signed(&bus.io, r + 2);
+    const fy = reference(&bus.io, r + 12) + col * signed(&bus.io, r + 4) + row * signed(&bus.io, r + 6);
+    // Negative coordinates fail unsigned bounds checks but still wrap by masking.
+    const u = @as(u32, @bitCast(fx)) >> 8;
+    const v = @as(u32, @bitCast(fy)) >> 8;
+    return if (mode < 3) affine(bus, cnt, u, v) else bitmap(bus, mode, u, v);
+}
+
+const Bus = struct {
+    io: [0x400]u8 = @splat(0),
+    palette: [0x400]u8 = @splat(0),
+    vram: [0x18000]u8 = @splat(0),
+};
+
+const expect = std.testing.expectEqual;
+
+test "text scroll selects fourth screen block, flips and uses a 4bpp bank" {
+    var b: Bus = .{};
+    b.io[0x0f] = 0xc1;
+    b.io[0x1c] = 255;
+    b.io[0x1e] = 255;
+    b.vram[0x2000] = 1;
+    b.vram[0x2001] = 0x3c;
+    b.vram[63] = 0x50;
+    b.palette[0x35 * 2] = 42;
+    try expect(42, sample(&b, 0, 3, 1, 1));
+    try expect(null, sample(&b, 0, 3, 2, 1));
+}
+
+test "8bpp text snaps to mosaic before scroll and ignores palette bank" {
+    var b: Bus = .{};
+    b.io[10] = 0xc4;
+    b.io[0x14] = 1;
+    b.io[0x4c] = 0x21;
+    b.vram[1] = 0xf0;
+    b.vram[0x4001] = 200;
+    b.palette[400] = 17;
+    try expect(17, sample(&b, 1, 1, 1, 2));
+    try expect(null, sample(&b, 1, 1, 2, 2));
+}
+
+test "BG3 affine negative fractional reference clips or wraps" {
+    var b: Bus = .{};
+    b.io[15] = 1;
+    b.io[0x38] = 0x80;
+    @memset(b.io[0x39..0x3c], 0xff);
+    b.io[0x35] = 1;
+    b.vram[2048 + 16 + 15] = 1;
+    b.vram[64 + 7] = 2;
+    b.palette[4] = 9;
+    try expect(null, sample(&b, 2, 3, 8, 0));
+    b.io[15] |= 0x20;
+    try expect(9, sample(&b, 2, 3, 8, 0));
+}
+
+test "BG2 affine and bitmap share matrix, mosaic and clipping" {
+    var b: Bus = .{};
+    b.io[0x23] = 1;
+    b.io[0x25] = 1;
+    b.io[12] = 0x40;
+    b.io[0x4c] = 0x11;
+    b.io[0] = 16;
+    b.vram[16] = 3;
+    b.palette[6] = 11;
+    try expect(11, sample(&b, 1, 2, 3, 1));
+    b.vram[960] = 7;
+    b.vram[961] = 0x80;
+    try expect(7, sample(&b, 3, 2, 3, 1));
+    try expect(null, sample(&b, 4, 2, 3, 1));
+    b.vram[0xa000 + 480] = 3;
+    try expect(11, sample(&b, 4, 2, 3, 1));
+    b.vram[0xa000 + 640] = 23;
+    try expect(23, sample(&b, 5, 2, 3, 1));
+    try expect(null, sample(&b, 5, 2, 128, 0));
+}
