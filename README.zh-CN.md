@@ -30,6 +30,8 @@ GBA 支持 `Halt`、`IntrWait` 和 `VBlankIntrWait` 三个 BIOS 调用。后两�
 
 ARM 核心支持 ARM7TDMI 七种模式的寄存器分组、访问用户寄存器的 `LDM`/`STM`，以及通过包含 PC 的 `LDM` 从异常返回。部分异常的触发机制尚未实现。
 
+GBA 的 CPU 计时考虑了 WAITCNT、访问宽度和卡带顺序读取，并近似模拟 8 个半字的预取缓冲。DMA 总线争用和流水线重填尚未精确到周期。
+
 ## 核心接口
 
 - `Core.init(model, rom)` 借用 ROM，使用期间必须保持其有效。建议在堆上分配 `Core`。

@@ -30,6 +30,8 @@ GBA BIOS emulation supports `Halt`, `IntrWait` and `VBlankIntrWait`. For the lat
 
 The ARM core supports banked registers for all seven ARM7TDMI modes, user-bank `LDM`/`STM` and exception return via `LDM` with PC. Register banking does not imply full exception delivery.
 
+GBA CPU timing accounts for WAITCNT, access width, sequential Game Pak reads and an approximate eight-halfword prefetch buffer. DMA contention and pipeline refills are not cycle-exact.
+
 ## Core API
 
 - `Core.init(model, rom)` borrows the ROM for the lifetime of the core. Prefer heap allocation for `Core`.

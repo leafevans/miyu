@@ -6,6 +6,7 @@ Changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ### Added
 
+- GBA CPU bus timing for WAITCNT, sequential Game Pak access and ROM prefetch.
 - ARM7TDMI banked registers for FIQ, Abort and Undefined modes, user-bank transfers and LDM exception return.
 - Headless GB, GBC and GBA core with instruction stepping, frame output and input.
 - CLI for running a fixed number of frames and exporting PPM images.

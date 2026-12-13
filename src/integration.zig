@@ -154,7 +154,8 @@ test "ARM CpuSet and Thumb CpuFastSet suspend fetch between batches" {
             _ = try core.step();
             try expect(bus.read32(dst + 28) == 8 and bus.read32(dst + 32) == 0);
             _ = try core.step();
-            try expect(bus.pending == null and bus.dot == 3 + units * 2);
+            const fetch_wait: u32 = if (thumb) 4 else 7;
+            try expect(bus.pending == null and bus.dot == 3 + fetch_wait + units * 2);
             try expect(cpu.r[15] == (if (thumb) @as(u32, 0x08000002) else 0x08000004));
             try expect(bus.read32(dst + units * 4 - 4) == units);
             try expect(bus.read32(dst + units * 4) == 0xdeadbeef);
@@ -238,6 +239,38 @@ test "timer wakes HALT, dispatches IRQ and restores ARM and Thumb contexts" {
     }
 }
 
+test "WAITCNT feeds CPU cycles into video and distinguishes data from fetch" {
+    const core = try std.testing.allocator.create(Core);
+    defer std.testing.allocator.destroy(core);
+    const rom = [_]u8{ 0, 0, 0x91, 0xe5, 0, 0, 0xa0, 0xe1 }; // ldr r0,[r1]; nop
+    for ([_]bool{ false, true }) |enabled| {
+        core.* = try .init(.gba, &rom);
+        const bus = &core.gba.bus;
+        if (enabled) bus.write16(0x04000204, 0x4000);
+        core.gba.cpu.r[1] = 0x02000000;
+        try std.testing.expectEqual(15, try core.step());
+        try std.testing.expectEqual(if (enabled) @as(u8, 1) else 8, try core.step());
+        try expect(bus.dot == core.gba.cycles);
+    }
+    core.* = try .init(.gba, &.{ 0, 0x20, 0, 0x20 });
+    core.gba.cpu.cpsr |= 0x20;
+    core.gba.bus.write16(0x04000204, 0x8018);
+    try expect(core.gba.bus.read16(0x04000204) == 0x18);
+    try std.testing.expectEqual(3, try core.step());
+    try std.testing.expectEqual(2, try core.step());
+}
+
+test "slow ROM block transfer drains excess cycles before fetching again" {
+    const core = try std.testing.allocator.create(Core);
+    defer std.testing.allocator.destroy(core);
+    core.* = try .init(.gba, &.{ 0xff, 0x7f, 0x90, 0xe8 }); // ldmia r0, {r0-r14}
+    core.gba.cpu.r[0] = 0x0c000000;
+    core.gba.bus.write16(0x04000204, 0x0300);
+    try std.testing.expectEqual(255, try core.step());
+    try std.testing.expectEqual(24, try core.step());
+    try expect(core.gba.cpu.r[15] == 0x08000004 and core.gba.bus.dot == 279);
+}
+
 test "GBA: ARM stores to DISPCNT and mode 3 VRAM" {
     var rom: [256]u8 = @splat(0);
     const program = [_]u32{
@@ -259,6 +292,6 @@ test "GBA: ARM stores to DISPCNT and mode 3 VRAM" {
     for (1..4) |n| {
         const frame = try core.runFrame();
         try expect(frame.pixels[0] == 31 and frame.pixels[1] == 0);
-        try expect(core.gba.cycles - n * 280896 < 3);
+        try expect(core.gba.cycles - n * 280896 < 10); // non-sequential ARM branch
     }
 }

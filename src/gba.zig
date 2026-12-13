@@ -2,9 +2,11 @@
 
 const std = @import("std");
 const bios = @import("gba/bios.zig");
+const Timing = @import("gba/timing.zig");
 const Self = @This();
 
 rom: []const u8,
+timing: Timing = .{},
 ewram: [0x40000]u8 = @splat(0),
 iwram: [0x8000]u8 = @splat(0),
 sram: [0x10000]u8 = @splat(0xff),
@@ -106,7 +108,16 @@ pub fn swi(self: *Self, id: u8, regs: *[4]u32) !u8 {
     return 3;
 }
 
+pub fn stepCpu(self: *Self, cpu: anytype) !u8 {
+    var view: Timing.View(Self) = .{ .bus = self };
+    return view.execute(cpu);
+}
+
 pub fn pollInterrupt(self: *Self, cpu: anytype) !?u8 {
+    if (self.timing.debt != 0) {
+        defer self.timing.debt = 0;
+        return self.timing.debt;
+    }
     if (self.pending) |*transfer_state| {
         const cycles = transfer_state.advance(self);
         if (transfer_state.remaining == 0) self.pending = null;
@@ -124,6 +135,7 @@ pub fn pollInterrupt(self: *Self, cpu: anytype) !?u8 {
     self.halted = false;
     if (self.io[0x208] == 0 or cpu.cpsr & 0x80 != 0) return if (self.wait_mask != null) 1 else null;
     try cpu.irq();
+    self.timing.flush();
     return 3;
 }
 
@@ -178,6 +190,10 @@ fn store(self: *Self, addr: u32, v: u8) void {
                     }
                 },
                 0x201 => self.io[i] = v & 0x3f,
+                0x204, 0x205 => {
+                    self.io[i] = if (i == 0x205) v & 0x5f else v;
+                    self.timing.configure(half(&self.io, 0x204));
+                },
                 0x208 => self.io[i] = v & 1,
                 0x209, 0x20a, 0x20b => {},
                 0x301 => self.halted = v & 0x80 == 0,
