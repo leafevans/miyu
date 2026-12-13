@@ -49,8 +49,9 @@ def compare(rom, miyu, tmp, bgr555):
             actual = image.convert("RGB")
         ppm.unlink()
         if bgr555:
-            expected = expected.point(lambda c: c >> 3)
-            actual = actual.point(lambda c: c >> 3)
+            lut = [value >> 3 for value in range(256)] * 3
+            expected = expected.point(lut)
+            actual = actual.point(lut)
         if expected.size != actual.size:
             raise ValueError(f"{png.name}: expected {expected.size}, got {actual.size}")
         if expected == actual:
@@ -62,7 +63,7 @@ def compare(rom, miyu, tmp, bgr555):
                 if expected.getpixel((x, y)) != actual.getpixel((x, y)):
                     first = first or (x, y)
                     differences += 1
-        if differences:
+        if first is not None:
             print(
                 f"FAIL {rom}: frame={count} ({png.name}) xy={first} "
                 f"expected={expected.getpixel(first)} actual={actual.getpixel(first)} "
