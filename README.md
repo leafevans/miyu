@@ -23,6 +23,13 @@ zig build run -Doptimize=ReleaseFast -- gbc game.gbc 30 frame.ppm
 
 ## 验证
 
+```sh
+zig build regress -Doptimize=ReleaseFast -- .zig-cache/mgba/cinema/gb/acid
+zig build bench -Doptimize=ReleaseFast
+```
+
+`regress` 接受外部 Acid2 目录，先核对 ROM，再核对第 30 帧 RGB24 的 SHA-256。`bench` 使用内置程序循环写 SCX 或模式 3 显存，预热 10 帧，取 5 组各 60 帧的中位耗时。输出结构体大小，不含 ROM 或进程开销。
+
 单元测试和整机测试不依赖外部 ROM。另用 mGBA Cinema 的 `dmg-acid2`（gb）和 `cgb-acid2`（gbc）运行 30 帧，对比各自的 `baseline_0000.png`，两张 RGB 图均无差异。
 
 实现参考 [mGBA](https://github.com/mgba-emu/mgba)（MPL-2.0）的 CPU、内存映射、视频和调度逻辑。构建不依赖 mGBA，不分发 BIOS 或测试 ROM。许可证见 [LICENSE](LICENSE)。

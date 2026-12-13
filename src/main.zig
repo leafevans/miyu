@@ -22,14 +22,8 @@ pub fn main(init: std.process.Init) !void {
     if (args.len == 5) {
         const data = try arena.alloc(u8, 32 + frame.pixels.len * 3);
         const header = try std.fmt.bufPrint(data, "P6\n{d} {d}\n255\n", .{ frame.width, frame.height });
-        var pos = header.len;
-        for (frame.pixels) |pixel| {
-            inline for (.{ 0, 5, 10 }) |shift| {
-                const v: u8 = @intCast((pixel >> shift) & 31);
-                data[pos] = (v << 3) | (v >> 2);
-                pos += 1;
-            }
-        }
-        try cwd.writeFile(init.io, .{ .sub_path = args[4], .data = data[0..pos] });
+        const end = header.len + frame.pixels.len * 3;
+        frame.rgb24(data[header.len..end]);
+        try cwd.writeFile(init.io, .{ .sub_path = args[4], .data = data[0..end] });
     }
 }

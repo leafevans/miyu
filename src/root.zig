@@ -8,6 +8,16 @@ pub const Frame = struct {
     height: u16,
     /// Borrowed until the next step. BGR555, red in bits 0..4.
     pixels: []const u16,
+
+    pub fn rgb24(self: Frame, out: []u8) void {
+        std.debug.assert(out.len == self.pixels.len * 3);
+        for (self.pixels, 0..) |pixel, i| {
+            inline for (0..3) |channel| {
+                const v: u8 = @intCast((pixel >> (channel * 5)) & 31);
+                out[3 * i + channel] = (v << 3) | (v >> 2);
+            }
+        }
+    }
 };
 
 pub const GameBoy = Machine(@import("sm83.zig"), @import("gb.zig"), 456 * 154);
@@ -77,6 +87,13 @@ pub const Core = union(enum) {
         }
     }
 };
+
+test "RGB24 preserves channel order and expands five-bit components" {
+    const frame: Frame = .{ .width = 3, .height = 1, .pixels = &.{ 0x001f, 0x0200, 0x7c00 } };
+    var out: [9]u8 = undefined;
+    frame.rgb24(&out);
+    try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 0, 132, 0, 0, 0, 255 }, &out);
+}
 
 test {
     _ = @import("integration.zig");
