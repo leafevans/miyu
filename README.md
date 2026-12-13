@@ -18,7 +18,7 @@ zig build run -Doptimize=ReleaseFast -- gbc game.gbc 30 frame.ppm
 `step` 执行一条指令或一个等待步。`runFrame` 推进至下一标称帧边界，返回借用的 BGR555 像素（红色在低 5 位）。下一步可能修改画面。
 
 - GB/GBC：SM83、MBC1/2/3/5、定时器、DMA、背景、窗口和精灵。未实现倍速时钟、逐像素 FIFO 和 DMA 总线争用。
-- GBA：ARM/Thumb 子集、DMA、位图模式 3/4/5。周期近似；缺 BIOS 调用、IRQ 异常入口、定时器、模式 0/1/2 和精灵。
+- GBA：ARM/Thumb 子集、DMA、四路级联定时器、位图模式 3/4/5。周期近似；缺 BIOS 调用、IRQ 异常入口、模式 0/1/2 和精灵。
 - 两者均缺音频和存档持久化。
 
 ## 验证

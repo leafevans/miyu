@@ -8,3 +8,4 @@ Changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 - Headless GB, GBC and GBA core with instruction stepping, frame output and input.
 - CLI for running a fixed number of frames and exporting PPM images.
+- GBA timers with shared prescalers, cascaded overflows and interrupt flags.

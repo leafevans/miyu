@@ -13,6 +13,9 @@ oam: [0x400]u8 = @splat(0),
 io: [0x400]u8 = @splat(0),
 pixels: [240 * 160]u16 = @splat(0),
 dot: u16 = 0,
+timer_phase: u10 = 0,
+timer_reload: [8]u8 = @splat(0),
+timers_enabled: u8 = 0,
 dma_busy: bool = false,
 src: [4]u32 = @splat(0),
 dst: [4]u32 = @splat(0),
@@ -93,6 +96,24 @@ fn store(self: *Self, addr: u32, v: u8) void {
                     self.compareLine();
                 },
                 6, 7, 0x130, 0x131 => {},
+                0x100...0x10f => {
+                    const ch = (i - 0x100) / 4;
+                    const offset = ch * 2;
+                    switch (i & 3) {
+                        0, 1 => self.timer_reload[offset + (i & 1)] = v,
+                        2 => {
+                            self.io[i] = v & @as(u8, if (ch == 0) 0xc3 else 0xc7);
+                            const mask = @as(u8, 1) << @as(u3, @intCast(ch));
+                            if (v & 0x80 == 0) {
+                                self.timers_enabled &= ~mask;
+                            } else if (old & 0x80 == 0) {
+                                self.timers_enabled |= mask;
+                                @memcpy(self.io[i - 2 .. i], self.timer_reload[offset..][0..2]);
+                            }
+                        },
+                        else => {},
+                    }
+                },
                 0x202, 0x203 => self.io[i] &= ~v,
                 0xbb, 0xc7, 0xd3, 0xdf => {
                     self.io[i] = v;
@@ -174,7 +195,38 @@ fn compareLine(self: *Self) void {
     } else self.io[4] &= ~@as(u8, 4);
 }
 
+fn tickTimers(self: *Self, cycles: u8) void {
+    // The prescalers share a free-running clock, even while disabled.
+    const start: u32 = self.timer_phase;
+    const end = start + cycles;
+    self.timer_phase = @truncate(end);
+    if (self.timers_enabled == 0) return;
+
+    var overflows: u32 = 0;
+    for (0..4) |ch| {
+        const i = 0x100 + 4 * ch;
+        const control = self.io[i + 2];
+        const shift = ([_]u5{ 0, 6, 8, 10 })[control & 3];
+        const ticks = if (control & 4 != 0) overflows else (end >> shift) - (start >> shift);
+        overflows = 0;
+        if (control & 0x80 == 0 or ticks == 0) continue;
+
+        var value = half(&self.io, i) + ticks;
+        if (value >= 0x10000) {
+            const reload: u32 = half(&self.timer_reload, 2 * ch);
+            const period = 0x10000 - reload;
+            const extra = value - 0x10000;
+            overflows = 1 + extra / period;
+            value = reload + extra % period;
+            if (control & 0x40 != 0) self.io[0x202] |= @as(u8, 8) << @as(u3, @intCast(ch));
+        }
+        self.io[i] = @truncate(value);
+        self.io[i + 1] = @truncate(value >> 8);
+    }
+}
+
 pub fn tick(self: *Self, cycles: u8) void {
+    self.tickTimers(cycles);
     const prev = self.dot;
     self.dot += cycles;
     if (prev < 1008 and self.dot >= 1008) {
@@ -245,6 +297,43 @@ test "memory, keys and immediate DMA3" {
     b.write32(0x040000dc, 0x84000001);
     try expect(@as(u32, 0x12345678), b.read32(0x06018000));
     try expect(@as(u8, 4), b.read8(0x040000df));
+}
+
+test "timer prescaler phase, deferred reload and restart" {
+    var b = try init(&.{ 0, 0, 0, 0 });
+    const base = 0x04000100;
+    b.tick(63);
+    b.write32(base, 0x0085fffe);
+    b.tick(1);
+    try std.testing.expectEqual(0xffff, b.read16(base));
+    b.write16(base, 42);
+    b.tick(63);
+    try std.testing.expectEqual(0xffff, b.read16(base));
+    b.tick(1);
+    try std.testing.expectEqual(42, b.read16(base));
+    b.write8(base + 2, 0);
+    b.write16(base, 7);
+    b.tick(100);
+    try std.testing.expectEqual(42, b.read16(base));
+    b.write8(base + 2, 0x80);
+    try std.testing.expectEqual(7, b.read16(base));
+}
+
+test "timer cascade preserves multiple overflows and latches IF" {
+    var b = try init(&.{ 0, 0, 0, 0 });
+    const base = 0x04000100;
+    b.write32(base, 0x00c0ffff);
+    b.write32(base + 4, 0x00c4fffe);
+    b.write32(base + 8, 0x00c4fffd);
+    b.write32(base + 12, 0x00c4ffff);
+    b.tick(11);
+    try std.testing.expectEqual(0xffff, b.read16(base + 4));
+    try std.testing.expectEqual(0xffff, b.read16(base + 8));
+    try std.testing.expectEqual(0x78, b.read16(0x04000202));
+    b.write16(0x04000202, 0x78);
+    b.write8(base + 6, 0);
+    b.tick(6);
+    try std.testing.expectEqual(8, b.read16(0x04000202));
 }
 
 test "bitmap scanlines, page selection and mode 5 clipping" {
