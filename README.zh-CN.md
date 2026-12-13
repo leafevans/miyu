@@ -32,7 +32,7 @@ zig build run -Doptimize=ReleaseFast -- --bios .zig-cache/bios/gba_bios.bin gba 
 | 机型 | 已实现 | 尚未实现 |
 | --- | --- | --- |
 | GB / GBC | SM83、MBC1/2/3/5、定时器、DMA、背景、窗口和精灵 | 倍速、逐像素 FIFO、DMA 总线争用 |
-| GBA | ARM/Thumb 子集、DMA、四路定时器、IRQ 分发、位图模式 3/4/5 | 模式 0/1/2、精灵、精确 IRQ 时序和多数 BIOS 调用 |
+| GBA | ARM/Thumb 子集、DMA、定时器、IRQ、模式 0–5、普通和仿射精灵、窗口、马赛克、混色与亮度 | 逐点时序、精确 IRQ 时序和多数 BIOS 调用 |
 
 GBA 支持 `Halt`、`IntrWait` 和 `VBlankIntrWait` 三个 BIOS 调用。后两者需要游戏的 IRQ 处理程序把确认标志写入 `0x03007FF8`，仅清除 IF 不会结束等待。
 
@@ -57,6 +57,17 @@ zig build regress -Doptimize=ReleaseFast -- .zig-cache/mgba/cinema/gb/acid
 ```
 
 `bench` 预热 10 帧，取 5 组各 60 帧的单帧耗时中位数。合成负载不代表游戏性能。`regress` 需要外部 dmg-acid2 和 cgb-acid2 ROM，核对 ROM 的 SHA-256，并用 mGBA Cinema 参考图校验第 30 帧 RGB24 摘要。
+
+### GBA 逐帧对比
+
+可选工具需要 Python 和 Pillow。它读取外部 Cinema 的 `.gba`、按键序列和 PNG 基准，报告每个用例首次出现差异的帧、坐标、颜色和像素数。默认严格比较 RGB24；`--bgr555` 只比较每通道高 5 位。
+
+```sh
+zig build -Doptimize=ReleaseFast
+python tools/cinema.py .zig-cache/mgba/cinema/gba --bgr555
+```
+
+扫描线渲染不模拟行内寄存器变化。当前 `2d-wrap` 通过，`disabled-bg-semitrans-blend` 在 5 位精度下通过，严格 RGB24 有 1 级色差。`keyirq` 的组合键检测仍有差异。
 
 Miyu 参考 [mGBA](https://github.com/mgba-emu/mgba)，构建不依赖它，也不分发 BIOS 或 ROM。
 

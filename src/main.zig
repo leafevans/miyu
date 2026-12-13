@@ -7,9 +7,10 @@ pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const raw = try init.minimal.args.toSlice(arena);
     const native = raw.len >= 2 and std.mem.eql(u8, raw[1], "--bios");
-    const args = if (native and raw.len >= 3) raw[2..] else raw;
+    const replay = raw.len >= 3 and std.mem.eql(u8, raw[1], "--input");
+    const args = if ((native or replay) and raw.len >= 3) raw[2..] else raw;
     if (args.len < 3 or args.len > 5) {
-        std.debug.print("usage: miyu [--bios FILE] gb|gbc|gba ROM [frames] [output.ppm]\n", .{});
+        std.debug.print("usage: miyu [--bios FILE | --input FRAME:KEYS,...] gb|gbc|gba ROM [frames] [output.ppm]\n", .{});
         return error.InvalidArguments;
     }
     const model = std.meta.stringToEnum(miyu.Model, args[1]) orelse return error.InvalidModel;
@@ -32,7 +33,26 @@ pub fn main(init: std.process.Init) !void {
         }
         std.debug.print("Boot: pc=0x{x} cycles={d}\n", .{ core.pc(), elapsed });
     } else core.* = try .init(model, rom);
-    for (0..count) |_| _ = try core.runFrame();
+    var next: u32 = 0;
+    if (replay) {
+        var events = std.mem.tokenizeScalar(u8, raw[2], ',');
+        while (events.next()) |event| {
+            const sep = std.mem.indexOfScalar(u8, event, ':') orelse return error.InvalidInput;
+            const at = try std.fmt.parseInt(u32, event[0..sep], 10);
+            if (at < next) return error.InvalidInput;
+            if (at >= count) break;
+            // Cinema samples input at the preceding VBlank, before line zero.
+            if (model == .gba and at != 0) {
+                const cycle = @as(u64, at - 1) * 280896 + 160 * 1232;
+                while (core.gba.cycles < cycle) _ = try core.step();
+            } else for (next..at) |_| _ = try core.runFrame();
+            core.setKeys(try std.fmt.parseInt(u16, event[sep + 1 ..], 16));
+            next = at;
+        }
+    }
+    if (replay and model == .gba) {
+        while (core.gba.cycles < @as(u64, count) * 280896) _ = try core.runFrame();
+    } else for (next..count) |_| _ = try core.runFrame();
     const frame = core.frame();
     std.debug.print("{s} {d}x{d} frames={d}\n", .{ args[1], frame.width, frame.height, count });
     if (args.len == 5) {

@@ -32,7 +32,7 @@ Early development. No audio or persistent saves yet.
 | System | Implemented | Still missing |
 | --- | --- | --- |
 | GB / GBC | SM83, MBC1/2/3/5, timers, DMA, backgrounds, window and sprites | Double speed, pixel FIFO, DMA bus contention |
-| GBA | ARM/Thumb subset, DMA, four timers, IRQ dispatch, bitmap modes 3/4/5 | Modes 0/1/2, sprites, exact IRQ timing, most BIOS calls |
+| GBA | ARM/Thumb subset, DMA, timers, IRQ, modes 0–5, regular and affine sprites, windows, mosaic, blending and brightness | Dot-level timing, exact IRQ timing and most BIOS calls |
 
 GBA BIOS emulation supports `Halt`, `IntrWait` and `VBlankIntrWait`. For the latter two, the game’s IRQ handler must record acknowledged interrupts at `0x03007FF8`. Clearing IF alone does not complete the wait.
 
@@ -57,6 +57,17 @@ zig build regress -Doptimize=ReleaseFast -- .zig-cache/mgba/cinema/gb/acid
 ```
 
 `bench` reports median time per frame over five 60-frame batches after ten warm-up frames. These synthetic workloads do not measure game performance. `regress` checks SHA-256 digests of the external dmg-acid2 and cgb-acid2 ROMs and their frame 30 RGB24 output against mGBA Cinema references.
+
+### GBA frame comparison
+
+The optional Python tool requires Pillow. It reads external Cinema `.gba` tests, input scripts and PNG baselines, reporting the first differing frame, coordinates, colors and pixel count per case. RGB24 is exact by default; `--bgr555` compares only the upper five bits per channel.
+
+```sh
+zig build -Doptimize=ReleaseFast
+python tools/cinema.py .zig-cache/mgba/cinema/gba --bgr555
+```
+
+Rendering is per scanline; mid-line register changes are not modeled. `2d-wrap` matches, and `disabled-bg-semitrans-blend` matches at five bits per channel but differs by one RGB24 level. `keyirq` still reports a chord detection mismatch.
 
 Miyu references [mGBA](https://github.com/mgba-emu/mgba) but does not link it or distribute BIOS files or ROMs.
 
