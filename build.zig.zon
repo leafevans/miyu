@@ -4,7 +4,15 @@
     .fingerprint = 0x719c476191d413a6,
     .minimum_zig_version = "0.17.1",
     .paths = .{
-        "build.zig",    "build.zig.zon",   "src",                    "LICENSE",         "README.md",
-        "CHANGELOG.md", "CONTRIBUTING.md", "THIRD_PARTY_NOTICES.md", "README.zh-CN.md",
+        "docs",
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "LICENSE",
+        "README.md",
+        "CHANGELOG.md",
+        "CONTRIBUTING.md",
+        "THIRD_PARTY_NOTICES.md",
+        "README.zh-CN.md",
     },
 }

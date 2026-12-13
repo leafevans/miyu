@@ -1,0 +1,49 @@
+# 验证与格式说明
+
+[Miyu](../README.zh-CN.md)
+
+## 回归测试
+
+在仓库根目录运行。外部回归需要本地 ROM，图像对比另需 Pillow。
+
+```sh
+zig build -Doptimize=ReleaseFast
+zig build test -Doptimize=ReleaseFast
+zig build bench -Doptimize=ReleaseFast
+python tools/test_save.py
+python tools/suite.py .zig-cache/mgba/cinema/gb/blargg/cpu_instrs --output report.json
+python tools/stability.py
+python tools/compatibility.py --frames 3600 game.gba
+python tools/test_battery.py
+python tools/mgba_compare.py --core /path/to/mgba_libretro.dll
+zig build regress -Doptimize=ReleaseFast -- .zig-cache/mgba/cinema/gb/acid
+python tools/cinema.py .zig-cache/mgba/cinema/gba --bgr555
+```
+
+`stability.py` 对比连续 3600 帧与第 1800 帧重启恢复的音视频摘要及最终状态。`test_battery.py` 检查原档保护。`mgba_compare.py` 需要 Pillow 和外部 libretro mGBA 核心，对照指定帧每通道 5 位颜色，不代表完整兼容率。
+
+本地 Mooneye acceptance：66 通过、9 不支持。独立 mGBA Suite r94：6,660/6,998，排除手动视频项。即时存档 v4 与旧版不兼容，电池存档不变。
+
+`bench` 预热 10 帧，取 5 组各 60 帧的单帧耗时中位数。合成负载不代表游戏性能。`regress` 需要外部 dmg-acid2 和 cgb-acid2 ROM，核对 ROM 的 SHA-256，并用 mGBA Cinema 参考图校验第 30 帧 RGB24 摘要。
+
+仿射参考点逐行更新，精灵按扫描线预算绘制，不模拟行内变化。`2d-wrap` 和 `keyirq` 严格匹配；混色用例在 5 位精度下通过，RGB24 有 1 级色差。
+
+## 卡带与状态格式
+
+`Core.initWithBios(model, rom, firmware)` 借用两份镜像，从复位状态返回。GB/GBC 经 FF50 退出启动映射，GBA 使用固件的 SWI 和 IRQ 向量。`Core.init` 仍跳过启动。
+
+`--save` 在运行前读入存档，正常结束时原子替换。每个游戏使用独立路径，导入旧档前请备份。不传该选项不访问存档文件。GBA 自动检测 Flash 和 EEPROM，未知卡带默认 SRAM；可用 `--save-kind` 覆盖为 `none`、`sram`、`flash64`、`flash128`、`eeprom512` 或 `eeprom8k`。
+
+普通存档为原始 RAM。MBC3 时钟和带 SIIRTC 标记的卡带分别追加 20 和 24 字节的 Miyu 时钟数据，不是即时存档。`saveSize`、`loadSave` 和 `writeSave` 由调用方提供缓冲与 Unix 秒数。Flash 和 EEPROM 暂不模拟写入忙周期。
+
+`Core.saveState` 返回调用者拥有的缓冲，`Core.loadState` 在临时机器中校验后恢复。版本 4 按小端逐字段保存，包含有效音频队列，不嵌入 ROM 或固件。恢复需匹配机型、ROM、固件及格式版本。仅加载可信文件；BLAKE3 校验不等于来源认证。`--state-in` 不能和 `--save` 同用。
+
+## 硬件说明
+
+GBA 支持 `Halt`、`IntrWait` 和 `VBlankIntrWait` 三个 BIOS 调用。后两者需要游戏的 IRQ 处理程序把确认标志写入 `0x03007FF8`，仅清除 IF 不会结束等待。
+
+`Div`、`DivArm` 和 `Sqrt` 提供整数运算。`CpuSet` 按半字或字复制和填充，`CpuFastSet` 将长度向上取整到 8 个字的整数倍。传输期间每次 `step()` 推进一个批次，周期数为近似值。
+
+HLE 包括仿射、BitUnPack、LZ77、Huffman、RLE、差分解码、RegisterRamReset、SoundBias 和 MidiKey2Freq。同步解压上限为 256 KiB，耗时为近似值。
+
+CPU 和 DMA 共享 WAITCNT。HALT 推进到定时器或 LCD 事件，DMA 启动按 3 周期、IRQ 延迟按 7 周期建模。流水线和总线仲裁仍有近似。

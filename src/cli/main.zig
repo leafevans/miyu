@@ -32,7 +32,7 @@ pub fn main(init: std.process.Init) !void {
     }
     const replay = input != null;
     if (args.len < 3 or args.len > 5) {
-        std.debug.print("usage: miyu [--bios FILE] [--input FRAME:KEYS,...] [--save FILE] [--save-kind TYPE] gb|gbc|gba ROM [frames] [output.ppm]\n", .{});
+        std.debug.print("usage: miyu [--bios FILE] [--input FRAME:KEYS,...] [--save FILE] [--state-in FILE] [--state-out FILE] [--save-kind TYPE] gb|gbc|gba ROM [frames] [output.ppm]\n", .{});
         return error.InvalidArguments;
     }
     const model = std.meta.stringToEnum(miyu.Model, args[1]) orelse return error.InvalidModel;
