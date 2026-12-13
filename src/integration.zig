@@ -310,8 +310,47 @@ test "FIFO requests target only the matching sound channel and transfer four wor
     try expect(b.dma.ready == 0);
     b.dma.requestFifo(b, 0x040000a0);
     for (0..5) |_| _ = try core.step();
-    try expect(b.read32(0x040000a0) == 42 and b.dma.ready == 0);
+    try expect(b.audio.fifo[0].len == 16 and b.dma.ready == 0);
+    b.write8(0x04000084, 0x80);
+    b.write8(0x04000083, 3);
+    b.write32(0x04000100, 0x0080ffff);
+    b.tick(13);
+    try expect(b.audio.fifo[0].sample == 42 and b.dma.ready != 0);
     try expect(core.pc() == 0x08000000);
+}
+
+test "MBC3 battery clock advances offline and rejects truncated saves" {
+    const core = try std.testing.allocator.create(Core);
+    defer std.testing.allocator.destroy(core);
+    var rom: [32768]u8 = @splat(0);
+    rom[0x147] = 0x10;
+    rom[0x149] = 2;
+    core.* = try .init(.gbc, &rom);
+    core.gb.bus.rtc = .{ 59, 59, 23, 255, 1 };
+    core.gb.bus.sram[1] = 42;
+    var data: [8192 + 20]u8 = undefined;
+    try core.writeSave(&data, 100);
+    core.* = try .init(.gbc, &rom);
+    try std.testing.expectError(error.InvalidSaveSize, core.loadSave(data[0..8000], 101));
+    try core.loadSave(&data, 101);
+    try expect(core.gb.bus.sram[1] == 42);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 128 }, &core.gb.bus.rtc);
+}
+
+test "audio clock stays synchronized across three video frames" {
+    const core = try std.testing.allocator.create(Core);
+    defer std.testing.allocator.destroy(core);
+    var samples: [3000][2]i16 = undefined;
+    var rom: [32768]u8 = @splat(0);
+    rom[0x100] = 0x76;
+    rom[0..4].* = .{ 0xfe, 0xff, 0xff, 0xea };
+    for ([_]@import("root.zig").Model{ .gb, .gbc, .gba }) |model| {
+        core.* = try .init(model, &rom);
+        for (0..3) |_| _ = try core.runFrame();
+        const frames = core.drainAudio(&samples);
+        try expect(frames == 2410 or frames == 2411);
+        try expect(core.drainAudio(&samples) == 0);
+    }
 }
 
 test "masked IRQ wakes HALT without taking the exception" {

@@ -6,12 +6,15 @@ const Timing = @import("gba/timing.zig");
 const Self = @This();
 
 rom: []const u8,
-last_keys: ?u16 = null,
+keypad: @import("gba/keypad.zig") = .{},
 firmware: ?[]const u8 = null,
 timing: Timing = .{},
 ewram: [0x40000]u8 = @splat(0),
 iwram: [0x8000]u8 = @splat(0),
-sram: [0x10000]u8 = @splat(0xff),
+save: @import("gba/save.zig"),
+rtc: @import("gba/rtc.zig"),
+audio: @import("gba/audio.zig") = .{},
+affine: @import("gba/video.zig").Affine = .{},
 vram: [0x18000]u8 = @splat(0),
 palette: [0x400]u8 = @splat(0),
 oam: [0x400]u8 = @splat(0),
@@ -29,7 +32,7 @@ dma: @import("gba/dma.zig") = .{},
 // ROM is borrowed. Start with the post-BIOS identity BG2/BG3 transforms.
 pub fn init(rom: []const u8) !Self {
     if (rom.len < 4 or rom.len > 0x2000000) return error.InvalidRom;
-    var bus: Self = .{ .rom = rom };
+    var bus: Self = .{ .rom = rom, .save = .init(rom), .rtc = .init(rom) };
     bus.io[0] = 0x80;
     bus.io[4] = 4;
     for ([_]usize{ 0x21, 0x27, 0x31, 0x37, 0x300 }) |i| bus.io[i] = 1;
@@ -42,20 +45,7 @@ fn half(data: []const u8, i: usize) u16 {
 }
 
 pub fn setKeys(self: *Self, keys: u16) void {
-    self.io[0x130] = @truncate(~keys);
-    self.io[0x131] = @truncate((~keys >> 8) & 3);
-    self.checkKeys();
-}
-
-fn checkKeys(self: *Self) void {
-    const cnt = half(&self.io, 0x132);
-    if (cnt & 0x4000 == 0) return;
-    const keys = ~half(&self.io, 0x130) & 0x3ff;
-    const mask = cnt & 0x3ff;
-    const all = cnt & 0x8000 != 0;
-    const hit = if (all) keys & mask == mask else keys & mask != 0;
-    if (hit and (!all or self.last_keys != keys)) self.io[0x203] |= 0x10;
-    self.last_keys = if (hit) keys else null;
+    self.keypad.setKeys(&self.io, keys);
 }
 
 fn videoOffset(self: *Self, addr: u32) ?usize {
@@ -66,6 +56,7 @@ fn videoOffset(self: *Self, addr: u32) ?usize {
 }
 
 pub fn read8(self: *Self, addr: u32) u8 {
+    if (addr >= 0x04000060 and addr <= 0x040000a7) return self.audio.read(@truncate(addr));
     return switch (addr >> 24) {
         0 => if (self.firmware) |image| (if (addr < image.len) image[addr] else 0) else 0,
         2 => self.ewram[addr & 0x3ffff],
@@ -79,13 +70,17 @@ pub fn read8(self: *Self, addr: u32) u8 {
             if (i < self.rom.len) return self.rom[i];
             break :blk @truncate(i >> @as(u5, if (i & 1 == 0) 1 else 9));
         },
-        14, 15 => self.sram[addr & 0xffff],
+        14, 15 => self.save.read(addr),
         else => 0,
     };
 }
 
 // ARM unaligned load rotation belongs to the CPU.
 pub fn read16(self: *Self, addr: u32) u16 {
+    if (addr >> 24 == 13 and self.save.isEeprom(addr)) return self.save.readBit();
+    if (self.rtc.enabled and addr >= 0x080000c4 and addr <= 0x080000c9) {
+        if (self.rtc.read(addr & ~@as(u32, 1))) |v| return v;
+    }
     if (addr >> 25 == 7) return @as(u16, self.read8(addr)) * 0x101;
     const a = addr & ~@as(u32, 1);
     return self.read8(a) | (@as(u16, self.read8(a + 1)) << 8);
@@ -181,9 +176,14 @@ fn store(self: *Self, addr: u32, v: u8) void {
                     self.compareLine();
                 },
                 6, 7, 0x130, 0x131 => {},
+                0x28...0x2f, 0x38...0x3f => {
+                    self.io[i] = v;
+                    self.affine.write(&self.io, i);
+                },
+                0x60...0xa7 => self.audio.write(@intCast(i), v),
                 0x133 => {
                     self.io[i] = v & 0xc3;
-                    self.checkKeys();
+                    self.keypad.check(&self.io);
                 },
                 0x100...0x10f => {
                     const ch = (i - 0x100) / 4;
@@ -222,7 +222,7 @@ fn store(self: *Self, addr: u32, v: u8) void {
         5 => self.palette[addr & 0x3ff] = v,
         6 => self.vram[self.videoOffset(addr) orelse return] = v,
         7 => self.oam[addr & 0x3ff] = v,
-        14, 15 => self.sram[addr & 0xffff] = v,
+        14, 15 => self.save.write(addr, v),
         else => {},
     }
 }
@@ -240,6 +240,8 @@ pub fn write8(self: *Self, addr: u32, v: u8) void {
 }
 
 pub fn write16(self: *Self, addr: u32, v: u16) void {
+    if (addr >> 24 == 13 and self.save.isEeprom(addr)) return self.save.writeBit(v);
+    if (self.rtc.enabled and addr >= 0x080000c4 and addr <= 0x080000c9) return self.rtc.write(addr & ~@as(u32, 1), v);
     if (addr >> 25 == 7) return self.store(addr, @truncate(v >> @as(u4, if (addr & 1 == 0) 0 else 8)));
     const a = addr & ~@as(u32, 1);
     self.store(a, @truncate(v));
@@ -282,6 +284,11 @@ fn tickTimers(self: *Self, cycles: u8) void {
             const period = 0x10000 - reload;
             const extra = value - 0x10000;
             overflows = 1 + extra / period;
+            if (ch < 2) {
+                const requests = self.audio.overflow(ch, overflows);
+                if (requests & 1 != 0) self.dma.requestFifo(self, 0x040000a0);
+                if (requests & 2 != 0) self.dma.requestFifo(self, 0x040000a4);
+            }
             value = reload + extra % period;
             if (control & 0x40 != 0) self.io[0x202] |= @as(u8, 8) << @as(u3, @intCast(ch));
         }
@@ -291,6 +298,8 @@ fn tickTimers(self: *Self, cycles: u8) void {
 }
 
 pub fn tick(self: *Self, cycles: u8) void {
+    self.audio.tick(cycles);
+    if (self.rtc.enabled) self.rtc.tick(cycles);
     self.tickTimers(cycles);
     const prev = self.dot;
     self.dot += cycles;
@@ -307,7 +316,7 @@ pub fn tick(self: *Self, cycles: u8) void {
     self.io[6] = (self.io[6] + 1) % 228;
     self.io[4] &= 0xfd;
     self.compareLine();
-    if (self.io[6] == 0) self.checkKeys();
+    if (self.io[6] == 0) self.keypad.check(&self.io);
     if (self.io[6] == 160) {
         self.io[4] |= 1;
         if (self.io[4] & 8 != 0) self.io[0x202] |= 1;

@@ -1,0 +1,337 @@
+// SPDX-License-Identifier: MPL-2.0
+//! GB PSG clocked at 4194304 Hz, with optional external stereo PCM.
+const std = @import("std");
+const Self = @This();
+const clock = 4194304;
+pub const sample_rate = 48000;
+const capacity = 4096;
+
+const Voice = struct {
+    active: bool = false,
+    length: u16 = 0,
+    timer: u32 = 0,
+    phase: u5 = 0,
+    volume: u8 = 0,
+    envelope: u8 = 0,
+};
+
+// Five registers per channel, then NR50 and NR51. Start powered but silent.
+regs: [22]u8 = init: {
+    var regs: [22]u8 = @splat(0);
+    regs[20] = 0x77;
+    regs[21] = 0xf3;
+    break :init regs;
+},
+wave: [16]u8 = @splat(0),
+psg_shift: u2 = 0,
+powered: bool = true,
+voices: [4]Voice = @splat(.{}),
+lfsr: u16 = 0x7fff,
+shadow: u16 = 0,
+sweep_timer: u8 = 0,
+sweep_enabled: bool = false,
+negated: bool = false,
+frame: u3 = 0,
+frame_cycles: u32 = 0,
+sample_phase: u32 = 0,
+samples: [capacity][2]i16 = undefined,
+head: usize = 0,
+count: usize = 0,
+
+pub fn read(self: *Self, addr: u16) u8 {
+    const masks = [_]u8{
+        0x80, 0x3f, 0,    0xff, 0xbf,
+        0xff, 0x3f, 0,    0xff, 0xbf,
+        0x7f, 0xff, 0x9f, 0xff, 0xbf,
+        0xff, 0xff, 0,    0,    0xbf,
+        0,    0,
+    };
+    switch (addr) {
+        0xff10...0xff25 => return self.regs[addr - 0xff10] | masks[addr - 0xff10],
+        0xff26 => {
+            var status: u8 = if (self.powered) 0xf0 else 0x70;
+            inline for (self.voices, 0..) |voice, i| {
+                if (voice.active) status |= 1 << i;
+            }
+            return status;
+        },
+        0xff30...0xff3f => return self.wave[addr - 0xff30],
+        else => return 0xff,
+    }
+}
+
+pub fn write(self: *Self, addr: u16, v: u8) void {
+    switch (addr) {
+        0xff30...0xff3f => self.wave[addr - 0xff30] = v,
+        0xff26 => {
+            if (self.powered and v & 0x80 == 0) {
+                @memset(&self.regs, 0);
+                @memset(&self.voices, .{});
+                self.frame = 0;
+                self.frame_cycles = 0;
+                self.negated = false;
+            }
+            self.powered = v & 0x80 != 0;
+        },
+        0xff10...0xff25 => {
+            const r = addr - 0xff10;
+            const i = r / 5;
+            if (!self.powered and r % 5 != 1) return;
+            if (self.powered) self.regs[r] = v;
+            if (i == 4) return;
+            const voice = &self.voices[i];
+            switch (r % 5) {
+                0 => {
+                    if (i == 0 and self.negated and v & 8 == 0) voice.active = false;
+                    if (i == 2 and v & 0x80 == 0) voice.active = false;
+                },
+                1 => voice.length = if (i == 2) 256 - @as(u16, v) else 64 - (v & 63),
+                2 => if (i != 2 and v & 0xf8 == 0) {
+                    voice.active = false;
+                },
+                4 => if (v & 0x80 != 0) self.trigger(i),
+                else => {},
+            }
+        },
+        else => {},
+    }
+}
+
+fn frequency(self: *const Self, i: usize) u16 {
+    return self.regs[i * 5 + 3] | (@as(u16, self.regs[i * 5 + 4] & 7) << 8);
+}
+
+fn period(self: *const Self, i: usize) u32 {
+    if (i == 3) {
+        const poly = self.regs[18];
+        const divisor: u32 = @max(8, @as(u32, poly & 7) * 16);
+        return divisor << @intCast(poly >> 4);
+    }
+    const scale: u32 = if (i == 2) 2 else 4;
+    return (2048 - self.frequency(i)) * scale;
+}
+
+fn trigger(self: *Self, i: usize) void {
+    const voice = &self.voices[i];
+    const env = self.regs[i * 5 + 2];
+    voice.active = if (i == 2) self.regs[10] & 0x80 != 0 else env & 0xf8 != 0;
+    if (voice.length == 0) voice.length = if (i == 2) 256 else 64;
+    voice.volume = env >> 4;
+    voice.envelope = env & 7;
+    voice.timer = self.period(i);
+    if (i == 2) voice.phase = 0;
+    if (i == 3) self.lfsr = 0x7fff;
+    if (i == 0) {
+        self.shadow = self.frequency(0);
+        self.sweep_timer = self.sweepPeriod();
+        self.sweep_enabled = self.regs[0] & 0x77 != 0;
+        self.negated = false;
+        if (self.regs[0] & 7 != 0) _ = self.sweepTarget();
+    }
+}
+
+fn sweepPeriod(self: *const Self) u8 {
+    const pace = (self.regs[0] >> 4) & 7;
+    return if (pace == 0) 8 else pace;
+}
+
+fn sweepTarget(self: *Self) u16 {
+    const delta = self.shadow >> @intCast(self.regs[0] & 7);
+    if (self.regs[0] & 8 != 0) {
+        self.negated = true;
+        return self.shadow - delta;
+    }
+    const target = self.shadow + delta;
+    if (target > 2047) self.voices[0].active = false;
+    return target;
+}
+
+fn sweep(self: *Self) void {
+    if (!self.voices[0].active or !self.sweep_enabled) return;
+    self.sweep_timer -= 1;
+    if (self.sweep_timer != 0) return;
+    self.sweep_timer = self.sweepPeriod();
+    if (self.regs[0] & 0x70 == 0) return;
+    const target = self.sweepTarget();
+    if (target > 2047 or self.regs[0] & 7 == 0) return;
+    self.shadow = target;
+    self.regs[3] = @truncate(target);
+    self.regs[4] = (self.regs[4] & 0xf8) | @as(u8, @intCast(target >> 8));
+    _ = self.sweepTarget(); // A second overflow check can stop the channel.
+}
+
+fn sequence(self: *Self) void {
+    for (&self.voices, 0..) |*voice, i| {
+        if (self.frame & 1 == 0 and self.regs[i * 5 + 4] & 0x40 != 0 and voice.length != 0) {
+            voice.length -= 1;
+            if (voice.length == 0) voice.active = false;
+        }
+        if (self.frame != 7 or !voice.active or i == 2 or voice.envelope == 0) continue;
+        voice.envelope -= 1;
+        if (voice.envelope == 0) {
+            const env = self.regs[i * 5 + 2];
+            voice.envelope = env & 7;
+            if (env & 8 != 0) {
+                voice.volume = @min(15, voice.volume + 1);
+            } else voice.volume -|= 1;
+        }
+    }
+    if (self.frame == 2 or self.frame == 6) self.sweep();
+    self.frame +%= 1;
+}
+
+fn advance(self: *Self, cycles: u32) void {
+    for (&self.voices, 0..) |*voice, i| {
+        if (!voice.active) continue;
+        var remaining = cycles;
+        while (remaining >= voice.timer) {
+            remaining -= voice.timer;
+            voice.timer = self.period(i);
+            if (i == 3) {
+                const bit = (self.lfsr ^ (self.lfsr >> 1)) & 1;
+                self.lfsr = (self.lfsr >> 1) | (bit << 14);
+                if (self.regs[18] & 8 != 0) self.lfsr = (self.lfsr & 0xffbf) | (bit << 6);
+            } else voice.phase +%= 1;
+        }
+        voice.timer -= remaining;
+    }
+    self.frame_cycles += cycles;
+    if (self.frame_cycles == 8192) {
+        self.frame_cycles = 0;
+        self.sequence();
+    }
+}
+
+fn level(self: *const Self, i: usize) i32 {
+    const voice = self.voices[i];
+    if (i == 2) {
+        const volume = (self.regs[12] >> 5) & 3;
+        if (volume == 0) return 0;
+        const byte = self.wave[voice.phase >> 1];
+        const nibble: i32 = if (voice.phase & 1 == 0) byte >> 4 else byte & 15;
+        return (2 * nibble - 15) >> @intCast(volume - 1);
+    }
+    const duties = [_]u8{ 0x80, 0x81, 0xe1, 0x7e };
+    const high = if (i == 3) self.lfsr & 1 == 0 else duties[self.regs[i * 5 + 1] >> 6] & (@as(u8, 1) << @truncate(voice.phase)) != 0;
+    return if (high) voice.volume else -@as(i32, voice.volume);
+}
+
+fn mix(self: *Self, left: i32, right: i32) void {
+    var l: i32 = 0;
+    var r: i32 = 0;
+    inline for (self.voices, 0..) |voice, i| {
+        if (voice.active) {
+            const amplitude = self.level(i);
+            if (self.regs[21] & (0x10 << i) != 0) l += amplitude;
+            if (self.regs[21] & (1 << i) != 0) r += amplitude;
+        }
+    }
+    const gain = self.regs[20];
+    l = left +| ((l * (1 + ((gain >> 4) & 7)) * 64) >> self.psg_shift);
+    r = right +| ((r * (1 + (gain & 7)) * 64) >> self.psg_shift);
+    self.samples[(self.head + self.count) % capacity] = .{
+        @intCast(std.math.clamp(l, -32768, 32767)),
+        @intCast(std.math.clamp(r, -32768, 32767)),
+    };
+    if (self.count == capacity) {
+        self.head = (self.head + 1) % capacity;
+    } else self.count += 1;
+}
+
+/// Split at both sequencer and sample boundaries, carrying fractional time.
+pub fn tick(self: *Self, cycles: u16, left: i32, right: i32) void {
+    var remaining: u32 = cycles;
+    while (remaining != 0) {
+        const to_sample = (clock - self.sample_phase + sample_rate - 1) / sample_rate;
+        const step = @min(remaining, to_sample, 8192 - self.frame_cycles);
+        if (self.powered) self.advance(step);
+        remaining -= step;
+        self.sample_phase += step * sample_rate;
+        if (self.sample_phase >= clock) {
+            self.sample_phase -= clock;
+            self.mix(left, right);
+        }
+    }
+}
+
+pub fn drain(self: *Self, out: [][2]i16) usize {
+    const n = @min(self.count, out.len);
+    const first = @min(n, capacity - self.head);
+    @memcpy(out[0..first], self.samples[self.head..][0..first]);
+    @memcpy(out[first..n], self.samples[0 .. n - first]);
+    self.head = (self.head + n) % capacity;
+    self.count -= n;
+    return n;
+}
+
+test "power, wave RAM and length counter" {
+    var apu: Self = .{};
+    apu.write(0xff30, 0xf0);
+    apu.write(0xff1a, 0x80);
+    apu.write(0xff1b, 255);
+    apu.write(0xff1c, 0x20);
+    apu.write(0xff1e, 0xc0);
+    try std.testing.expectEqual(15, apu.level(2));
+    apu.tick(4096, 0, 0);
+    try std.testing.expectEqual(-15, apu.level(2));
+    apu.tick(4096, 0, 0);
+    try std.testing.expectEqual(0xf0, apu.read(0xff26));
+    apu.write(0xff26, 0);
+    apu.write(0xff24, 0x77);
+    try std.testing.expectEqual(0, apu.read(0xff24));
+    try std.testing.expectEqual(0xf0, apu.read(0xff30));
+    try std.testing.expectEqual(0x70, apu.read(0xff26));
+}
+
+test "pulse stereo routing, envelope and sweep overflow" {
+    var apu: Self = .{};
+    apu.write(0xff25, 0x20);
+    apu.write(0xff16, 0x80);
+    apu.write(0xff17, 0xf1);
+    apu.write(0xff19, 0x80);
+    apu.tick(88, 32767, -11);
+    var out: [1][2]i16 = undefined;
+    try std.testing.expectEqual(1, apu.drain(&out));
+    try std.testing.expectEqual([2]i16{ 32767, -11 }, out[0]);
+    apu.psg_shift = 2;
+    apu.tick(88, 10, -13);
+    try std.testing.expectEqual(1, apu.drain(&out));
+    try std.testing.expectEqual([2]i16{ 1930, -13 }, out[0]);
+    apu.tick(65536 - 176, 0, 0);
+    try std.testing.expectEqual(14, apu.voices[1].volume);
+    apu.write(0xff10, 0x11);
+    apu.write(0xff12, 0xf0);
+    apu.write(0xff14, 0x84);
+    try std.testing.expectEqual(0xf3, apu.read(0xff26));
+    apu.tick(8192 * 3, 0, 0);
+    try std.testing.expectEqual(1536, apu.frequency(0));
+    try std.testing.expectEqual(0xf2, apu.read(0xff26));
+}
+
+test "short noise feedback and DAC disable" {
+    var apu: Self = .{};
+    apu.write(0xff21, 0x80);
+    apu.write(0xff22, 8);
+    apu.write(0xff23, 0x80);
+    apu.tick(8, 0, 0);
+    try std.testing.expectEqual(0x3fbf, apu.lfsr);
+    apu.write(0xff21, 0);
+    try std.testing.expectEqual(0xf0, apu.read(0xff26));
+}
+
+test "exact 48 kHz and oldest frame eviction" {
+    var apu: Self = .{};
+    var out: [capacity][2]i16 = undefined;
+    var total: usize = 0;
+    for (0..128) |_| {
+        apu.tick(32768, 0, 0);
+        total += apu.drain(&out);
+    }
+    try std.testing.expectEqual(sample_rate, total);
+    for (0..12) |_| apu.tick(32768, 1, -1);
+    apu.tick(88, 2, -2);
+    try std.testing.expectEqual(capacity, apu.drain(&out));
+    try std.testing.expectEqual([2]i16{ 1, -1 }, out[capacity - 2]);
+    try std.testing.expectEqual([2]i16{ 2, -2 }, out[capacity - 1]);
+    try std.testing.expectEqual(0, apu.drain(&out));
+}

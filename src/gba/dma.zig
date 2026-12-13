@@ -56,6 +56,7 @@ fn request(self: *Dma, bus: anytype, ch: u2, event: Trigger) void {
     const count = bus.read16(addr + 8) & (limit - 1);
     c.control = control;
     c.left = if (count == 0) limit else count;
+    if (ch == 3 and bus.save.isEeprom(c.dst)) bus.save.dmaCount(c.left);
     if (event == .special) {
         c.left = 4;
         c.control = (control & ~@as(u16, 0x60)) | 0x440;

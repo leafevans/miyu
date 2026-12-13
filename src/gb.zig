@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 
+const std = @import("std");
 const Self = @This();
 const expect = @import("std").testing.expect;
 const Mapper = enum { plain, mbc1, mbc2, mbc3, mbc5 };
 
+audio: @import("audio.zig") = .{},
 video: @import("gb_video.zig") = .{},
 rom: []const u8,
 boot: ?[]const u8 = null,
@@ -58,7 +60,33 @@ pub fn init(rom: []const u8, cgb: bool) !Self {
     return self;
 }
 
-fn hasClock(self: *const Self) bool {
+pub fn writeClock(self: *const Self, out: []u8, now: i64) void {
+    @memcpy(out[0..3], "MB1");
+    out[3..8].* = self.rtc;
+    std.mem.writeInt(u32, out[8..12], self.rtc_cycles, .little);
+    std.mem.writeInt(i64, out[12..20], now, .little);
+}
+
+pub fn loadClock(self: *Self, data: []const u8, now: i64) !void {
+    const sub = std.mem.readInt(u32, data[8..12], .little);
+    if (!std.mem.eql(u8, data[0..3], "MB1") or sub >= 4194304) return error.InvalidClock;
+    self.rtc = data[3..8].*;
+    self.rtc_cycles = sub;
+    self.latched = false;
+    const saved = std.mem.readInt(i64, data[12..20], .little);
+    if (self.rtc[4] & 64 != 0 or now <= saved) return;
+    const days = @as(u64, self.rtc[3]) | (@as(u64, self.rtc[4] & 1) << 8);
+    const elapsed: u64 = @intCast(now -| saved);
+    const total = elapsed + ((days * 24 + self.rtc[2]) * 60 + self.rtc[1]) * 60 + self.rtc[0];
+    self.rtc[0] = @intCast(total % 60);
+    self.rtc[1] = @intCast(total / 60 % 60);
+    self.rtc[2] = @intCast(total / 3600 % 24);
+    self.rtc[3] = @truncate(total / 86400);
+    self.rtc[4] = (self.rtc[4] & 128) | @as(u8, @intCast(total / 86400 / 256 & 1));
+    if (total / 86400 >= 512) self.rtc[4] |= 128;
+}
+
+pub fn hasClock(self: *const Self) bool {
     return self.rom[0x147] == 0x0f or self.rom[0x147] == 0x10;
 }
 
@@ -153,7 +181,8 @@ pub fn read(self: *Self, addr: u16) u8 {
         0xff4d => if (self.video.cgb) v | 0x7e else 0xff,
         0xff55 => if (self.video.cgb) v else 0xff,
         0xff70 => if (self.video.cgb) v | 0xf8 else 0xff,
-        0xff01, 0xff05, 0xff06, 0xff10...0xff3f, 0xff46, 0xff80...0xffff => v,
+        0xff10...0xff3f => self.audio.read(addr),
+        0xff01, 0xff05, 0xff06, 0xff46, 0xff80...0xffff => v,
         else => 0xff,
     };
 }
@@ -203,7 +232,8 @@ pub fn write(self: *Self, addr: u16, v: u8) void {
         0xff70 => if (self.video.cgb) {
             reg.* = v & 7;
         },
-        0xff01, 0xff06, 0xff0f, 0xff10...0xff3f, 0xff80...0xffff => reg.* = v,
+        0xff10...0xff3f => self.audio.write(addr, v),
+        0xff01, 0xff06, 0xff0f, 0xff80...0xffff => reg.* = v,
         else => {},
     }
 }
@@ -247,6 +277,7 @@ fn second(self: *Self) void {
 }
 
 pub fn tick(self: *Self, cycles: u8) void {
+    self.audio.tick(cycles, 0, 0);
     if (self.serial != 0) {
         self.serial -|= cycles;
         if (self.serial == 0) {

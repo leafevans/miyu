@@ -4,6 +4,8 @@ const background = @import("video/background.zig");
 const object = @import("video/object.zig");
 const effects = @import("video/effects.zig");
 
+pub const Affine = background.Affine;
+
 const Plane = struct {
     id: u3,
     priority: u2,
@@ -12,10 +14,16 @@ const Plane = struct {
 pub fn draw(bus: anytype, y: usize) void {
     const row = bus.pixels[y * 240 ..][0..240];
     const io = &bus.io;
-    if (io[0] & 0x80 != 0) return @memset(row, 0x7fff);
     const mode = io[0] & 7;
     const active = io[1] & ([_]u8{ 15, 7, 12, 4, 4, 4, 0, 0 })[mode];
+    bus.affine.scanline(io, y, active);
+    if (io[0] & 0x80 != 0) return @memset(row, 0x7fff);
     const backdrop: effects.Layer = .{ .id = 5, .color = bus.palette[0] | (@as(u16, bus.palette[1] & 127) << 8) };
+    const simple = io[1] & 0xe0 == 0 and io[0x50] & 0xc0 == 0;
+    if (simple and io[1] & 0x10 == 0) {
+        if (active == 0) return @memset(row, backdrop.color);
+        if (mode >= 3 and background.bitmapRow(bus, mode, row, backdrop.color)) return;
+    }
 
     // Stable front-to-back order: lower BG number wins ties.
     var planes: [4]Plane = undefined;
@@ -32,6 +40,19 @@ pub fn draw(bus: anytype, y: usize) void {
     var sprites: [240]?object.Pixel = @splat(null);
     var window: [240]bool = @splat(false);
     if (io[1] & 0x10 != 0) object.draw(bus, y, &sprites, &window);
+    // Stop at the first opaque layer unless a semi-transparent OBJ needs a second target.
+    if (simple and io[0x51] & 0x3f == 0) {
+        for (row, 0..) |*pixel, x| {
+            const sprite = sprites[x];
+            pixel.* = for (planes[0..count]) |plane| {
+                if (sprite) |s| {
+                    if (s.priority <= plane.priority) break s.color;
+                }
+                if (background.sample(bus, mode, plane.id, x, y)) |color| break color;
+            } else if (sprite) |s| s.color else backdrop.color;
+        }
+        return;
+    }
     for (row, 0..) |*pixel, x| {
         const mask = effects.mask(io, x, y, window[x]);
         var sprite = if (mask & 0x10 != 0) sprites[x] else null;
@@ -59,6 +80,25 @@ pub fn draw(bus: anytype, y: usize) void {
             }
         }
         pixel.* = effects.mix(io, pair[0], if (used == 0) null else pair[1], mask & 0x20 != 0);
+    }
+}
+
+test "HBlank PD and same-value reference writes affect subsequent scanlines" {
+    const std = @import("std");
+    const Gba = @import("../gba.zig");
+    const b = try std.testing.allocator.create(Gba);
+    defer std.testing.allocator.destroy(b);
+    b.* = try .init(&.{ 0, 0, 0, 0 });
+    b.write16(0x04000000, 0x0403);
+    b.write16(0x06000000, 11);
+    b.write16(0x060001e0, 22);
+    b.write16(0x060005a0, 33);
+    for ([_]u16{ 11, 22, 33, 11 }, 0..) |color, y| {
+        for (0..4) |_| b.tick(252);
+        try std.testing.expectEqual(color, b.pixels[y * 240]);
+        if (y == 0) b.write16(0x04000026, 512);
+        if (y == 2) b.write16(0x0400002c, 0);
+        b.tick(224);
     }
 }
 

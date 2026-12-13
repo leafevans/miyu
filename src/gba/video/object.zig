@@ -43,13 +43,18 @@ pub fn draw(bus: anytype, y: usize, pixels: *[240]?Pixel, window: *[240]bool) vo
     const control = half(&bus.io, 0);
     const linear = control & 0x40 != 0;
     const mosaic = bus.io[0x4d];
+    // mGBA common.c / video-software.c: OAM search costs two clocks per
+    // entry, including skipped ones. Finish a started OBJ before stopping.
+    var clocks: i32 = if (control & 0x20 != 0) 954 else 1210;
     for (0..128) |i| {
+        if (i != 0) clocks -= 2;
+        if (clocks <= 0) break;
         const a = half(&bus.oam, i * 8);
         const affine = a & 0x100 != 0;
         const double = a & 0x200 != 0;
         if (!affine and double) continue;
         const mode = (a >> 10) & 3;
-        if (mode == 3 or (mode == 2 and control & 0x8000 == 0) or a >> 14 == 3) continue;
+        if (a >> 14 == 3) continue;
         const b = half(&bus.oam, i * 8 + 2);
         const width, const height = sizes[a >> 14][b >> 14];
         const scale: i32 = if (double) 2 else 1;
@@ -57,7 +62,10 @@ pub fn draw(bus: anytype, y: usize, pixels: *[240]?Pixel, window: *[240]bool) vo
         if (line >= height * scale) continue;
         const left: i32 = @as(i9, @bitCast(@as(u9, @truncate(b))));
         const right = @min(240, left + width * scale);
-        if (left >= 240 or right <= 0) continue;
+        if (left >= 240 or right < 0) continue;
+        const clip = @min(left, 0);
+        clocks -= if (affine) 8 + 2 * width * scale + clip else width - 2 + (clip >> 1);
+        if (right == 0 or mode == 3 or (mode == 2 and control & 0x8000 == 0)) continue;
 
         const c = half(&bus.oam, i * 8 + 4);
         if (control & 7 >= 3 and c & 1023 < 512) continue;
@@ -87,7 +95,7 @@ pub fn draw(bus: anytype, y: usize, pixels: *[240]?Pixel, window: *[240]bool) vo
                     if (old.priority <= priority) continue;
                 }
             }
-            var u: i32 = @max(0, x - left - @mod(x, mx));
+            var u: i32 = if (mx == 1) x - left else @max(0, x - left - @mod(x, mx));
             var v: i32 = row;
             if (affine) {
                 const dx = u - (width * scale >> 1);
@@ -135,6 +143,33 @@ const Fixture = struct {
         draw(f, y, &f.pixels, &f.window);
     }
 };
+
+test "transparent OBJ consume time and HBlank interval free reduces the budget" {
+    var f = Fixture.init();
+    for (0..15) |i| f.oam[i * 8 ..][0..4].* = .{ 0, 0, 0, 0xc0 };
+    f.oam[120..126].* = .{ 0, 0, 128, 0, 16, 0 };
+    f.vram[0x10200] = 1;
+    f.render(0);
+    try std.testing.expect(f.pixels[128] != null);
+    f.io[0] = 0x20;
+    f.render(0);
+    try std.testing.expect(f.pixels[128] == null);
+    f.oam[0] = 1; // One large sprite leaves this scanline.
+    f.render(0);
+    try std.testing.expect(f.pixels[128] != null);
+}
+
+test "affine double-size OBJ charge expanded width and OAM search includes skipped entries" {
+    var f = Fixture.init();
+    for (0..4) |i| f.oam[i * 8 ..][0..4].* = .{ 0, 3, 0, 0xc0 };
+    f.oam[77 * 8 ..][0..6].* = .{ 0, 0, 128, 0, 16, 0 };
+    f.vram[0x10200] = 1;
+    f.render(0); // 4 * 264 + 77 * 2 = 1210
+    try std.testing.expect(f.pixels[128] == null);
+    f.oam[76 * 8 ..][0..6].* = f.oam[77 * 8 ..][0..6].*;
+    f.render(0);
+    try std.testing.expect(f.pixels[128] != null);
+}
 
 test "4bpp flips, wrapped coordinates, palette bank and semi-transparent priority" {
     var f = Fixture.init();

@@ -10,10 +10,40 @@ fn signed(data: []const u8, i: usize) i32 {
     return @as(i16, @bitCast(half(data, i)));
 }
 
-fn reference(data: []const u8, i: usize) i32 {
+fn reference(data: []const u8, i: usize) i28 {
     const bits = @as(u32, half(data, i + 2)) << 16 | half(data, i);
     return @as(i28, @bitCast(@as(u28, @truncate(bits))));
 }
+
+// Internal 20.8 references are independent of the CPU-visible reload values.
+pub const Affine = struct {
+    const Point = [2]i28;
+    next: [2]Point = @splat(@splat(0)),
+    origin: [2]Point = @splat(@splat(0)),
+
+    // Even a same-value or partial write reloads the addressed axis only.
+    pub fn write(self: *Affine, io: []const u8, i: usize) void {
+        const n = (i - 0x28) >> 4;
+        const axis = (i >> 2) & 1;
+        self.next[n][axis] = reference(io, i & ~@as(usize, 3));
+        self.origin[n][axis] = self.next[n][axis];
+    }
+
+    pub fn scanline(self: *Affine, io: []const u8, y: usize, active: u8) void {
+        inline for (0..2) |n| {
+            const r = 0x20 + 16 * n;
+            if (y == 0) self.next[n] = .{ reference(io, r + 8), reference(io, r + 12) };
+            if (io[0] & 7 != 0 and io[0] & 0x80 == 0 and active & (4 << n) != 0) {
+                // Keep the first origin throughout a mosaic group, but advance every line.
+                if (io[12 + n * 2] & 0x40 == 0 or y % ((io[0x4c] >> 4) + 1) == 0) {
+                    self.origin[n] = self.next[n];
+                }
+                self.next[n][0] +%= @intCast(signed(io, r + 2));
+                self.next[n][1] +%= @intCast(signed(io, r + 6));
+            }
+        }
+    }
+};
 
 fn indexed(bus: anytype, index: usize) ?u16 {
     if (index == 0) return null;
@@ -62,6 +92,27 @@ fn bitmap(bus: anytype, mode: u8, x: usize, y: usize) ?u16 {
     return half(&bus.vram, page + p * 2) & 0x7fff;
 }
 
+/// Unscaled horizontal scanout. PB/PD and the page may still change each line.
+pub fn bitmapRow(bus: anytype, mode: u8, row: *[240]u16, backdrop: u16) bool {
+    const origin = bus.affine.origin[0];
+    if (origin[0] != 0 or bus.io[12] & 0x40 != 0 or half(&bus.io, 0x20) != 256 or half(&bus.io, 0x24) != 0) return false;
+    const y = @as(u32, @bitCast(@as(i32, origin[1]))) >> 8;
+    const width: usize = if (mode == 5) 160 else 240;
+    if (y >= @as(usize, if (mode == 5) 128 else 160)) {
+        @memset(row, backdrop);
+        return true;
+    }
+    const page: usize = if (mode != 3 and bus.io[0] & 16 != 0) 0xa000 else 0;
+    if (mode == 4) {
+        for (row, bus.vram[page + y * width ..][0..240]) |*out, index| out.* = half(&bus.palette, 2 * @as(usize, index)) & 0x7fff;
+    } else {
+        const start = page + y * width * 2;
+        for (row[0..width], 0..) |*out, x| out.* = half(&bus.vram, start + 2 * x) & 0x7fff;
+        @memset(row[width..], backdrop);
+    }
+    return true;
+}
+
 /// Caller selects a valid background for the display mode.
 pub fn sample(bus: anytype, mode: u8, bg: usize, x: usize, y: usize) ?u16 {
     const cnt: usize = half(&bus.io, 8 + bg * 2);
@@ -70,15 +121,15 @@ pub fn sample(bus: anytype, mode: u8, bg: usize, x: usize, y: usize) ?u16 {
     if (cnt & 0x40 != 0) {
         const mosaic: usize = bus.io[0x4c];
         sx -= sx % ((mosaic & 15) + 1);
-        sy -= sy % ((mosaic >> 4) + 1);
+        if (mode == 0 or bg < 2) sy -= sy % ((mosaic >> 4) + 1);
     }
     if (mode == 0 or (mode == 1 and bg < 2)) return text(bus, bg, cnt, sx, sy);
 
     const r = 0x20 + (bg - 2) * 16;
     const col: i32 = @intCast(sx);
-    const row: i32 = @intCast(sy);
-    const fx = reference(&bus.io, r + 8) + col * signed(&bus.io, r) + row * signed(&bus.io, r + 2);
-    const fy = reference(&bus.io, r + 12) + col * signed(&bus.io, r + 4) + row * signed(&bus.io, r + 6);
+    const origin = bus.affine.origin[bg - 2];
+    const fx = origin[0] + col * signed(&bus.io, r);
+    const fy = origin[1] + col * signed(&bus.io, r + 4);
     // Negative coordinates fail unsigned bounds checks but still wrap by masking.
     const u = @as(u32, @bitCast(fx)) >> 8;
     const v = @as(u32, @bitCast(fy)) >> 8;
@@ -86,12 +137,45 @@ pub fn sample(bus: anytype, mode: u8, bg: usize, x: usize, y: usize) ?u16 {
 }
 
 const Bus = struct {
+    affine: Affine = .{},
     io: [0x400]u8 = @splat(0),
     palette: [0x400]u8 = @splat(0),
     vram: [0x18000]u8 = @splat(0),
 };
 
 const expect = std.testing.expectEqual;
+
+test "PB/PD changes affect future steps, partial writes reload only one axis" {
+    var b: Bus = .{};
+    b.io[0] = 2;
+    b.io[0x23] = 1;
+    b.io[0x27] = 0xff;
+    b.io[0x37] = 2;
+    b.affine.scanline(&b.io, 0, 12);
+    b.io[0x23] = 3;
+    b.affine.scanline(&b.io, 1, 12);
+    try expect([2]i28{ 256, -256 }, b.affine.origin[0]);
+    b.affine.write(&b.io, 0x2b);
+    b.affine.scanline(&b.io, 2, 12);
+    try expect([2]i28{ 0, -512 }, b.affine.origin[0]);
+    try expect([2]i28{ 0, 1024 }, b.affine.origin[1]);
+    b.affine.scanline(&b.io, 0, 12);
+    try expect([2]i28{ 0, 0 }, b.affine.origin[1]);
+}
+
+test "mosaic repeats the latched row while internal references keep advancing" {
+    var b: Bus = .{};
+    b.io[0] = 3;
+    b.io[12] = 0x40;
+    b.io[0x4c] = 0x10;
+    b.io[0x27] = 1;
+    b.affine.scanline(&b.io, 0, 4);
+    b.io[0x27] = 2;
+    b.affine.scanline(&b.io, 1, 4);
+    try expect(0, b.affine.origin[0][1]);
+    b.affine.scanline(&b.io, 2, 4);
+    try expect(768, b.affine.origin[0][1]);
+}
 
 test "text scroll selects fourth screen block, flips and uses a 4bpp bank" {
     var b: Bus = .{};
@@ -127,6 +211,8 @@ test "BG3 affine negative fractional reference clips or wraps" {
     b.vram[2048 + 16 + 15] = 1;
     b.vram[64 + 7] = 2;
     b.palette[4] = 9;
+    b.io[0] = 2;
+    b.affine.scanline(&b.io, 0, 8);
     try expect(null, sample(&b, 2, 3, 8, 0));
     b.io[15] |= 0x20;
     try expect(9, sample(&b, 2, 3, 8, 0));

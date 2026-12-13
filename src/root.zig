@@ -132,6 +132,63 @@ pub const Core = union(enum) {
         };
     }
 
+    /// Read up to out.len stereo frames at 48 kHz.
+    pub fn drainAudio(self: *Core, out: [][2]i16) usize {
+        return switch (self.*) {
+            inline else => |*m| m.bus.audio.drain(out),
+        };
+    }
+
+    pub const SaveKind = @import("gba/save.zig").Kind;
+
+    /// Override detection before loading a save or executing the cartridge.
+    pub fn setSaveKind(self: *Core, kind: SaveKind) !void {
+        if (self.* != .gba or self.gba.cycles != 0) return error.InvalidSaveOverride;
+        self.gba.bus.save.kind = kind;
+    }
+
+    pub fn saveSize(self: *Core) usize {
+        return switch (self.*) {
+            .gb => |*m| m.bus.ram_size + @as(usize, if (m.bus.hasClock()) 20 else 0),
+            .gba => |*m| m.bus.save.bytes().len + @as(usize, if (m.bus.rtc.enabled) @import("gba/rtc.zig").save_size else 0),
+        };
+    }
+
+    /// Battery RAM followed by an optional clock trailer. now is Unix seconds.
+    pub fn writeSave(self: *Core, out: []u8, now: i64) !void {
+        if (out.len != self.saveSize()) return error.InvalidSaveSize;
+        switch (self.*) {
+            .gb => |*m| {
+                const b = &m.bus;
+                @memcpy(out[0..b.ram_size], b.sram[0..b.ram_size]);
+                if (b.hasClock()) b.writeClock(out[b.ram_size..], now);
+            },
+            .gba => |*m| {
+                const bytes = m.bus.save.bytes();
+                @memcpy(out[0..bytes.len], bytes);
+                if (m.bus.rtc.enabled) m.bus.rtc.save(out[bytes.len..], now);
+            },
+        }
+    }
+
+    /// Reject truncated saves before touching cartridge RAM.
+    pub fn loadSave(self: *Core, data: []const u8, now: i64) !void {
+        if (self.* == .gba and self.gba.bus.save.kind == .eeprom512 and data.len == self.saveSize() + 7680) self.gba.bus.save.kind = .eeprom8k;
+        if (data.len != self.saveSize()) return error.InvalidSaveSize;
+        switch (self.*) {
+            .gb => |*m| {
+                const b = &m.bus;
+                if (b.hasClock()) try b.loadClock(data[b.ram_size..], now);
+                @memcpy(b.sram[0..b.ram_size], data[0..b.ram_size]);
+            },
+            .gba => |*m| {
+                const bytes = m.bus.save.bytes();
+                if (m.bus.rtc.enabled) try m.bus.rtc.load(data[bytes.len..], now);
+                @memcpy(bytes, data[0..bytes.len]);
+            },
+        }
+    }
+
     /// Active high: A B Select Start Right Left Up Down R L.
     pub fn setKeys(self: *Core, keys: u16) void {
         switch (self.*) {
