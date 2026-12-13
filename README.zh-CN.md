@@ -77,7 +77,12 @@ zig build run -Doptimize=ReleaseFast -- --state-in demo.state gba game.gba 20 re
 
 ```sh
 python tools/suite.py .zig-cache/mgba/cinema/gb/blargg/cpu_instrs --output report.json
+python tools/stability.py
+python tools/test_battery.py
+python tools/mgba_compare.py --core /path/to/mgba_libretro.dll
 ```
+
+`stability.py` 对比连续 3600 帧与第 1800 帧重启恢复的音视频摘要及最终状态。`test_battery.py` 检查原档保护。`mgba_compare.py` 需要 Pillow 和外部 libretro mGBA 核心，对照指定帧每通道 5 位颜色，不代表完整兼容率。
 
 报告区分通过、失败、超时和不支持。Mooneye 仍有未通过用例。独立 mGBA suite 需要额外 ROM，目前未做端到端验证。
 

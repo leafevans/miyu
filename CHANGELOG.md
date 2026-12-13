@@ -4,6 +4,8 @@ Changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+- Correct timer reload and interrupt stack timing, protect existing EEPROM sizes, and add hardware, replay and mGBA comparison probes.
+
 ### Core compatibility and replay
 
 - Add Blargg, Mooneye and mGBA test runners, ARM edge cases and GBA BIOS affine and decompression services.

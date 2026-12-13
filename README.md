@@ -77,7 +77,12 @@ zig build run -Doptimize=ReleaseFast -- --state-in demo.state gba game.gba 20 re
 
 ```sh
 python tools/suite.py .zig-cache/mgba/cinema/gb/blargg/cpu_instrs --output report.json
+python tools/stability.py
+python tools/test_battery.py
+python tools/mgba_compare.py --core /path/to/mgba_libretro.dll
 ```
+
+`stability.py` compares 3600 frames against a restart at frame 1800 using audio, video and final state. `test_battery.py` checks save protection. `mgba_compare.py` requires Pillow and an external libretro mGBA core. It checks selected frames at five bits per channel, not overall compatibility.
 
 Reports distinguish pass, fail, timeout and unsupported. Some Mooneye cases still fail. The standalone mGBA suite requires a separate ROM and has not been validated end to end.
 

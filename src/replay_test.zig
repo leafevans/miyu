@@ -65,3 +65,26 @@ test "mid-frame restore reproduces video, audio and all machine state" {
         try std.testing.expectEqualSlices(u8, end, actual);
     }
 }
+
+test "snapshot during HALT with timer IRQ delivery pending" {
+    const core = try allocator.create(miyu.Core);
+    defer allocator.destroy(core);
+    core.* = try .init(.gba, &.{ 0xfe, 0xff, 0xff, 0xea });
+    const b = &core.gba.bus;
+    b.write16(0x04000200, 8);
+    b.write16(0x04000208, 1);
+    b.write32(0x04000100, 0x00c0ff80);
+    b.write8(0x04000301, 0);
+    _ = try core.step();
+    try std.testing.expect(b.halted and b.read16(0x04000202) == 8);
+    const state = try core.saveState(allocator);
+    defer allocator.free(state);
+    for (0..2) |i| {
+        if (i == 1) try core.loadState(allocator, state);
+        try std.testing.expectEqual(7, try core.step());
+        try std.testing.expect(b.halted);
+        _ = try core.step();
+        try std.testing.expectEqual(0x18, core.pc());
+        try std.testing.expectEqual(0x08000004, core.gba.cpu.r[14]);
+    }
+}

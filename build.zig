@@ -23,7 +23,7 @@ pub fn build(b: *std.Build) void {
     const run = b.addRunArtifact(exe);
     run.addPassthruArgs();
     b.step("run", "Run a ROM headlessly").dependOn(&run.step);
-    inline for (.{ "bench", "regress", "suite" }, .{ "Measure synthetic frame workloads", "Verify Acid2 frames", "Run hardware ROM tests" }) |name, description| {
+    inline for (.{ "bench", "regress", "suite", "stability" }, .{ "Measure synthetic frame workloads", "Verify Acid2 frames", "Run hardware ROM tests", "Check long-run determinism" }) |name, description| {
         const tool = b.addExecutable(.{
             .name = name,
             .root_module = b.createModule(.{
