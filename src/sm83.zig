@@ -55,6 +55,7 @@ fn put(self: *Cpu, bus: anytype, r: u3, v: u8) void {
 fn word(hi: u8, lo: u8) u16 {
     return (@as(u16, hi) << 8) | lo;
 }
+
 fn signed(v: u8) u16 {
     return @bitCast(@as(i16, @as(i8, @bitCast(v))));
 }
@@ -86,6 +87,7 @@ fn pop(self: *Cpu, bus: anytype) u16 {
 fn flag(ok: bool, mask: u8) u8 {
     return if (ok) mask else 0;
 }
+
 fn cond(self: Cpu, cc: u2) bool {
     const mask = if (cc < 2) Z else C;
     return (self.f & mask != 0) == (cc & 1 != 0);

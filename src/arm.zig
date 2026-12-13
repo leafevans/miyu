@@ -18,21 +18,26 @@ const unsupported = error.UnsupportedInstruction;
 fn bit(x: u32, n: u5) bool {
     return x & (@as(u32, 1) << n) != 0;
 }
+
 fn sx(comptime width: comptime_int, x: u32) u32 {
     const s: i32 = @bitCast(x << (32 - width));
     return @bitCast(s >> (32 - width));
 }
+
 fn ror(x: u32, n: u5) u32 {
     return (x >> n) | (x << (0 -% n));
 }
+
 fn flag(s: *Cpu, mask: u32, on: bool) void {
     s.cpsr = if (on) s.cpsr | mask else s.cpsr & ~mask;
 }
+
 fn nz(s: *Cpu, x: u32) u32 {
     s.flag(N, x & N != 0);
     s.flag(Z, x == 0);
     return x;
 }
+
 fn cond(s: *const Cpu, k: u4) bool {
     const n = s.cpsr & N != 0;
     const z = s.cpsr & Z != 0;
@@ -50,6 +55,7 @@ fn cond(s: *const Cpu, k: u4) bool {
     };
     return yes != (k & 1 != 0);
 }
+
 // Addition with complemented operands also implements subtraction without borrow.
 fn add(s: *Cpu, a: u32, b: u32, carry: bool, set: bool) u32 {
     const sum = @as(u64, a) + b + @as(u64, @intFromBool(carry));
@@ -61,6 +67,7 @@ fn add(s: *Cpu, a: u32, b: u32, carry: bool, set: bool) u32 {
     }
     return x;
 }
+
 fn shift(s: *Cpu, x: u32, kind: u2, amount: u32, reg: bool, set: bool) u32 {
     if (amount == 0) {
         if (reg or kind == 0) return x;
@@ -84,14 +91,17 @@ fn shift(s: *Cpu, x: u32, kind: u2, amount: u32, reg: bool, set: bool) u32 {
         3 => ror(x, @truncate(n)),
     };
 }
+
 fn bx(s: *Cpu, target: u32) u8 {
     s.flag(T, target & 1 != 0);
     s.r[15] = target & (if (target & 1 != 0) @as(u32, 0xfffffffe) else @as(u32, 0xfffffffc));
     return 3;
 }
+
 fn word(bus: anytype, a: u32) u32 {
     return ror(bus.read32(a & 0xfffffffc), @truncate(a << 3));
 }
+
 // Transfer codes follow Thumb register-offset encodings.
 fn transfer(s: *Cpu, bus: anytype, kind: u3, d: u32, a: u32) u8 {
     const x = if (d == 15) s.r[15] +% 8 else s.r[d];
@@ -108,6 +118,7 @@ fn transfer(s: *Cpu, bus: anytype, kind: u3, d: u32, a: u32) u8 {
     if (kind >= 3 and d == 15) s.r[d] &= 0xfffffffc;
     return if (kind >= 3) 3 else 2;
 }
+
 fn userRegister(s: *Cpu, d: usize) *u32 {
     const mode = s.cpsr & 31;
     if (mode == 0x11 and d >= 8 and d <= 12) return &s.inactive_high[d - 8];
@@ -145,6 +156,7 @@ fn block(s: *Cpu, bus: anytype, n: u32, list: u16, load: bool, up: bool, pre: bo
     if (load and bit(list, 15)) s.r[15] &= if (s.cpsr & T != 0) @as(u32, 0xfffffffe) else @as(u32, 0xfffffffc);
     return count + @as(u8, if (load) 2 else 1);
 }
+
 fn bank(mode: u32) !usize {
     return switch (mode & 31) {
         0x10, 0x1f => 0,
