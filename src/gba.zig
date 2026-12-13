@@ -151,13 +151,17 @@ pub fn pollInterrupt(self: *Self, cpu: anytype) !?u8 {
             if (self.consumeFlags(mask)) self.wait_mask = null else self.halted = true;
         }
     }
-    if (!self.irqPending()) {
-        self.irq_delay = 7;
+    // Once scheduled, the wake event survives IF acknowledgement.
+    if (self.irq_delay == 7 and !self.irqPending()) {
         return if (self.halted) self.nextEvent(255) else null;
     }
     if (self.irq_delay != 0) return if (self.halted) self.irq_delay else null;
     const waking = self.halted;
     self.halted = false;
+    if (!self.irqPending()) {
+        self.irq_delay = 7;
+        return if (waking and self.wait_mask != null) 1 else null;
+    }
     if (self.io[0x208] == 0 or cpu.cpsr & 0x80 != 0) return if (waking and self.wait_mask != null) 1 else null;
     try cpu.irq();
     return 3 + self.timing.refill(cpu.r[15], 4);
@@ -269,7 +273,7 @@ fn store(self: *Self, addr: u32, v: u8) void {
                 },
                 else => self.io[i] = v,
             }
-            if (i >= 0x200 and i <= 0x203 and !self.irqPending()) self.irq_delay = 7;
+            if (i >= 0x200 and i <= 0x203 and self.irq_delay == 0 and !self.irqPending()) self.irq_delay = 7;
         },
         5 => self.palette[addr & 0x3ff] = v,
         6 => self.vram[self.videoOffset(addr) orelse return] = v,
@@ -357,7 +361,7 @@ pub fn tick(self: *Self, cycles: u8) void {
     var left = cycles;
     while (left != 0) {
         const span = self.nextEvent(left);
-        if (self.irqPending()) self.irq_delay -|= span else self.irq_delay = 7;
+        if (self.irq_delay != 7 or self.irqPending()) self.irq_delay -|= span;
         if (self.dma.ready != 0) self.dma.tick(span);
         self.advance(span);
         left -= span;
@@ -558,6 +562,22 @@ test "timer read latency does not delay overflow or cascade" {
     _ = try b.step(&cpu);
     try expect(3, b.read16(0x04000104));
     try expect(8, b.read16(0x04000202));
+}
+
+test "scheduled IRQ wakes HALT but rechecks IF before vectoring" {
+    var b = try init(&.{ 0, 0, 0, 0 });
+    var cpu: @import("cpu/arm.zig") = .{};
+    b.write16(0x04000200, 8);
+    b.write16(0x04000208, 1);
+    b.io[0x202] = 8;
+    b.halted = true;
+    b.tick(3);
+    b.write16(0x04000202, 8);
+    try expect(4, (try b.pollInterrupt(&cpu)).?);
+    b.tick(4);
+    try expect(null, try b.pollInterrupt(&cpu));
+    try expect(false, b.halted);
+    try expect(0x08000000, cpu.r[15]);
 }
 
 test "memory, keys and immediate DMA3" {

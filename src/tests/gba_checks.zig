@@ -168,7 +168,7 @@ test "GBA probe: STOP freezes timers and LCD until a keypad interrupt" {
     try eq(1, c.gba.cpu.r[0]); // IME is clear: resume without vectoring.
 }
 
-test "GBA probe: masking the last pending IRQ resets propagation" {
+test "GBA probe: re-enabling IE preserves the pending IRQ deadline" {
     const c = try testing.allocator.create(Core);
     defer testing.allocator.destroy(c);
     c.* = try .init(.gba, &.{ 0, 0, 0, 0 });
@@ -180,7 +180,7 @@ test "GBA probe: masking the last pending IRQ resets propagation" {
     b.write16(0x04000200, 0);
     b.write16(0x04000200, 8);
     b.halted = true;
-    try eq(7, try c.step());
+    try eq(1, try c.step());
     try eq(3, try c.step());
     try eq(0x18, c.pc());
 }
