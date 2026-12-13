@@ -1,35 +1,47 @@
 # Miyu
 
-Zig 0.17.1 · GB / GBC / GBA · MPL-2.0
+English · [简体中文](README.zh-CN.md)
 
-[更新日志](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md) · [第三方声明](THIRD_PARTY_NOTICES.md)
+A headless Game Boy, Game Boy Color and Game Boy Advance emulator core written in Zig. Run a ROM for a fixed number of frames or embed the core in your own application.
+
+## Quick start
+
+Use **Zig 0.17.1**. Tests need no external ROMs. Replace `game.gbc` with your own ROM to export the 30th frame.
 
 ```sh
 zig build test
 zig build run -Doptimize=ReleaseFast -- gbc game.gbc 30 frame.ppm
 ```
 
-用法：`miyu gb|gbc|gba ROM [帧数] [输出.ppm]`。默认运行一帧，跳过 BIOS。
+`miyu gb|gbc|gba ROM [frames] [output.ppm]` · Defaults to one frame and skips BIOS startup.
 
-## 核心
+## Compatibility
 
-`Core.init(model, rom)` 借用 ROM。建议在堆上分配 Core。`setKeys` 按位置 1 表示按下，从低位起为 A、B、Select、Start、右、左、上、下、R、L。
+Early development. No audio or persistent saves yet.
 
-`step` 执行一条指令或一个等待步。`runFrame` 推进至下一标称帧边界，返回借用的 BGR555 像素（红色在低 5 位）。下一步可能修改画面。
+| System | Implemented | Still missing |
+| --- | --- | --- |
+| GB / GBC | SM83, MBC1/2/3/5, timers, DMA, backgrounds, window and sprites | Double speed, pixel FIFO, DMA bus contention |
+| GBA | ARM/Thumb subset, DMA, four timers, IRQ dispatch, bitmap modes 3/4/5 | Modes 0/1/2, sprites, exact IRQ timing, most BIOS calls |
 
-- GB/GBC：SM83、MBC1/2/3/5、定时器、DMA、背景、窗口和精灵。未实现倍速时钟、逐像素 FIFO 和 DMA 总线争用。
-- GBA：ARM/Thumb 子集、DMA、四路级联定时器、HALT、IRQ 分发和位图模式 3/4/5。按指令边界响应中断，未精确模拟延迟；缺 BIOS 系统调用、模式 0/1/2 和精灵。
-- 两者均缺音频和存档持久化。
+GBA BIOS emulation supports `Halt`, `IntrWait` and `VBlankIntrWait`. For the latter two, the game’s IRQ handler must record acknowledged interrupts at `0x03007FF8`. Clearing IF alone does not complete the wait.
 
-## 验证
+## Core API
+
+- `Core.init(model, rom)` borrows the ROM for the lifetime of the core. Prefer heap allocation for `Core`.
+- `step()` advances one instruction or wait step. `runFrame()` advances to the next nominal frame boundary.
+- `Frame.pixels` borrows BGR555 pixels (red in bits 0–4) until the next step. `rgb24(out)` writes three bytes per pixel.
+- `setKeys(mask)` uses active-high bits from low to high: A, B, Select, Start, Right, Left, Up, Down, R, L.
+
+## Verification
 
 ```sh
-zig build regress -Doptimize=ReleaseFast -- .zig-cache/mgba/cinema/gb/acid
 zig build bench -Doptimize=ReleaseFast
+zig build regress -Doptimize=ReleaseFast -- .zig-cache/mgba/cinema/gb/acid
 ```
 
-`regress` 接受外部 Acid2 目录，先核对 ROM，再核对第 30 帧 RGB24 的 SHA-256。`bench` 使用内置程序循环写 SCX 或模式 3 显存，预热 10 帧，取 5 组各 60 帧的中位耗时。输出结构体大小，不含 ROM 或进程开销。
+`bench` reports median time per frame over five 60-frame batches after ten warm-up frames. These synthetic workloads do not measure game performance. `regress` checks SHA-256 digests of the external dmg-acid2 and cgb-acid2 ROMs and their frame 30 RGB24 output against mGBA Cinema references.
 
-单元测试和整机测试不依赖外部 ROM。另用 mGBA Cinema 的 `dmg-acid2`（gb）和 `cgb-acid2`（gbc）运行 30 帧，对比各自的 `baseline_0000.png`，两张 RGB 图均无差异。
+Miyu references [mGBA](https://github.com/mgba-emu/mgba) but does not link it or distribute BIOS files or ROMs.
 
-实现参考 [mGBA](https://github.com/mgba-emu/mgba)（MPL-2.0）的 CPU、内存映射、视频和调度逻辑。构建不依赖 mGBA，不分发 BIOS 或测试 ROM。许可证见 [LICENSE](LICENSE)。
+[Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Third-party notices](THIRD_PARTY_NOTICES.md) · [MPL-2.0](LICENSE)
