@@ -92,6 +92,14 @@ fn shift(s: *Cpu, x: u32, kind: u2, amount: u32, reg: bool, set: bool) u32 {
     };
 }
 
+// ARM7TDMI consumes one multiplier byte per internal cycle. Only unsigned
+// long multiplies require the remaining bytes to be zero rather than all ones.
+fn mulCycles(multiplier: u32, signed: bool, long: bool, accumulate: bool) u8 {
+    const bits = if (signed and multiplier & N != 0) ~multiplier else multiplier;
+    const extra: u8 = if (bits <= 0xff) 1 else if (bits <= 0xffff) 2 else if (bits <= 0xffffff) 3 else 4;
+    return 1 + extra + @as(u8, @intFromBool(long)) + @as(u8, @intFromBool(accumulate));
+}
+
 fn bx(s: *Cpu, target: u32) u8 {
     s.flag(T, target & 1 != 0);
     s.r[15] = target & (if (target & 1 != 0) @as(u32, 0xfffffffe) else @as(u32, 0xfffffffc));
@@ -115,7 +123,10 @@ fn transfer(s: *Cpu, bus: anytype, kind: u3, d: u32, a: u32) u8 {
         6 => s.r[d] = bus.read8(a),
         7 => s.r[d] = if (a & 1 != 0) sx(8, bus.read8(a)) else sx(16, bus.read16(a)),
     }
-    if (kind >= 3 and d == 15) s.r[d] &= 0xfffffffc;
+    if (kind >= 3 and d == 15) {
+        s.r[d] &= 0xfffffffc;
+        return 5;
+    }
     return if (kind >= 3) 3 else 2;
 }
 
@@ -126,14 +137,16 @@ fn userRegister(s: *Cpu, d: usize) *u32 {
     return &s.r[d];
 }
 
-fn block(s: *Cpu, bus: anytype, n: u32, list: u16, load: bool, up: bool, pre: bool, wb: bool, special: bool) !u8 {
-    if (list == 0 or n == 15) return unsupported;
+fn block(s: *Cpu, bus: anytype, n: u32, mask: u16, load: bool, up: bool, pre: bool, wb: bool, special: bool) !u8 {
+    if (n == 15) return unsupported;
+    // Empty lists transfer just PC but address and write back as 16 registers.
+    const list: u16 = if (mask == 0) 0x8000 else mask;
     const restore = special and load and bit(list, 15);
     const saved = if (restore) (try s.spsr()).* else 0;
     if (restore) _ = try bank(saved);
     const user = special and !restore;
     const count: u8 = @popCount(list);
-    const size = @as(u32, count) * 4;
+    const size: u32 = if (mask == 0) 64 else @as(u32, count) * 4;
     const base = s.r[n];
     const end = if (up) base +% size else base -% size;
     var a = if (up) base else end;
@@ -145,7 +158,8 @@ fn block(s: *Cpu, bus: anytype, n: u32, list: u16, load: bool, up: bool, pre: bo
         if (load) {
             reg.* = bus.read32(a & 0xfffffffc);
         } else {
-            const value = if (d == 15) s.r[15] +% 8 else if (wb and reg == &s.r[n] and left != list) end else reg.*;
+            const pc_offset: u32 = if (s.cpsr & T != 0) 4 else 8;
+            const value = if (d == 15) s.r[15] +% pc_offset else if (wb and reg == &s.r[n] and left != list) end else reg.*;
             bus.write32(a & 0xfffffffc, value);
         }
         a +%= 4;
@@ -153,7 +167,10 @@ fn block(s: *Cpu, bus: anytype, n: u32, list: u16, load: bool, up: bool, pre: bo
     const loads_base = load and bit(list, @truncate(n)) and (!user or s.userRegister(n) == &s.r[n]);
     if (wb and !loads_base) s.r[n] = end;
     if (restore) try s.switchStatus(saved);
-    if (load and bit(list, 15)) s.r[15] &= if (s.cpsr & T != 0) @as(u32, 0xfffffffe) else @as(u32, 0xfffffffc);
+    if (load and bit(list, 15)) {
+        s.r[15] &= if (s.cpsr & T != 0) @as(u32, 0xfffffffe) else @as(u32, 0xfffffffc);
+        return count + 4;
+    }
     return count + @as(u8, if (load) 2 else 1);
 }
 
@@ -184,13 +201,21 @@ fn spsr(s: *Cpu) !*u32 {
     return &s.saved[index];
 }
 
-pub fn irq(s: *Cpu) !void {
+fn exception(s: *Cpu, mode: u32, vector: u32, link: u32) !void {
     const old = s.cpsr;
-    const link = s.r[15] +% 4;
-    try s.switchStatus((old & ~@as(u32, 0x3f)) | 0x92);
+    try s.switchStatus((old & ~@as(u32, 0x3f)) | 0x80 | mode);
     (try s.spsr()).* = old;
     s.r[14] = link;
-    s.r[15] = 0x18;
+    s.r[15] = vector;
+}
+
+pub fn irq(s: *Cpu) !void {
+    if (s.cpsr & 0x80 == 0) try s.exception(0x12, 0x18, s.r[15] +% 4);
+}
+
+fn undef(s: *Cpu) !u8 {
+    try s.exception(0x1b, 4, s.r[15]);
+    return 3;
 }
 
 fn status(s: *Cpu, op: u32, value: u32) !void {
@@ -205,11 +230,7 @@ fn status(s: *Cpu, op: u32, value: u32) !void {
 
 fn swi(s: *Cpu, bus: anytype, id: u8) !u8 {
     if (@hasDecl(@TypeOf(bus.*), "nativeBios") and bus.nativeBios()) {
-        const old = s.cpsr;
-        try s.switchStatus((old & ~@as(u32, 0x3f)) | 0x93);
-        (try s.spsr()).* = old;
-        s.r[14] = s.r[15];
-        s.r[15] = 8;
+        try s.exception(0x13, 8, s.r[15]);
         return 3;
     }
     if (@hasDecl(@TypeOf(bus.*), "swi")) return bus.swi(id, s.r[0..4]);
@@ -217,7 +238,6 @@ fn swi(s: *Cpu, bus: anytype, id: u8) !u8 {
 }
 
 fn arm(s: *Cpu, bus: anytype, o: u32) !u8 {
-    if (o >> 28 == 15) return unsupported;
     if (!s.cond(@truncate(o >> 28))) return 1;
     const pc = s.r[15] +% 4;
     const n = o >> 16 & 15;
@@ -240,16 +260,18 @@ fn arm(s: *Cpu, bus: anytype, o: u32) !u8 {
         return s.block(bus, n, @truncate(o), set, up, pre, wb, bit(o, 22));
     }
     if (group == 7 and pre) return s.swi(bus, @truncate(o >> 16));
-    if (group >= 6) return unsupported;
+    if (group >= 6) return s.undef();
     if (o & 0x0ffffff0 == 0x012fff10) return s.bx(b);
     if (o & 0x0fc000f0 == 0x90) {
         if (n == 15 or m == 15 or rs == 15) return unsupported;
+        const cycles = mulCycles(s.r[rs], true, false, wb);
         const x = b *% s.r[rs] +% (if (wb) s.r[d] else 0);
         s.r[n] = if (set) s.nz(x) else x;
-        return 3;
+        return cycles;
     }
     if (o & 0x0f8000f0 == 0x00800090) {
         if (n == 15 or d == 15 or rs == 15 or m == 15 or d == n) return unsupported;
+        const cycles = mulCycles(s.r[rs], bit(o, 22), true, wb);
         var x: u64 = if (bit(o, 22)) @bitCast(@as(i64, @as(i32, @bitCast(b))) * @as(i32, @bitCast(s.r[rs]))) else @as(u64, b) * s.r[rs];
         if (wb) x +%= (@as(u64, a) << 32) | s.r[d];
         s.r[n] = @truncate(x >> 32);
@@ -258,7 +280,7 @@ fn arm(s: *Cpu, bus: anytype, o: u32) !u8 {
             s.flag(N, x >> 63 != 0);
             s.flag(Z, x == 0);
         }
-        return 4;
+        return cycles;
     }
     if (o & 0x0fb00ff0 == 0x01000090) {
         if (n == 15 or d == 15 or m == 15) return unsupported;
@@ -272,14 +294,14 @@ fn arm(s: *Cpu, bus: anytype, o: u32) !u8 {
     const imm = o >> 7 & 31;
     const half = group == 0 and o & 0x90 == 0x90;
     if (half or group == 2 or group == 3) {
-        if (group == 3 and bit(o, 4)) return unsupported;
+        if (group == 3 and bit(o, 4)) return s.undef();
         const offset = if (half) (if (bit(o, 22)) ((o >> 4 & 0xf0) | m) else b) else if (group == 2) o & 4095 else s.shift(b, kind, imm, false, false);
         const dest = if (up) a +% offset else a -% offset;
         const code: u3 = if (half) switch (kind) {
-            0 => return unsupported,
+            0 => return s.undef(),
             1 => if (set) 5 else 1,
-            2 => if (set) 3 else return unsupported,
-            3 => if (set) 7 else return unsupported,
+            2 => if (set) 3 else return s.undef(),
+            3 => if (set) 7 else return s.undef(),
         } else if (bit(o, 22)) (if (set) 6 else 2) else if (set) 4 else 0;
         if (n == 15 and (!pre or wb)) return unsupported;
         const cycles = s.transfer(bus, code, d, if (pre) dest else a);
@@ -298,27 +320,30 @@ fn arm(s: *Cpu, bus: anytype, o: u32) !u8 {
     }
     const k: u4 = @truncate(o >> 21);
     const test_only = k >= 8 and k <= 11;
-    if (test_only and !set) return unsupported;
+    if (test_only and !set) return s.undef();
     const restore = !test_only and set and d == 15;
     const saved = if (restore) (try s.spsr()).* else 0;
     if (restore) _ = try bank(saved);
     const logic = k < 2 or (k >= 8 and k <= 9) or k >= 12;
     const reg = group == 0 and bit(o, 4);
-    const x = if (group == 1) literal else s.shift(if (reg and m == 15) b +% 4 else b, kind, if (reg) s.r[rs] & 255 else imm, reg, set and logic);
+    // Rs is sampled before the extra register-shift cycle, Rn and Rm after.
+    const amount = if (reg) (if (rs == 15) pc else s.r[rs]) & 255 else imm;
+    const lhs = if (reg and n == 15) a +% 4 else a;
+    const x = if (group == 1) literal else s.shift(if (reg and m == 15) b +% 4 else b, kind, amount, reg, set and logic);
     if (group == 1 and rot != 0 and set and logic) s.flag(C, x & N != 0);
     const c = s.cpsr & C != 0;
     const result = switch (k) {
-        0, 8 => a & x,
-        1, 9 => a ^ x,
-        2, 10 => s.add(a, ~x, true, set),
-        3 => s.add(x, ~a, true, set),
-        4, 11 => s.add(a, x, false, set),
-        5 => s.add(a, x, c, set),
-        6 => s.add(a, ~x, c, set),
-        7 => s.add(x, ~a, c, set),
-        12 => a | x,
+        0, 8 => lhs & x,
+        1, 9 => lhs ^ x,
+        2, 10 => s.add(lhs, ~x, true, set),
+        3 => s.add(x, ~lhs, true, set),
+        4, 11 => s.add(lhs, x, false, set),
+        5 => s.add(lhs, x, c, set),
+        6 => s.add(lhs, ~x, c, set),
+        7 => s.add(x, ~lhs, c, set),
+        12 => lhs | x,
         13 => x,
-        14 => a & ~x,
+        14 => lhs & ~x,
         15 => ~x,
     };
     if (set and logic) _ = s.nz(result);
@@ -327,7 +352,7 @@ fn arm(s: *Cpu, bus: anytype, o: u32) !u8 {
         if (d == 15) {
             if (restore) try s.switchStatus(saved);
             s.r[15] &= if (s.cpsr & T != 0) @as(u32, 0xfffffffe) else 0xfffffffc;
-            return 3;
+            return if (reg) 4 else 3;
         }
     }
     return if (reg) 2 else 1;
@@ -369,7 +394,7 @@ fn thumb(s: *Cpu, bus: anytype, o: u32) !u8 {
                     },
                     2 => s.r[dest] = b,
                     else => {
-                        if (o & 0x87 != 0) return unsupported;
+                        if (o & 0x87 != 0) return s.undef();
                         return s.bx(b);
                     },
                 }
@@ -396,7 +421,8 @@ fn thumb(s: *Cpu, bus: anytype, o: u32) !u8 {
             };
             _ = s.nz(result);
             if (k != 8 and k != 10 and k != 11) s.r[d] = result;
-            if (k == 13 or k == 7 or (k >= 2 and k <= 4)) return 2;
+            if (k == 13) return mulCycles(x, true, false, false);
+            if (k == 7 or (k >= 2 and k <= 4)) return 2;
         },
         9 => s.r[h] = word(bus, (pc & 0xfffffffc) +% (imm * 4)),
         10, 11 => return s.transfer(bus, @truncate(o >> 9), d, y +% s.r[m]),
@@ -414,7 +440,7 @@ fn thumb(s: *Cpu, bus: anytype, o: u32) !u8 {
                 s.r[13] = if (bit(o, 7)) s.r[13] -% delta else s.r[13] +% delta;
                 return 1;
             }
-            if (o & 0xf600 != 0xb400) return unsupported;
+            if (o & 0xf600 != 0xb400) return s.undef();
             const pop = bit(o, 11);
             var list: u16 = @truncate(imm);
             if (bit(o, 8)) list |= if (pop) @as(u16, 0x8000) else @as(u16, 0x4000);
@@ -424,7 +450,7 @@ fn thumb(s: *Cpu, bus: anytype, o: u32) !u8 {
         26, 27 => {
             const k: u4 = @truncate(o >> 8);
             if (k == 15) return s.swi(bus, @truncate(o));
-            if (k == 14) return unsupported;
+            if (k == 14) return s.undef();
             if (!s.cond(k)) return 1;
             s.r[15] = pc +% (sx(8, o) << 1);
             return 3;
@@ -439,7 +465,7 @@ fn thumb(s: *Cpu, bus: anytype, o: u32) !u8 {
             s.r[14] = pc -% 1;
             return 3;
         },
-        else => return unsupported,
+        else => return s.undef(),
     }
     return if (o >> 11 == 9) 3 else 1;
 }
@@ -578,4 +604,95 @@ test "ARM conditional branch, pre/post addressing and signed overflow" {
     for (0..6) |_| _ = try s.step(&bus);
     try std.testing.expect(s.r[1] == 68 and s.r[2] == 0 and s.r[3] == N and s.r[15] == 0x08000014);
     try std.testing.expect(s.cpsr & (N | V | C | Z) == N | V);
+}
+
+test "empty ARM STM uses all four address modes with one PC transfer" {
+    for ([_]u32{ 0xe8a00000, 0xe9a00000, 0xe8200000, 0xe9200000 }, [_]u32{ 128, 132, 68, 64 }) |op, addr| {
+        var s: Cpu = .{};
+        var bus: TestBus = .{};
+        s.r[0] = 129;
+        bus.write32(0, op);
+        _ = try s.step(&bus);
+        try std.testing.expectEqual(0x0800000c, bus.read32(addr));
+        try std.testing.expectEqual(if (addr >= 128) @as(u32, 193) else 65, s.r[0]);
+    }
+}
+
+test "empty Thumb push and pop transfer PC and preserve state" {
+    var s: Cpu = .{};
+    var bus: TestBus = .{};
+    s.cpsr |= T;
+    s.r[13] = 192;
+    bus.write16(0, 0xb400);
+    bus.write16(2, 0xbc00);
+    _ = try s.step(&bus);
+    try std.testing.expect(s.r[13] == 128 and bus.read32(128) == 0x08000006);
+    bus.write32(128, 0x1237);
+    try std.testing.expectEqual(5, try s.step(&bus));
+    try std.testing.expect(s.r[13] == 192 and s.r[15] == 0x1236 and s.cpsr & T != 0);
+}
+
+test "register shifts sample PC and use the low byte of the shift count" {
+    var s: Cpu = .{};
+    var bus: TestBus = .{};
+    s.r[1] = 256;
+    s.cpsr |= C;
+    bus.write32(0, 0xe09f011f); // adds r0, pc, pc, lsl r1
+    bus.write32(4, 0xe1b02060); // movs r2, r0, rrx
+    try std.testing.expectEqual(2, try s.step(&bus));
+    try std.testing.expectEqual(0x10000018, s.r[0]);
+    s.cpsr |= C;
+    _ = try s.step(&bus);
+    try std.testing.expect(s.r[2] == 0x8800000c and s.cpsr & C == 0);
+    try std.testing.expect(s.shift(1, 0, 32, true, true) == 0 and s.cpsr & C != 0);
+    try std.testing.expect(s.shift(N, 1, 33, true, true) == 0 and s.cpsr & C == 0);
+    try std.testing.expect(s.shift(N, 2, 255, true, true) == 0xffffffff and s.cpsr & C != 0);
+    try std.testing.expect(s.shift(1, 3, 32, true, true) == 1 and s.cpsr & C == 0);
+}
+
+test "signed and unsigned long multiply termination, accumulation and Thumb operand order" {
+    var s: Cpu = .{};
+    var bus: TestBus = .{};
+    s.r[0] = 2;
+    s.r[1] = 0xffffffff;
+    bus.write32(0, 0xe0d32190); // smulls r2,r3,r0,r1
+    bus.write32(4, 0xe0b32190); // umlals r2,r3,r0,r1
+    try std.testing.expectEqual(3, try s.step(&bus));
+    try std.testing.expect(s.r[2] == 0xfffffffe and s.r[3] == 0xffffffff and s.cpsr & N != 0);
+    try std.testing.expectEqual(7, try s.step(&bus));
+    try std.testing.expect(s.r[2] == 0xfffffffc and s.r[3] == 1 and s.cpsr & (N | Z) == 0);
+    s.cpsr |= T;
+    s.r[0] = 0x1000000;
+    bus.write16(8, 0x4348); // mul r0,r1
+    try std.testing.expectEqual(5, try s.step(&bus));
+    try std.testing.expectEqual(0xff000000, s.r[0]);
+}
+
+test "undefined instruction saves next PC and returns in the original state" {
+    for ([_]u32{ 0xe7f000f0, 0xee000010, 0xde00, 0xe800 }) |opcode| {
+        var s: Cpu = .{};
+        var bus: TestBus = .{};
+        const narrow = opcode <= 0xffff;
+        const next: u32 = if (narrow) 0x08000002 else 0x08000004;
+        if (narrow) s.cpsr |= T;
+        const old = s.cpsr;
+        bus.write32(0, opcode);
+        bus.write32(4, 0xe1b0f00e); // movs pc,lr
+        try std.testing.expectEqual(3, try s.step(&bus));
+        try std.testing.expect(s.r[15] == 4 and s.r[14] == next and s.cpsr == 0x9b);
+        try s.irq();
+        try std.testing.expect(s.cpsr == 0x9b and (try s.spsr()).* == old);
+        _ = try s.step(&bus);
+        try std.testing.expect(s.r[15] == next and s.cpsr == old);
+    }
+}
+
+test "failed condition suppresses undefined and NV instructions" {
+    var s: Cpu = .{};
+    var bus: TestBus = .{};
+    bus.write32(0, 0x07f000f0);
+    bus.write32(4, 0xffffffff);
+    try std.testing.expectEqual(1, try s.step(&bus));
+    try std.testing.expectEqual(1, try s.step(&bus));
+    try std.testing.expect(s.cpsr == 0x1f and s.r[15] == 0x08000008);
 }
