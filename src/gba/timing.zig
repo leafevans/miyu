@@ -27,7 +27,7 @@ pub fn flush(t: *Timing) void {
     t.credit = 0;
 }
 
-fn cost(t: *const Timing, addr: u32, width: u32, sequential: bool) u8 {
+pub fn cost(t: *const Timing, addr: u32, width: u32, sequential: bool) u8 {
     const region = addr >> 24;
     const wide = width == 4;
     return switch (region) {

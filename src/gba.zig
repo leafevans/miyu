@@ -23,9 +23,7 @@ pending: ?bios.Transfer = null,
 timer_phase: u10 = 0,
 timer_reload: [8]u8 = @splat(0),
 timers_enabled: u8 = 0,
-dma_busy: bool = false,
-src: [4]u32 = @splat(0),
-dst: [4]u32 = @splat(0),
+dma: @import("gba/dma.zig") = .{},
 
 // ROM is borrowed. Start with the post-BIOS identity BG2/BG3 transforms.
 pub fn init(rom: []const u8) !Self {
@@ -120,6 +118,7 @@ pub fn pollInterrupt(self: *Self, cpu: anytype) !?u8 {
         defer self.timing.debt = 0;
         return self.timing.debt;
     }
+    if (self.dma.ready != 0) return self.dma.step(self);
     if (self.pending) |*transfer_state| {
         const cycles = transfer_state.advance(self);
         if (transfer_state.remaining == 0) self.pending = null;
@@ -202,12 +201,7 @@ fn store(self: *Self, addr: u32, v: u8) void {
                 0x202, 0x203 => self.io[i] &= ~v,
                 0xbb, 0xc7, 0xd3, 0xdf => {
                     self.io[i] = v;
-                    if (old & 0x80 == 0 and v & 0x80 != 0 and !self.dma_busy) {
-                        const ch = (i - 0xbb) / 12;
-                        self.src[ch] = self.read32(addr - 11) & @as(u32, if (ch == 0) 0x7ffffff else 0xfffffff);
-                        self.dst[ch] = self.read32(addr - 7) & @as(u32, if (ch == 3) 0xfffffff else 0x7ffffff);
-                        self.transfer(ch, 0);
-                    }
+                    if ((old ^ v) & 0x80 != 0) self.dma.configure(self, @intCast((i - 0xbb) / 12), v & 0x80 != 0);
                 },
                 else => self.io[i] = v,
             }
@@ -244,33 +238,6 @@ pub fn write32(self: *Self, addr: u32, v: u32) void {
     const a = addr & ~@as(u32, 3);
     self.write16(a, @truncate(v));
     self.write16(a + 2, @truncate(v >> 16));
-}
-
-// Immediate and blanking DMA operate atomically, without bus stalls.
-fn transfer(self: *Self, ch: usize, trigger: u8) void {
-    const i = 0xb0 + ch * 12;
-    if (self.io[i + 11] & 0xb0 != 0x80 | (trigger << 4)) return;
-    const cnt = half(&self.io, i + 10);
-    const limit: u32 = if (ch == 3) 65536 else 16384;
-    const count = half(&self.io, i + 8) & (limit - 1);
-    const width: u32 = if (cnt & 0x400 != 0) 4 else 2;
-    const steps = [_]u32{ width, 0 -% width, 0, width };
-    const d = (cnt >> 5) & 3;
-    const s = (cnt >> 7) & 3;
-    const start = self.dst[ch];
-    self.dma_busy = true;
-    defer self.dma_busy = false;
-    for (0..if (count == 0) limit else count) |_| {
-        const from = self.src[ch];
-        const to = self.dst[ch];
-        if (width == 4) self.write32(to, self.read32(from)) else self.write16(to, self.read16(from));
-        self.src[ch] +%= steps[s];
-        self.dst[ch] +%= steps[d];
-    }
-    if (cnt & 0x4000 != 0) self.io[0x202 + (ch + 7) / 8] |= @as(u8, 1) << @as(u3, @truncate(ch + 7));
-    if (trigger == 0 or cnt & 0x200 == 0) self.io[i + 11] &= 0x7f else if (d == 3) {
-        self.dst[ch] = start;
-    }
 }
 
 fn compareLine(self: *Self) void {
@@ -319,7 +286,7 @@ pub fn tick(self: *Self, cycles: u8) void {
         if (self.io[4] & 0x10 != 0) self.io[0x202] |= 2;
         if (self.io[6] < 160) {
             self.draw(self.io[6]);
-            for (0..4) |ch| self.transfer(ch, 2);
+            self.dma.trigger(self, .hblank);
         }
     }
     if (self.dot < 1232) return;
@@ -330,7 +297,7 @@ pub fn tick(self: *Self, cycles: u8) void {
     if (self.io[6] == 160) {
         self.io[4] |= 1;
         if (self.io[4] & 8 != 0) self.io[0x202] |= 1;
-        for (0..4) |ch| self.transfer(ch, 1);
+        self.dma.trigger(self, .vblank);
     } else if (self.io[6] == 227) self.io[4] &= 0xfe;
 }
 
@@ -381,6 +348,8 @@ test "memory, keys and immediate DMA3" {
     b.write32(0x040000d4, 0x02000000);
     b.write32(0x040000d8, 0x06010000);
     b.write32(0x040000dc, 0x84000001);
+    try expect(@as(u8, 2), b.dma.step(&b));
+    try expect(@as(u8, 8), b.dma.step(&b));
     try expect(@as(u32, 0x12345678), b.read32(0x06018000));
     try expect(@as(u8, 4), b.read8(0x040000df));
 }
