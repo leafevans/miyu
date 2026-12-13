@@ -25,6 +25,7 @@ jobs:
           version: 0.17.1
       - run: zig fmt --check build.zig build.zig.zon src
       - run: zig build
+      - run: python tools/test_save.py
       - run: zig build test
       - run: zig build test -Doptimize=ReleaseFast
       - run: zig build bench -Doptimize=ReleaseFast

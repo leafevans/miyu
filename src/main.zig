@@ -2,15 +2,31 @@
 
 const std = @import("std");
 const miyu = @import("miyu");
+const persistence = @import("persistence.zig");
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const raw = try init.minimal.args.toSlice(arena);
-    const native = raw.len >= 2 and std.mem.eql(u8, raw[1], "--bios");
-    const replay = raw.len >= 3 and std.mem.eql(u8, raw[1], "--input");
-    const args = if ((native or replay) and raw.len >= 3) raw[2..] else raw;
+    var args = raw;
+    var bios_path: ?[]const u8 = null;
+    var input: ?[]const u8 = null;
+    var save_path: ?[]const u8 = null;
+    var kind: ?miyu.Core.SaveKind = null;
+    while (args.len >= 3 and std.mem.startsWith(u8, args[1], "--")) : (args = args[2..]) {
+        const option = args[1];
+        if (std.mem.eql(u8, option, "--bios")) {
+            bios_path = args[2];
+        } else if (std.mem.eql(u8, option, "--input")) {
+            input = args[2];
+        } else if (std.mem.eql(u8, option, "--save")) {
+            save_path = args[2];
+        } else if (std.mem.eql(u8, option, "--save-kind")) {
+            kind = std.meta.stringToEnum(miyu.Core.SaveKind, args[2]) orelse return error.InvalidSaveKind;
+        } else return error.InvalidArguments;
+    }
+    const replay = input != null;
     if (args.len < 3 or args.len > 5) {
-        std.debug.print("usage: miyu [--bios FILE | --input FRAME:KEYS,...] gb|gbc|gba ROM [frames] [output.ppm]\n", .{});
+        std.debug.print("usage: miyu [--bios FILE] [--input FRAME:KEYS,...] [--save FILE] [--save-kind TYPE] gb|gbc|gba ROM [frames] [output.ppm]\n", .{});
         return error.InvalidArguments;
     }
     const model = std.meta.stringToEnum(miyu.Model, args[1]) orelse return error.InvalidModel;
@@ -18,11 +34,18 @@ pub fn main(init: std.process.Init) !void {
     const cwd = std.Io.Dir.cwd();
     const rom = try cwd.readFileAlloc(init.io, args[2], arena, .limited(32 * 1024 * 1024 + 1));
     const core = try arena.create(miyu.Core);
-    if (native) {
-        const image = try cwd.readFileAlloc(init.io, raw[2], arena, .limited(16385));
+    if (bios_path) |path| {
+        const image = try cwd.readFileAlloc(init.io, path, arena, .limited(16385));
         const known = try miyu.knownFirmware(model, image);
         std.debug.print("BIOS: {s}\n", .{if (known) "known" else "custom"});
         core.* = try .initWithBios(model, rom, image);
+    } else core.* = try .init(model, rom);
+    if (kind) |k| try core.setSaveKind(k);
+    if (save_path) |path| {
+        if (std.mem.eql(u8, path, args[2]) or (args.len == 5 and std.mem.eql(u8, path, args[4]))) return error.ConflictingPaths;
+        try persistence.load(init.io, arena, core, path);
+    }
+    if (bios_path != null) {
         var elapsed: u64 = 0;
         const entry: u32 = if (model == .gba) 0x08000000 else 0x100;
         const budget: u64 = if (model == .gba) 167772160 else 41943040;
@@ -32,10 +55,10 @@ pub fn main(init: std.process.Init) !void {
             elapsed += try core.step();
         }
         std.debug.print("Boot: pc=0x{x} cycles={d}\n", .{ core.pc(), elapsed });
-    } else core.* = try .init(model, rom);
+    }
     var next: u32 = 0;
-    if (replay) {
-        var events = std.mem.tokenizeScalar(u8, raw[2], ',');
+    if (input) |events_text| {
+        var events = std.mem.tokenizeScalar(u8, events_text, ',');
         while (events.next()) |event| {
             const sep = std.mem.indexOfScalar(u8, event, ':') orelse return error.InvalidInput;
             const at = try std.fmt.parseInt(u32, event[0..sep], 10);
@@ -53,6 +76,7 @@ pub fn main(init: std.process.Init) !void {
     if (replay and model == .gba) {
         while (core.gba.cycles < @as(u64, count) * 280896) _ = try core.runFrame();
     } else for (next..count) |_| _ = try core.runFrame();
+    if (save_path) |path| try persistence.save(init.io, arena, core, path);
     const frame = core.frame();
     std.debug.print("{s} {d}x{d} frames={d}\n", .{ args[1], frame.width, frame.height, count });
     if (args.len == 5) {
