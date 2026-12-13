@@ -2,6 +2,8 @@
 
 Zig 0.17.1 · GB / GBC / GBA · MPL-2.0
 
+[更新日志](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md) · [第三方声明](THIRD_PARTY_NOTICES.md)
+
 ```sh
 zig build test
 zig build run -Doptimize=ReleaseFast -- gbc game.gbc 30 frame.ppm

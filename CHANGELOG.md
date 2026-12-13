@@ -1,0 +1,10 @@
+# Changelog
+
+Changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Released versions follow [SemVer](https://semver.org/).
+
+## [Unreleased]
+
+### Added
+
+- Headless GB, GBC and GBA core with instruction stepping, frame output and input.
+- CLI for running a fixed number of frames and exporting PPM images.

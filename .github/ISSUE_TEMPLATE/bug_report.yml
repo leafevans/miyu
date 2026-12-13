@@ -1,0 +1,23 @@
+name: Bug report
+description: Report a reproducible build or emulation problem.
+body:
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Commit, OS, architecture, Zig version, build mode and emulated model.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Include the command and ROM checksum if relevant. Do not attach ROMs, BIOS dumps or private saves.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected and actual behavior
+    validations:
+      required: true
