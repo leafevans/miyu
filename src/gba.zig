@@ -16,6 +16,7 @@ pixels: [240 * 160]u16 = @splat(0),
 dot: u16 = 0,
 halted: bool = false,
 wait_mask: ?u16 = null,
+pending: ?bios.Transfer = null,
 timer_phase: u10 = 0,
 timer_reload: [8]u8 = @splat(0),
 timers_enabled: u8 = 0,
@@ -99,12 +100,18 @@ pub fn swi(self: *Self, id: u8, regs: *[4]u32) !u8 {
         },
         0x06, 0x07 => bios.divide(regs, id == 0x07),
         0x08 => regs[0] = bios.sqrt(regs[0]),
+        0x0b, 0x0c => self.pending = bios.Transfer.init(self, regs, id == 0x0c),
         else => return error.UnsupportedInstruction,
     }
     return 3;
 }
 
 pub fn pollInterrupt(self: *Self, cpu: anytype) !?u8 {
+    if (self.pending) |*transfer_state| {
+        const cycles = transfer_state.advance(self);
+        if (transfer_state.remaining == 0) self.pending = null;
+        return cycles;
+    }
     if (self.wait_mask) |mask| {
         // Let the handler finish before resuming the suspended call.
         if (!self.halted and cpu.cpsr & 31 != 0x12) {

@@ -26,6 +26,8 @@ Early development. No audio or persistent saves yet.
 
 GBA BIOS emulation supports `Halt`, `IntrWait` and `VBlankIntrWait`. For the latter two, the game’s IRQ handler must record acknowledged interrupts at `0x03007FF8`. Clearing IF alone does not complete the wait.
 
+`Div`, `DivArm` and `Sqrt` provide integer math. `CpuSet` copies or fills halfwords or words. `CpuFastSet` rounds up to groups of eight words. A `step()` can advance one transfer batch; timings are approximate.
+
 ## Core API
 
 - `Core.init(model, rom)` borrows the ROM for the lifetime of the core. Prefer heap allocation for `Core`.

@@ -133,6 +133,62 @@ test "ARM and Thumb BIOS math calls write back registers and advance PC" {
     }
 }
 
+test "ARM CpuSet and Thumb CpuFastSet suspend fetch between batches" {
+    const core = try std.testing.allocator.create(Core);
+    defer std.testing.allocator.destroy(core);
+    const src = 0x02000000;
+    const dst = 0x03000000;
+    for ([_]bool{ false, true }) |thumb| {
+        for ([_]bool{ false, true }) |fast| {
+            const id: u8 = if (fast) 12 else 11;
+            const rom = if (thumb) [4]u8{ id, 0xdf, 0, 0 } else [4]u8{ 0, 0, id, 0xef };
+            core.* = try .init(.gba, &rom);
+            const cpu = &core.gba.cpu;
+            const bus = &core.gba.bus;
+            if (thumb) cpu.cpsr |= 0x20;
+            cpu.r[0..3].* = .{ src + 1, dst + 1, 0x04000009 };
+            for (0..16) |i| bus.write32(src + @as(u32, @intCast(i * 4)), @intCast(i + 1));
+            const units: u32 = if (fast) 16 else 9;
+            bus.write32(dst + units * 4, 0xdeadbeef);
+            _ = try core.step();
+            _ = try core.step();
+            try expect(bus.read32(dst + 28) == 8 and bus.read32(dst + 32) == 0);
+            _ = try core.step();
+            try expect(bus.pending == null and bus.dot == 3 + units * 2);
+            try expect(cpu.r[15] == (if (thumb) @as(u32, 0x08000002) else 0x08000004));
+            try expect(bus.read32(dst + units * 4 - 4) == units);
+            try expect(bus.read32(dst + units * 4) == 0xdeadbeef);
+        }
+    }
+}
+
+test "BIOS fill latches a halfword, zero length is inert, fast overlap uses a snapshot" {
+    const core = try std.testing.allocator.create(Core);
+    defer std.testing.allocator.destroy(core);
+    core.* = try .init(.gba, &.{ 0, 0, 0, 0 });
+    const bus = &core.gba.bus;
+    const base = 0x02000000;
+    var regs = [4]u32{ base + 1, 0x06000001, 0x01000003, 0 };
+    bus.write16(base, 0xabcd);
+    _ = try bus.swi(11, &regs);
+    bus.write16(base, 0);
+    _ = try core.step();
+    try expect(bus.read32(0x06000000) == 0xabcdabcd and bus.read32(0x06000004) == 0xabcd);
+    regs = .{ base, base + 4, 0, 0 };
+    _ = try bus.swi(12, &regs);
+    try expect(bus.pending == null);
+    bus.write32(base, 123);
+    bus.write32(base + 4, 456);
+    regs[2] = 1;
+    _ = try bus.swi(12, &regs);
+    _ = try core.step();
+    try expect(bus.read32(base + 4) == 123 and bus.read32(base + 8) == 456);
+    regs[2] = 0x01000008;
+    _ = try bus.swi(12, &regs);
+    _ = try core.step();
+    try expect(bus.read32(base + 32) == 123);
+}
+
 test "masked IRQ wakes HALT without taking the exception" {
     const core = try std.testing.allocator.create(Core);
     defer std.testing.allocator.destroy(core);

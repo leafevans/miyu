@@ -12,4 +12,5 @@ Changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 - GBA HALT wake-up, IRQ dispatch through the IWRAM handler and ARM/Thumb exception return.
 - ARM and Thumb BIOS calls for Halt, IntrWait and VBlankIntrWait.
 - GBA BIOS integer arithmetic: Div, DivArm and Sqrt.
+- Batched CpuSet and CpuFastSet copies and fills through the GBA bus.
 - Acid2 ROM and RGB checksums, shared RGB24 conversion and synthetic frame benchmarks.
