@@ -215,6 +215,24 @@ test "ARM CpuSet and Thumb CpuFastSet suspend fetch between batches" {
     }
 }
 
+test "CpuSet odd halfword copy rotates loads but fixed fill aligns the source" {
+    const core = try std.testing.allocator.create(Core);
+    defer std.testing.allocator.destroy(core);
+    core.* = try .init(.gba, &.{ 0, 0, 0, 0 });
+    const bus = &core.gba.bus;
+    bus.write32(0x02000000, 0x12345678);
+    bus.write16(0x03000004, 0xabcd);
+    var regs = [4]u32{ 0x02000001, 0x03000000, 2, 0 };
+    _ = try bus.swi(0x0b, &regs);
+    _ = try core.step();
+    try std.testing.expectEqual(0x00120056, bus.read32(0x03000000));
+    regs[2] |= 1 << 24;
+    _ = try bus.swi(0x0b, &regs);
+    _ = try core.step();
+    try std.testing.expectEqual(0x56785678, bus.read32(0x03000000));
+    try std.testing.expectEqual(0xabcd, bus.read16(0x03000004));
+}
+
 test "BIOS fill latches a halfword, zero length is inert, fast overlap uses a snapshot" {
     const core = try std.testing.allocator.create(Core);
     defer std.testing.allocator.destroy(core);

@@ -208,7 +208,7 @@ pub const Transfer = struct {
         const src = regs[0] & mask;
         const fixed = control & (1 << 24) != 0;
         return .{
-            .src = src,
+            .src = if (width == 2 and !fixed) regs[0] else src,
             .dst = regs[1] & mask,
             .width = width,
             .fast = fast,
@@ -234,7 +234,9 @@ pub const Transfer = struct {
             if (self.width == 4) {
                 bus.write32(self.dst, self.fill orelse bus.read32(self.src));
             } else {
-                bus.write16(self.dst, @truncate(self.fill orelse bus.read16(self.src)));
+                // An odd ARM7 LDRH rotates the low byte out of the following STRH.
+                const value = self.fill orelse bus.read16(self.src);
+                bus.write16(self.dst, @truncate(if (self.src & 1 != 0) value >> 8 else value));
             }
             self.src +%= self.width;
             self.dst +%= self.width;
