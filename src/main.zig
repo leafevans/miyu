@@ -53,9 +53,10 @@ pub fn main(init: std.process.Init) !void {
         core.* = try .initWithBios(model, rom, image);
     } else core.* = try .init(model, rom);
     if (kind) |k| try core.setSaveKind(k);
+    var loaded_size: ?usize = null;
     if (save_path) |path| {
         if (std.mem.eql(u8, path, args[2]) or (args.len == 5 and std.mem.eql(u8, path, args[4]))) return error.ConflictingPaths;
-        try persistence.load(init.io, arena, core, path);
+        loaded_size = try persistence.load(init.io, arena, core, path);
     }
     if (state_in) |path| {
         const data = try cwd.readFileAlloc(init.io, path, arena, .limited(4 * 1024 * 1024));
@@ -93,7 +94,7 @@ pub fn main(init: std.process.Init) !void {
     if (replay and model == .gba) {
         while (core.gba.cycles < origin + @as(u64, count) * 280896) _ = try core.runFrame();
     } else for (next..count) |_| _ = try core.runFrame();
-    if (save_path) |path| try persistence.save(init.io, arena, core, path);
+    if (save_path) |path| try persistence.save(init.io, arena, core, path, loaded_size);
     if (state_out) |path| {
         const data = try core.saveState(arena);
         defer arena.free(data);
