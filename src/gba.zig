@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 const std = @import("std");
+const bios = @import("gba/bios.zig");
 const Self = @This();
 
 rom: []const u8,
@@ -86,16 +87,18 @@ fn consumeFlags(self: *Self, mask: u16) bool {
     return true;
 }
 
-pub fn swi(self: *Self, id: u8, discard: u32, requested: u32) !u8 {
+pub fn swi(self: *Self, id: u8, regs: *[4]u32) !u8 {
     switch (id) {
         0x02 => self.halted = true, // Halt
         0x04, 0x05 => { // IntrWait, VBlankIntrWait
-            const mask: u16 = if (id == 0x05) 1 else @truncate(requested);
+            const mask: u16 = if (id == 0x05) 1 else @truncate(regs[1]);
             self.io[0x208] = 1;
-            if (self.consumeFlags(mask) and id == 0x04 and discard == 0) return 3;
+            if (self.consumeFlags(mask) and id == 0x04 and regs[0] == 0) return 3;
             self.wait_mask = mask;
             self.halted = true;
         },
+        0x06, 0x07 => bios.divide(regs, id == 0x07),
+        0x08 => regs[0] = bios.sqrt(regs[0]),
         else => return error.UnsupportedInstruction,
     }
     return 3;

@@ -91,7 +91,8 @@ test "IntrWait consumes selected flags only and ignores unacknowledged timer IRQ
     bus.write16(0x04000200, 8);
     bus.write32(0x04000100, 0x00c0ff80);
     for ([_]u16{ 1, 8, 0 }) |mask| {
-        _ = try bus.swi(4, 1, mask);
+        var regs = [4]u32{ 1, mask, 0, 0 };
+        _ = try bus.swi(4, &regs);
         for (0..180) |_| _ = try core.step();
         try expect(bus.wait_mask == mask and core.gba.cpu.r[15] == 0x08000004);
     }
@@ -109,6 +110,27 @@ test "conditional SWI, Halt and unsupported BIOS calls" {
     core.gba.bus.halted = false;
     try std.testing.expectError(error.UnsupportedInstruction, core.step());
     try expect(core.gba.cpu.r[15] == 0x08000008);
+}
+
+test "ARM and Thumb BIOS math calls write back registers and advance PC" {
+    const core = try std.testing.allocator.create(Core);
+    defer std.testing.allocator.destroy(core);
+    for ([_]bool{ false, true }) |thumb| {
+        const arm = [_]u8{ 0, 0, 6, 0xef, 0, 0, 7, 0xef, 0, 0, 8, 0xef };
+        const small = [_]u8{ 6, 0xdf, 7, 0xdf, 8, 0xdf };
+        core.* = try .init(.gba, if (thumb) &small else &arm);
+        const cpu = &core.gba.cpu;
+        if (thumb) cpu.cpsr |= 0x20;
+        cpu.r[0..4].* = .{ 81, 4, 12, 0 };
+        _ = try core.step();
+        try std.testing.expectEqualSlices(u32, &.{ 20, 1, 12, 20 }, cpu.r[0..4]);
+        cpu.r[0] = 2;
+        cpu.r[1] = 163;
+        _ = try core.step();
+        try std.testing.expectEqualSlices(u32, &.{ 81, 1, 12, 81 }, cpu.r[0..4]);
+        _ = try core.step();
+        try expect(cpu.r[0] == 9 and cpu.r[15] == (if (thumb) @as(u32, 0x08000006) else 0x0800000c));
+    }
 }
 
 test "masked IRQ wakes HALT without taking the exception" {

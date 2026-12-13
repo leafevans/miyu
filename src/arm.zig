@@ -175,7 +175,7 @@ fn status(s: *Cpu, op: u32, value: u32) !void {
 }
 
 fn swi(s: *Cpu, bus: anytype, id: u8) !u8 {
-    if (@hasDecl(@TypeOf(bus.*), "swi")) return bus.swi(id, s.r[0], s.r[1]);
+    if (@hasDecl(@TypeOf(bus.*), "swi")) return bus.swi(id, s.r[0..4]);
     return unsupported;
 }
 
