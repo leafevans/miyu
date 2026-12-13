@@ -4,6 +4,12 @@ Changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+### Core compatibility and replay
+
+- Add Blargg, Mooneye and mGBA test runners, ARM edge cases and GBA BIOS affine and decompression services.
+- Model CGB double speed, staged LCD and DMA transfers, GBA event-driven HALT, IRQ delay and pipeline refill.
+- Add versioned save states with cartridge and firmware identity checks and deterministic replay tests.
+
 ### Fixed
 
 - Re-arm keypad IRQs when KEYCNT adds held keys. Latch affine updates per scanline and budget object rendering.

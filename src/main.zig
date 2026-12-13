@@ -11,6 +11,8 @@ pub fn main(init: std.process.Init) !void {
     var bios_path: ?[]const u8 = null;
     var input: ?[]const u8 = null;
     var save_path: ?[]const u8 = null;
+    var state_in: ?[]const u8 = null;
+    var state_out: ?[]const u8 = null;
     var kind: ?miyu.Core.SaveKind = null;
     while (args.len >= 3 and std.mem.startsWith(u8, args[1], "--")) : (args = args[2..]) {
         const option = args[1];
@@ -20,6 +22,10 @@ pub fn main(init: std.process.Init) !void {
             input = args[2];
         } else if (std.mem.eql(u8, option, "--save")) {
             save_path = args[2];
+        } else if (std.mem.eql(u8, option, "--state-in")) {
+            state_in = args[2];
+        } else if (std.mem.eql(u8, option, "--state-out")) {
+            state_out = args[2];
         } else if (std.mem.eql(u8, option, "--save-kind")) {
             kind = std.meta.stringToEnum(miyu.Core.SaveKind, args[2]) orelse return error.InvalidSaveKind;
         } else return error.InvalidArguments;
@@ -32,6 +38,12 @@ pub fn main(init: std.process.Init) !void {
     const model = std.meta.stringToEnum(miyu.Model, args[1]) orelse return error.InvalidModel;
     const count = if (args.len >= 4) try std.fmt.parseInt(u32, args[3], 10) else 1;
     const cwd = std.Io.Dir.cwd();
+    if (state_in != null and save_path != null) return error.ConflictingSaveSources;
+    if (state_out) |dest| {
+        for ([_]?[]const u8{ args[2], bios_path, save_path, if (args.len == 5) args[4] else null }) |path| {
+            if (path != null and std.mem.eql(u8, dest, path.?)) return error.ConflictingPaths;
+        }
+    }
     const rom = try cwd.readFileAlloc(init.io, args[2], arena, .limited(32 * 1024 * 1024 + 1));
     const core = try arena.create(miyu.Core);
     if (bios_path) |path| {
@@ -45,7 +57,11 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, path, args[2]) or (args.len == 5 and std.mem.eql(u8, path, args[4]))) return error.ConflictingPaths;
         try persistence.load(init.io, arena, core, path);
     }
-    if (bios_path != null) {
+    if (state_in) |path| {
+        const data = try cwd.readFileAlloc(init.io, path, arena, .limited(4 * 1024 * 1024));
+        defer arena.free(data);
+        try core.loadState(arena, data);
+    } else if (bios_path != null) {
         var elapsed: u64 = 0;
         const entry: u32 = if (model == .gba) 0x08000000 else 0x100;
         const budget: u64 = if (model == .gba) 167772160 else 41943040;
@@ -56,6 +72,7 @@ pub fn main(init: std.process.Init) !void {
         }
         std.debug.print("Boot: pc=0x{x} cycles={d}\n", .{ core.pc(), elapsed });
     }
+    const origin = if (model == .gba) core.gba.cycles / 280896 * 280896 else 0;
     var next: u32 = 0;
     if (input) |events_text| {
         var events = std.mem.tokenizeScalar(u8, events_text, ',');
@@ -66,7 +83,7 @@ pub fn main(init: std.process.Init) !void {
             if (at >= count) break;
             // Cinema samples input at the preceding VBlank, before line zero.
             if (model == .gba and at != 0) {
-                const cycle = @as(u64, at - 1) * 280896 + 160 * 1232;
+                const cycle = origin + @as(u64, at - 1) * 280896 + 160 * 1232;
                 while (core.gba.cycles < cycle) _ = try core.step();
             } else for (next..at) |_| _ = try core.runFrame();
             core.setKeys(try std.fmt.parseInt(u16, event[sep + 1 ..], 16));
@@ -74,9 +91,14 @@ pub fn main(init: std.process.Init) !void {
         }
     }
     if (replay and model == .gba) {
-        while (core.gba.cycles < @as(u64, count) * 280896) _ = try core.runFrame();
+        while (core.gba.cycles < origin + @as(u64, count) * 280896) _ = try core.runFrame();
     } else for (next..count) |_| _ = try core.runFrame();
     if (save_path) |path| try persistence.save(init.io, arena, core, path);
+    if (state_out) |path| {
+        const data = try core.saveState(arena);
+        defer arena.free(data);
+        try persistence.writeAtomic(init.io, path, data);
+    }
     const frame = core.frame();
     std.debug.print("{s} {d}x{d} frames={d}\n", .{ args[1], frame.width, frame.height, count });
     if (args.len == 5) {

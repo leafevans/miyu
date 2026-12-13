@@ -13,7 +13,7 @@ zig build test
 zig build run -Doptimize=ReleaseFast -- gbc game.gbc 30 frame.ppm
 ```
 
-`miyu [--bios FILE] [--save FILE] [--save-kind TYPE] gb|gbc|gba ROM [frames] [output.ppm]` · Defaults to one frame and skips BIOS startup.
+`miyu [--bios FILE] [--state-in FILE] [--state-out FILE] [--save FILE] [--save-kind TYPE] gb|gbc|gba ROM [frames] [output.ppm]` · Defaults to one frame and skips BIOS startup.
 
 ## Native boot
 
@@ -44,16 +44,18 @@ Plain saves contain raw RAM. MBC3 RTC and SIIRTC cartridges append a Miyu-specif
 
 | System | Implemented | Still missing |
 | --- | --- | --- |
-| GB / GBC | SM83, MBC1/2/3/5, timers, DMA, backgrounds, window and sprites | Double speed, pixel FIFO, DMA bus contention |
+| GB / GBC | SM83, MBC1/2/3/5, CGB double speed, pixel FIFO, OAM DMA and HDMA | Some bus contention and LCD timing edge cases |
 | GBA | ARM/Thumb subset, DMA, timers, IRQ, modes 0–5, regular and affine sprites, windows, mosaic, blending and brightness | Dot-level timing, exact IRQ timing and most BIOS calls |
 
 GBA BIOS emulation supports `Halt`, `IntrWait` and `VBlankIntrWait`. For the latter two, the game’s IRQ handler must record acknowledged interrupts at `0x03007FF8`. Clearing IF alone does not complete the wait.
 
 `Div`, `DivArm` and `Sqrt` provide integer math. `CpuSet` copies or fills halfwords or words. `CpuFastSet` rounds up to groups of eight words. A `step()` can advance one transfer batch; timings are approximate.
 
+HLE also supports ArcTan, ArcTan2, BG/OBJ affine transforms, BitUnPack, LZ77, Huffman and RLE. Synchronous decompression is capped at 256 KiB and does not model BIOS execution time.
+
 The ARM core supports banked registers for all seven ARM7TDMI modes, user-bank `LDM`/`STM` and exception return via `LDM` with PC. Register banking does not imply full exception delivery.
 
-CPU and DMA accesses use WAITCNT. DMA pauses the CPU, flushes ROM prefetch and arbitrates priority after each halfword or word. Timers and video keep running. Startup uses a fixed two-cycle delay; bus contention and pipeline refills are approximate.
+CPU and DMA share WAITCNT. HALT advances to timer or LCD events. DMA startup uses three cycles and IRQ delivery a seven-cycle delay. Pipeline and bus arbitration timing remain approximate.
 
 ## Core API
 
@@ -62,7 +64,22 @@ CPU and DMA accesses use WAITCNT. DMA pauses the CPU, flushes ROM prefetch and a
 - `Frame.pixels` borrows BGR555 pixels (red in bits 0–4) until the next step. `rgb24(out)` writes three bytes per pixel.
 - `setKeys(mask)` uses active-high bits from low to high: A, B, Select, Start, Right, Left, Up, Down, R, L.
 
+## Save states and replay
+
+```sh
+zig build run -Doptimize=ReleaseFast -- --state-out demo.state gba game.gba 10
+zig build run -Doptimize=ReleaseFast -- --state-in demo.state gba game.gba 20 replay.ppm
+```
+
+`Core.saveState` returns a caller-owned buffer. `Core.loadState` validates a temporary machine before replacing the live one. Version 1 stores little-endian fields and queued audio, not ROM or firmware. Match the model, ROM, firmware and version. Only load trusted files: BLAKE3 checks integrity, not authenticity. Do not combine `--state-in` with `--save`.
+
 ## Verification
+
+```sh
+python tools/suite.py .zig-cache/mgba/cinema/gb/blargg/cpu_instrs --output report.json
+```
+
+Reports distinguish pass, fail, timeout and unsupported. Some Mooneye cases still fail. The standalone mGBA suite requires a separate ROM and has not been validated end to end.
 
 ```sh
 zig build bench -Doptimize=ReleaseFast

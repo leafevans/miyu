@@ -13,7 +13,7 @@ zig build test
 zig build run -Doptimize=ReleaseFast -- gbc game.gbc 30 frame.ppm
 ```
 
-`miyu [--bios FILE] [--save FILE] [--save-kind TYPE] gb|gbc|gba ROM [frames] [output.ppm]` · 默认运行一帧，跳过 BIOS 启动。
+`miyu [--bios FILE] [--state-in FILE] [--state-out FILE] [--save FILE] [--save-kind TYPE] gb|gbc|gba ROM [frames] [output.ppm]` · 默认运行一帧，跳过 BIOS 启动。
 
 ## 原生启动
 
@@ -44,16 +44,18 @@ python tools/test_save.py
 
 | 机型 | 已实现 | 尚未实现 |
 | --- | --- | --- |
-| GB / GBC | SM83、MBC1/2/3/5、定时器、DMA、背景、窗口和精灵 | 倍速、逐像素 FIFO、DMA 总线争用 |
+| GB / GBC | SM83、MBC1/2/3/5、CGB 倍速、像素 FIFO、OAM DMA 和 HDMA | 部分总线争用和 LCD 时序边界 |
 | GBA | ARM/Thumb 子集、DMA、定时器、IRQ、模式 0–5、普通和仿射精灵、窗口、马赛克、混色与亮度 | 逐点时序、精确 IRQ 时序和多数 BIOS 调用 |
 
 GBA 支持 `Halt`、`IntrWait` 和 `VBlankIntrWait` 三个 BIOS 调用。后两者需要游戏的 IRQ 处理程序把确认标志写入 `0x03007FF8`，仅清除 IF 不会结束等待。
 
 `Div`、`DivArm` 和 `Sqrt` 提供整数运算。`CpuSet` 按半字或字复制和填充，`CpuFastSet` 将长度向上取整到 8 个字的整数倍。传输期间每次 `step()` 推进一个批次，周期数为近似值。
 
+新增 `ArcTan`、`ArcTan2`、背景与精灵仿射变换、BitUnPack、LZ77、Huffman 和 RLE。同步解压限制为 256 KiB，不模拟真实 BIOS 执行耗时。
+
 ARM 核心支持 ARM7TDMI 七种模式的寄存器分组、访问用户寄存器的 `LDM`/`STM`，以及通过包含 PC 的 `LDM` 从异常返回。部分异常的触发机制尚未实现。
 
-CPU 与 DMA 访存共用 WAITCNT。DMA 暂停 CPU 并清空 ROM 预取，每传输一个半字或字就重新仲裁优先级。定时器和视频继续运行。启动延迟固定为两个周期，总线争用和流水线重填仍为近似模拟。
+CPU 和 DMA 共享 WAITCNT。HALT 推进到定时器或 LCD 事件，DMA 启动按 3 周期、IRQ 延迟按 7 周期建模。流水线和总线仲裁仍有近似。
 
 ## 核心接口
 
@@ -62,7 +64,22 @@ CPU 与 DMA 访存共用 WAITCNT。DMA 暂停 CPU 并清空 ROM 预取，每传�
 - `Frame.pixels` 借用 BGR555 画面（红色在低 5 位），下一步可能改写。`rgb24(out)` 每像素输出 3 字节。
 - `setKeys(mask)` 置 1 表示按下，从低位起为 A、B、Select、Start、右、左、上、下、R、L。
 
+## 即时存档与重放
+
+```sh
+zig build run -Doptimize=ReleaseFast -- --state-out demo.state gba game.gba 10
+zig build run -Doptimize=ReleaseFast -- --state-in demo.state gba game.gba 20 replay.ppm
+```
+
+`Core.saveState` 返回调用者拥有的缓冲，`Core.loadState` 在临时机器中校验后恢复。版本 1 按小端逐字段保存，包含有效音频队列，不嵌入 ROM 或固件。恢复需匹配机型、ROM、固件及格式版本。仅加载可信文件；BLAKE3 校验不等于来源认证。`--state-in` 不能和 `--save` 同用。
+
 ## 验证
+
+```sh
+python tools/suite.py .zig-cache/mgba/cinema/gb/blargg/cpu_instrs --output report.json
+```
+
+报告区分通过、失败、超时和不支持。Mooneye 仍有未通过用例。独立 mGBA suite 需要额外 ROM，目前未做端到端验证。
 
 ```sh
 zig build bench -Doptimize=ReleaseFast

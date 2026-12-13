@@ -19,7 +19,10 @@ pub fn save(io: std.Io, arena: std.mem.Allocator, core: *miyu.Core, path: []cons
     const data = try arena.alloc(u8, size);
     defer arena.free(data);
     try core.writeSave(data, std.Io.Clock.real.now(io).toSeconds());
+    try writeAtomic(io, path, data);
+}
 
+pub fn writeAtomic(io: std.Io, path: []const u8, data: []const u8) !void {
     var tmp = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true });
     defer tmp.deinit(io);
     try tmp.file.writeStreamingAll(io, data);
