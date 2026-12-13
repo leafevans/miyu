@@ -4,6 +4,7 @@ const std = @import("std");
 const Cpu = @This();
 r: [16]u32 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x03007f00, 0, 0x08000000 },
 cpsr: u32 = 0x1f,
+saved: [3]u32 = @splat(0),
 banks: [3][2]u32 = .{ .{ 0, 0 }, .{ 0x03007fa0, 0 }, .{ 0x03007fe0, 0 } },
 
 const N: u32 = 1 << 31;
@@ -137,16 +138,42 @@ fn bank(mode: u32) !usize {
         else => unsupported,
     };
 }
-fn status(s: *Cpu, op: u32, value: u32) !void {
-    if (bit(op, 19)) s.cpsr = (s.cpsr & 0x0fffffff) | (value & 0xf0000000);
-    if (bit(op, 16) and s.cpsr & 31 != 0x10) {
-        const next = try bank(value);
-        s.banks[try bank(s.cpsr)] = .{ s.r[13], s.r[14] };
-        s.r[13] = s.banks[next][0];
-        s.r[14] = s.banks[next][1];
-        s.cpsr = (s.cpsr & ~@as(u32, 0xdf)) | (value & 0xdf);
+
+fn switchStatus(s: *Cpu, value: u32) !void {
+    const old = try bank(s.cpsr);
+    const next = try bank(value);
+    if (old != next) {
+        s.banks[old] = s.r[13..15].*;
+        s.r[13..15].* = s.banks[next];
     }
+    s.cpsr = value;
 }
+
+fn spsr(s: *Cpu) !*u32 {
+    const index = try bank(s.cpsr);
+    if (index == 0) return unsupported;
+    return &s.saved[index];
+}
+
+pub fn irq(s: *Cpu) !void {
+    const old = s.cpsr;
+    const link = s.r[15] +% 4;
+    try s.switchStatus((old & ~@as(u32, 0x3f)) | 0x92);
+    (try s.spsr()).* = old;
+    s.r[14] = link;
+    s.r[15] = 0x18;
+}
+
+fn status(s: *Cpu, op: u32, value: u32) !void {
+    const saved = bit(op, 22);
+    var mask: u32 = if (bit(op, 19)) 0xf0000000 else 0;
+    if (bit(op, 16) and s.cpsr & 31 != 0x10) mask |= if (saved) @as(u32, 0xff) else 0xdf;
+    if (saved) {
+        const psr = try s.spsr();
+        psr.* = (psr.* & ~mask) | (value & mask);
+    } else try s.switchStatus((s.cpsr & ~mask) | (value & mask));
+}
+
 fn arm(s: *Cpu, bus: anytype, o: u32) !u8 {
     if (o >> 28 == 15) return unsupported;
     if (!s.cond(@truncate(o >> 28))) return 1;
@@ -219,17 +246,20 @@ fn arm(s: *Cpu, bus: anytype, o: u32) !u8 {
     }
     const rot: u5 = @truncate(rs * 2);
     const literal = ror(o & 255, rot);
-    if (o & 0x0fff0fff == 0x010f0000 and d != 15) {
-        s.r[d] = s.cpsr;
+    if (o & 0x0fbf0fff == 0x010f0000 and d != 15) {
+        s.r[d] = if (bit(o, 22)) (try s.spsr()).* else s.cpsr;
         return 1;
     }
-    if (o & 0x0ff0fff0 == 0x0120f000 or o & 0x0ff0f000 == 0x0320f000) {
+    if (o & 0x0fb0fff0 == 0x0120f000 or o & 0x0fb0f000 == 0x0320f000) {
         try s.status(o, if (group == 1) literal else b);
         return 1;
     }
     const k: u4 = @truncate(o >> 21);
     const test_only = k >= 8 and k <= 11;
-    if ((test_only and !set) or (!test_only and set and d == 15)) return unsupported;
+    if (test_only and !set) return unsupported;
+    const restore = !test_only and set and d == 15;
+    const saved = if (restore) (try s.spsr()).* else 0;
+    if (restore) _ = try bank(saved);
     const logic = k < 2 or (k >= 8 and k <= 9) or k >= 12;
     const reg = group == 0 and bit(o, 4);
     const x = if (group == 1) literal else s.shift(if (reg and m == 15) b +% 4 else b, kind, if (reg) s.r[rs] & 255 else imm, reg, set and logic);
@@ -253,7 +283,8 @@ fn arm(s: *Cpu, bus: anytype, o: u32) !u8 {
     if (!test_only) {
         s.r[d] = result;
         if (d == 15) {
-            s.r[15] &= 0xfffffffc;
+            if (restore) try s.switchStatus(saved);
+            s.r[15] &= if (s.cpsr & T != 0) @as(u32, 0xfffffffe) else 0xfffffffc;
             return 3;
         }
     }

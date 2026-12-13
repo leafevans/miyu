@@ -36,6 +36,55 @@ test "GB and CGB: turn LCD off, set tile and palette, restart and halt" {
     }
 }
 
+test "masked IRQ wakes HALT without taking the exception" {
+    const core = try std.testing.allocator.create(Core);
+    defer std.testing.allocator.destroy(core);
+    for (0..2) |ime| {
+        core.* = try .init(.gba, &.{ 1, 0, 0xa0, 0xe3 }); // mov r0, #1
+        const bus = &core.gba.bus;
+        if (ime == 1) core.gba.cpu.cpsr |= 0x80;
+        bus.write8(0x04000208, @intCast(ime));
+        bus.write32(0x04000100, 0x00c0ffff);
+        bus.write8(0x04000301, 0);
+        _ = try core.step();
+        _ = try core.step();
+        try expect(bus.halted);
+        bus.write16(0x04000200, 8);
+        _ = try core.step();
+        try expect(!bus.halted and core.gba.cpu.r[0] == 1);
+        try expect(bus.read16(0x04000202) == 8);
+    }
+}
+
+test "timer wakes HALT, dispatches IRQ and restores ARM and Thumb contexts" {
+    const core = try std.testing.allocator.create(Core);
+    defer std.testing.allocator.destroy(core);
+    for ([_]u32{ 0x1f, 0x3f }) |mode| {
+        core.* = try .init(.gba, &.{ 0, 0, 0, 0 });
+        const cpu = &core.gba.cpu;
+        const bus = &core.gba.bus;
+        cpu.cpsr = 0xa0000000 | mode;
+        if (mode == 0x3f) cpu.r[15] += 2;
+        const before = cpu.*;
+        bus.write32(0x03007ffc, 0x03000000);
+        bus.write32(0x03000000, 0xe3a01008); // mov r1, #8
+        bus.write32(0x03000004, 0xe5c01202); // strb r1, [r0, #0x202]
+        bus.write32(0x03000008, 0xe12fff1e); // bx lr
+        bus.write16(0x04000200, 8);
+        bus.write16(0x04000208, 1);
+        bus.write32(0x04000100, 0x00c0ff80);
+        bus.write8(0x04000301, 0);
+        for (0..128) |_| _ = try core.step();
+        try expect(bus.halted and cpu.r[15] == before.r[15]);
+        _ = try core.step();
+        try expect(!bus.halted and cpu.r[15] == 0x18 and cpu.cpsr & 0xff == 0x92);
+        for (0..9) |_| _ = try core.step();
+        try expect(bus.read16(0x04000202) == 0);
+        try expect(cpu.cpsr == before.cpsr);
+        try std.testing.expectEqualSlices(u32, &before.r, &cpu.r);
+    }
+}
+
 test "GBA: ARM stores to DISPCNT and mode 3 VRAM" {
     var rom: [256]u8 = @splat(0);
     const program = [_]u32{

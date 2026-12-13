@@ -30,7 +30,8 @@ fn Machine(comptime Cpu: type, comptime Bus: type, comptime period: u32) type {
         cycles: u64 = 0,
 
         pub fn step(self: *@This()) !u8 {
-            const elapsed = try self.cpu.step(&self.bus);
+            const wait = if (@hasDecl(Bus, "pollInterrupt")) try self.bus.pollInterrupt(&self.cpu) else null;
+            const elapsed = wait orelse try self.cpu.step(&self.bus);
             std.debug.assert(elapsed != 0);
             self.bus.tick(elapsed);
             self.cycles +%= elapsed;

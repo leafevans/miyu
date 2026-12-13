@@ -13,6 +13,7 @@ oam: [0x400]u8 = @splat(0),
 io: [0x400]u8 = @splat(0),
 pixels: [240 * 160]u16 = @splat(0),
 dot: u16 = 0,
+halted: bool = false,
 timer_phase: u10 = 0,
 timer_reload: [8]u8 = @splat(0),
 timers_enabled: u8 = 0,
@@ -76,7 +77,28 @@ pub fn read16(self: *Self, addr: u32) u16 {
     return self.read8(a) | (@as(u16, self.read8(a + 1)) << 8);
 }
 
+pub fn pollInterrupt(self: *Self, cpu: anytype) !?u8 {
+    if (!self.halted and (self.io[0x208] == 0 or cpu.cpsr & 0x80 != 0)) return null;
+    if (half(&self.io, 0x200) & half(&self.io, 0x202) == 0) return if (self.halted) 1 else null;
+    self.halted = false;
+    if (self.io[0x208] == 0 or cpu.cpsr & 0x80 != 0) return null;
+    try cpu.irq();
+    return 3;
+}
+
 pub fn read32(self: *Self, addr: u32) u32 {
+    // Synthetic IRQ vector. Use the normal ARM decoder for stack and return.
+    if (addr >= 0x18 and addr < 0x30) {
+        const vector = [_]u32{
+            0xe92d500f, // push {r0-r3,r12,lr}
+            0xe3a00301, // mov r0, #0x04000000
+            0xe1a0e00f, // mov lr, pc
+            0xe510f004, // ldr pc, [r0, #-4]
+            0xe8bd500f, // pop {r0-r3,r12,lr}
+            0xe25ef004, // subs pc, lr, #4
+        };
+        return vector[(addr - 0x18) >> 2];
+    }
     if (addr >> 25 == 7) return @as(u32, self.read8(addr)) * 0x01010101;
     const a = addr & ~@as(u32, 3);
     return self.read16(a) | (@as(u32, self.read16(a + 2)) << 16);
@@ -114,6 +136,10 @@ fn store(self: *Self, addr: u32, v: u8) void {
                         else => {},
                     }
                 },
+                0x201 => self.io[i] = v & 0x3f,
+                0x208 => self.io[i] = v & 1,
+                0x209, 0x20a, 0x20b => {},
+                0x301 => self.halted = v & 0x80 == 0,
                 0x202, 0x203 => self.io[i] &= ~v,
                 0xbb, 0xc7, 0xd3, 0xdf => {
                     self.io[i] = v;
