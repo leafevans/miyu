@@ -38,6 +38,8 @@ latched: bool = false,
 latch_cmd: u8 = 0xff,
 rtc_cycles: u32 = 0,
 
+const reloaded = 0xff; // Last T-cycle transferred TMA into TIMA.
+
 pub fn init(rom: []const u8, cgb: bool) !Self {
     if (rom.len < 0x150) return error.InvalidRom;
     const mapper: Mapper = switch (rom[0x147]) {
@@ -233,8 +235,13 @@ pub fn write(self: *Self, addr: u16, v: u8) void {
             if (old and !self.timerHigh()) self.increment();
         },
         0xff05 => {
+            if (self.reload == reloaded) return;
             reg.* = v;
             self.reload = 0;
+        },
+        0xff06 => {
+            reg.* = v;
+            if (self.reload == reloaded) self.io[5] = v;
         },
         0xff46 => {
             reg.* = v;
@@ -265,7 +272,7 @@ pub fn write(self: *Self, addr: u16, v: u8) void {
             reg.* = v & 7;
         },
         0xff10...0xff3f => self.audio.write(addr, v),
-        0xff01, 0xff06, 0xff0f, 0xff80...0xffff => reg.* = v,
+        0xff01, 0xff0f, 0xff80...0xffff => reg.* = v,
         else => {},
     }
 }
@@ -289,6 +296,14 @@ const Timed = struct {
     }
 
     pub fn write(t: *Timed, addr: u16, value: u8) void {
+        // TAC gates the divider edge on the last T-cycle of the write.
+        if (addr == 0xff07) {
+            t.irq_bus.tick(3);
+            t.irq_bus.write(addr, value);
+            t.irq_bus.tick(1);
+            t.elapsed += 4;
+            return;
+        }
         t.idle();
         t.irq_bus.write(addr, value);
     }
@@ -386,9 +401,12 @@ pub fn tick(self: *Self, cycles: u8) void {
     if (self.io[7] & 4 == 0 and self.reload == 0 and self.dma == 0) {
         self.divider +%= cycles;
     } else for (0..cycles) |_| {
-        if (self.reload != 0) {
+        if (self.reload == reloaded) {
+            self.reload = 0;
+        } else if (self.reload != 0) {
             self.reload -= 1;
             if (self.reload == 0) {
+                self.reload = reloaded;
                 self.io[5] = self.io[6];
                 self.io[15] |= 4;
             }
@@ -520,6 +538,34 @@ test "OAM DMA starts on the LDH write cycle and leaves CGB cartridge bus free" {
     try expect(bus.video.oam[0] == 42);
     for (0..3) |_| bus.tick(212);
     try expect(bus.read(0xc000) == 42);
+}
+
+test "TAC enable samples the falling edge in the write cycle" {
+    const rom: [0x8000]u8 = @splat(0);
+    var bus = try init(&rom, false);
+    var timed: Timed = .{ .irq_bus = &bus };
+    bus.divider = 12;
+    timed.write(0xff07, 5);
+    try expect(bus.divider == 16 and bus.io[5] == 1 and timed.elapsed == 4);
+}
+
+test "TIMA writes cancel pending reload but only TMA drives the reload cycle" {
+    const rom: [0x8000]u8 = @splat(0);
+    var bus = try init(&rom, false);
+    bus.write(0xff07, 5);
+    bus.write(0xff05, 255);
+    bus.tick(16);
+    bus.write(0xff05, 255);
+    bus.tick(4);
+    try expect(bus.io[5] == 255 and bus.io[15] & 4 == 0);
+    bus.tick(16);
+    bus.write(0xff05, 12);
+    try expect(bus.io[5] == 0 and bus.io[15] & 4 != 0);
+    bus.write(0xff06, 23);
+    try expect(bus.io[5] == 23);
+    bus.tick(4);
+    bus.write(0xff05, 12);
+    try expect(bus.io[5] == 12);
 }
 
 test "timer reload and keypad falling edge" {

@@ -171,11 +171,24 @@ pub fn step(self: *Cpu, bus: anytype) !u8 {
             self.ime = false;
             self.enable_next = false;
             self.halt_bug = false;
-            const irq: u3 = @intCast(@ctz(pending));
-            irq_bus.write(0xff0f, requests & ~(@as(u8, 1) << irq));
-            if (@hasDecl(@TypeOf(bus.*), "idle")) bus.idle();
-            self.push(bus, self.pc);
-            self.pc = 0x40 + @as(u16, irq) * 8;
+            if (@hasDecl(@TypeOf(bus.*), "idle")) {
+                bus.idle();
+                bus.idle();
+            }
+            self.sp -%= 1;
+            bus.write(self.sp, @truncate(self.pc >> 8));
+            // IE can change through the high-byte push, cancelling or
+            // redirecting dispatch. The low byte is pushed too late.
+            const flags = irq_bus.read(0xff0f);
+            const active = flags & irq_bus.read(0xffff) & 31;
+            self.sp -%= 1;
+            bus.write(self.sp, @truncate(self.pc));
+            self.pc = 0;
+            if (active != 0) {
+                const irq: u3 = @intCast(@ctz(active));
+                irq_bus.write(0xff0f, irq_bus.read(0xff0f) & ~(@as(u8, 1) << irq));
+                self.pc = 0x40 + @as(u16, irq) * 8;
+            }
             return 20;
         }
     }
@@ -409,6 +422,17 @@ test "EI delay, IRQ priority, stack and RETI" {
     try expect(try cpu.step(&bus) == 20 and cpu.pc == 0x48 and !cpu.ime);
     try expect(bus.mem[0xff0f] == 0xe4 and bus.mem[0xfffc] == 2 and bus.mem[0xfffd] == 1);
     try expect(try cpu.step(&bus) == 16 and cpu.pc == 0x102 and cpu.ime);
+}
+
+test "interrupt selection sees IE written by the high push but not the low push" {
+    var bus: Ram = .{};
+    for ([_]u16{ 0, 1, 0 }, [_]u16{ 0x1200, 0x1200, 0x0200 }, [_]u16{ 0, 0x40, 0x48 }) |sp, pc, vector| {
+        var cpu: Cpu = .{ .ime = true, .sp = sp, .pc = pc };
+        bus.mem[0xffff] = 1;
+        bus.mem[0xff0f] = if (pc == 0x0200) 3 else 1;
+        try expect(try cpu.step(&bus) == 20 and cpu.pc == vector and !cpu.ime);
+        try expect(cpu.sp == sp -% 2 and bus.mem[0xff0f] == @intFromBool(vector != 0x40));
+    }
 }
 
 test "HALT bug suppresses exactly one fetch increment" {

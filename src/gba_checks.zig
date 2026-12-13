@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: MPL-2.0
+
+const std = @import("std");
+const Core = @import("root.zig").Core;
+const testing = std.testing;
+const eq = testing.expectEqual;
+const ram = 0x03000000;
+
+test "GBA probe: keypad IRQ waits seven IWRAM instructions and samples IF again" {
+    const c = try testing.allocator.create(Core);
+    defer testing.allocator.destroy(c);
+    for ([_]bool{ false, true }) |ack| {
+        c.* = try .init(.gba, &.{ 0, 0, 0, 0 });
+        const b = &c.gba.bus;
+        c.gba.cpu.r[15] = ram;
+        for (0..8) |i| b.write32(ram + @as(u32, @intCast(i * 4)), 0xe2800001); // add r0,r0,#1
+        b.write16(0x04000132, 0x4001); // KEYCNT: A
+        b.write16(0x04000200, 0x1000);
+        b.write16(0x04000208, 1);
+        c.setKeys(1);
+        try eq(0x1000, b.read16(0x04000202));
+        // mGBA GBATestIRQ schedules delivery seven clocks after IE & IF.
+        for (0..7) |i| {
+            if (ack and i == 6) b.write16(0x04000202, 0x1000);
+            _ = try c.step();
+        }
+        try eq(7, c.gba.cycles);
+        try eq(7, c.gba.cpu.r[0]);
+        _ = try c.step();
+        if (ack) {
+            try eq(ram + 32, c.pc());
+            try eq(8, c.gba.cpu.r[0]);
+        } else {
+            try eq(0x18, c.pc());
+            try eq(ram + 32, c.gba.cpu.r[14]);
+            try eq(0x1000, b.read16(0x04000202));
+        }
+    }
+}
+
+test "GBA probe: repeated HBlank DMA0 and DMA1 sample a running DMA3 in priority order" {
+    const c = try testing.allocator.create(Core);
+    defer testing.allocator.destroy(c);
+    c.* = try .init(.gba, &.{ 0, 0, 0, 0 });
+    const b = &c.gba.bus;
+    c.gba.cpu.r[15] = ram;
+    b.write32(ram, 0xe5910000); // ldr r0,[r1] after bus release
+    c.gba.cpu.r[1] = ram + 32;
+    // DMA3 publishes a counter for 350 * (6 + 1) clocks, spanning two HBlanks.
+    for (0..350) |i| b.write32(0x02000000 + @as(u32, @intCast(i * 4)), @intCast(i + 1));
+    // DMA0 copies the counter to a mailbox, then DMA1 appends it to a log.
+    b.write32(0x040000b0, ram + 32);
+    b.write32(0x040000b4, ram + 36);
+    b.write32(0x040000b8, 0xa7400001); // repeat, fixed source and destination
+    b.write32(0x040000bc, ram + 36);
+    b.write32(0x040000c0, ram + 40);
+    b.write32(0x040000c4, 0xa7000001); // repeat, fixed source
+    b.write32(0x040000d4, 0x02000000);
+    b.write32(0x040000d8, ram + 32);
+    b.write32(0x040000dc, 0xc4400000 | 350);
+    while (b.read16(0x04000202) & 0x400 == 0) {
+        try testing.expect(c.gba.cycles < 3000);
+        _ = try c.step();
+        try eq(ram, c.pc());
+    }
+    const first = b.read32(ram + 40);
+    const second = b.read32(ram + 44);
+    try testing.expect(first > 0 and first < second and second < 350);
+    try eq(second, b.read32(ram + 36));
+    try eq(0, b.read32(ram + 48));
+    _ = try c.step();
+    try eq(350, c.gba.cpu.r[0]);
+}
+
+test "GBA probe: WAITCNT selects independent N and S timings for mirrored ROM windows" {
+    const c = try testing.allocator.create(Core);
+    defer testing.allocator.destroy(c);
+    c.* = try .init(.gba, &.{ 1, 0x20, 2, 0x30 }); // movs r0,#1; adds r0,#2
+    c.gba.cpu.cpsr |= 0x20;
+    // mGBA memory.c: one access clock plus the selected wait states.
+    const Case = struct { cnt: u16, first: [3]u8, next: [3]u8 };
+    for ([_]Case{
+        .{ .cnt = 0, .first = .{ 5, 5, 5 }, .next = .{ 3, 5, 9 } },
+        .{ .cnt = 0x7b8, .first = .{ 3, 4, 9 }, .next = .{ 2, 2, 2 } },
+    }) |v| {
+        c.gba.bus.write16(0x04000204, v.cnt);
+        for (0..3) |i| {
+            c.gba.cpu.r[15] = 0x08000000 + @as(u32, @intCast(i)) * 0x02000000;
+            try eq(v.first[i], try c.step());
+            try eq(v.next[i], try c.step());
+            try eq(3, c.gba.cpu.r[0]);
+        }
+    }
+}
+
+test "GBA probe: Div and DivArm preserve signed remainder and handle quotient overflow" {
+    const c = try testing.allocator.create(Core);
+    defer testing.allocator.destroy(c);
+    c.* = try .init(.gba, &.{ 0, 0, 6, 0xef, 0, 0, 7, 0xef });
+    const r = &c.gba.cpu.r;
+    r[0..4].* = .{ 0xffffffef, 5, 123, 0 }; // -17 / 5
+    _ = try c.step();
+    try testing.expectEqualSlices(u32, &.{ 0xfffffffd, 0xfffffffe, 123, 3 }, r[0..4]);
+    r[0] = 0xffffffff; // DivArm reverses operands: INT_MIN / -1
+    r[1] = 0x80000000;
+    _ = try c.step();
+    try testing.expectEqualSlices(u32, &.{ 0x80000000, 0, 123, 0x80000000 }, r[0..4]);
+}
