@@ -8,6 +8,7 @@ const Self = @This();
 rom: []const u8,
 keypad: @import("gba/keypad.zig") = .{},
 firmware: ?[]const u8 = null,
+bios_prefetch: u32 = 0xe129f000, // Last BIOS fetch after boot.
 timing: Timing = .{},
 ewram: [0x40000]u8 = @splat(0),
 iwram: [0x8000]u8 = @splat(0),
@@ -124,6 +125,7 @@ fn consumeFlags(self: *Self, mask: u16) bool {
 }
 
 pub fn swi(self: *Self, id: u8, regs: *[4]u32) !u32 {
+    self.bios_prefetch = swi_prefetch;
     switch (id) {
         0x02, 0x03 => self.write8(0x04000301, if (id == 3) 0x80 else 0),
         0x04, 0x05 => { // IntrWait, VBlankIntrWait
@@ -147,9 +149,23 @@ pub fn step(self: *Self, cpu: anytype) !u8 {
     return self.stepCpu(cpu);
 }
 
+// The real SWI epilogue leaves MOV r2,#4 on the protected BIOS bus.
+const swi_prefetch = 0xe3a02004;
+
 pub fn stepCpu(self: *Self, cpu: anytype) !u8 {
     var view: Timing.View(Self) = .{ .bus = self };
+    const pc = cpu.r[15];
     const elapsed = try view.execute(cpu);
+    if (pc < 0x4000 and cpu.r[15] >= 0x4000) {
+        // Preserve the fetch stage on BIOS exit. Our synthetic IRQ stub
+        // dispatches to the handler and returns without the real epilogue.
+        self.bios_prefetch = if (self.firmware != null)
+            self.read32(pc + if (view.thumb) @as(u32, 4) else 8)
+        else if (pc == 0x24)
+            0xe25ef004 // IRQ handler entry
+        else
+            0xe55ec002; // IRQ return
+    }
     if (elapsed > view.synced) self.tick(elapsed - view.synced);
     return elapsed;
 }
@@ -175,7 +191,10 @@ pub fn pollInterrupt(self: *Self, cpu: anytype) !?u8 {
         // Let the handler finish before resuming the suspended call.
         if (!self.halted and cpu.cpsr & 31 != 0x12) {
             self.io[0x208] = 1;
-            if (self.consumeFlags(mask)) self.wait_mask = null else self.halted = true;
+            if (self.consumeFlags(mask)) {
+                self.wait_mask = null;
+                self.bios_prefetch = swi_prefetch;
+            } else self.halted = true;
         }
     }
     // Once scheduled, the wake event survives IF acknowledgement.

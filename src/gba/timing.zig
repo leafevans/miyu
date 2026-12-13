@@ -87,6 +87,7 @@ pub fn View(comptime Bus: type) type {
         bus: *Bus,
         fallthrough: ?u32 = null,
         thumb: bool = false,
+        swi_return: bool = false,
         data_count: u8 = 0,
         synced: u8 = 0,
         next_data: ?u32 = null,
@@ -134,7 +135,7 @@ pub fn View(comptime Bus: type) type {
             const thumb = cpu.cpsr & 0x20 != 0;
             if (self.fallthrough != cpu.r[15] or self.thumb != thumb) {
                 self.extra += t.refill(cpu.r[15], if (thumb) 2 else 4);
-            } else {
+            } else if (!self.swi_return) {
                 // An internal cycle (multiply, register shift or load completion)
                 // breaks the sequential fetch unless the prefetcher owns the bus.
                 const internal = base -| (self.data_count + 1);
@@ -153,8 +154,16 @@ pub fn View(comptime Bus: type) type {
         }
 
         pub fn swi(self: *Self, id: u8, regs: *[4]u32) !u8 {
-            self.bus.timing.flush();
+            const t = &self.bus.timing;
+            const resume_pc = self.fallthrough.?;
+            const width: u32 = if (self.thumb) 2 else 4;
+            // The BIOS reads the service byte at LR-2, then returns by
+            // restoring PC. HLE includes the base clocks, not bus waits.
+            self.extra += t.cost(resume_pc -% 2, 1, false) - 1;
             const total = try self.bus.swi(id, regs);
+            self.extra += @import("bios.zig").dispatchCycles(id);
+            self.extra += t.refill(resume_pc, width);
+            self.swi_return = true;
             self.extra += total -| 255;
             return @intCast(@min(total, 255));
         }
@@ -184,8 +193,24 @@ pub fn View(comptime Bus: type) type {
             };
         }
 
+        fn protectedRead(self: *Self, comptime T: type, addr: u32) ?T {
+            // The first access is instruction fetch, not a CPU data read.
+            if (self.data_count == 0) return null;
+            const word = if (addr < 0x4000) blk: {
+                const pc = self.fallthrough.? -% @as(u32, if (self.thumb) 2 else 4);
+                if (pc < 0x4000) return null;
+                break :blk self.bus.bios_prefetch;
+            } else self.openBus();
+            // Select the aligned lane; ARM rotates unaligned loads itself.
+            const lane = addr & (4 - @sizeOf(T));
+            return @truncate(word >> @as(u5, @intCast(lane * 8)));
+        }
+
         pub fn read8(self: *Self, addr: u32) u8 {
             self.access(addr, 1, true);
+            if (addr < 0x02000000 or addr >= 0x10000000) {
+                if (self.protectedRead(u8, addr)) |value| return value;
+            }
             if (addr >> 24 == 4) return @truncate(self.ioHalf(addr & ~@as(u32, 1)) >> @as(u4, if (addr & 1 == 0) 0 else 8));
             return self.bus.read8(addr);
         }
@@ -197,6 +222,9 @@ pub fn View(comptime Bus: type) type {
 
         pub fn read16(self: *Self, addr: u32) u16 {
             self.access(addr, 2, true);
+            if (addr < 0x02000000 or addr >= 0x10000000) {
+                if (self.protectedRead(u16, addr)) |value| return value;
+            }
             if (addr >> 24 == 4) return self.ioHalf(addr & ~@as(u32, 1));
             return self.bus.read16(addr);
         }
@@ -208,6 +236,9 @@ pub fn View(comptime Bus: type) type {
 
         pub fn read32(self: *Self, addr: u32) u32 {
             self.access(addr, 4, true);
+            if (addr < 0x02000000 or addr >= 0x10000000) {
+                if (self.protectedRead(u32, addr)) |value| return value;
+            }
             if (addr >> 24 == 4) {
                 const a = addr & ~@as(u32, 3);
                 return self.ioHalf(a) | (@as(u32, self.ioHalf(a + 2)) << 16);
@@ -226,7 +257,27 @@ const TestBus = struct {
     timing: Timing = .{},
 
     fn tick(_: *@This(), _: u8) void {}
+
+    fn swi(_: *@This(), _: u8, _: *[4]u32) !u32 {
+        return 3;
+    }
 };
+
+test "HLE SWI reads the service byte and resumes with a refilled ROM pipeline" {
+    for ([_]u32{ 2, 4 }) |width| {
+        var bus: TestBus = .{};
+        var view: View(TestBus) = .{ .bus = &bus };
+        const pc = 0x08000000;
+        view.access(pc, width, true);
+        const before = view.extra;
+        var regs: [4]u32 = @splat(0);
+        _ = try view.swi(6, &regs);
+        const waits: u32 = if (width == 2) 10 else 16;
+        try std.testing.expectEqual(waits + @import("bios.zig").dispatchCycles(6), view.extra - before);
+        try std.testing.expectEqual(pc + 3 * width, bus.timing.next.?);
+        try std.testing.expect(bus.timing.pipeline);
+    }
+}
 
 test "internal cycles break ROM continuity only without prefetch" {
     const Cpu = struct {

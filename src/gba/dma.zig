@@ -88,7 +88,6 @@ pub fn step(self: *Dma, bus: anytype) u8 {
     }
     const ch: u2 = @intCast(@ctz(candidates));
     const c = &self.channels[ch];
-    if (self.owner == null) bus.timing.flush();
     const sequential = self.owner == ch;
     self.owner = ch;
     const control = c.control;
@@ -98,7 +97,17 @@ pub fn step(self: *Dma, bus: anytype) u8 {
     const dst_mode = (control >> 5) & 3;
     const src = c.src & ~(width - 1);
     const dst = c.dst & ~(width - 1);
-    const cycles = bus.timing.cost(src, width, sequential) + bus.timing.cost(dst, width, sequential);
+    const cart_src = src >= 0x08000000;
+    const cart_dst = dst >= 0x08000000;
+    // When the enabling store overlaps startup, DMA still needs two
+    // handoff clocks to take the bus from an active CPU pipeline.
+    const takeover = !sequential and control & 0x3000 == 0 and bus.timing.pipeline;
+    // A fetch already in progress when DMA takes the bus completes first.
+    if (!sequential and (!bus.timing.prefetch or bus.timing.credit == 0)) bus.timing.flush();
+    // Both halves share one Game Pak bus burst when both endpoints are ROM.
+    const read_cycles = bus.timing.cost(src, width, sequential);
+    var cycles = read_cycles + bus.timing.cost(dst, width, sequential or (cart_src and cart_dst));
+    if (takeover) cycles += 2;
     c.src +%= if (src >= 0x08000000 and src < 0x0e000000) width else steps[src_mode];
     c.dst +%= steps[dst_mode];
     c.left -= 1;

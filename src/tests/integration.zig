@@ -206,8 +206,10 @@ test "ARM CpuSet and Thumb CpuFastSet suspend fetch between batches" {
             _ = try core.step();
             try expect(bus.read32(dst + 28) == 8 and bus.read32(dst + 32) == 0);
             _ = try core.step();
-            const fetch_wait: u32 = if (thumb) 4 else 7;
-            try expect(bus.pending == null and bus.dot == 3 + fetch_wait + units * 2);
+            const rom_wait: u32 = if (thumb) 4 + 4 + 6 else 7 + 4 + 12;
+            const transfer = if (fast) (units / 8) * (7 + 8 * 7) else units * (7 + 7);
+            try expect(bus.pending == null);
+            try std.testing.expectEqual(46 + 48 + rom_wait + transfer, bus.dot);
             try expect(cpu.r[15] == (if (thumb) @as(u32, 0x08000002) else 0x08000004));
             try expect(bus.read32(dst + units * 4 - 4) == units);
             try expect(bus.read32(dst + units * 4) == 0xdeadbeef);

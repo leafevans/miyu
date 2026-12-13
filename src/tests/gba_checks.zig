@@ -6,6 +6,47 @@ const testing = std.testing;
 const eq = testing.expectEqual;
 const ram = 0x03000000;
 
+test "GBA probe: BIOS execution latches the fetch stage for protected data reads" {
+    const c = try testing.allocator.create(Core);
+    defer testing.allocator.destroy(c);
+    c.* = try .init(.gba, &.{ 0, 0, 0, 0 });
+    const b = &c.gba.bus;
+    var image: [0x4000]u8 = @splat(0);
+    std.mem.writeInt(u32, image[0..4], 0xe5910000, .little); // ldr r0,[r1]
+    std.mem.writeInt(u32, image[4..8], 0xe12fff12, .little); // bx r2
+    std.mem.writeInt(u32, image[12..16], 0x12345678, .little);
+    b.firmware = &image;
+    c.gba.cpu.r[15] = 0;
+    c.gba.cpu.r[1] = 0;
+    c.gba.cpu.r[2] = ram;
+    b.write32(ram, 0xe5910000); // ldr r0,[r1]
+    b.write32(ram + 4, 0xe5d10003); // ldrb r0,[r1,#3]
+    b.write32(ram + 8, 0xe1d100b2); // ldrh r0,[r1,#2]
+    _ = try c.step();
+    try eq(0xe5910000, c.gba.cpu.r[0]);
+    _ = try c.step();
+    for ([_]u32{ 0x12345678, 0x12, 0x1234 }) |expected| {
+        _ = try c.step();
+        try eq(expected, c.gba.cpu.r[0]);
+    }
+    try eq(0xe5910000, b.read32(0));
+}
+
+test "GBA probe: unmapped ARM data reads sample PC+8 before load rotation" {
+    const c = try testing.allocator.create(Core);
+    defer testing.allocator.destroy(c);
+    c.* = try .init(.gba, &.{ 0, 0, 0, 0 });
+    const b = &c.gba.bus;
+    b.write32(ram, 0xe5910000); // ldr r0,[r1]
+    b.write32(ram + 8, 0x11223344);
+    for ([_]u32{ 0x4001, 0x01000001, 0x10000001 }) |addr| {
+        c.gba.cpu.r[15] = ram;
+        c.gba.cpu.r[1] = addr;
+        _ = try c.step();
+        try eq(0x44112233, c.gba.cpu.r[0]);
+    }
+}
+
 test "GBA probe: keypad IRQ waits seven IWRAM instructions and samples IF again" {
     const c = try testing.allocator.create(Core);
     defer testing.allocator.destroy(c);
@@ -101,13 +142,15 @@ test "GBA probe: Div and DivArm preserve signed remainder and handle quotient ov
     r[0..4].* = .{ 0xffffffef, 5, 123, 0 }; // -17 / 5
     c.gba.bus.write32(0x04000100, 0x00800000);
     try eq(255, try c.step());
-    try eq(143, try c.step()); // 14 + 29 * 13 + 7 ROM wait clocks
-    try eq(398, c.gba.bus.read16(0x04000100));
+    const dispatch = 43 + 4 + 12; // SWI entry, service byte and ARM refill waits
+    const first = 14 + 29 * 13 + 7 + dispatch;
+    try eq(first - 255, try c.step());
+    try eq(first, c.gba.bus.read16(0x04000100));
     try eq(0x08000004, c.pc());
     try testing.expectEqualSlices(u32, &.{ 0xfffffffd, 0xfffffffe, 123, 3 }, r[0..4]);
     r[0] = 0xffffffff; // DivArm reverses operands: INT_MIN / -1
     r[1] = 0x80000000;
-    try eq(34, try c.step());
+    try eq(32 + dispatch, try c.step());
     try testing.expectEqualSlices(u32, &.{ 0x80000000, 0, 123, 0x80000000 }, r[0..4]);
 }
 

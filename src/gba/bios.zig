@@ -6,6 +6,18 @@ const decompress = @import("decompress.zig");
 
 const io = 0x04000000;
 
+// GBASwi16 charges 45 clocks in addition to the instruction fetch. The
+// service already includes the fetch and two single-cycle refill slots;
+// the timing view adds wait states for the SWI number and return fetches.
+pub fn dispatchCycles(id: u8) u32 {
+    return switch (id) {
+        0x06...0x0a => 45 - 2,
+        // Transfer setup, failed final condition and register restore.
+        0x0b, 0x0c => 45 - 2 + 48,
+        else => 0,
+    };
+}
+
 pub fn service(bus: anytype, id: u8, regs: *[4]u32) !u32 {
     var cycles: u32 = 3;
     switch (id) {
@@ -220,6 +232,16 @@ pub const Transfer = struct {
     // Fast copies load an entire register group before the first store.
     pub fn advance(self: *Transfer, bus: anytype) u8 {
         const count: u8 = @min(self.remaining, 8);
+        // hle-bios.s: CMP, LDM (+2), STM (+1), taken branch. CpuFastSet
+        // amortizes the loop over eight words; a fill omits the LDM.
+        const loops: u16 = if (self.fast) 1 else count;
+        var cycles: u16 = loops * @as(u16, if (self.fill == null) 7 else 5);
+        for (0..count) |i| {
+            const offset = @as(u32, @intCast(i)) * self.width;
+            const sequential = self.fast and i != 0;
+            if (self.fill == null) cycles += bus.timing.cost(self.src +% offset, self.width, sequential);
+            cycles += bus.timing.cost(self.dst +% offset, self.width, sequential);
+        }
         if (self.fast) {
             var words: [8]u32 = undefined;
             for (&words) |*word| {
@@ -242,7 +264,8 @@ pub const Transfer = struct {
             self.dst +%= self.width;
         }
         self.remaining -= count;
-        return count * 2;
+        bus.timing.debt += cycles -| 255;
+        return @intCast(@min(cycles, 255));
     }
 };
 
@@ -266,6 +289,7 @@ test "signed division and HLE edge cases" {
 }
 
 const TestBus = struct {
+    timing: @import("timing.zig") = .{},
     mem: [256]u8 = @splat(0),
     bytes: usize = 0,
     pub fn read8(self: *TestBus, addr: u32) u8 {
@@ -289,6 +313,16 @@ const TestBus = struct {
     }
 };
 
+test "CpuFastSet charges sequential bursts and skips loads on fill" {
+    var bus: TestBus = .{};
+    var regs = [4]u32{ 0x08000000, 0x02000040, 8, 0 };
+    var copy = Transfer.init(&bus, &regs, true).?;
+    try std.testing.expectEqual(7 + 8 + 7 * 6 + 8 * 6, copy.advance(&bus));
+    regs[2] |= 1 << 24;
+    var fill = Transfer.init(&bus, &regs, true).?;
+    try std.testing.expectEqual(5 + 8 * 6, fill.advance(&bus));
+}
+
 test "CpuSet and CpuFastSet preserve byte addresses on the save bus" {
     var bus: TestBus = .{};
     for ([_]bool{ false, true }) |fast| {
@@ -311,6 +345,23 @@ test "CpuSet and CpuFastSet reject BIOS and unmapped sources below EWRAM" {
             try std.testing.expect(Transfer.init(&bus, &.{ src, 0x03000000, 8, 0 }, fast) == null);
         }
         try std.testing.expect(Transfer.init(&bus, &.{ 0x02000000, 0x03000000, 8, 0 }, fast) != null);
+    }
+}
+
+test "math SWIs include dispatch once, independently of operand stalls" {
+    var bus: TestBus = .{};
+    const cases = [_][4]u32{
+        .{ 6, 1, 2, 70 },
+        .{ 7, 1, 256, 161 },
+        .{ 8, 0, 0, 99 },
+        .{ 8, 255, 0, 214 },
+        .{ 9, 255, 0, 99 },
+        .{ 10, 0, 1, 57 },
+    };
+    for (cases) |case| {
+        const id: u8 = @intCast(case[0]);
+        var regs = [4]u32{ case[1], case[2], 0, 0 };
+        try std.testing.expectEqual(case[3], dispatchCycles(id) + try service(&bus, id, &regs));
     }
 }
 

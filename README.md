@@ -71,7 +71,7 @@ zig build run -Doptimize=ReleaseFast -- --state-out demo.state gba game.gba 10
 zig build run -Doptimize=ReleaseFast -- --state-in demo.state gba game.gba 20 replay.ppm
 ```
 
-`Core.saveState` returns a caller-owned buffer. `Core.loadState` validates a temporary machine before replacing the live one. Version 3 stores little-endian fields and queued audio, not ROM or firmware. Match the model, ROM, firmware and version. Only load trusted files: BLAKE3 checks integrity, not authenticity. Do not combine `--state-in` with `--save`.
+`Core.saveState` returns a caller-owned buffer. `Core.loadState` validates a temporary machine before replacing the live one. Version 4 stores little-endian fields and queued audio, not ROM or firmware. Match the model, ROM, firmware and version. Only load trusted files: BLAKE3 checks integrity, not authenticity. Do not combine `--state-in` with `--save`.
 
 ## Verification
 
@@ -85,7 +85,7 @@ python tools/mgba_compare.py --core /path/to/mgba_libretro.dll
 
 `stability.py` compares 3600 frames against a restart at frame 1800 using audio, video and final state. `test_battery.py` checks save protection. `mgba_compare.py` requires Pillow and an external libretro mGBA core. It checks selected frames at five bits per channel, not overall compatibility.
 
-Local Mooneye acceptance: 66 passed, 9 unsupported. Standalone mGBA Suite r94: 6,318/6,998 excluding manual video tests. State v3 cannot load older snapshots; battery saves are unchanged.
+Local Mooneye acceptance: 66 passed, 9 unsupported. Standalone mGBA Suite r94: 6,660/6,998 excluding manual video tests. State v4 cannot load older snapshots; battery saves are unchanged.
 
 ```sh
 zig build bench -Doptimize=ReleaseFast

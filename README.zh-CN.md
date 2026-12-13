@@ -71,7 +71,7 @@ zig build run -Doptimize=ReleaseFast -- --state-out demo.state gba game.gba 10
 zig build run -Doptimize=ReleaseFast -- --state-in demo.state gba game.gba 20 replay.ppm
 ```
 
-`Core.saveState` 返回调用者拥有的缓冲，`Core.loadState` 在临时机器中校验后恢复。版本 3 按小端逐字段保存，包含有效音频队列，不嵌入 ROM 或固件。恢复需匹配机型、ROM、固件及格式版本。仅加载可信文件；BLAKE3 校验不等于来源认证。`--state-in` 不能和 `--save` 同用。
+`Core.saveState` 返回调用者拥有的缓冲，`Core.loadState` 在临时机器中校验后恢复。版本 4 按小端逐字段保存，包含有效音频队列，不嵌入 ROM 或固件。恢复需匹配机型、ROM、固件及格式版本。仅加载可信文件；BLAKE3 校验不等于来源认证。`--state-in` 不能和 `--save` 同用。
 
 ## 验证
 
@@ -85,7 +85,7 @@ python tools/mgba_compare.py --core /path/to/mgba_libretro.dll
 
 `stability.py` 对比连续 3600 帧与第 1800 帧重启恢复的音视频摘要及最终状态。`test_battery.py` 检查原档保护。`mgba_compare.py` 需要 Pillow 和外部 libretro mGBA 核心，对照指定帧每通道 5 位颜色，不代表完整兼容率。
 
-本地 Mooneye acceptance：66 通过、9 不支持。独立 mGBA Suite r94：6,318/6,998，排除手动视频项。即时存档 v3 与旧版不兼容，电池存档不变。
+本地 Mooneye acceptance：66 通过、9 不支持。独立 mGBA Suite r94：6,660/6,998，排除手动视频项。即时存档 v4 与旧版不兼容，电池存档不变。
 
 ```sh
 zig build bench -Doptimize=ReleaseFast
