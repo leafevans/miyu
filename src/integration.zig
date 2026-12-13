@@ -239,6 +239,81 @@ test "BIOS fill latches a halfword, zero length is inert, fast overlap uses a sn
     try expect(bus.read32(base + 32) == 123);
 }
 
+test "HBlank DMA0 preempts DMA3 while CPU stalls and timers advance" {
+    const core = try std.testing.allocator.create(Core);
+    defer std.testing.allocator.destroy(core);
+    core.* = try .init(.gba, &.{ 1, 2, 3, 4, 5, 6, 7, 8 });
+    const b = &core.gba.bus;
+    b.write16(0x04000204, 0x4018);
+    b.timing.next = 0x08000000;
+    b.timing.credit = 8;
+    b.write32(0x04000100, 0x00800000);
+    b.write16(0x03000000, 0xabcd);
+    b.write32(0x040000b0, 0x03000000);
+    b.write32(0x040000b4, 0x03000010);
+    b.write32(0x040000b8, 0xe0000001);
+    b.write32(0x040000d4, 0x08000000);
+    b.write32(0x040000d8, 0x03000020);
+    b.write32(0x040000dc, 0xc0000003);
+    b.dot = 1002;
+    try std.testing.expectEqual(2, try core.step());
+    try expect(b.timing.next == null and b.timing.credit == 0);
+    try std.testing.expectEqual(4, try core.step());
+    try expect(b.dot == 1008 and b.read16(0x03000020) == 0x0201);
+    try std.testing.expectEqual(2, try core.step());
+    try expect(b.read16(0x04000202) == 0);
+    try std.testing.expectEqual(2, try core.step());
+    try expect(b.read16(0x03000010) == 0xabcd and b.read16(0x04000202) == 0x80);
+    try std.testing.expectEqual(4, try core.step()); // restart non-sequentially
+    try expect(b.read16(0x04000202) == 0x80);
+    try std.testing.expectEqual(3, try core.step());
+    try expect(b.read16(0x04000202) == 0x480 and b.read16(0x03000024) == 0x0605);
+    try expect(core.pc() == 0x08000000 and b.read16(0x04000100) == 17);
+    b.write16(0x04000200, 0x480);
+    b.write16(0x04000208, 1);
+    _ = try core.step();
+    try expect(core.pc() == 0x18);
+}
+
+test "VBlank repeat reloads destination and stops after disable" {
+    const core = try std.testing.allocator.create(Core);
+    defer std.testing.allocator.destroy(core);
+    core.* = try .init(.gba, &.{ 0, 0, 0, 0 });
+    const b = &core.gba.bus;
+    b.write32(0x02000000, 0x44332211);
+    b.write32(0x040000bc, 0x02000000);
+    b.write32(0x040000c0, 0x03000000);
+    b.write32(0x040000c4, 0x92600001);
+    for ([_]u16{ 0x2211, 0x4433 }) |value| {
+        b.io[6] = 159;
+        b.dot = 1231;
+        b.tick(1);
+        try std.testing.expectEqual(2, try core.step());
+        try std.testing.expectEqual(4, try core.step());
+        try expect(b.read32(0x03000000) == value and b.read8(0x040000c7) == 0x92);
+    }
+    b.write8(0x040000c7, 0);
+    b.dma.trigger(b, .vblank);
+    try expect(b.dma.ready == 0);
+}
+
+test "FIFO requests target only the matching sound channel and transfer four words" {
+    const core = try std.testing.allocator.create(Core);
+    defer std.testing.allocator.destroy(core);
+    core.* = try .init(.gba, &.{ 0, 0, 0, 0 });
+    const b = &core.gba.bus;
+    b.write32(0x0300000c, 42);
+    b.write32(0x040000c8, 0x03000000);
+    b.write32(0x040000cc, 0x040000a0);
+    b.write32(0x040000d0, 0xb2000001);
+    b.dma.requestFifo(b, 0x040000a4);
+    try expect(b.dma.ready == 0);
+    b.dma.requestFifo(b, 0x040000a0);
+    for (0..5) |_| _ = try core.step();
+    try expect(b.read32(0x040000a0) == 42 and b.dma.ready == 0);
+    try expect(core.pc() == 0x08000000);
+}
+
 test "masked IRQ wakes HALT without taking the exception" {
     const core = try std.testing.allocator.create(Core);
     defer std.testing.allocator.destroy(core);

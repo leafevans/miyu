@@ -4,6 +4,10 @@ Changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+### Changed
+
+- GBA DMA now stalls CPU execution and advances one transfer unit at a time, with channel preemption, blanking repeats and completion interrupts.
+
 ### Added
 
 - Optional native GB, GBC and GBA boot with `--bios` and `Core.initWithBios`, including GBA SWI and IRQ vectors.

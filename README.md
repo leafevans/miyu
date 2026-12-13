@@ -40,7 +40,7 @@ GBA BIOS emulation supports `Halt`, `IntrWait` and `VBlankIntrWait`. For the lat
 
 The ARM core supports banked registers for all seven ARM7TDMI modes, user-bank `LDM`/`STM` and exception return via `LDM` with PC. Register banking does not imply full exception delivery.
 
-GBA CPU timing accounts for WAITCNT, access width, sequential Game Pak reads and an approximate eight-halfword prefetch buffer. DMA contention and pipeline refills are not cycle-exact.
+CPU and DMA accesses use WAITCNT. DMA pauses the CPU, flushes ROM prefetch and arbitrates priority after each halfword or word. Timers and video keep running. Startup uses a fixed two-cycle delay; bus contention and pipeline refills are approximate. FIFO requests are available internally, without audio output.
 
 ## Core API
 
