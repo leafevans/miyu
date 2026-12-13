@@ -270,9 +270,12 @@ fn level(self: *const Self, i: usize, gba: ?*const Gba) i32 {
 }
 
 fn highPass(self: *Self, side: usize, input: i32) i32 {
-    // Q16 capacitor charge, with the per-dot decay rescaled to 48 kHz.
+    // Match the DMG reference decay over equal time, not equal sample counts.
+    const ratio = 131072.0 / @as(f64, sample_rate);
+    const dmg_charge = comptime std.math.round(65536.0 * (1.0 - std.math.pow(f64, 65368.0 / 65536.0, ratio)));
     const output = input - (self.capacitor[side] >> 16);
-    self.capacitor[side] += output * @as(i32, if (self.cgb) 5931 else 240);
+    const charge: i32 = if (self.cgb) 5931 else @intFromFloat(dmg_charge);
+    self.capacitor[side] += output * charge;
     return output;
 }
 
@@ -351,6 +354,14 @@ pub fn drain(self: *Self, out: [][2]i16) usize {
     self.head = (self.head + n) % capacity;
     self.count -= n;
     return n;
+}
+
+test "DMG step response decays over one millisecond at the output rate" {
+    var apu: Self = .{};
+    for (0..sample_rate / 1000) |_| _ = apu.highPass(0, 10000);
+    const remaining = apu.highPass(0, 10000);
+    try std.testing.expect(remaining >= 7120 and remaining <= 7170);
+    try std.testing.expectEqual(0, apu.highPass(1, 0));
 }
 
 test "DMG DAC bias decays through the high-pass filter" {
@@ -473,7 +484,8 @@ test "pulse stereo routing, envelope and sweep overflow" {
     apu.psg_shift = 2;
     apu.tick(88, 10, -13);
     try std.testing.expectEqual(1, apu.drain(&out));
-    try std.testing.expectEqual([2]i16{ 1902, -13 }, out[0]);
+    // First sample charges the capacitor by floor(7680 * 458 / 65536) = 53.
+    try std.testing.expectEqual([2]i16{ 1920 - 53 + 10, -13 }, out[0]);
     apu.tick(65536 - 176, 0, 0);
     try std.testing.expectEqual(14, apu.voices[1].volume);
     apu.write(0xff10, 0x11);
