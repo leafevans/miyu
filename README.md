@@ -13,7 +13,17 @@ zig build test
 zig build run -Doptimize=ReleaseFast -- gbc game.gbc 30 frame.ppm
 ```
 
-`miyu gb|gbc|gba ROM [frames] [output.ppm]` · Defaults to one frame and skips BIOS startup.
+`miyu [--bios FILE] gb|gbc|gba ROM [frames] [output.ppm]` · Defaults to one frame and skips BIOS startup.
+
+## Native boot
+
+```sh
+zig build run -Doptimize=ReleaseFast -- --bios .zig-cache/bios/gba_bios.bin gba game.gba 30 frame.ppm
+```
+
+Optional `--bios` loads a local image: GB 256 bytes, GBC 2304 bytes, GBA 16384 bytes. MD5 identifies known versions only; other matching sizes are labeled `custom`. The CLI starts at reset and advances the requested frames after cartridge entry. Boot is limited to about 10 emulated seconds; execution failures report PC and cycles without falling back to HLE.
+
+`Core.initWithBios(model, rom, firmware)` borrows both images and returns at reset. GB/GBC unmap firmware via FF50; GBA uses firmware SWI and IRQ vectors. `Core.init` still skips boot.
 
 ## Compatibility
 

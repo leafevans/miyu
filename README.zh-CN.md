@@ -13,7 +13,17 @@ zig build test
 zig build run -Doptimize=ReleaseFast -- gbc game.gbc 30 frame.ppm
 ```
 
-`miyu gb|gbc|gba ROM [frames] [output.ppm]` · 默认运行一帧，跳过 BIOS 启动。
+`miyu [--bios FILE] gb|gbc|gba ROM [frames] [output.ppm]` · 默认运行一帧，跳过 BIOS 启动。
+
+## 原生启动
+
+```sh
+zig build run -Doptimize=ReleaseFast -- --bios .zig-cache/bios/gba_bios.bin gba game.gba 30 frame.ppm
+```
+
+可选的 `--bios` 载入本地固件：GB 256 字节、GBC 2304 字节、GBA 16384 字节。MD5 只用于识别已知版本，同尺寸的其他镜像标为 `custom`。CLI 从复位开始，等待卡带入口后才推进指定帧数。启动上限为约 10 秒模拟时间，失败报告 PC 和周期，不回退到 HLE。
+
+`Core.initWithBios(model, rom, firmware)` 借用两份镜像，从复位状态返回。GB/GBC 经 FF50 退出启动映射，GBA 使用固件的 SWI 和 IRQ 向量。`Core.init` 仍跳过启动。
 
 ## 兼容性
 

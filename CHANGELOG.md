@@ -6,6 +6,7 @@ Changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ### Added
 
+- Optional native GB, GBC and GBA boot with `--bios` and `Core.initWithBios`, including GBA SWI and IRQ vectors.
 - GBA CPU bus timing for WAITCNT, sequential Game Pak access and ROM prefetch.
 - ARM7TDMI banked registers for FIQ, Abort and Undefined modes, user-bank transfers and LDM exception return.
 - Headless GB, GBC and GBA core with instruction stepping, frame output and input.
