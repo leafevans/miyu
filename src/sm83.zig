@@ -1,0 +1,431 @@
+// SPDX-License-Identifier: MPL-2.0
+
+const Cpu = @This();
+const Z: u8 = 0x80;
+const N: u8 = 0x40;
+const H: u8 = 0x20;
+const C: u8 = 0x10;
+
+pc: u16 = 0x100,
+sp: u16 = 0xfffe,
+a: u8 = 1,
+f: u8 = 0xb0,
+bc: u16 = 0x13,
+de: u16 = 0xd8,
+hl: u16 = 0x14d,
+ime: bool = false,
+enable_next: bool = false,
+halted: bool = false,
+halt_bug: bool = false,
+cgb_mode: bool = false,
+
+pub fn init(cgb: bool) Cpu {
+    if (!cgb) return .{};
+    return .{ .a = 0x11, .f = Z, .bc = 0, .de = 0xff56, .hl = 0xd, .cgb_mode = true };
+}
+
+fn pair(self: *Cpu, p: u2) *u16 {
+    return switch (p) {
+        0 => &self.bc,
+        1 => &self.de,
+        2 => &self.hl,
+        3 => &self.sp,
+    };
+}
+
+fn get(self: *Cpu, bus: anytype, r: u3) u8 {
+    return switch (r) {
+        6 => bus.read(self.hl),
+        7 => self.a,
+        else => @truncate(self.pair(@intCast(r >> 1)).* >> (if (r & 1 == 0) @as(u4, 8) else 0)),
+    };
+}
+
+fn put(self: *Cpu, bus: anytype, r: u3, v: u8) void {
+    switch (r) {
+        6 => bus.write(self.hl, v),
+        7 => self.a = v,
+        else => {
+            const rr = self.pair(@intCast(r >> 1));
+            rr.* = if (r & 1 == 0) word(v, @truncate(rr.*)) else (rr.* & 0xff00) | v;
+        },
+    }
+}
+
+fn word(hi: u8, lo: u8) u16 {
+    return (@as(u16, hi) << 8) | lo;
+}
+fn signed(v: u8) u16 {
+    return @bitCast(@as(i16, @as(i8, @bitCast(v))));
+}
+
+fn fetch(self: *Cpu, bus: anytype) u8 {
+    const v = bus.read(self.pc);
+    self.pc +%= 1;
+    return v;
+}
+
+fn immediate(self: *Cpu, bus: anytype) u16 {
+    const lo = self.fetch(bus);
+    return word(self.fetch(bus), lo);
+}
+
+fn push(self: *Cpu, bus: anytype, v: u16) void {
+    self.sp -%= 1;
+    bus.write(self.sp, @truncate(v >> 8));
+    self.sp -%= 1;
+    bus.write(self.sp, @truncate(v));
+}
+
+fn pop(self: *Cpu, bus: anytype) u16 {
+    const lo = bus.read(self.sp);
+    self.sp +%= 2;
+    return word(bus.read(self.sp -% 1), lo);
+}
+
+fn flag(ok: bool, mask: u8) u8 {
+    return if (ok) mask else 0;
+}
+fn cond(self: Cpu, cc: u2) bool {
+    const mask = if (cc < 2) Z else C;
+    return (self.f & mask != 0) == (cc & 1 != 0);
+}
+
+fn alu(self: *Cpu, op: u3, v: u8) void {
+    const a = self.a;
+    switch (op) {
+        0...3, 7 => {
+            const sub = op >= 2;
+            const carry: u16 = @intFromBool((op == 1 or op == 3) and self.f & C != 0);
+            const rhs = v + carry;
+            const result = if (sub) a -% rhs else a + rhs;
+            const low: u8 = @truncate(result);
+            self.f = flag(low == 0, Z) | flag(sub, N) | flag((result ^ a ^ v) & 16 != 0, H) | flag(result > 255, C);
+            if (op != 7) self.a = low;
+        },
+        4...6 => {
+            self.a = switch (op) {
+                4 => a & v,
+                5 => a ^ v,
+                else => a | v,
+            };
+            self.f = flag(self.a == 0, Z) | flag(op == 4, H);
+        },
+    }
+}
+
+fn daa(self: *Cpu) void {
+    const add = self.f & N == 0;
+    const carry = self.f & C != 0 or (add and self.a > 0x99);
+    const half = self.f & H != 0 or (add and self.a & 15 > 9);
+    const adjust = flag(carry, 0x60) | flag(half, 6);
+    self.a = if (add) self.a +% adjust else self.a -% adjust;
+    self.f = (self.f & N) | flag(carry, C) | flag(self.a == 0, Z);
+}
+
+fn rotate(self: *Cpu, op: u3, v: u8) u8 {
+    const carry = (self.f & C) >> 4;
+    const result = switch (op) {
+        0 => (v << 1) | (v >> 7),
+        1 => (v >> 1) | (v << 7),
+        2 => (v << 1) | carry,
+        3 => (v >> 1) | (carry << 7),
+        4 => v << 1,
+        5 => (v >> 1) | (v & 0x80),
+        6 => (v << 4) | (v >> 4),
+        7 => v >> 1,
+    };
+    const out = if (op & 1 == 0) v >> 7 else v & 1;
+    self.f = flag(result == 0, Z) | flag(op != 6 and out != 0, C);
+    return result;
+}
+
+fn prefix(self: *Cpu, bus: anytype) u8 {
+    const op = self.fetch(bus);
+    const r: u3 = @truncate(op);
+    const bit: u3 = @truncate(op >> 3);
+    const mask = @as(u8, 1) << bit;
+    const v = self.get(bus, r);
+    switch (op >> 6) {
+        0 => self.put(bus, r, self.rotate(bit, v)),
+        1 => {
+            self.f = (self.f & C) | H | flag(v & mask == 0, Z);
+            return if (r == 6) 12 else 8;
+        },
+        2 => self.put(bus, r, v & ~mask),
+        else => self.put(bus, r, v | mask),
+    }
+    return if (r == 6) 16 else 8;
+}
+
+pub fn step(self: *Cpu, bus: anytype) !u8 {
+    const requests = bus.read(0xff0f);
+    const pending = requests & bus.read(0xffff) & 31;
+    if (pending != 0) {
+        self.halted = false;
+        if (self.ime) {
+            self.ime = false;
+            self.enable_next = false;
+            self.halt_bug = false;
+            const irq: u3 = @intCast(@ctz(pending));
+            bus.write(0xff0f, requests & ~(@as(u8, 1) << irq));
+            self.push(bus, self.pc);
+            self.pc = 0x40 + @as(u16, irq) * 8;
+            return 20;
+        }
+    }
+    if (self.halted) return 4;
+    const op = bus.read(self.pc);
+    if (!self.halt_bug) self.pc +%= 1;
+    self.halt_bug = false;
+    // EI takes effect after the following instruction; DI can cancel it.
+    const enable = self.enable_next;
+    self.enable_next = false;
+    const cycles = try self.execute(bus, op, pending);
+    if (enable and op != 0xf3) self.ime = true;
+    return cycles;
+}
+
+fn execute(self: *Cpu, bus: anytype, op: u8, pending: u8) !u8 {
+    const y: u3 = @truncate(op >> 3);
+    const z: u3 = @truncate(op);
+    const p: u2 = @truncate(op >> 4);
+    const cc: u2 = @truncate(y);
+    if (op < 0x40) switch (z) {
+        0 => switch (y) {
+            0 => return 4,
+            1 => {
+                const addr = self.immediate(bus);
+                bus.write(addr, @truncate(self.sp));
+                bus.write(addr +% 1, @truncate(self.sp >> 8));
+                return 20;
+            },
+            2 => {
+                _ = self.fetch(bus);
+                const key = if (self.cgb_mode) bus.read(0xff4d) else 0;
+                if (key & 1 != 0) bus.write(0xff4d, ~key & 0x80) else self.halted = true;
+                return 4;
+            },
+            else => {
+                const delta = signed(self.fetch(bus));
+                if (y != 3 and !self.cond(cc)) return 8;
+                self.pc +%= delta;
+                return 12;
+            },
+        },
+        1 => {
+            const rr = self.pair(p);
+            if (y & 1 == 0) {
+                rr.* = self.immediate(bus);
+                return 12;
+            }
+            const sum = @as(u32, self.hl) + rr.*;
+            self.f = (self.f & Z) | flag((self.hl ^ rr.* ^ sum) & 0x1000 != 0, H) | flag(sum > 0xffff, C);
+            self.hl = @truncate(sum);
+            return 8;
+        },
+        2 => {
+            const addr = if (p < 2) self.pair(p).* else self.hl;
+            if (y & 1 == 0) bus.write(addr, self.a) else self.a = bus.read(addr);
+            if (p == 2) self.hl +%= 1;
+            if (p == 3) self.hl -%= 1;
+            return 8;
+        },
+        3 => {
+            const rr = self.pair(p);
+            if (y & 1 == 0) rr.* +%= 1 else rr.* -%= 1;
+            return 8;
+        },
+        4, 5 => {
+            const v = self.get(bus, y);
+            const result = if (z == 4) v +% 1 else v -% 1;
+            self.f = (self.f & C) | flag(z == 5, N) | flag(result == 0, Z) | flag((result ^ v) & 16 != 0, H);
+            self.put(bus, y, result);
+            return if (y == 6) 12 else 4;
+        },
+        6 => {
+            self.put(bus, y, self.fetch(bus));
+            return if (y == 6) 12 else 8;
+        },
+        7 => {
+            switch (y) {
+                0...3 => {
+                    self.a = self.rotate(y, self.a);
+                    self.f &= C;
+                },
+                4 => self.daa(),
+                5 => {
+                    self.a = ~self.a;
+                    self.f |= N | H;
+                },
+                6 => self.f = (self.f & Z) | C,
+                7 => self.f = (self.f & (Z | C)) ^ C,
+            }
+            return 4;
+        },
+    };
+    switch (op) {
+        0x76 => {
+            if (!self.ime and pending != 0) self.halt_bug = true else self.halted = true;
+            return 4;
+        },
+        0x40...0x75, 0x77...0x7f => {
+            self.put(bus, y, self.get(bus, z));
+            return if (y == 6 or z == 6) 8 else 4;
+        },
+        0x80...0xbf => {
+            self.alu(y, self.get(bus, z));
+            return if (z == 6) 8 else 4;
+        },
+        0xc0, 0xc8, 0xd0, 0xd8 => {
+            if (!self.cond(cc)) return 8;
+            self.pc = self.pop(bus);
+            return 20;
+        },
+        0xc9, 0xd9 => {
+            self.pc = self.pop(bus);
+            if (op == 0xd9) self.ime = true;
+            return 16;
+        },
+        0xc1, 0xd1, 0xe1, 0xf1 => {
+            const v = self.pop(bus);
+            if (p == 3) {
+                self.a = @truncate(v >> 8);
+                self.f = @truncate(v & 0xf0);
+            } else self.pair(p).* = v;
+            return 12;
+        },
+        0xc5, 0xd5, 0xe5, 0xf5 => {
+            self.push(bus, if (p == 3) word(self.a, self.f) else self.pair(p).*);
+            return 16;
+        },
+        0xc2, 0xca, 0xd2, 0xda, 0xc3, 0xc4, 0xcc, 0xd4, 0xdc, 0xcd => {
+            const addr = self.immediate(bus);
+            if (op != 0xc3 and op != 0xcd and !self.cond(cc)) return 12;
+            const call = z >= 4;
+            if (call) self.push(bus, self.pc);
+            self.pc = addr;
+            return if (call) 24 else 16;
+        },
+        0xc6, 0xce, 0xd6, 0xde, 0xe6, 0xee, 0xf6, 0xfe => {
+            self.alu(y, self.fetch(bus));
+            return 8;
+        },
+        0xc7, 0xcf, 0xd7, 0xdf, 0xe7, 0xef, 0xf7, 0xff => {
+            self.push(bus, self.pc);
+            self.pc = op & 0x38;
+            return 16;
+        },
+        0xcb => return self.prefix(bus),
+        0xe0, 0xf0, 0xe2, 0xf2, 0xea, 0xfa => {
+            const addr = switch (op & 15) {
+                0 => word(0xff, self.fetch(bus)),
+                2 => 0xff00 | (self.bc & 255),
+                else => self.immediate(bus),
+            };
+            if (op & 16 == 0) bus.write(addr, self.a) else self.a = bus.read(addr);
+            return switch (op & 15) {
+                0 => 12,
+                2 => 8,
+                else => 16,
+            };
+        },
+        0xe8, 0xf8 => {
+            const offset = signed(self.fetch(bus));
+            const result = self.sp +% offset;
+            const carries = self.sp ^ offset ^ result;
+            self.f = flag(carries & 16 != 0, H) | flag(carries & 256 != 0, C);
+            if (op == 0xf8) {
+                self.hl = result;
+                return 12;
+            }
+            self.sp = result;
+            return 16;
+        },
+        0xe9 => {
+            self.pc = self.hl;
+            return 4;
+        },
+        0xf9 => {
+            self.sp = self.hl;
+            return 8;
+        },
+        0xf3 => {
+            self.ime = false;
+            return 4;
+        },
+        0xfb => {
+            self.enable_next = true;
+            return 4;
+        },
+        else => return error.IllegalOpcode,
+    }
+}
+
+const expect = @import("std").testing.expect;
+const Ram = struct {
+    mem: [65536]u8 = @splat(0),
+    fn read(self: *Ram, addr: u16) u8 {
+        return self.mem[addr];
+    }
+    fn write(self: *Ram, addr: u16, value: u8) void {
+        self.mem[addr] = value;
+    }
+};
+
+test "all base and CB opcodes decode, with separate BIT (HL) timing" {
+    var bus: Ram = .{};
+    for (0..256) |i| {
+        var cpu = init(false);
+        bus.mem[0x100] = @intCast(i);
+        bus.mem[0x101] = 0;
+        switch (i) {
+            0xd3, 0xdb, 0xdd, 0xe3, 0xe4, 0xeb, 0xec, 0xed, 0xf4, 0xfc, 0xfd => try @import("std").testing.expectError(error.IllegalOpcode, cpu.step(&bus)),
+            else => try expect(try cpu.step(&bus) >= 4),
+        }
+        cpu = init(true);
+        bus.mem[0x100] = 0xcb;
+        bus.mem[0x101] = @intCast(i);
+        const ticks: u8 = if (i & 7 != 6) 8 else if (i >> 6 == 1) 12 else 16;
+        try expect(try cpu.step(&bus) == ticks);
+    }
+}
+
+test "EI delay, IRQ priority, stack and RETI" {
+    var cpu: Cpu = .{};
+    var bus: Ram = .{};
+    bus.mem[0x100] = 0xfb;
+    bus.mem[0x48] = 0xd9;
+    bus.mem[0xff0f] = 0xe6;
+    bus.mem[0xffff] = 6;
+    try expect(try cpu.step(&bus) == 4 and !cpu.ime);
+    try expect(try cpu.step(&bus) == 4 and cpu.ime);
+    try expect(try cpu.step(&bus) == 20 and cpu.pc == 0x48 and !cpu.ime);
+    try expect(bus.mem[0xff0f] == 0xe4 and bus.mem[0xfffc] == 2 and bus.mem[0xfffd] == 1);
+    try expect(try cpu.step(&bus) == 16 and cpu.pc == 0x102 and cpu.ime);
+}
+
+test "HALT bug suppresses exactly one fetch increment" {
+    var cpu: Cpu = .{};
+    var bus: Ram = .{};
+    bus.mem[0x100] = 0x76;
+    bus.mem[0x101] = 0x3e;
+    bus.mem[0xff0f] = 1;
+    bus.mem[0xffff] = 1;
+    _ = try cpu.step(&bus);
+    _ = try cpu.step(&bus);
+    try expect(cpu.a == 0x3e and cpu.pc == 0x102);
+}
+
+test "BCD, borrow, and signed stack displacement" {
+    var cpu: Cpu = .{ .a = 0x99, .sp = 1 };
+    var bus: Ram = .{};
+    cpu.alu(0, 1);
+    cpu.daa();
+    try expect(cpu.a == 0 and cpu.f == Z | C);
+    cpu.alu(3, 0xff);
+    try expect(cpu.a == 0 and cpu.f == Z | N | H | C);
+    bus.mem[0x100] = 0xf8;
+    bus.mem[0x101] = 0xff;
+    try expect(try cpu.step(&bus) == 12 and cpu.hl == 0 and cpu.f == H | C);
+}

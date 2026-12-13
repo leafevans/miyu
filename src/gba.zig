@@ -1,0 +1,282 @@
+// SPDX-License-Identifier: MPL-2.0
+
+const std = @import("std");
+const Self = @This();
+
+rom: []const u8,
+ewram: [0x40000]u8 = @splat(0),
+iwram: [0x8000]u8 = @splat(0),
+sram: [0x10000]u8 = @splat(0xff),
+vram: [0x18000]u8 = @splat(0),
+palette: [0x400]u8 = @splat(0),
+oam: [0x400]u8 = @splat(0),
+io: [0x400]u8 = @splat(0),
+pixels: [240 * 160]u16 = @splat(0),
+dot: u16 = 0,
+dma_busy: bool = false,
+src: [4]u32 = @splat(0),
+dst: [4]u32 = @splat(0),
+
+// ROM is borrowed. Start with the post-BIOS identity BG2/BG3 transforms.
+pub fn init(rom: []const u8) !Self {
+    if (rom.len < 4 or rom.len > 0x2000000) return error.InvalidRom;
+    var bus: Self = .{ .rom = rom };
+    bus.io[0] = 0x80;
+    bus.io[4] = 4;
+    for ([_]usize{ 0x21, 0x27, 0x31, 0x37, 0x300 }) |i| bus.io[i] = 1;
+    bus.setKeys(0);
+    return bus;
+}
+
+fn half(data: []const u8, i: usize) u16 {
+    return data[i] | (@as(u16, data[i + 1]) << 8);
+}
+
+pub fn setKeys(self: *Self, keys: u16) void {
+    self.io[0x130] = @truncate(~keys);
+    self.io[0x131] = @truncate((~keys >> 8) & 3);
+    const cnt = half(&self.io, 0x132);
+    const mask = cnt & 0x3ff;
+    const hit = if (cnt & 0x8000 != 0) keys & mask == mask else keys & mask != 0;
+    if (cnt & 0x4000 != 0 and hit) self.io[0x203] |= 0x10;
+}
+
+fn videoOffset(self: *Self, addr: u32) ?usize {
+    const i = addr & 0x1ffff;
+    if (i < 0x18000) return i;
+    if (self.io[0] & 7 >= 3 and i < 0x1c000) return null;
+    return i - 0x8000;
+}
+
+pub fn read8(self: *Self, addr: u32) u8 {
+    return switch (addr >> 24) {
+        2 => self.ewram[addr & 0x3ffff],
+        3 => self.iwram[addr & 0x7fff],
+        4 => if (addr < 0x04000400) self.io[addr & 0x3ff] else 0,
+        5 => self.palette[addr & 0x3ff],
+        6 => self.vram[self.videoOffset(addr) orelse return 0],
+        7 => self.oam[addr & 0x3ff],
+        8...13 => blk: {
+            const i = addr & 0x1ffffff;
+            if (i < self.rom.len) return self.rom[i];
+            break :blk @truncate(i >> @as(u5, if (i & 1 == 0) 1 else 9));
+        },
+        14, 15 => self.sram[addr & 0xffff],
+        else => 0,
+    };
+}
+
+// ARM unaligned load rotation belongs to the CPU.
+pub fn read16(self: *Self, addr: u32) u16 {
+    if (addr >> 25 == 7) return @as(u16, self.read8(addr)) * 0x101;
+    const a = addr & ~@as(u32, 1);
+    return self.read8(a) | (@as(u16, self.read8(a + 1)) << 8);
+}
+
+pub fn read32(self: *Self, addr: u32) u32 {
+    if (addr >> 25 == 7) return @as(u32, self.read8(addr)) * 0x01010101;
+    const a = addr & ~@as(u32, 3);
+    return self.read16(a) | (@as(u32, self.read16(a + 2)) << 16);
+}
+
+fn store(self: *Self, addr: u32, v: u8) void {
+    switch (addr >> 24) {
+        2 => self.ewram[addr & 0x3ffff] = v,
+        3 => self.iwram[addr & 0x7fff] = v,
+        4 => if (addr < 0x04000400) {
+            const i = addr & 0x3ff;
+            const old = self.io[i];
+            switch (i) {
+                4 => self.io[i] = (old & 7) | (v & 0x38),
+                5 => {
+                    self.io[i] = v;
+                    self.compareLine();
+                },
+                6, 7, 0x130, 0x131 => {},
+                0x202, 0x203 => self.io[i] &= ~v,
+                0xbb, 0xc7, 0xd3, 0xdf => {
+                    self.io[i] = v;
+                    if (old & 0x80 == 0 and v & 0x80 != 0 and !self.dma_busy) {
+                        const ch = (i - 0xbb) / 12;
+                        self.src[ch] = self.read32(addr - 11) & @as(u32, if (ch == 0) 0x7ffffff else 0xfffffff);
+                        self.dst[ch] = self.read32(addr - 7) & @as(u32, if (ch == 3) 0xfffffff else 0x7ffffff);
+                        self.transfer(ch, 0);
+                    }
+                },
+                else => self.io[i] = v,
+            }
+        },
+        5 => self.palette[addr & 0x3ff] = v,
+        6 => self.vram[self.videoOffset(addr) orelse return] = v,
+        7 => self.oam[addr & 0x3ff] = v,
+        14, 15 => self.sram[addr & 0xffff] = v,
+        else => {},
+    }
+}
+
+pub fn write8(self: *Self, addr: u32, v: u8) void {
+    switch (addr >> 24) {
+        5 => self.write16(addr, @as(u16, v) * 0x101),
+        6 => {
+            const obj: u32 = if (self.io[0] & 7 >= 3) 0x14000 else 0x10000;
+            if (addr & 0x1ffff < obj) self.write16(addr, @as(u16, v) * 0x101);
+        },
+        7 => {},
+        else => self.store(addr, v),
+    }
+}
+
+pub fn write16(self: *Self, addr: u32, v: u16) void {
+    if (addr >> 25 == 7) return self.store(addr, @truncate(v >> @as(u4, if (addr & 1 == 0) 0 else 8)));
+    const a = addr & ~@as(u32, 1);
+    self.store(a, @truncate(v));
+    self.store(a + 1, @truncate(v >> 8));
+}
+
+pub fn write32(self: *Self, addr: u32, v: u32) void {
+    if (addr >> 25 == 7) return self.store(addr, @truncate(v >> @as(u5, @intCast((addr & 3) * 8))));
+    const a = addr & ~@as(u32, 3);
+    self.write16(a, @truncate(v));
+    self.write16(a + 2, @truncate(v >> 16));
+}
+
+// Immediate and blanking DMA operate atomically, without bus stalls.
+fn transfer(self: *Self, ch: usize, trigger: u8) void {
+    const i = 0xb0 + ch * 12;
+    if (self.io[i + 11] & 0xb0 != 0x80 | (trigger << 4)) return;
+    const cnt = half(&self.io, i + 10);
+    const limit: u32 = if (ch == 3) 65536 else 16384;
+    const count = half(&self.io, i + 8) & (limit - 1);
+    const width: u32 = if (cnt & 0x400 != 0) 4 else 2;
+    const steps = [_]u32{ width, 0 -% width, 0, width };
+    const d = (cnt >> 5) & 3;
+    const s = (cnt >> 7) & 3;
+    const start = self.dst[ch];
+    self.dma_busy = true;
+    defer self.dma_busy = false;
+    for (0..if (count == 0) limit else count) |_| {
+        const from = self.src[ch];
+        const to = self.dst[ch];
+        if (width == 4) self.write32(to, self.read32(from)) else self.write16(to, self.read16(from));
+        self.src[ch] +%= steps[s];
+        self.dst[ch] +%= steps[d];
+    }
+    if (cnt & 0x4000 != 0) self.io[0x202 + (ch + 7) / 8] |= @as(u8, 1) << @as(u3, @truncate(ch + 7));
+    if (trigger == 0 or cnt & 0x200 == 0) self.io[i + 11] &= 0x7f else if (d == 3) {
+        self.dst[ch] = start;
+    }
+}
+
+fn compareLine(self: *Self) void {
+    if (self.io[6] == self.io[5]) {
+        if (self.io[4] & 0x24 == 0x20) self.io[0x202] |= 4;
+        self.io[4] |= 4;
+    } else self.io[4] &= ~@as(u8, 4);
+}
+
+pub fn tick(self: *Self, cycles: u8) void {
+    const prev = self.dot;
+    self.dot += cycles;
+    if (prev < 1008 and self.dot >= 1008) {
+        self.io[4] |= 2;
+        if (self.io[4] & 0x10 != 0) self.io[0x202] |= 2;
+        if (self.io[6] < 160) {
+            self.draw(self.io[6]);
+            for (0..4) |ch| self.transfer(ch, 2);
+        }
+    }
+    if (self.dot < 1232) return;
+    self.dot -= 1232;
+    self.io[6] = (self.io[6] + 1) % 228;
+    self.io[4] &= 0xfd;
+    self.compareLine();
+    if (self.io[6] == 160) {
+        self.io[4] |= 1;
+        if (self.io[4] & 8 != 0) self.io[0x202] |= 1;
+        for (0..4) |ch| self.transfer(ch, 1);
+    } else if (self.io[6] == 227) self.io[4] &= 0xfe;
+}
+
+fn signed(data: []const u8, i: usize) i32 {
+    return @as(i16, @bitCast(half(data, i)));
+}
+fn reference(data: []const u8, i: usize) i32 {
+    const bits = @as(u32, half(data, i + 2)) << 16 | half(data, i);
+    return @as(i28, @bitCast(@as(u28, @truncate(bits))));
+}
+
+fn draw(self: *Self, y: usize) void {
+    const row = self.pixels[y * 240 ..][0..240];
+    const mode = self.io[0] & 7;
+    if (self.io[0] & 0x80 != 0) return @memset(row, 0x7fff);
+    @memset(row, half(&self.palette, 0) & 0x7fff);
+    if (mode < 3 or mode > 5 or self.io[1] & 4 == 0) return;
+    const page: usize = if (mode != 3 and self.io[0] & 16 != 0) 0xa000 else 0;
+    const w: usize = if (mode == 5) 160 else 240;
+    const h: usize = if (mode == 5) 128 else 160;
+    const line: i32 = @intCast(y);
+    var fx = reference(&self.io, 0x28) + line * signed(&self.io, 0x22);
+    var fy = reference(&self.io, 0x2c) + line * signed(&self.io, 0x26);
+    const dx = signed(&self.io, 0x20);
+    const dy = signed(&self.io, 0x24);
+    for (row) |*pixel| {
+        const x = @as(u32, @bitCast(fx)) >> 8;
+        const v = @as(u32, @bitCast(fy)) >> 8;
+        fx += dx;
+        fy += dy;
+        if (x >= w or v >= h) continue;
+        const p = v * w + x;
+        const color = if (mode == 4) half(&self.palette, @as(usize, self.vram[page + p]) * 2) else half(&self.vram, page + p * 2);
+        pixel.* = color & 0x7fff;
+    }
+}
+
+const expect = std.testing.expectEqual;
+test "memory, keys and immediate DMA3" {
+    var b = try init(&.{ 1, 2, 3, 4 });
+    try expect(@as(u32, 0x04030201), b.read32(0x0c000000));
+    b.setKeys(0x201);
+    try expect(@as(u16, 0x1fe), b.read16(0x04000130));
+    b.write8(0x05000001, 0x42);
+    try expect(@as(u16, 0x4242), b.read16(0x05000400));
+    b.write32(0x02040000, 0x12345678);
+    b.write32(0x040000d4, 0x02000000);
+    b.write32(0x040000d8, 0x06010000);
+    b.write32(0x040000dc, 0x84000001);
+    try expect(@as(u32, 0x12345678), b.read32(0x06018000));
+    try expect(@as(u8, 4), b.read8(0x040000df));
+}
+
+test "bitmap scanlines, page selection and mode 5 clipping" {
+    var b = try init(&.{ 0, 0, 0, 0 });
+    b.write16(0x04000000, 0x403);
+    b.write16(0x06000000, 0xfc00);
+    for (0..4) |_| b.tick(252);
+    try expect(@as(u16, 0x7c00), b.pixels[0]);
+    b.write16(0x04000000, 0x414);
+    b.write16(0x050001fe, 0x3e0);
+    b.write16(0x0600a0f0, 0xff00);
+    b.tick(224);
+    for (0..4) |_| b.tick(252);
+    try expect(@as(u16, 0x3e0), b.pixels[241]);
+    b.write16(0x04000000, 0x415);
+    b.write32(0x0600a280, 0x1f);
+    b.write16(0x05000000, 0x1234);
+    b.tick(224);
+    for (0..4) |_| b.tick(252);
+    try expect(@as(u16, 31), b.pixels[480]);
+    try expect(@as(u16, 0x1234), b.pixels[640]);
+}
+
+test "LCD interrupts and frame wrap" {
+    var b = try init(&.{ 0, 0, 0, 0 });
+    b.write16(0x04000004, 0xa038);
+    for (0..160 * 8) |_| b.tick(154);
+    try expect(@as(u8, 160), b.io[6]);
+    try expect(@as(u8, 7), b.io[0x202]);
+    b.write16(0x04000202, 7);
+    try expect(@as(u8, 0), b.io[0x202]);
+    for (0..68 * 8) |_| b.tick(154);
+    try expect(@as(u8, 0), b.io[6]);
+    try expect(@as(u8, 0), b.io[4] & 7);
+}

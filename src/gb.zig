@@ -1,0 +1,339 @@
+// SPDX-License-Identifier: MPL-2.0
+
+const Self = @This();
+const expect = @import("std").testing.expect;
+const Mapper = enum { plain, mbc1, mbc2, mbc3, mbc5 };
+
+video: @import("gb_video.zig") = .{},
+rom: []const u8,
+mapper: Mapper,
+rom_bank: u16 = 1,
+ram_bank: u8 = 0,
+ram_mode: bool = false,
+ram_enabled: bool,
+ram_size: usize,
+sram: [0x20000]u8 = @splat(0xff),
+wram: [0x8000]u8 = @splat(0),
+io: [256]u8 = @splat(0), // Includes HRAM and IE.
+keys: u8 = 0,
+divider: u16 = 0xab00,
+reload: u8 = 0,
+serial: u16 = 0,
+dma: u16 = 0,
+rtc: [5]u8 = @splat(0),
+snapshot: [5]u8 = @splat(0),
+latched: bool = false,
+latch_cmd: u8 = 0xff,
+rtc_cycles: u32 = 0,
+
+pub fn init(rom: []const u8, cgb: bool) !Self {
+    if (rom.len < 0x150) return error.InvalidRom;
+    const mapper: Mapper = switch (rom[0x147]) {
+        0, 8, 9 => .plain,
+        1...3 => .mbc1,
+        5, 6 => .mbc2,
+        0x0f...0x13 => .mbc3,
+        0x19...0x1e => .mbc5,
+        else => return error.UnsupportedMapper,
+    };
+    var self: Self = .{
+        .rom = rom,
+        .mapper = mapper,
+        .ram_enabled = mapper == .plain,
+        .ram_size = if (mapper == .mbc2) 512 else switch (rom[0x149]) {
+            1 => 0x800,
+            2 => 0x2000,
+            3 => 0x8000,
+            4 => 0x20000,
+            5 => 0x10000,
+            else => 0,
+        },
+    };
+    self.video.cgb = cgb;
+    self.io[0x0f] = 1;
+    self.io[0x46] = 0xff;
+    self.io[0x55] = 0xff;
+    self.io[0x70] = 1;
+    return self;
+}
+
+fn hasClock(self: *const Self) bool {
+    return self.rom[0x147] == 0x0f or self.rom[0x147] == 0x10;
+}
+
+fn select(self: *Self, addr: u16, v: u8) void {
+    if (self.mapper == .plain) return;
+    if (self.mapper == .mbc2) {
+        if (addr < 0x4000) {
+            if (addr & 0x100 == 0) self.ram_enabled = v & 15 == 10 else self.rom_bank = @max(1, v & 15);
+        }
+        return;
+    }
+    switch (addr) {
+        0...0x1fff => self.ram_enabled = v & 15 == 10,
+        0x2000...0x3fff => self.rom_bank = switch (self.mapper) {
+            .mbc1 => @max(1, v & 31),
+            .mbc3 => @max(1, v & 127),
+            .mbc5 => if (addr < 0x3000) (self.rom_bank & 0x100) | v else (self.rom_bank & 255) | (@as(u16, v & 1) << 8),
+            else => unreachable,
+        },
+        0x4000...0x5fff => self.ram_bank = v & @as(u8, if (self.mapper == .mbc1) 3 else if (self.rom[0x147] >= 0x1c) 7 else 15),
+        else => if (self.mapper == .mbc1) {
+            self.ram_mode = v & 1 != 0;
+        } else if (self.hasClock()) {
+            if (self.latch_cmd == 0 and v == 1) {
+                self.snapshot = self.rtc;
+                self.latched = true;
+            }
+            self.latch_cmd = v;
+        },
+    }
+}
+
+fn cartRam(self: *Self, addr: u16, value: ?u8) u8 {
+    if (!self.ram_enabled) return 0xff;
+    const bank: usize = if (self.mapper == .mbc1 and !self.ram_mode) 0 else self.ram_bank;
+    if (self.mapper == .mbc3 and bank >= 4) {
+        if (!self.hasClock() or bank < 8 or bank > 12) return 0xff;
+        const i = bank - 8;
+        if (value) |v| self.rtc[i] = v & ([_]u8{ 63, 63, 31, 255, 193 })[i];
+        return if (self.latched) self.snapshot[i] else self.rtc[i];
+    }
+    if (self.ram_size == 0) return 0xff;
+    const ptr = &self.sram[(bank * 0x2000 + (addr & 0x1fff)) % self.ram_size];
+    if (value) |v| ptr.* = if (self.mapper == .mbc2) v | 0xf0 else v;
+    return ptr.*;
+}
+
+fn workRam(self: *Self, addr: u16) *u8 {
+    const bank: usize = if (addr & 0x1000 == 0) 0 else @max(1, self.io[0x70]);
+    return &self.wram[bank * 4096 + (addr & 4095)];
+}
+
+fn joypad(self: *Self) u8 {
+    var result = self.io[0] | 0xcf;
+    if (result & 0x20 == 0) result &= ~(self.keys & 15);
+    if (result & 0x10 == 0) result &= ~(self.keys >> 4);
+    return result;
+}
+
+fn updateKeys(self: *Self, keys: u8, lines: u8) void {
+    const old = self.joypad();
+    self.keys = keys;
+    self.io[0] = lines & 0x30;
+    if (old & ~self.joypad() & 15 != 0) self.io[15] |= 16;
+}
+
+pub fn setKeys(self: *Self, keys: u8) void {
+    self.updateKeys(keys, self.io[0]);
+}
+
+pub fn read(self: *Self, addr: u16) u8 {
+    const v = self.io[addr & 255];
+    return switch (addr) {
+        0...0x7fff => blk: {
+            var bank: usize = if (addr < 0x4000) 0 else self.rom_bank;
+            if (self.mapper == .mbc1 and (self.ram_mode or addr >= 0x4000)) bank |= @as(usize, self.ram_bank) << 5;
+            const index = bank * 0x4000 + (addr & 0x3fff);
+            break :blk self.rom[if (index < self.rom.len) index else index % self.rom.len];
+        },
+        0x8000...0x9fff, 0xfe00...0xfe9f, 0xff40...0xff45, 0xff47...0xff4b, 0xff4f, 0xff68...0xff6b => self.video.read(addr),
+        0xa000...0xbfff => self.cartRam(addr, null),
+        0xc000...0xfdff => self.workRam(addr).*,
+        0xff00 => self.joypad(),
+        0xff02 => v | @as(u8, if (self.video.cgb) 0x7c else 0x7e),
+        0xff04 => @truncate(self.divider >> 8),
+        0xff07 => v | 0xf8,
+        0xff0f => v | 0xe0,
+        0xff4d => if (self.video.cgb) v | 0x7e else 0xff,
+        0xff55 => if (self.video.cgb) v else 0xff,
+        0xff70 => if (self.video.cgb) v | 0xf8 else 0xff,
+        0xff01, 0xff05, 0xff06, 0xff10...0xff3f, 0xff46, 0xff80...0xffff => v,
+        else => 0xff,
+    };
+}
+
+pub fn write(self: *Self, addr: u16, v: u8) void {
+    const reg = &self.io[addr & 255];
+    switch (addr) {
+        0...0x7fff => self.select(addr, v),
+        0x8000...0x9fff, 0xfe00...0xfe9f, 0xff40...0xff45, 0xff47...0xff4b, 0xff4f, 0xff68...0xff6b => self.video.write(addr, v),
+        0xa000...0xbfff => _ = self.cartRam(addr, v),
+        0xc000...0xfdff => self.workRam(addr).* = v,
+        0xff00 => self.updateKeys(self.keys, v),
+        0xff02 => {
+            reg.* = v;
+            self.serial = if (v & 0x81 != 0x81) 0 else if (self.video.cgb and v & 2 != 0) 128 else 4096;
+        },
+        0xff04, 0xff07 => {
+            const old = self.timerHigh();
+            if (addr == 0xff04) self.divider = 0 else reg.* = v & 7;
+            if (old and !self.timerHigh()) self.increment();
+        },
+        0xff05 => {
+            reg.* = v;
+            self.reload = 0;
+        },
+        0xff46 => {
+            reg.* = v;
+            self.dma = 644;
+        },
+        0xff4d => if (self.video.cgb) {
+            reg.* = (reg.* & 0x80) | (v & 1);
+        },
+        0xff51...0xff54 => if (self.video.cgb) {
+            reg.* = v;
+        },
+        0xff55 => if (self.video.cgb) {
+            if (reg.* < 128 and v < 128) {
+                reg.* |= 128;
+                return;
+            }
+            reg.* = v & 127;
+            if (v < 128 or self.video.read(0xff40) & 128 == 0) {
+                while (reg.* < 128) self.copyBlock();
+            } else if (self.video.read(0xff41) & 3 == 0) self.copyBlock();
+        },
+        0xff70 => if (self.video.cgb) {
+            reg.* = v & 7;
+        },
+        0xff01, 0xff06, 0xff0f, 0xff10...0xff3f, 0xff80...0xffff => reg.* = v,
+        else => {},
+    }
+}
+
+fn copyBlock(self: *Self) void {
+    var src = @as(u16, self.io[0x51]) << 8 | (self.io[0x52] & 0xf0);
+    var dst = @as(u16, self.io[0x53] & 31) << 8 | (self.io[0x54] & 0xf0);
+    for (0..16) |_| {
+        self.video.vram[self.video.bank][dst] = self.read(src);
+        src +%= 1;
+        dst += 1;
+    }
+    self.io[0x51] = @truncate(src >> 8);
+    self.io[0x52] = @truncate(src);
+    self.io[0x53] = @truncate(dst >> 8);
+    self.io[0x54] = @truncate(dst);
+    self.io[0x55] -%= 1;
+}
+
+fn timerHigh(self: *Self) bool {
+    const tac = self.io[7];
+    return tac & 4 != 0 and self.divider & ([_]u16{ 512, 8, 32, 128 })[tac & 3] != 0;
+}
+
+fn increment(self: *Self) void {
+    self.io[5] +%= 1;
+    if (self.io[5] == 0) self.reload = 4;
+}
+
+fn second(self: *Self) void {
+    for ([_]u8{ 60, 60, 24 }, 0..) |limit, i| {
+        self.rtc[i] += 1;
+        if (self.rtc[i] < limit) return;
+        self.rtc[i] = 0;
+    }
+    self.rtc[3] +%= 1;
+    if (self.rtc[3] == 0) {
+        self.rtc[4] ^= 1;
+        if (self.rtc[4] & 1 == 0) self.rtc[4] |= 128;
+    }
+}
+
+pub fn tick(self: *Self, cycles: u8) void {
+    if (self.serial != 0) {
+        self.serial -|= cycles;
+        if (self.serial == 0) {
+            self.io[1] = 255;
+            self.io[2] &= 0x7f;
+            self.io[15] |= 8;
+        }
+    }
+    if (self.io[7] & 4 == 0 and self.reload == 0 and self.dma == 0) {
+        self.divider +%= cycles;
+    } else for (0..cycles) |_| {
+        if (self.reload != 0) {
+            self.reload -= 1;
+            if (self.reload == 0) {
+                self.io[5] = self.io[6];
+                self.io[15] |= 4;
+            }
+        }
+        const high = self.timerHigh();
+        self.divider +%= 1;
+        if (high and !self.timerHigh()) self.increment();
+        if (self.dma != 0) {
+            self.dma -= 1;
+            if (self.dma < 640 and self.dma % 4 == 0) {
+                const i = 159 - self.dma / 4;
+                self.video.oam[i] = self.read(@as(u16, self.io[0x46]) << 8 | i);
+            }
+        }
+    }
+    if (self.hasClock() and self.rtc[4] & 64 == 0) {
+        self.rtc_cycles += cycles;
+        if (self.rtc_cycles >= 4194304) {
+            self.rtc_cycles -= 4194304;
+            self.second();
+        }
+    }
+    const wait_hblank = self.io[0x55] < 128 and self.video.read(0xff41) & 3 != 0;
+    self.io[15] |= self.video.tick(cycles);
+    if (wait_hblank and self.video.read(0xff41) & 3 == 0) self.copyBlock();
+}
+
+test "timer reload and keypad falling edge" {
+    const rom: [0x8000]u8 = @splat(0);
+    var bus = try init(&rom, false);
+    bus.write(0xff04, 0);
+    bus.write(0xff05, 255);
+    bus.write(0xff06, 42);
+    bus.write(0xff07, 5);
+    bus.tick(16);
+    try expect(bus.read(0xff05) == 0 and bus.read(0xff0f) & 4 == 0);
+    bus.tick(4);
+    try expect(bus.read(0xff05) == 42 and bus.read(0xff0f) & 4 != 0);
+    bus.write(0xff00, 0x20);
+    bus.setKeys(1);
+    try expect(bus.read(0xff0f) & 16 == 0);
+    bus.write(0xff00, 0x10);
+    try expect(bus.read(0xff00) == 0xde and bus.read(0xff0f) & 16 != 0);
+}
+
+test "MBC1 bank mapping, RAM gating and CGB echo" {
+    var rom: [0x10000]u8 = @splat(0);
+    rom[0x147] = 3;
+    rom[0x149] = 3;
+    rom[0x8000] = 42;
+    var bus = try init(&rom, true);
+    bus.write(0x2000, 2);
+    try expect(bus.read(0x4000) == 42);
+    bus.write(0, 10);
+    bus.write(0xa000, 7);
+    bus.write(0x4000, 1);
+    bus.write(0x6000, 1);
+    bus.write(0xa000, 8);
+    bus.write(0x6000, 0);
+    try expect(bus.read(0xa000) == 7);
+    bus.write(0, 0);
+    try expect(bus.read(0xa000) == 0xff);
+    bus.write(0xff70, 3);
+    bus.write(0xd000, 12);
+    try expect(bus.read(0xf000) == 12);
+    bus.write(0xff70, 0);
+    try expect(bus.read(0xf000) == 0);
+}
+
+test "DMA bypasses CPU video locks" {
+    const rom: [0x8000]u8 = @splat(0);
+    var bus = try init(&rom, true);
+    bus.write(0xc000, 42);
+    bus.write(0xff46, 0xc0);
+    bus.tick(8);
+    try expect(bus.video.oam[0] == 42);
+    bus.tick(88);
+    bus.write(0xff4f, 1);
+    bus.write(0xff51, 0xc0);
+    bus.write(0xff55, 0);
+    try expect(bus.video.vram[1][0] == 42 and bus.read(0xff55) == 255);
+}
