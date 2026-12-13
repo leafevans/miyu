@@ -36,6 +36,81 @@ test "GB and CGB: turn LCD off, set tile and palette, restart and halt" {
     }
 }
 
+test "ARM and Thumb VBlankIntrWait update mode 3 once per frame" {
+    const core = try std.testing.allocator.create(Core);
+    defer std.testing.allocator.destroy(core);
+    for ([_]bool{ false, true }) |thumb| {
+        var rom: [16]u8 = @splat(0);
+        // Wait, increment r4, store a pixel, repeat.
+        if (thumb) {
+            for ([_]u16{ 0xdf05, 0x3401, 0x802c, 0xe7fb }, 0..) |op, i|
+                std.mem.writeInt(u16, rom[2 * i ..][0..2], op, .little);
+        } else {
+            for ([_]u32{ 0xef050000, 0xe2844001, 0xe1c540b0, 0xeafffffb }, 0..) |op, i|
+                std.mem.writeInt(u32, rom[4 * i ..][0..4], op, .little);
+        }
+        core.* = try .init(.gba, &rom);
+        const cpu = &core.gba.cpu;
+        const bus = &core.gba.bus;
+        if (thumb) cpu.cpsr |= 0x20;
+        cpu.r[5] = 0x06000000;
+        bus.write16(0x04000000, 0x403);
+        bus.write16(0x04000004, 8);
+        bus.write16(0x04000200, 1);
+        bus.write16(0x03007ff8, 9);
+        bus.write32(0x03007ffc, 0x03000000);
+        // Acknowledge VBlank in IF and OR it into the BIOS flags.
+        const handler = [_]u32{ 0xe3a01001, 0xe5c01202, 0xe5102008, 0xe3822001, 0xe5002008, 0xe12fff1e };
+        for (handler, 0..) |op, i| bus.write32(0x03000000 + @as(u32, @intCast(i * 4)), op);
+        for (1..4) |n| {
+            const frame = try core.runFrame();
+            try std.testing.expectEqual(n, cpu.r[4]);
+            try std.testing.expectEqual(n, bus.read16(0x06000000));
+            try std.testing.expectEqual(n - 1, frame.pixels[0]); // drawn before VBlank
+            try expect(bus.halted and bus.read16(0x03007ff8) == 8);
+            try expect(cpu.r[15] == (if (thumb) @as(u32, 0x08000002) else 0x08000004));
+            try expect((cpu.cpsr & 0x20 != 0) == thumb);
+        }
+    }
+}
+
+test "IntrWait consumes selected flags only and ignores unacknowledged timer IRQs" {
+    const core = try std.testing.allocator.create(Core);
+    defer std.testing.allocator.destroy(core);
+    core.* = try .init(.gba, &.{ 0, 0, 4, 0xef });
+    const bus = &core.gba.bus;
+    bus.write16(0x03007ff8, 9);
+    core.gba.cpu.r[1] = 1;
+    _ = try core.step();
+    try expect(!bus.halted and bus.read16(0x03007ff8) == 8);
+    try expect(bus.read16(0x04000208) == 1);
+    bus.write32(0x03007ffc, 0x03000000);
+    bus.write32(0x03000000, 0xe3a01008);
+    bus.write32(0x03000004, 0xe5c01202);
+    bus.write32(0x03000008, 0xe12fff1e);
+    bus.write16(0x04000200, 8);
+    bus.write32(0x04000100, 0x00c0ff80);
+    for ([_]u16{ 1, 8, 0 }) |mask| {
+        _ = try bus.swi(4, 1, mask);
+        for (0..180) |_| _ = try core.step();
+        try expect(bus.wait_mask == mask and core.gba.cpu.r[15] == 0x08000004);
+    }
+    try expect(bus.read16(0x03007ff8) == 0);
+}
+
+test "conditional SWI, Halt and unsupported BIOS calls" {
+    const core = try std.testing.allocator.create(Core);
+    defer std.testing.allocator.destroy(core);
+    core.* = try .init(.gba, &.{ 0, 0, 2, 0x0f, 0, 0, 2, 0xef, 0, 0, 0xff, 0xef });
+    _ = try core.step();
+    try expect(!core.gba.bus.halted);
+    _ = try core.step();
+    try expect(core.gba.bus.halted and core.gba.bus.wait_mask == null);
+    core.gba.bus.halted = false;
+    try std.testing.expectError(error.UnsupportedInstruction, core.step());
+    try expect(core.gba.cpu.r[15] == 0x08000008);
+}
+
 test "masked IRQ wakes HALT without taking the exception" {
     const core = try std.testing.allocator.create(Core);
     defer std.testing.allocator.destroy(core);

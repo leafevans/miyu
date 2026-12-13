@@ -14,6 +14,7 @@ io: [0x400]u8 = @splat(0),
 pixels: [240 * 160]u16 = @splat(0),
 dot: u16 = 0,
 halted: bool = false,
+wait_mask: ?u16 = null,
 timer_phase: u10 = 0,
 timer_reload: [8]u8 = @splat(0),
 timers_enabled: u8 = 0,
@@ -77,11 +78,41 @@ pub fn read16(self: *Self, addr: u32) u16 {
     return self.read8(a) | (@as(u16, self.read8(a + 1)) << 8);
 }
 
+// IRQ handlers acknowledge BIOS waits separately from the hardware IF register.
+fn consumeFlags(self: *Self, mask: u16) bool {
+    const flags = self.read16(0x03007ff8);
+    if (flags & mask == 0) return false;
+    self.write16(0x03007ff8, flags & ~mask);
+    return true;
+}
+
+pub fn swi(self: *Self, id: u8, discard: u32, requested: u32) !u8 {
+    switch (id) {
+        0x02 => self.halted = true, // Halt
+        0x04, 0x05 => { // IntrWait, VBlankIntrWait
+            const mask: u16 = if (id == 0x05) 1 else @truncate(requested);
+            self.io[0x208] = 1;
+            if (self.consumeFlags(mask) and id == 0x04 and discard == 0) return 3;
+            self.wait_mask = mask;
+            self.halted = true;
+        },
+        else => return error.UnsupportedInstruction,
+    }
+    return 3;
+}
+
 pub fn pollInterrupt(self: *Self, cpu: anytype) !?u8 {
+    if (self.wait_mask) |mask| {
+        // Let the handler finish before resuming the suspended call.
+        if (!self.halted and cpu.cpsr & 31 != 0x12) {
+            self.io[0x208] = 1;
+            if (self.consumeFlags(mask)) self.wait_mask = null else self.halted = true;
+        }
+    }
     if (!self.halted and (self.io[0x208] == 0 or cpu.cpsr & 0x80 != 0)) return null;
     if (half(&self.io, 0x200) & half(&self.io, 0x202) == 0) return if (self.halted) 1 else null;
     self.halted = false;
-    if (self.io[0x208] == 0 or cpu.cpsr & 0x80 != 0) return null;
+    if (self.io[0x208] == 0 or cpu.cpsr & 0x80 != 0) return if (self.wait_mask != null) 1 else null;
     try cpu.irq();
     return 3;
 }
@@ -278,6 +309,7 @@ pub fn tick(self: *Self, cycles: u8) void {
 fn signed(data: []const u8, i: usize) i32 {
     return @as(i16, @bitCast(half(data, i)));
 }
+
 fn reference(data: []const u8, i: usize) i32 {
     const bits = @as(u32, half(data, i + 2)) << 16 | half(data, i);
     return @as(i28, @bitCast(@as(u28, @truncate(bits))));

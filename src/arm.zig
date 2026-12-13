@@ -174,6 +174,11 @@ fn status(s: *Cpu, op: u32, value: u32) !void {
     } else try s.switchStatus((s.cpsr & ~mask) | (value & mask));
 }
 
+fn swi(s: *Cpu, bus: anytype, id: u8) !u8 {
+    if (@hasDecl(@TypeOf(bus.*), "swi")) return bus.swi(id, s.r[0], s.r[1]);
+    return unsupported;
+}
+
 fn arm(s: *Cpu, bus: anytype, o: u32) !u8 {
     if (o >> 28 == 15) return unsupported;
     if (!s.cond(@truncate(o >> 28))) return 1;
@@ -198,6 +203,7 @@ fn arm(s: *Cpu, bus: anytype, o: u32) !u8 {
         if (bit(o, 22)) return unsupported;
         return s.block(bus, n, @truncate(o), set, up, pre, wb);
     }
+    if (group == 7 and pre) return s.swi(bus, @truncate(o >> 16));
     if (group >= 6) return unsupported;
     if (o & 0x0ffffff0 == 0x012fff10) return s.bx(b);
     if (o & 0x0fc000f0 == 0x90) {
@@ -381,7 +387,8 @@ fn thumb(s: *Cpu, bus: anytype, o: u32) !u8 {
         24, 25 => return s.block(bus, h, @truncate(imm), bit(o, 11), true, false, true),
         26, 27 => {
             const k: u4 = @truncate(o >> 8);
-            if (k >= 14) return unsupported;
+            if (k == 15) return s.swi(bus, @truncate(o));
+            if (k == 14) return unsupported;
             if (!s.cond(k)) return 1;
             s.r[15] = pc +% (sx(8, o) << 1);
             return 3;

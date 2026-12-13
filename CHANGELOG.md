@@ -10,4 +10,5 @@ Changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 - CLI for running a fixed number of frames and exporting PPM images.
 - GBA timers with shared prescalers, cascaded overflows and interrupt flags.
 - GBA HALT wake-up, IRQ dispatch through the IWRAM handler and ARM/Thumb exception return.
+- ARM and Thumb BIOS calls for Halt, IntrWait and VBlankIntrWait.
 - Acid2 ROM and RGB checksums, shared RGB24 conversion and synthetic frame benchmarks.
