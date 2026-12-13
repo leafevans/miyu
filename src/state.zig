@@ -1,0 +1,265 @@
+// SPDX-License-Identifier: MPL-2.0
+
+const std = @import("std");
+const Core = @import("root.zig").Core;
+const Audio = @import("audio.zig");
+const GB = @import("gb.zig");
+const GBA = @import("gba.zig");
+
+// MIYU | version (LE16) | model | ROM digest | firmware digest (zero if absent)
+// | machine fields in declaration order | BLAKE3 of all preceding bytes.
+// Bump this version for any field order, width, enum tag or semantics change.
+const version = 1;
+const header = 71;
+const Digest = [32]u8;
+
+fn digest(bytes: []const u8) Digest {
+    var result: Digest = undefined;
+    std.crypto.hash.Blake3.hash(bytes, &result, .{});
+    return result;
+}
+
+fn model(core: *const Core) u8 {
+    return switch (core.*) {
+        .gb => |*m| if (m.cpu.cgb_mode) 1 else 0,
+        .gba => 2,
+    };
+}
+
+fn imageIds(core: *const Core) [64]u8 {
+    switch (core.*) {
+        inline else => |*m| return digest(m.bus.rom) ++ (if (m.bus.firmware) |fw| digest(fw) else @as(Digest, @splat(0))),
+    }
+}
+
+pub fn encode(allocator: std.mem.Allocator, core: *const Core) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    const h = try out.addManyAsSlice(allocator, header);
+    h[0..4].* = "MIYU".*;
+    std.mem.writeInt(u16, h[4..6], version, .little);
+    h[6] = model(core);
+    h[7..71].* = imageIds(core);
+    var writer: Writer = .{ .out = &out, .allocator = allocator };
+    switch (core.*) {
+        inline else => |*m| try fields(&writer, m),
+    }
+    const sum = digest(out.items);
+    try out.appendSlice(allocator, &sum);
+    return out.toOwnedSlice(allocator);
+}
+
+pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void {
+    if (data.len < header + 32 or !std.mem.eql(u8, data[0..4], "MIYU")) return error.InvalidState;
+    if (std.mem.readInt(u16, data[4..6], .little) != version) return error.UnsupportedStateVersion;
+    if (data[6] != model(core)) return error.StateModelMismatch;
+    const end = data.len - 32;
+    if (!std.mem.eql(u8, data[end..], &digest(data[0..end]))) return error.InvalidState;
+    if (!std.mem.eql(u8, data[7..71], &imageIds(core))) return error.StateImageMismatch;
+
+    const next = try allocator.create(Core);
+    defer allocator.destroy(next);
+    next.* = core.*; // Retain only caller-owned image references across the decode.
+    var reader: Reader = .{ .rest = data[header..end] };
+    switch (next.*) {
+        inline else => |*m| try fields(&reader, m),
+    }
+    if (reader.rest.len != 0 or model(next) != model(core)) return error.InvalidState;
+    switch (next.*) {
+        .gb => |*m| {
+            const v = &m.bus.video;
+            if (m.bus.ram_size != core.gb.bus.ram_size or m.bus.mapper != core.gb.bus.mapper or
+                v.cgb != core.gb.bus.video.cgb or v.bank > 1 or v.count > v.sprites.len or
+                v.line >= 154 or v.dot >= 456 or v.mode > 3) return error.InvalidState;
+            for (v.sprites[0..v.count]) |offset| if (offset >= v.oam.len or offset % 4 != 0) return error.InvalidState;
+        },
+        .gba => |*m| {
+            const b = &m.bus;
+            if (b.dot >= 1232 or b.save.block >= 1024 or (b.save.bank != 0 and b.save.bank != 65536) or
+                b.rtc.index > b.rtc.length or b.rtc.length > b.rtc.buffer.len) return error.InvalidState;
+            for (b.audio.fifo) |fifo| if (fifo.len > fifo.data.len) return error.InvalidState;
+            if (b.pending) |t| {
+                if (t.remaining == 0 or (t.width != 2 and t.width != 4) or
+                    (t.fast and (t.width != 4 or t.remaining % 8 != 0))) return error.InvalidState;
+            }
+        },
+    }
+    core.* = next.*;
+}
+
+const Writer = struct {
+    out: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+
+    fn integer(self: *Writer, comptime T: type, value: T) !void {
+        const W = wireType(T);
+        const dst = try self.out.addManyAsSlice(self.allocator, @sizeOf(W));
+        std.mem.writeInt(W, dst[0..@sizeOf(W)], value, .little);
+    }
+};
+
+const Reader = struct {
+    rest: []const u8,
+
+    fn take(self: *Reader, n: usize) ![]const u8 {
+        if (n > self.rest.len) return error.InvalidState;
+        const bytes = self.rest[0..n];
+        self.rest = self.rest[n..];
+        return bytes;
+    }
+
+    fn integer(self: *Reader, comptime T: type) !T {
+        const W = wireType(T);
+        const bytes = try self.take(@sizeOf(W));
+        return std.math.cast(T, std.mem.readInt(W, bytes[0..@sizeOf(W)], .little)) orelse error.InvalidState;
+    }
+};
+
+// Narrow integers are extended to whole bytes, usize always occupies eight.
+fn wireType(comptime T: type) type {
+    if (T == usize) return u64;
+    const i = @typeInfo(T).int;
+    return @Int(i.signedness, (i.bits + 7) / 8 * 8);
+}
+
+fn fields(io: anytype, ptr: anytype) !void {
+    const T = @TypeOf(ptr.*);
+    const writing = @TypeOf(io) == *Writer;
+    switch (@typeInfo(T)) {
+        .int => if (writing) {
+            try io.integer(T, ptr.*);
+        } else {
+            ptr.* = try io.integer(T);
+        },
+        .bool => if (writing) {
+            try io.integer(u8, @intFromBool(ptr.*));
+        } else {
+            ptr.* = (try io.integer(u1)) != 0;
+        },
+        .@"enum" => |e| {
+            if (writing) return io.integer(u8, @backingInt(ptr.*));
+            const tag = try io.integer(u8);
+            inline for (e.field_names) |name| {
+                if (tag == @backingInt(@field(T, name))) {
+                    ptr.* = @field(T, name);
+                    return;
+                }
+            }
+            return error.InvalidState;
+        },
+        .optional => {
+            var present = if (writing) ptr.* != null else false;
+            try fields(io, &present);
+            if (!writing) ptr.* = if (present) @as(std.meta.Child(T), undefined) else null;
+            if (ptr.*) |*value| try fields(io, value);
+        },
+        .array => |a| {
+            if (a.child == u8) {
+                if (writing) return io.out.appendSlice(io.allocator, ptr);
+                @memcpy(ptr, try io.take(a.len));
+            } else for (ptr) |*item| try fields(io, item);
+        },
+        .@"struct" => |s| {
+            inline for (s.field_names) |name| {
+                if (comptime (T == GB or T == GBA) and (std.mem.eql(u8, name, "rom") or std.mem.eql(u8, name, "firmware"))) continue;
+                if (comptime T == Audio and std.mem.eql(u8, name, "samples")) continue;
+                if (comptime T == GB and std.mem.eql(u8, name, "boot")) {
+                    var mapped = if (writing) ptr.boot != null else false;
+                    try fields(io, &mapped);
+                    if (!writing) ptr.boot = if (mapped) ptr.firmware orelse return error.InvalidState else null;
+                    continue;
+                }
+                try fields(io, &@field(ptr.*, name));
+            }
+            if (T == Audio) {
+                // Only live ring slots are initialized. Keep the original head on restore.
+                const cap = ptr.samples.len;
+                if (ptr.head >= cap or ptr.count > cap) return error.InvalidState;
+                for (0..ptr.count) |i| try fields(io, &ptr.samples[(ptr.head + i) % cap]);
+            }
+        },
+        else => @compileError("unsupported snapshot field: " ++ @typeName(T)),
+    }
+}
+
+test "snapshot round trips all models and wrapped audio" {
+    const a = std.testing.allocator;
+    const rom: [512]u8 = @splat(0);
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    for ([_]@import("root.zig").Model{ .gb, .gbc, .gba }) |kind| {
+        core.* = try Core.init(kind, &rom);
+        _ = try core.step();
+        const audio = switch (core.*) {
+            .gb => |*m| &m.bus.audio,
+            .gba => |*m| &m.bus.audio.psg,
+        };
+        audio.head = audio.samples.len - 1;
+        audio.count = 2;
+        audio.samples[audio.head] = .{ -7, 1 };
+        audio.samples[0] = .{ 9, -3 };
+        const bytes = try encode(a, core);
+        defer a.free(bytes);
+        core.* = try Core.init(kind, &rom);
+        try decode(a, core, bytes);
+        const again = try encode(a, core);
+        defer a.free(again);
+        try std.testing.expectEqualSlices(u8, bytes, again);
+        var out: [2][2]i16 = undefined;
+        try std.testing.expectEqual(2, core.drainAudio(&out));
+        try std.testing.expectEqual([2]i16{ 9, -3 }, out[1]);
+    }
+}
+
+test "snapshot validates identity and restores boot mapping with borrowed images" {
+    const a = std.testing.allocator;
+    var rom: [512]u8 = @splat(0);
+    var fw: [256]u8 = @splat(1);
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    core.* = try Core.initWithBios(.gb, &rom, &fw);
+    const bytes = try encode(a, core);
+    defer a.free(bytes);
+    core.gb.bus.boot = null;
+    const unmounted = try encode(a, core);
+    defer a.free(unmounted);
+    var copy = fw;
+    core.* = try Core.initWithBios(.gb, &rom, &copy);
+    try decode(a, core, unmounted);
+    try std.testing.expect(core.gb.bus.boot == null);
+    try decode(a, core, bytes);
+    try std.testing.expect(core.gb.bus.boot.?.ptr == copy[0..].ptr);
+    copy[0] ^= 1;
+    try std.testing.expectError(error.StateImageMismatch, decode(a, core, bytes));
+    copy[0] ^= 1;
+    rom[0] ^= 1;
+    try std.testing.expectError(error.StateImageMismatch, decode(a, core, bytes));
+    core.* = try Core.init(.gbc, &rom);
+    try std.testing.expectError(error.StateModelMismatch, decode(a, core, bytes));
+}
+
+test "snapshot rejects unsupported, damaged and incomplete payloads atomically" {
+    const a = std.testing.allocator;
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    core.* = try Core.init(.gba, &.{ 0, 0, 0, 0 });
+    core.gba.bus.pending = .{ .src = 0, .dst = 4, .remaining = 3, .width = 2, .fast = false, .fill = 42 };
+    core.gba.bus.affine.next[1][1] = -7;
+    const bytes = try encode(a, core);
+    defer a.free(bytes);
+    core.gba.bus.pending = null;
+    try decode(a, core, bytes);
+    try std.testing.expectEqual(42, core.gba.bus.pending.?.fill.?);
+    try std.testing.expectEqual(-7, core.gba.bus.affine.next[1][1]);
+    core.gba.cpu.r[0] = 123;
+    bytes[4] ^= 1;
+    try std.testing.expectError(error.UnsupportedStateVersion, decode(a, core, bytes));
+    bytes[4] ^= 1;
+    bytes[header] ^= 1;
+    try std.testing.expectError(error.InvalidState, decode(a, core, bytes));
+    // Recompute the checksum on a shortened payload to fail after decoding CPU registers.
+    const end = bytes.len - 33;
+    bytes[end..][0..32].* = digest(bytes[0..end]);
+    try std.testing.expectError(error.InvalidState, decode(a, core, bytes[0 .. end + 32]));
+    try std.testing.expectEqual(123, core.gba.cpu.r[0]);
+}

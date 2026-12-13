@@ -9,12 +9,13 @@ const Channel = struct {
     reload: u32 = 0,
     left: u32 = 0,
     control: u16 = 0,
-    starting: bool = false,
+    delay: u8 = 0,
 };
 
 channels: [4]Channel = @splat(.{}),
 ready: u4 = 0,
 owner: ?u2 = null,
+completion_irq: u16 = 0,
 
 fn bit(ch: u2) u4 {
     return @as(u4, 1) << ch;
@@ -61,20 +62,25 @@ fn request(self: *Dma, bus: anytype, ch: u2, event: Trigger) void {
         c.left = 4;
         c.control = (control & ~@as(u16, 0x60)) | 0x440;
     }
-    c.starting = true;
+    c.delay = 3;
     self.ready |= bit(ch);
+}
+
+// Startup overlaps other bus traffic, including another channel startup.
+pub fn tick(self: *Dma, cycles: u8) void {
+    for (&self.channels) |*c| c.delay -|= cycles;
 }
 
 /// One startup delay or one bus beat. Lower channel numbers win each boundary.
 pub fn step(self: *Dma, bus: anytype) u8 {
     const ch: u2 = @intCast(@ctz(self.ready));
     const c = &self.channels[ch];
-    if (c.starting) {
-        c.starting = false;
+    if (c.delay != 0) {
         self.owner = null;
         bus.timing.flush();
-        return 2;
+        return c.delay;
     }
+    if (self.owner == null) bus.timing.flush();
     const sequential = self.owner == ch;
     self.owner = ch;
     const control = c.control;
@@ -93,11 +99,7 @@ pub fn step(self: *Dma, bus: anytype) u8 {
 
     self.ready &= ~bit(ch);
     self.owner = null;
-    if (control & 0x4000 != 0) {
-        const irq = @as(u16, 0x80) << ch;
-        bus.io[0x202] |= @truncate(irq);
-        bus.io[0x203] |= @truncate(irq >> 8);
-    }
+    if (control & 0x4000 != 0) self.completion_irq = @as(u16, 0x80) << ch;
     if (control & 0x3000 == 0 or control & 0x200 == 0) {
         bus.io[(base(ch) & 0x3ff) + 11] &= 0x7f;
     } else if (dst_mode == 3) c.dst = c.reload;

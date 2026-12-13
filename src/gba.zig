@@ -22,6 +22,7 @@ io: [0x400]u8 = @splat(0),
 pixels: [240 * 160]u16 = @splat(0),
 dot: u16 = 0,
 halted: bool = false,
+irq_delay: u8 = 7,
 wait_mask: ?u16 = null,
 pending: ?bios.Transfer = null,
 timer_phase: u10 = 0,
@@ -107,7 +108,7 @@ pub fn swi(self: *Self, id: u8, regs: *[4]u32) !u8 {
         0x06, 0x07 => bios.divide(regs, id == 0x07),
         0x08 => regs[0] = bios.sqrt(regs[0]),
         0x0b, 0x0c => self.pending = bios.Transfer.init(self, regs, id == 0x0c),
-        else => return error.UnsupportedInstruction,
+        else => return bios.service(self, id, regs),
     }
     return 3;
 }
@@ -135,13 +136,40 @@ pub fn pollInterrupt(self: *Self, cpu: anytype) !?u8 {
             if (self.consumeFlags(mask)) self.wait_mask = null else self.halted = true;
         }
     }
-    if (!self.halted and (self.io[0x208] == 0 or cpu.cpsr & 0x80 != 0)) return null;
-    if (half(&self.io, 0x200) & half(&self.io, 0x202) == 0) return if (self.halted) 1 else null;
+    if (!self.irqPending()) {
+        self.irq_delay = 7;
+        return if (self.halted) self.nextEvent(255) else null;
+    }
+    if (self.irq_delay != 0) return if (self.halted) self.irq_delay else null;
+    const waking = self.halted;
     self.halted = false;
-    if (self.io[0x208] == 0 or cpu.cpsr & 0x80 != 0) return if (self.wait_mask != null) 1 else null;
+    if (self.io[0x208] == 0 or cpu.cpsr & 0x80 != 0) return if (waking and self.wait_mask != null) 1 else null;
     try cpu.irq();
-    self.timing.flush();
-    return 3;
+    return 3 + self.timing.refill(cpu.r[15], 4);
+}
+
+fn irqPending(self: *const Self) bool {
+    return half(&self.io, 0x200) & half(&self.io, 0x202) != 0;
+}
+
+const shifts = [_]u5{ 0, 6, 8, 10 };
+
+fn nextEvent(self: *const Self, limit: u8) u8 {
+    const edge: u16 = if (self.dot < 1008) 1008 else 1232;
+    var left: u32 = @min(limit, edge - self.dot);
+    if (self.timers_enabled != 0) {
+        for (0..4) |ch| {
+            const i = 0x100 + 4 * ch;
+            const control = self.io[i + 2];
+            // Cascades can only fire at an upstream overflow.
+            if (control & 0x84 != 0x80) continue;
+            const shift = shifts[control & 3];
+            const ticks = 0x10000 - @as(u32, half(&self.io, i));
+            const phase = self.timer_phase & ((@as(u32, 1) << shift) - 1);
+            left = @min(left, (ticks << shift) - phase);
+        }
+    }
+    return @intCast(left);
 }
 
 pub fn read32(self: *Self, addr: u32) u32 {
@@ -273,7 +301,7 @@ fn tickTimers(self: *Self, cycles: u8) void {
     for (0..4) |ch| {
         const i = 0x100 + 4 * ch;
         const control = self.io[i + 2];
-        const shift = ([_]u5{ 0, 6, 8, 10 })[control & 3];
+        const shift = shifts[control & 3];
         const ticks = if (control & 4 != 0) overflows else (end >> shift) - (start >> shift);
         overflows = 0;
         if (control & 0x80 == 0 or ticks == 0) continue;
@@ -298,6 +326,23 @@ fn tickTimers(self: *Self, cycles: u8) void {
 }
 
 pub fn tick(self: *Self, cycles: u8) void {
+    var left = cycles;
+    while (left != 0) {
+        const span = self.nextEvent(left);
+        if (self.irqPending()) self.irq_delay -|= span else self.irq_delay = 7;
+        if (self.dma.ready != 0) self.dma.tick(span);
+        self.advance(span);
+        left -= span;
+    }
+    // The final DMA beat must finish before its IRQ starts propagating.
+    if (self.dma.completion_irq != 0) {
+        self.io[0x202] |= @truncate(self.dma.completion_irq);
+        self.io[0x203] |= @truncate(self.dma.completion_irq >> 8);
+        self.dma.completion_irq = 0;
+    }
+}
+
+fn advance(self: *Self, cycles: u8) void {
     self.audio.tick(cycles);
     if (self.rtc.enabled) self.rtc.tick(cycles);
     self.tickTimers(cycles);
@@ -325,6 +370,62 @@ pub fn tick(self: *Self, cycles: u8) void {
 }
 
 const expect = std.testing.expectEqual;
+
+test "pipeline refill charges target N+S, then fetches sequentially" {
+    var b = try init(&.{ 0xfe, 0xff, 0xff, 0xea }); // b .
+    var cpu: @import("arm.zig") = .{};
+    cpu.r[15] = 0x08000000;
+    try expect(22, try b.stepCpu(&cpu));
+    try expect(20, try b.stepCpu(&cpu));
+    b.write16(0x04000204, 0x4018);
+    try expect(14, try b.stepCpu(&cpu));
+    try expect(13, try b.stepCpu(&cpu));
+    cpu.r[15] = 0x03000000;
+    cpu.r[0] = 0x08000001;
+    b.write32(0x03000000, 0xe12fff10); // bx r0
+    try expect(6, try b.stepCpu(&cpu));
+    try expect(0x08000004, b.timing.next.?);
+}
+
+test "HALT follows prescaler phase, LCD boundaries and IRQ propagation" {
+    var b = try init(&.{ 0, 0, 0, 0 });
+    var cpu: @import("arm.zig") = .{};
+    cpu.cpsr = 0x1f;
+    b.halted = true;
+    try expect(255, (try b.pollInterrupt(&cpu)).?);
+    b.tick(63);
+    b.dot = 1000;
+    b.write16(0x04000200, 8);
+    b.write16(0x04000208, 1);
+    b.write32(0x04000100, 0x00c1fffe);
+    try expect(8, (try b.pollInterrupt(&cpu)).?);
+    b.tick(8);
+    try expect(57, (try b.pollInterrupt(&cpu)).?);
+    b.tick(60); // three cycles past overflow
+    try expect(4, (try b.pollInterrupt(&cpu)).?);
+    b.tick(4);
+    try expect(3, (try b.pollInterrupt(&cpu)).?);
+    try expect(0x18, cpu.r[15]);
+}
+
+test "DMA startup counts from HBlank and IRQ delay from completion" {
+    var b = try init(&.{ 0, 0, 0, 0 });
+    var cpu: @import("arm.zig") = .{};
+    b.write16(0x04000200, 0x80);
+    b.write32(0x040000b0, 0x02000000);
+    b.write32(0x040000b4, 0x03000000);
+    b.write32(0x040000b8, 0xe4000001);
+    b.dot = 1000;
+    b.tick(10);
+    try expect(1, (try b.pollInterrupt(&cpu)).?);
+    b.tick(1);
+    try expect(7, (try b.pollInterrupt(&cpu)).?);
+    try expect(0, b.io[0x202]);
+    b.tick(7);
+    try expect(0x80, b.io[0x202]);
+    try expect(7, b.irq_delay);
+}
+
 test "KEYCNT recognizes held keys and does not retrigger a held chord" {
     var b = try init(&.{ 0, 0, 0, 0 });
     b.setKeys(3);
@@ -349,7 +450,8 @@ test "memory, keys and immediate DMA3" {
     b.write32(0x040000d4, 0x02000000);
     b.write32(0x040000d8, 0x06010000);
     b.write32(0x040000dc, 0x84000001);
-    try expect(@as(u8, 2), b.dma.step(&b));
+    try expect(@as(u8, 3), b.dma.step(&b));
+    b.tick(3);
     try expect(@as(u8, 8), b.dma.step(&b));
     try expect(@as(u32, 0x12345678), b.read32(0x06018000));
     try expect(@as(u8, 4), b.read8(0x040000df));

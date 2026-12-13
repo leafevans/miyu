@@ -24,7 +24,15 @@ window_y: u8 = 0,
 wy_match: bool = false,
 dot: u16 = 0,
 mode: u8 = 2,
-transfer_end: u16 = 252,
+x: u8 = 0,
+window: bool = false,
+window_x: u8 = 0,
+fetch_wait: u8 = 0,
+fifo: [8]u8 = @splat(0),
+fifo_left: u8 = 0,
+fifo_attr: u8 = 0,
+next_sprite: u8 = 0,
+last_tile: ?u8 = null,
 stat_high: bool = false,
 pending: u8 = 0,
 sprites: [10]u8 = @splat(0),
@@ -112,11 +120,41 @@ fn updateStat(s: *Self) void {
 pub fn tick(s: *Self, cycles: u8) u8 {
     var left: u16 = cycles;
     while (left != 0 and s.lcdc & 0x80 != 0) {
-        const end: u16 = switch (s.mode) {
-            2 => 80,
-            3 => s.transfer_end,
-            else => if (s.line == 153 and s.dot < 4) 4 else 456,
-        };
+        if (s.mode == 3) {
+            s.dot += 1;
+            left -= 1;
+            s.transfer();
+            if (s.x == 160) {
+                if (s.window) s.window_y += 1;
+                s.mode = 0;
+                s.updateStat();
+            }
+            continue;
+        }
+        if (s.mode == 2) {
+            if (s.dot == 0) {
+                s.count = 0;
+                if (s.line == s.wy) s.wy_match = true;
+            }
+            const until = @min(80, s.dot + left);
+            var index = s.dot / 2;
+            while (index < until / 2 and s.count < 10) : (index += 1)
+                s.scan(@intCast(index * 4));
+            left -= until - s.dot;
+            s.dot = until;
+            if (until == 80) {
+                s.mode = 3;
+                s.x = 0;
+                s.window = false;
+                s.fetch_wait = 12 + (s.scx & 7);
+                s.fifo_left = 0;
+                s.next_sprite = 0;
+                s.last_tile = null;
+                s.updateStat();
+            }
+            continue;
+        }
+        const end: u16 = if (s.line == 153 and s.dot < 4) 4 else 456;
         const step = @min(left, end - s.dot);
         s.dot += step;
         left -= step;
@@ -131,16 +169,6 @@ pub fn tick(s: *Self, cycles: u8) u8 {
                 s.wy_match = false;
             }
             s.mode = if (s.line < 144) 2 else 1;
-        } else if (s.mode == 2) {
-            if (s.line == s.wy) s.wy_match = true;
-            s.selectSprites();
-            // Approximate fetch stalls without simulating the pixel FIFO.
-            s.transfer_end = 252 + @as(u16, s.scx & 7) + s.count * 6;
-            if (s.windowVisible()) s.transfer_end += 6;
-            s.mode = 3;
-        } else if (s.mode == 3) {
-            s.draw();
-            s.mode = 0;
         }
         s.updateStat();
     }
@@ -157,20 +185,15 @@ fn height(s: *const Self) u8 {
     return if (s.lcdc & 4 == 0) 8 else 16;
 }
 
-fn selectSprites(s: *Self) void {
-    s.count = 0;
-    if (s.lcdc & 2 == 0) return;
-    var i: u8 = 0;
-    while (i < 160 and s.count < 10) : (i += 4) {
-        if ((s.line + 16) -% s.oam[i] >= s.height()) continue;
-        // DMG prefers smaller X, breaking ties in OAM order.
-        var j = s.count;
-        while (!s.cgb and j > 0 and s.oam[s.sprites[j - 1] + 1] > s.oam[i + 1]) : (j -= 1) {
-            s.sprites[j] = s.sprites[j - 1];
-        }
-        s.sprites[j] = i;
-        s.count += 1;
-    }
+fn scan(s: *Self, i: u8) void {
+    if ((s.line + 16) -% s.oam[i] >= s.height()) return;
+    // Fetch order is left to right even on CGB, where OAM index wins ties
+    // between overlapping nontransparent pixels regardless of X.
+    var j = s.count;
+    while (j > 0 and s.oam[s.sprites[j - 1] + 1] > s.oam[i + 1]) : (j -= 1)
+        s.sprites[j] = s.sprites[j - 1];
+    s.sprites[j] = i;
+    s.count += 1;
 }
 
 fn sample(s: *const Self, tile: usize, attr: u8, x: u8, y: u8) u8 {
@@ -191,30 +214,56 @@ fn color(s: *const Self, obj: bool, attr: u8, id: u8) u16 {
     return gray[(reg >> @intCast(id * 2)) & 3];
 }
 
-fn draw(s: *Self) void {
-    const window = s.windowVisible();
-    const row = @as(usize, s.line) * 160;
-    for (0..160) |pos| {
-        const x: u8 = @intCast(pos);
-        var bg: u8 = 0;
-        var attr: u8 = 0;
-        var pixel: u16 = 0x7fff;
-        if (s.cgb or s.lcdc & 1 != 0) {
-            const win = window and x + 7 >= s.wx;
-            const u = if (win) x + 7 - s.wx else x +% s.scx;
-            const v = if (win) s.window_y else s.line +% s.scy;
-            const flag: u8 = if (win) 0x40 else 8;
-            const base: usize = if (s.lcdc & flag == 0) 0x1800 else 0x1c00;
-            const map = base + @as(usize, v / 8) * 32 + u / 8;
-            var tile: usize = s.vram[0][map];
-            if (s.lcdc & 0x10 == 0 and tile < 128) tile += 256;
-            if (s.cgb) attr = s.vram[1][map];
-            bg = s.sample(tile, attr, u, if (attr & 0x40 != 0) ~v else v);
-            pixel = s.color(false, attr, bg);
-        }
-        for (s.sprites[0..s.count]) |i| {
-            const dx = (x + 8) -% s.oam[i + 1];
-            if (dx >= 8) continue;
+fn fill(s: *Self) void {
+    const u = if (s.window) s.window_x else s.x +% s.scx;
+    const v = if (s.window) s.window_y else s.line +% s.scy;
+    const flag: u8 = if (s.window) 0x40 else 8;
+    const base: usize = if (s.lcdc & flag == 0) 0x1800 else 0x1c00;
+    const map = base + @as(usize, v / 8) * 32 + u / 8;
+    var tile: usize = s.vram[0][map];
+    if (s.lcdc & 0x10 == 0 and tile < 128) tile += 256;
+    const attr = if (s.cgb) s.vram[1][map] else 0;
+    s.fifo_attr = attr;
+    s.fifo_left = 8 - (u & 7);
+    for (0..s.fifo_left) |i|
+        s.fifo[s.fifo_left - i - 1] = s.sample(tile, attr, u + @as(u8, @intCast(i)), if (attr & 0x40 != 0) ~v else v);
+}
+
+fn transfer(s: *Self) void {
+    if (s.fetch_wait != 0) {
+        s.fetch_wait -= 1;
+        return;
+    }
+    if (!s.window and s.windowVisible() and s.x == s.wx -| 7) {
+        s.window = true;
+        s.window_x = 7 -| s.wx;
+        s.fifo_left = 0;
+        s.fetch_wait = 5; // This dot plus five more to restart the fetcher.
+        s.last_tile = null;
+        return;
+    }
+    while (s.next_sprite < s.count) {
+        const sx = s.oam[s.sprites[s.next_sprite] + 1];
+        if (sx > s.x + 8) break;
+        s.next_sprite += 1;
+        if (!s.cgb and s.lcdc & 2 == 0) continue;
+        const pos = if (s.window) s.window_x else sx +% s.scx;
+        // The first OBJ on a tile must wait for the BG fetch in progress.
+        const extra = if (s.last_tile == pos / 8) 0 else 5 -| (pos & 7);
+        s.last_tile = pos / 8;
+        s.fetch_wait = 5 + extra;
+        return;
+    }
+    if (s.fifo_left == 0) s.fill();
+    s.fifo_left -= 1;
+    const enabled = s.cgb or s.lcdc & 1 != 0;
+    const bg = if (enabled) s.fifo[s.fifo_left] else 0;
+    var pixel: u16 = if (enabled) s.color(false, s.fifo_attr, bg) else 0x7fff;
+    var best: u8 = 255;
+    if (s.lcdc & 2 != 0) {
+        for (s.sprites[0..s.next_sprite]) |i| {
+            const dx = (s.x + 8) -% s.oam[i + 1];
+            if (dx >= 8 or i >= best) continue;
             const flags = s.oam[i + 3];
             const h = s.height();
             var dy = (s.line + 16) -% s.oam[i];
@@ -224,13 +273,38 @@ fn draw(s: *Self) void {
             if (h == 16) tile = (tile & 0xfe) | (dy >> 3);
             const id = s.sample(tile, flags, dx, dy);
             if (id == 0) continue;
-            if (bg == 0 or s.lcdc & 1 == 0 or (flags | attr) & 0x80 == 0)
-                pixel = s.color(true, flags, id);
-            break;
+            best = i;
+            if (bg == 0 or s.lcdc & 1 == 0 or (flags | s.fifo_attr) & 0x80 == 0)
+                pixel = s.color(true, flags, id)
+            else
+                pixel = s.color(false, s.fifo_attr, bg);
+            if (!s.cgb) break;
         }
-        s.pixels[row + pos] = pixel;
     }
-    if (window) s.window_y += 1;
+    s.pixels[@as(usize, s.line) * 160 + s.x] = pixel;
+    s.x += 1;
+    if (s.window) s.window_x += 1;
+}
+
+test "FIFO palette change affects only pixels yet to leave the FIFO" {
+    var s: Self = .{};
+    s.vram[0][0] = 0xff;
+    _ = s.tick(96);
+    s.write(0xff47, 0);
+    _ = s.tick(156);
+    try expect(s.pixels[3] == 0 and s.pixels[4] == 0x7fff);
+}
+
+test "fine scroll and same-tile sprites extend mode 3 without stretching the line" {
+    var s: Self = .{ .lcdc = 0x93, .scx = 3 };
+    s.oam[0..8].* = .{ 16, 8, 0, 0, 16, 8, 0, 0 };
+    _ = s.tick(255);
+    _ = s.tick(13);
+    try expect(s.mode == 3);
+    _ = s.tick(1);
+    try expect(s.mode == 0);
+    _ = s.tick(187);
+    try expect(s.mode == 2 and s.line == 1 and s.dot == 0);
 }
 
 test "STAT edges, transfer locks and VBlank" {

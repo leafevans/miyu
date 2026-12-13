@@ -49,6 +49,11 @@ fn Machine(comptime Cpu: type, comptime Bus: type, comptime period: u32) type {
         cycles: u64 = 0,
 
         pub fn step(self: *@This()) !u8 {
+            if (@hasDecl(Bus, "step")) {
+                const dots = try self.bus.step(&self.cpu);
+                self.cycles +%= dots;
+                return dots;
+            }
             const wait = if (@hasDecl(Bus, "pollInterrupt")) try self.bus.pollInterrupt(&self.cpu) else null;
             const elapsed = wait orelse if (@hasDecl(Bus, "stepCpu"))
                 try self.bus.stepCpu(&self.cpu)
@@ -88,6 +93,7 @@ pub const Core = union(enum) {
         switch (core) {
             .gb => |*m| {
                 m.bus.boot = firmware;
+                m.bus.firmware = firmware;
                 m.bus.video.write(0xff40, 0);
                 m.bus.io[15] = 0;
                 m.bus.divider = 0;
@@ -102,6 +108,16 @@ pub const Core = union(enum) {
             },
         }
         return core;
+    }
+
+    /// Caller owns the returned snapshot. ROM and firmware bytes are excluded.
+    pub fn saveState(self: *const Core, allocator: std.mem.Allocator) ![]u8 {
+        return @import("state.zig").encode(allocator, self);
+    }
+
+    /// Restore a snapshot for the same model, cartridge and firmware.
+    pub fn loadState(self: *Core, allocator: std.mem.Allocator, data: []const u8) !void {
+        try @import("state.zig").decode(allocator, self, data);
     }
 
     pub fn pc(self: *const Core) u32 {
@@ -208,4 +224,5 @@ test "RGB24 preserves channel order and expands five-bit components" {
 test {
     _ = @import("integration.zig");
     _ = @import("video_test.zig");
+    _ = @import("replay_test.zig");
 }

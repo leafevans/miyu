@@ -72,6 +72,7 @@ fn immediate(self: *Cpu, bus: anytype) u16 {
 }
 
 fn push(self: *Cpu, bus: anytype, v: u16) void {
+    if (@hasDecl(@TypeOf(bus.*), "idle")) bus.idle();
     self.sp -%= 1;
     bus.write(self.sp, @truncate(v >> 8));
     self.sp -%= 1;
@@ -161,8 +162,9 @@ fn prefix(self: *Cpu, bus: anytype) u8 {
 }
 
 pub fn step(self: *Cpu, bus: anytype) !u8 {
-    const requests = bus.read(0xff0f);
-    const pending = requests & bus.read(0xffff) & 31;
+    const irq_bus = if (@hasField(@TypeOf(bus.*), "irq_bus")) bus.irq_bus else bus;
+    const requests = irq_bus.read(0xff0f);
+    const pending = requests & irq_bus.read(0xffff) & 31;
     if (pending != 0) {
         self.halted = false;
         if (self.ime) {
@@ -170,7 +172,8 @@ pub fn step(self: *Cpu, bus: anytype) !u8 {
             self.enable_next = false;
             self.halt_bug = false;
             const irq: u3 = @intCast(@ctz(pending));
-            bus.write(0xff0f, requests & ~(@as(u8, 1) << irq));
+            irq_bus.write(0xff0f, requests & ~(@as(u8, 1) << irq));
+            if (@hasDecl(@TypeOf(bus.*), "idle")) bus.idle();
             self.push(bus, self.pc);
             self.pc = 0x40 + @as(u16, irq) * 8;
             return 20;
@@ -203,9 +206,9 @@ fn execute(self: *Cpu, bus: anytype, op: u8, pending: u8) !u8 {
                 return 20;
             },
             2 => {
-                _ = self.fetch(bus);
-                const key = if (self.cgb_mode) bus.read(0xff4d) else 0;
-                if (key & 1 != 0) bus.write(0xff4d, ~key & 0x80) else self.halted = true;
+                // STOP has a padding byte but only one opcode fetch cycle.
+                self.pc +%= 1;
+                if (@hasDecl(@TypeOf(bus.*), "stop")) bus.stop() else self.halted = true;
                 return 4;
             },
             else => {
@@ -281,6 +284,7 @@ fn execute(self: *Cpu, bus: anytype, op: u8, pending: u8) !u8 {
         },
         0xc0, 0xc8, 0xd0, 0xd8 => {
             if (!self.cond(cc)) return 8;
+            if (@hasDecl(@TypeOf(bus.*), "idle")) bus.idle();
             self.pc = self.pop(bus);
             return 20;
         },

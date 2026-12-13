@@ -8,6 +8,7 @@ const Mapper = enum { plain, mbc1, mbc2, mbc3, mbc5 };
 audio: @import("audio.zig") = .{},
 video: @import("gb_video.zig") = .{},
 rom: []const u8,
+firmware: ?[]const u8 = null,
 boot: ?[]const u8 = null,
 mapper: Mapper,
 rom_bank: u16 = 1,
@@ -23,6 +24,14 @@ divider: u16 = 0xab00,
 reload: u8 = 0,
 serial: u16 = 0,
 dma: u16 = 0,
+dma_source: u16 = 0,
+dma_restart: bool = false,
+hblank_dma: bool = false,
+hdma_left: u8 = 0,
+hdma_half: bool = false,
+half_dot: u1 = 0,
+switch_wait: u16 = 0,
+stopped: bool = false,
 rtc: [5]u8 = @splat(0),
 snapshot: [5]u8 = @splat(0),
 latched: bool = false,
@@ -150,14 +159,31 @@ fn updateKeys(self: *Self, keys: u8, lines: u8) void {
     const old = self.joypad();
     self.keys = keys;
     self.io[0] = lines & 0x30;
-    if (old & ~self.joypad() & 15 != 0) self.io[15] |= 16;
+    if (old & ~self.joypad() & 15 != 0) {
+        self.io[15] |= 16;
+        self.stopped = false;
+    }
 }
 
 pub fn setKeys(self: *Self, keys: u8) void {
     self.updateKeys(keys, self.io[0]);
 }
 
+fn blocked(self: *const Self, addr: u16) bool {
+    if (self.dma == 0 or (self.dma > 640 and !self.dma_restart) or addr >= 0xff00) return false;
+    if (addr >= 0xfe00) return true;
+    const vram = addr >= 0x8000 and addr < 0xa000;
+    if (vram or (self.dma_source >= 0x8000 and self.dma_source < 0xa000))
+        return vram and self.dma_source >= 0x8000 and self.dma_source < 0xa000;
+    return !self.video.cgb or (addr >= 0xc000) == (self.dma_source >= 0xc000);
+}
+
 pub fn read(self: *Self, addr: u16) u8 {
+    if (self.blocked(addr)) return 0xff;
+    return self.readMapped(addr);
+}
+
+fn readMapped(self: *Self, addr: u16) u8 {
     if (self.boot) |image| {
         if (addr < 0x100 or (addr >= 0x200 and addr < image.len)) return image[addr];
         if (addr == 0xff50) return 0xfe;
@@ -188,6 +214,7 @@ pub fn read(self: *Self, addr: u16) u8 {
 }
 
 pub fn write(self: *Self, addr: u16, v: u8) void {
+    if (self.blocked(addr)) return;
     if (addr == 0xff50 and v != 0) self.boot = null;
     const reg = &self.io[addr & 255];
     switch (addr) {
@@ -211,6 +238,8 @@ pub fn write(self: *Self, addr: u16, v: u8) void {
         },
         0xff46 => {
             reg.* = v;
+            self.dma_restart = self.dma != 0;
+            self.dma_source = @as(u16, if (v >= 0xe0) v & 0xdf else v) << 8;
             self.dma = 644;
         },
         0xff4d => if (self.video.cgb) {
@@ -225,9 +254,12 @@ pub fn write(self: *Self, addr: u16, v: u8) void {
                 return;
             }
             reg.* = v & 127;
-            if (v < 128 or self.video.read(0xff40) & 128 == 0) {
-                while (reg.* < 128) self.copyBlock();
-            } else if (self.video.read(0xff41) & 3 == 0) self.copyBlock();
+            self.io[0x52] &= 0xf0;
+            self.io[0x53] &= 31;
+            self.io[0x54] &= 0xf0;
+            self.hblank_dma = v >= 128 and self.video.lcdc & 128 != 0;
+            self.hdma_half = false;
+            if (!self.hblank_dma or self.video.mode == 0) self.hdma_left = 16;
         },
         0xff70 => if (self.video.cgb) {
             reg.* = v & 7;
@@ -238,19 +270,82 @@ pub fn write(self: *Self, addr: u16, v: u8) void {
     }
 }
 
-fn copyBlock(self: *Self) void {
-    var src = @as(u16, self.io[0x51]) << 8 | (self.io[0x52] & 0xf0);
-    var dst = @as(u16, self.io[0x53] & 31) << 8 | (self.io[0x54] & 0xf0);
-    for (0..16) |_| {
-        self.video.vram[self.video.bank][dst] = self.read(src);
-        src +%= 1;
-        dst += 1;
+const Cpu = @import("sm83.zig");
+
+// Interrupt arbitration is internal. Instruction accesses, including stack
+// writes, sample the external bus at the end of their own M-cycle.
+const Timed = struct {
+    irq_bus: *Self,
+    elapsed: u8 = 0,
+
+    pub fn idle(t: *Timed) void {
+        t.irq_bus.tick(4);
+        t.elapsed += 4;
     }
-    self.io[0x51] = @truncate(src >> 8);
-    self.io[0x52] = @truncate(src);
-    self.io[0x53] = @truncate(dst >> 8);
-    self.io[0x54] = @truncate(dst);
-    self.io[0x55] -%= 1;
+
+    pub fn read(t: *Timed, addr: u16) u8 {
+        t.idle();
+        return t.irq_bus.read(addr);
+    }
+
+    pub fn write(t: *Timed, addr: u16, value: u8) void {
+        t.idle();
+        t.irq_bus.write(addr, value);
+    }
+
+    pub fn stop(t: *Timed) void {
+        t.irq_bus.stop();
+    }
+};
+
+pub fn stop(self: *Self) void {
+    self.write(0xff04, 0);
+    if (self.video.cgb and self.io[0x4d] & 1 != 0) {
+        self.io[0x4d] = ~self.io[0x4d] & 0x80;
+        self.switch_wait = 2050;
+    } else self.stopped = self.joypad() & 15 == 15;
+}
+
+fn speed(self: *const Self) u1 {
+    return @intCast(self.io[0x4d] >> 7);
+}
+
+/// Return base-clock dots, not CPU T-cycles. All devices are already advanced.
+pub fn step(self: *Self, cpu: *Cpu) !u8 {
+    const shift = self.speed();
+    if (self.stopped) {
+        self.tickClock(4);
+        return 4;
+    }
+    if (self.switch_wait != 0) {
+        self.switch_wait -= 1;
+        const dots = @as(u8, 4) >> (shift ^ 1);
+        self.tickBase(dots);
+        return dots;
+    }
+    if (self.hdma_left != 0) {
+        self.tick(4);
+        return @as(u8, 4) >> shift;
+    }
+    var bus: Timed = .{ .irq_bus = self };
+    const cycles = try cpu.step(&bus);
+    if (cycles > bus.elapsed) self.tick(cycles - bus.elapsed);
+    return cycles >> shift;
+}
+
+fn copyByte(self: *Self) void {
+    const src = @as(u16, self.io[0x51]) << 8 | self.io[0x52];
+    const dst = @as(u16, self.io[0x53]) << 8 | self.io[0x54];
+    self.video.vram[self.video.bank][dst & 0x1fff] = self.readMapped(src);
+    self.io[0x51] = @truncate((src +% 1) >> 8);
+    self.io[0x52] +%= 1;
+    self.io[0x53] = @truncate((dst +% 1) >> 8);
+    self.io[0x54] +%= 1;
+    self.hdma_left -= 1;
+    if (self.hdma_left == 0) {
+        self.io[0x55] -%= 1;
+        if (self.io[0x55] < 128 and !self.hblank_dma) self.hdma_left = 16;
+    }
 }
 
 fn timerHigh(self: *Self) bool {
@@ -277,7 +372,9 @@ fn second(self: *Self) void {
 }
 
 pub fn tick(self: *Self, cycles: u8) void {
-    self.audio.tick(cycles, 0, 0);
+    const total = @as(u16, cycles) + self.half_dot;
+    const dots: u8 = @intCast(total >> self.speed());
+    self.half_dot = @truncate(total & self.speed());
     if (self.serial != 0) {
         self.serial -|= cycles;
         if (self.serial == 0) {
@@ -303,10 +400,41 @@ pub fn tick(self: *Self, cycles: u8) void {
             self.dma -= 1;
             if (self.dma < 640 and self.dma % 4 == 0) {
                 const i = 159 - self.dma / 4;
-                self.video.oam[i] = self.read(@as(u16, self.io[0x46]) << 8 | i);
+                const src = self.dma_source | i;
+                self.video.oam[i] = if (src >= 0x8000 and src < 0xa000)
+                    self.video.vram[self.video.bank][src & 0x1fff]
+                else
+                    self.readMapped(src);
             }
         }
     }
+    self.tickBase(dots);
+}
+
+fn tickBase(self: *Self, dots: u8) void {
+    self.audio.tick(dots, 0, 0);
+    self.tickClock(dots);
+    if (self.io[0x55] >= 128) {
+        self.io[15] |= self.video.tick(dots);
+        return;
+    }
+    if (self.video.lcdc & 128 == 0) {
+        self.hblank_dma = false;
+        if (self.hdma_left == 0) self.hdma_left = 16;
+    }
+    for (0..dots) |_| {
+        if (self.hdma_left != 0) {
+            self.hdma_half = !self.hdma_half;
+            if (!self.hdma_half) self.copyByte();
+        }
+        const mode = self.video.mode;
+        self.io[15] |= self.video.tick(1);
+        if (mode == 3 and self.video.mode == 0 and self.hblank_dma and self.io[0x55] < 128)
+            self.hdma_left = 16;
+    }
+}
+
+fn tickClock(self: *Self, cycles: u8) void {
     if (self.hasClock() and self.rtc[4] & 64 == 0) {
         self.rtc_cycles += cycles;
         if (self.rtc_cycles >= 4194304) {
@@ -314,9 +442,84 @@ pub fn tick(self: *Self, cycles: u8) void {
             self.second();
         }
     }
-    const wait_hblank = self.io[0x55] < 128 and self.video.read(0xff41) & 3 != 0;
-    self.io[15] |= self.video.tick(cycles);
-    if (wait_hblank and self.video.read(0xff41) & 3 == 0) self.copyBlock();
+}
+
+test "KEY1 switches only through STOP and splits timer and LCD clocks" {
+    var rom: [0x8000]u8 = @splat(0);
+    rom[0x100] = 0x10;
+    rom[0x103] = 0x10;
+    var bus = try init(&rom, true);
+    var cpu = Cpu.init(true);
+    bus.write(0xff4d, 0x81);
+    try expect(bus.read(0xff4d) == 0x7f);
+    try expect(try bus.step(&cpu) == 4 and cpu.pc == 0x102);
+    try expect(bus.read(0xff4d) == 0xfe and bus.divider == 0);
+    for (0..2050) |_| _ = try bus.step(&cpu);
+    const dot = bus.video.dot;
+    try expect(try bus.step(&cpu) == 2 and bus.divider == 4 and bus.video.dot == dot + 2);
+    bus.write(0xff4d, 1);
+    try expect(try bus.step(&cpu) == 2 and bus.read(0xff4d) == 0x7e);
+}
+
+test "STOP freezes the divider and wakes on selected joypad edge without IE" {
+    var rom: [0x8000]u8 = @splat(0);
+    rom[0x100] = 0x10;
+    var bus = try init(&rom, false);
+    var cpu = Cpu.init(false);
+    _ = try bus.step(&cpu);
+    _ = try bus.step(&cpu);
+    try expect(bus.stopped and cpu.pc == 0x102 and bus.divider == 0);
+    bus.setKeys(1);
+    _ = try bus.step(&cpu);
+    try expect(cpu.pc == 0x103);
+}
+
+test "GDMA holds CPU for 32 dots at either speed and wraps VRAM" {
+    const rom: [0x8000]u8 = @splat(0);
+    for (0..2) |shift| {
+        var bus = try init(&rom, true);
+        var cpu = Cpu.init(true);
+        bus.io[0x4d] = @intCast(128 * shift);
+        bus.write(0xc010, 42);
+        bus.write(0xff51, 0xc0);
+        bus.write(0xff53, 0xff);
+        bus.write(0xff54, 0xff);
+        bus.write(0xff55, 1);
+        var dots: u16 = 0;
+        while (bus.read(0xff55) != 255) dots += try bus.step(&cpu);
+        try expect(dots == 64 and bus.video.vram[0][0] == 42 and cpu.pc == 0x100);
+    }
+}
+
+test "HBlank DMA waits for transfer completion and cancels between blocks" {
+    const rom: [0x8000]u8 = @splat(0);
+    var bus = try init(&rom, true);
+    bus.write(0xc000, 42);
+    bus.write(0xff51, 0xc0);
+    bus.write(0xff55, 0x81);
+    bus.tick(253);
+    try expect(bus.hdma_left == 16 and bus.video.vram[0][0] == 0);
+    bus.tick(31);
+    try expect(bus.hdma_left == 0 and bus.video.vram[0][0] == 42);
+    bus.write(0xff55, 0);
+    try expect(bus.read(0xff55) == 0x80);
+}
+
+test "OAM DMA starts on the LDH write cycle and leaves CGB cartridge bus free" {
+    var rom: [0x8000]u8 = @splat(0);
+    rom[0x100] = 0xe0;
+    rom[0x101] = 0x46;
+    var bus = try init(&rom, true);
+    var cpu = Cpu.init(true);
+    cpu.a = 0xc0;
+    bus.write(0xc000, 42);
+    try expect(try bus.step(&cpu) == 12 and bus.dma == 644);
+    bus.tick(4);
+    try expect(bus.read(0xc000) == 255 and bus.read(0x100) == 0xe0);
+    bus.tick(4);
+    try expect(bus.video.oam[0] == 42);
+    for (0..3) |_| bus.tick(212);
+    try expect(bus.read(0xc000) == 42);
 }
 
 test "timer reload and keypad falling edge" {
@@ -372,5 +575,6 @@ test "DMA bypasses CPU video locks" {
     bus.write(0xff4f, 1);
     bus.write(0xff51, 0xc0);
     bus.write(0xff55, 0);
+    bus.tick(32);
     try expect(bus.video.vram[1][0] == 42 and bus.read(0xff55) == 255);
 }

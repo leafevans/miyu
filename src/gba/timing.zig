@@ -4,6 +4,7 @@ const std = @import("std");
 const Timing = @This();
 
 next: ?u32 = null,
+pipeline: bool = false,
 credit: u8 = 0,
 debt: u8 = 0,
 first: [3]u8 = @splat(5),
@@ -24,7 +25,18 @@ pub fn configure(t: *Timing, control: u16) void {
 
 pub fn flush(t: *Timing) void {
     t.next = null;
+    t.pipeline = false;
     t.credit = 0;
+}
+
+// The core already counts the two refill accesses as single cycles.
+// Subsequent fetches are two slots ahead of the executing instruction.
+pub fn refill(t: *Timing, pc: u32, width: u32) u8 {
+    t.flush();
+    const first = t.fetch(pc, width);
+    const second = t.fetch(pc +% width, width);
+    t.pipeline = true;
+    return first + second - 2;
 }
 
 pub fn cost(t: *const Timing, addr: u32, width: u32, sequential: bool) u8 {
@@ -66,18 +78,24 @@ pub fn View(comptime Bus: type) type {
     return struct {
         const Self = @This();
         bus: *Bus,
-        fetched: bool = false,
+        fallthrough: ?u32 = null,
+        thumb: bool = false,
+        data_count: u8 = 0,
         next_data: ?u32 = null,
         extra: u16 = 0,
         idle_cycles: u16 = 0,
 
         fn access(self: *Self, addr: u32, width: u32) void {
             const t = &self.bus.timing;
-            if (!self.fetched) {
-                self.fetched = true;
-                self.extra = t.fetch(addr, width) - 1;
+            if (self.fallthrough == null) {
+                self.fallthrough = addr +% width;
+                self.thumb = width == 2;
+                const ahead = addr +% (2 * width);
+                if (t.pipeline and t.next != ahead) t.flush();
+                self.extra = t.fetch(if (t.pipeline) ahead else addr, width) - 1;
                 return;
             }
+            self.data_count += 1;
             const cycles = t.cost(addr, width, self.next_data == addr);
             self.next_data = addr +% width;
             self.extra += cycles - 1;
@@ -90,9 +108,11 @@ pub fn View(comptime Bus: type) type {
             const t = &self.bus.timing;
             errdefer t.flush();
             const base = try cpu.step(self);
-            if (t.next != cpu.r[15]) t.flush() else {
-                if (self.next_data == null) self.idle_cycles += base - 1;
-                t.idle(self.idle_cycles);
+            const thumb = cpu.cpsr & 0x20 != 0;
+            if (self.fallthrough != cpu.r[15] or self.thumb != thumb) {
+                self.extra += t.refill(cpu.r[15], if (thumb) 2 else 4);
+            } else {
+                t.idle(self.idle_cycles + (base -| (self.data_count + 1)));
             }
             // A full register list in slow ROM can exceed the u8 step budget.
             const total = self.extra + base;

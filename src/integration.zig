@@ -46,6 +46,8 @@ test "native ARM and Thumb SWI and IRQ return through firmware vectors" {
         bus.write16(0x04000200, 1);
         bus.write16(0x04000208, 1);
         bus.io[0x202] = 1;
+        bus.halted = true;
+        try std.testing.expectEqual(7, try core.step());
         _ = try core.step();
         try expect(core.pc() == 0x18 and cpu.cpsr == 0x92);
         _ = try core.step();
@@ -142,7 +144,8 @@ test "IntrWait consumes selected flags only and ignores unacknowledged timer IRQ
     for ([_]u16{ 1, 8, 0 }) |mask| {
         var regs = [4]u32{ 1, mask, 0, 0 };
         _ = try bus.swi(4, &regs);
-        for (0..180) |_| _ = try core.step();
+        const until = core.gba.cycles + 180;
+        while (core.gba.cycles < until) _ = try core.step();
         try expect(bus.wait_mask == mask and core.gba.cpu.r[15] == 0x08000004);
     }
     try expect(bus.read16(0x03007ff8) == 0);
@@ -255,12 +258,12 @@ test "HBlank DMA0 preempts DMA3 while CPU stalls and timers advance" {
     b.write32(0x040000d4, 0x08000000);
     b.write32(0x040000d8, 0x03000020);
     b.write32(0x040000dc, 0xc0000003);
-    b.dot = 1002;
-    try std.testing.expectEqual(2, try core.step());
+    b.dot = 1001;
+    try std.testing.expectEqual(3, try core.step());
     try expect(b.timing.next == null and b.timing.credit == 0);
     try std.testing.expectEqual(4, try core.step());
     try expect(b.dot == 1008 and b.read16(0x03000020) == 0x0201);
-    try std.testing.expectEqual(2, try core.step());
+    try std.testing.expectEqual(3, try core.step());
     try expect(b.read16(0x04000202) == 0);
     try std.testing.expectEqual(2, try core.step());
     try expect(b.read16(0x03000010) == 0xabcd and b.read16(0x04000202) == 0x80);
@@ -268,9 +271,11 @@ test "HBlank DMA0 preempts DMA3 while CPU stalls and timers advance" {
     try expect(b.read16(0x04000202) == 0x80);
     try std.testing.expectEqual(3, try core.step());
     try expect(b.read16(0x04000202) == 0x480 and b.read16(0x03000024) == 0x0605);
-    try expect(core.pc() == 0x08000000 and b.read16(0x04000100) == 17);
+    try expect(core.pc() == 0x08000000 and b.read16(0x04000100) == 19);
     b.write16(0x04000200, 0x480);
     b.write16(0x04000208, 1);
+    b.halted = true;
+    try std.testing.expectEqual(7, try core.step());
     _ = try core.step();
     try expect(core.pc() == 0x18);
 }
@@ -288,7 +293,7 @@ test "VBlank repeat reloads destination and stops after disable" {
         b.io[6] = 159;
         b.dot = 1231;
         b.tick(1);
-        try std.testing.expectEqual(2, try core.step());
+        try std.testing.expectEqual(3, try core.step());
         try std.testing.expectEqual(4, try core.step());
         try expect(b.read32(0x03000000) == value and b.read8(0x040000c7) == 0x92);
     }
@@ -353,6 +358,24 @@ test "audio clock stays synchronized across three video frames" {
     }
 }
 
+test "ARM and Thumb dispatch VRAM RLE through the GBA bus" {
+    const core = try std.testing.allocator.create(Core);
+    defer std.testing.allocator.destroy(core);
+    for ([_]bool{ false, true }) |thumb| {
+        const rom = if (thumb) [4]u8{ 0x15, 0xdf, 0, 0 } else [4]u8{ 0, 0, 0x15, 0xef };
+        core.* = try .init(.gba, &rom);
+        const m = &core.gba;
+        if (thumb) m.cpu.cpsr |= 0x20;
+        m.cpu.r[0] = 0x02000000;
+        m.cpu.r[1] = 0x06000000;
+        m.bus.write32(0x02000000, 0x00000430);
+        m.bus.write16(0x02000004, 0x5a81);
+        _ = try core.step();
+        try std.testing.expectEqual(0x5a5a5a5a, m.bus.read32(0x06000000));
+        try expect(m.bus.read16(0x06000004) == 0);
+    }
+}
+
 test "masked IRQ wakes HALT without taking the exception" {
     const core = try std.testing.allocator.create(Core);
     defer std.testing.allocator.destroy(core);
@@ -367,6 +390,12 @@ test "masked IRQ wakes HALT without taking the exception" {
         _ = try core.step();
         try expect(bus.halted);
         bus.write16(0x04000200, 8);
+        const start = core.gba.cycles;
+        while (core.gba.cycles - start < 7) {
+            _ = try core.step();
+            try expect(bus.halted);
+        }
+        try std.testing.expectEqual(7, core.gba.cycles - start);
         _ = try core.step();
         try expect(!bus.halted and core.gba.cpu.r[0] == 1);
         try expect(bus.read16(0x04000202) == 8);
@@ -391,7 +420,8 @@ test "timer wakes HALT, dispatches IRQ and restores ARM and Thumb contexts" {
         bus.write16(0x04000208, 1);
         bus.write32(0x04000100, 0x00c0ff80);
         bus.write8(0x04000301, 0);
-        for (0..128) |_| _ = try core.step();
+        try std.testing.expectEqual(128, try core.step());
+        try std.testing.expectEqual(7, try core.step());
         try expect(bus.halted and cpu.r[15] == before.r[15]);
         _ = try core.step();
         try expect(!bus.halted and cpu.r[15] == 0x18 and cpu.cpsr & 0xff == 0x92);
@@ -455,6 +485,6 @@ test "GBA: ARM stores to DISPCNT and mode 3 VRAM" {
     for (1..4) |n| {
         const frame = try core.runFrame();
         try expect(frame.pixels[0] == 31 and frame.pixels[1] == 0);
-        try expect(core.gba.cycles - n * 280896 < 10); // non-sequential ARM branch
+        try expect(core.gba.cycles - n * 280896 < 20); // non-sequential ARM branch
     }
 }
