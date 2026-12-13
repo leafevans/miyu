@@ -6,6 +6,7 @@ const Mapper = enum { plain, mbc1, mbc2, mbc3, mbc5 };
 
 video: @import("gb_video.zig") = .{},
 rom: []const u8,
+boot: ?[]const u8 = null,
 mapper: Mapper,
 rom_bank: u16 = 1,
 ram_bank: u8 = 0,
@@ -129,6 +130,10 @@ pub fn setKeys(self: *Self, keys: u8) void {
 }
 
 pub fn read(self: *Self, addr: u16) u8 {
+    if (self.boot) |image| {
+        if (addr < 0x100 or (addr >= 0x200 and addr < image.len)) return image[addr];
+        if (addr == 0xff50) return 0xfe;
+    }
     const v = self.io[addr & 255];
     return switch (addr) {
         0...0x7fff => blk: {
@@ -154,6 +159,7 @@ pub fn read(self: *Self, addr: u16) u8 {
 }
 
 pub fn write(self: *Self, addr: u16, v: u8) void {
+    if (addr == 0xff50 and v != 0) self.boot = null;
     const reg = &self.io[addr & 255];
     switch (addr) {
         0...0x7fff => self.select(addr, v),

@@ -6,6 +6,7 @@ const Timing = @import("gba/timing.zig");
 const Self = @This();
 
 rom: []const u8,
+firmware: ?[]const u8 = null,
 timing: Timing = .{},
 ewram: [0x40000]u8 = @splat(0),
 iwram: [0x8000]u8 = @splat(0),
@@ -59,6 +60,7 @@ fn videoOffset(self: *Self, addr: u32) ?usize {
 
 pub fn read8(self: *Self, addr: u32) u8 {
     return switch (addr >> 24) {
+        0 => if (self.firmware) |image| (if (addr < image.len) image[addr] else 0) else 0,
         2 => self.ewram[addr & 0x3ffff],
         3 => self.iwram[addr & 0x7fff],
         4 => if (addr < 0x04000400) self.io[addr & 0x3ff] else 0,
@@ -141,7 +143,7 @@ pub fn pollInterrupt(self: *Self, cpu: anytype) !?u8 {
 
 pub fn read32(self: *Self, addr: u32) u32 {
     // Synthetic IRQ vector. Use the normal ARM decoder for stack and return.
-    if (addr >= 0x18 and addr < 0x30) {
+    if (self.firmware == null and addr >= 0x18 and addr < 0x30) {
         const vector = [_]u32{
             0xe92d500f, // push {r0-r3,r12,lr}
             0xe3a00301, // mov r0, #0x04000000

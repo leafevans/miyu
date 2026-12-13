@@ -4,6 +4,55 @@ const std = @import("std");
 const Core = @import("root.zig").Core;
 const expect = std.testing.expect;
 
+test "boot image sizes and irreversible CGB overlay with cartridge header gap" {
+    const core = try std.testing.allocator.create(Core);
+    defer std.testing.allocator.destroy(core);
+    var rom: [32768]u8 = @splat(0);
+    rom[0x100] = 42;
+    const image: [2304]u8 = @splat(7);
+    try std.testing.expectError(error.InvalidBiosSize, Core.initWithBios(.gb, &rom, &image));
+    try std.testing.expectError(error.InvalidBiosSize, Core.initWithBios(.gba, &rom, &image));
+    core.* = try .initWithBios(.gbc, &rom, &image);
+    const bus = &core.gb.bus;
+    try expect(core.pc() == 0 and bus.read(0) == 7 and bus.read(0x100) == 42);
+    try expect(bus.read(0x200) == 7 and bus.read(0x8ff) == 7 and bus.read(0x900) == 0);
+    bus.write(0xff50, 0);
+    try expect(bus.read(0) == 7);
+    bus.write(0xff50, 0x11);
+    bus.write(0xff50, 0);
+    try expect(bus.read(0) == 0 and bus.read(0x200) == 0);
+}
+
+test "native ARM and Thumb SWI and IRQ return through firmware vectors" {
+    const core = try std.testing.allocator.create(Core);
+    defer std.testing.allocator.destroy(core);
+    var image: [16384]u8 = @splat(0);
+    std.mem.writeInt(u32, image[8..12], 0xe1b0f00e, .little); // movs pc,lr
+    std.mem.writeInt(u32, image[24..28], 0xe25ef004, .little); // subs pc,lr,#4
+    for ([_]bool{ false, true }) |thumb| {
+        const rom = if (thumb) [4]u8{ 2, 0xdf, 0, 0 } else [4]u8{ 0, 0, 2, 0xef };
+        core.* = try .initWithBios(.gba, &rom, &image);
+        const cpu = &core.gba.cpu;
+        const bus = &core.gba.bus;
+        try expect(core.pc() == 0 and cpu.cpsr == 0xd3);
+        const mode: u32 = if (thumb) 0x3f else 0x1f;
+        cpu.cpsr = mode;
+        cpu.r[15] = 0x08000000;
+        const return_pc: u32 = if (thumb) 0x08000002 else 0x08000004;
+        _ = try core.step();
+        try expect(core.pc() == 8 and cpu.cpsr == 0x93 and !bus.halted);
+        _ = try core.step();
+        try expect(core.pc() == return_pc and cpu.cpsr == mode);
+        bus.write16(0x04000200, 1);
+        bus.write16(0x04000208, 1);
+        bus.io[0x202] = 1;
+        _ = try core.step();
+        try expect(core.pc() == 0x18 and cpu.cpsr == 0x92);
+        _ = try core.step();
+        try expect(core.pc() == return_pc and cpu.cpsr == mode);
+    }
+}
+
 test "reject truncated ROMs before the first fetch" {
     inline for (.{ .gb, .gbc, .gba }) |model| {
         try std.testing.expectError(error.InvalidRom, Core.init(model, &.{}));

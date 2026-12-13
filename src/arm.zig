@@ -192,6 +192,14 @@ fn status(s: *Cpu, op: u32, value: u32) !void {
 }
 
 fn swi(s: *Cpu, bus: anytype, id: u8) !u8 {
+    if (@hasDecl(@TypeOf(bus.*), "nativeBios") and bus.nativeBios()) {
+        const old = s.cpsr;
+        try s.switchStatus((old & ~@as(u32, 0x3f)) | 0x93);
+        (try s.spsr()).* = old;
+        s.r[14] = s.r[15];
+        s.r[15] = 8;
+        return 3;
+    }
     if (@hasDecl(@TypeOf(bus.*), "swi")) return bus.swi(id, s.r[0..4]);
     return unsupported;
 }

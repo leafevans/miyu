@@ -3,6 +3,25 @@
 const std = @import("std");
 
 pub const Model = enum { gb, gbc, gba };
+
+/// Accept custom images of the correct size. MD5 identifies known revisions only.
+pub fn knownFirmware(model: Model, bytes: []const u8) !bool {
+    const size: usize = switch (model) {
+        .gb => 256,
+        .gbc => 2304,
+        .gba => 16384,
+    };
+    if (bytes.len != size) return error.InvalidBiosSize;
+    const expected = switch (model) {
+        .gb => "32fbbd84168d3482956eb3c5051637f5",
+        .gbc => "dbfce9db9deaa2567f6a84fde55f9680",
+        .gba => "a860e8c0b6d573d191e4ec7db1b1e4f6",
+    };
+    var digest: [16]u8 = undefined;
+    std.crypto.hash.Md5.hash(bytes, &digest, .{});
+    return std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), expected);
+}
+
 pub const Frame = struct {
     width: u16,
     height: u16,
@@ -59,6 +78,36 @@ pub const Core = union(enum) {
         return switch (model) {
             .gb, .gbc => .{ .gb = .{ .cpu = .init(cgb), .bus = try .init(rom, cgb) } },
             .gba => .{ .gba = .{ .cpu = .{}, .bus = try .init(rom) } },
+        };
+    }
+
+    /// Both images are borrowed. Reset into firmware instead of skipping startup.
+    pub fn initWithBios(model: Model, rom: []const u8, firmware: []const u8) !Core {
+        _ = try knownFirmware(model, firmware);
+        var core = try init(model, rom);
+        switch (core) {
+            .gb => |*m| {
+                m.bus.boot = firmware;
+                m.bus.video.write(0xff40, 0);
+                m.bus.io[15] = 0;
+                m.bus.divider = 0;
+                m.cpu = .{ .pc = 0, .sp = 0, .a = 0, .f = 0, .bc = 0, .de = 0, .hl = 0, .cgb_mode = model == .gbc };
+            },
+            .gba => |*m| {
+                m.bus.firmware = firmware;
+                m.bus.io[0x300] = 0;
+                m.cpu.r = @splat(0);
+                m.cpu.banks = @splat(@splat(0));
+                m.cpu.cpsr = 0xd3;
+            },
+        }
+        return core;
+    }
+
+    pub fn pc(self: *const Core) u32 {
+        return switch (self.*) {
+            .gb => |*m| m.cpu.pc,
+            .gba => |*m| m.cpu.r[15],
         };
     }
 

@@ -100,6 +100,10 @@ pub fn View(comptime Bus: type) type {
             return @intCast(@min(total, 255));
         }
 
+        pub fn nativeBios(self: *Self) bool {
+            return self.bus.firmware != null;
+        }
+
         pub fn swi(self: *Self, id: u8, regs: *[4]u32) !u8 {
             self.bus.timing.flush();
             return self.bus.swi(id, regs);
