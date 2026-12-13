@@ -441,11 +441,31 @@ test "timer wakes HALT, dispatches IRQ and restores ARM and Thumb contexts" {
         try expect(bus.halted and cpu.r[15] == before.r[15]);
         _ = try core.step();
         try expect(!bus.halted and cpu.r[15] == 0x18 and cpu.cpsr & 0xff == 0x92);
-        for (0..9) |_| _ = try core.step();
+        // Bound the handler without depending on the synthetic BIOS instruction count.
+        for (0..16) |_| {
+            if (cpu.cpsr & 31 != 0x12) break;
+            _ = try core.step();
+        }
         try expect(bus.read16(0x04000202) == 0);
         try expect(cpu.cpsr == before.cpsr);
         try std.testing.expectEqualSlices(u32, &before.r, &cpu.r);
     }
+}
+
+test "internal serial clock completes during HALT and raises IF bit seven" {
+    const core = try std.testing.allocator.create(Core);
+    defer std.testing.allocator.destroy(core);
+    core.* = try .init(.gba, &.{ 0, 0, 0, 0 });
+    const b = &core.gba.bus;
+    b.write16(0x04000134, 0);
+    b.write16(0x04000200, 0x80);
+    b.write16(0x04000128, 0x4083);
+    b.halted = true;
+    try std.testing.expectEqual(64, try core.step());
+    try expect(b.read16(0x04000202) == 0x80 and b.read8(0x0400012a) == 0xff);
+    try std.testing.expectEqual(7, try core.step());
+    _ = try core.step();
+    try expect(!b.halted);
 }
 
 test "WAITCNT feeds CPU cycles into video and distinguishes data from fetch" {

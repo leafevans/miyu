@@ -4,6 +4,8 @@ Changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+- Refine ARM prefetch, timer IRQs, BIOS transfers, audio triggers and GB rendering. Add standalone SIO and replay smoke tests. Snapshot v3 replaces v2.
+
 - Improve DMG boot, DMA, LCD, GBA interrupt timing, BIOS services and audio. Add HuC1, MBC30 and rumble state.
 - Snapshot version 2 replaces version 1. Battery files are unaffected.
 - Add Windows ROM workload comparisons with the mGBA libretro core.

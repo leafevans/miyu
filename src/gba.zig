@@ -29,6 +29,8 @@ pending: ?bios.Transfer = null,
 timer_phase: u10 = 0,
 timer_reload: [8]u8 = @splat(0),
 timers_enabled: u8 = 0,
+timer_reloaded: u8 = 0,
+sio: @import("gba/sio.zig") = .{},
 dma: @import("gba/dma.zig") = .{},
 
 // ROM is borrowed. Start with the post-BIOS identity BG2/BG3 transforms.
@@ -58,6 +60,10 @@ fn videoOffset(self: *Self, addr: u32) ?usize {
 }
 
 pub fn read8(self: *Self, addr: u32) u8 {
+    switch (addr) {
+        0x04000120...0x0400012b, 0x04000134...0x04000135, 0x04000140...0x04000141, 0x04000150...0x04000159 => return self.sio.read(@truncate(addr)),
+        else => {},
+    }
     if (addr >= 0x04000060 and addr <= 0x040000a7) return self.audio.read(@truncate(addr));
     return switch (addr >> 24) {
         0 => if (self.firmware) |image| (if (addr < image.len) image[addr] else 0) else 0,
@@ -77,8 +83,29 @@ pub fn read8(self: *Self, addr: u32) u8 {
     };
 }
 
+// Decode aligned linear accesses once. Cartridge peripherals and partial
+// reads at the end of a ROM still use the byte/halfword bus below.
+inline fn linear(self: *const Self, comptime T: type, addr: u32) ?T {
+    const width = @sizeOf(T);
+    const a = addr & ~@as(u32, width - 1);
+    const data: *const [width]u8 = switch (a >> 24) {
+        2 => self.ewram[a & 0x3ffff ..][0..width],
+        3 => self.iwram[a & 0x7fff ..][0..width],
+        8...13 => blk: {
+            if (self.rtc.enabled and a >= 0x080000c4 and a <= 0x080000c8) return null;
+            if (a >> 24 == 13 and self.save.isEeprom(a)) return null;
+            const offset = a & 0x1ffffff;
+            if (offset + width > self.rom.len) return null;
+            break :blk self.rom[offset..][0..width];
+        },
+        else => return null,
+    };
+    return std.mem.readInt(T, data, .little);
+}
+
 // ARM unaligned load rotation belongs to the CPU.
 pub fn read16(self: *Self, addr: u32) u16 {
+    if (self.linear(u16, addr)) |value| return value;
     if (addr >> 24 == 13 and self.save.isEeprom(addr)) return self.save.readBit();
     if (self.rtc.enabled and addr >= 0x080000c4 and addr <= 0x080000c9) {
         if (self.rtc.read(addr & ~@as(u32, 1))) |v| return v;
@@ -155,7 +182,11 @@ pub fn pollInterrupt(self: *Self, cpu: anytype) !?u8 {
     if (self.irq_delay == 7 and !self.irqPending()) {
         return if (self.halted) self.nextEvent(255) else null;
     }
-    if (self.irq_delay != 0) return if (self.halted) self.irq_delay else null;
+    // Timer requests overlap two pipeline clocks. External requests and HALT
+    // retain the full propagation delay.
+    if (self.irq_delay != 0 and self.halted) return self.irq_delay;
+    const timer_irq = self.io[0x200] & self.io[0x202] & 0x78 != 0;
+    if (self.irq_delay > 2 or (self.irq_delay != 0 and !timer_irq)) return null;
     const waking = self.halted;
     self.halted = false;
     if (!self.irqPending()) {
@@ -164,7 +195,7 @@ pub fn pollInterrupt(self: *Self, cpu: anytype) !?u8 {
     }
     if (self.io[0x208] == 0 or cpu.cpsr & 0x80 != 0) return if (waking and self.wait_mask != null) 1 else null;
     try cpu.irq();
-    return 3 + self.timing.refill(cpu.r[15], 4);
+    return @as(u8, if (!waking and timer_irq) 5 else 3) + self.timing.refill(cpu.r[15], 4);
 }
 
 fn irqPending(self: *const Self) bool {
@@ -176,6 +207,7 @@ const shifts = [_]u5{ 0, 6, 8, 10 };
 fn nextEvent(self: *const Self, limit: u8) u8 {
     const edge: u16 = if (self.dot < 1008) 1008 else 1232;
     var left: u32 = @min(limit, edge - self.dot);
+    if (self.sio.remaining != 0) left = @min(left, self.sio.remaining);
     if (self.timers_enabled != 0) {
         for (0..4) |ch| {
             const i = 0x100 + 4 * ch;
@@ -192,15 +224,17 @@ fn nextEvent(self: *const Self, limit: u8) u8 {
 }
 
 pub fn read32(self: *Self, addr: u32) u32 {
+    if (self.linear(u32, addr)) |value| return value;
     // Synthetic IRQ vector. Use the normal ARM decoder for stack and return.
-    if (self.firmware == null and addr >= 0x18 and addr < 0x30) {
+    if (self.firmware == null and addr >= 0x18 and addr < 0x34) {
         const vector = [_]u32{
             0xe92d500f, // push {r0-r3,r12,lr}
             0xe3a00301, // mov r0, #0x04000000
             0xe1a0e00f, // mov lr, pc
             0xe510f004, // ldr pc, [r0, #-4]
             0xe8bd500f, // pop {r0-r3,r12,lr}
-            0xe25ef004, // subs pc, lr, #4
+            0xe24ee004, // sub lr, lr, #4
+            0xe1b0f00e, // movs pc, lr
         };
         return vector[(addr - 0x18) >> 2];
     }
@@ -233,6 +267,7 @@ fn store(self: *Self, addr: u32, v: u8) void {
                     self.affine.write(&self.io, i);
                 },
                 0x60...0xa7 => self.audio.write(@intCast(i), v),
+                0x120...0x12b, 0x134...0x135, 0x140...0x141, 0x150...0x159 => self.sio.write(@intCast(i), v),
                 0x133 => {
                     self.io[i] = v & 0xc3;
                     self.keypad.check(&self.io);
@@ -240,11 +275,16 @@ fn store(self: *Self, addr: u32, v: u8) void {
                 0x100...0x10f => {
                     const ch = (i - 0x100) / 4;
                     const offset = ch * 2;
+                    const mask = @as(u8, 1) << @as(u3, @intCast(ch));
                     switch (i & 3) {
-                        0, 1 => self.timer_reload[offset + (i & 1)] = v,
+                        0, 1 => {
+                            self.timer_reload[offset + (i & 1)] = v;
+                            // A write on the overflow edge feeds the reload latch.
+                            if (self.timer_reloaded & mask != 0) self.io[i] = v;
+                        },
                         2 => {
                             self.io[i] = v & @as(u8, if (ch == 0) 0xc3 else 0xc7);
-                            const mask = @as(u8, 1) << @as(u3, @intCast(ch));
+                            self.timer_reloaded &= ~mask;
                             if (v & 0x80 == 0) {
                                 self.timers_enabled &= ~mask;
                             } else if (old & 0x80 == 0) {
@@ -324,6 +364,7 @@ fn tickTimers(self: *Self, cycles: u8) void {
     const end = start + cycles;
     self.timer_phase = @truncate(end);
     if (self.timers_enabled == 0) return;
+    self.timer_reloaded = 0;
 
     var overflows: u32 = 0;
     for (0..4) |ch| {
@@ -340,6 +381,8 @@ fn tickTimers(self: *Self, cycles: u8) void {
             const period = 0x10000 - reload;
             const extra = value - 0x10000;
             overflows = 1 + extra / period;
+            // nextEvent ends the span at the first upstream overflow.
+            self.timer_reloaded |= @as(u8, 1) << @as(u3, @intCast(ch));
             if (ch < 2) {
                 const requests = self.audio.overflow(ch, overflows);
                 if (requests & 1 != 0) self.dma.requestFifo(self, 0x040000a0);
@@ -375,6 +418,7 @@ pub fn tick(self: *Self, cycles: u8) void {
 }
 
 fn advance(self: *Self, cycles: u8) void {
+    if (self.sio.remaining != 0 and self.sio.tick(cycles)) self.io[0x202] |= 0x80;
     self.audio.tick(cycles);
     if (self.rtc.enabled) self.rtc.tick(cycles);
     self.tickTimers(cycles);
@@ -592,6 +636,15 @@ test "ROM data access keeps the fetch stage two instructions ahead" {
     try expect(0x08000010, b.timing.next.?);
 }
 
+test "linear reads preserve mirrored lanes and incomplete ROM tails" {
+    var b = try init(&.{ 1, 2, 3, 4, 5 });
+    try expect(0x04030201, b.read32(0x0a000003));
+    try expect(0x00030005, b.read32(0x08000004));
+    b.write32(0x03007ffc, 0x89abcdef);
+    try expect(0x89abcdef, b.read32(0x0300ffff));
+    try expect(0x89ab, b.read16(0x0300ffff));
+}
+
 test "memory, keys and immediate DMA3" {
     var b = try init(&.{ 1, 2, 3, 4 });
     try expect(@as(u32, 0x04030201), b.read32(0x0c000000));
@@ -628,6 +681,39 @@ test "timer prescaler phase, deferred reload and restart" {
     try std.testing.expectEqual(42, b.read16(base));
     b.write8(base + 2, 0x80);
     try std.testing.expectEqual(7, b.read16(base));
+}
+
+test "timer reload on a cascade edge is visible only on that beat" {
+    var b = try init(&.{ 0, 0, 0, 0 });
+    const base = 0x04000100;
+    b.write32(base + 4, 0x00c4ffff);
+    b.write32(base, 0x00c0fffe);
+    b.tick(2);
+    b.write16(base, 0x1234);
+    b.write16(base + 4, 0x5678);
+    try expect(0x18, b.read16(0x04000202));
+    try expect(0x1234, b.read16(base));
+    try expect(0x5678, b.read16(base + 4));
+    b.tick(1);
+    b.write16(base, 0);
+    b.write16(base + 4, 0);
+    try expect(0x1235, b.read16(base));
+    try expect(0x5678, b.read16(base + 4));
+}
+
+test "running ARM samples timer IRQ before the vector refill" {
+    var b = try init(&.{ 0, 0, 0, 0 });
+    var cpu: @import("cpu/arm.zig") = .{};
+    cpu.cpsr = 0x1f;
+    b.write16(0x04000200, 8);
+    b.write16(0x04000208, 1);
+    b.write32(0x04000100, 0x00c0fffd);
+    b.tick(7);
+    try expect(null, try b.pollInterrupt(&cpu));
+    b.tick(1);
+    try expect(5, (try b.pollInterrupt(&cpu)).?);
+    try expect(0x18, cpu.r[15]);
+    try expect(0x08000004, cpu.r[14]);
 }
 
 test "timer cascade preserves multiple overflows and latches IF" {

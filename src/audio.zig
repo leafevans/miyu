@@ -25,6 +25,12 @@ const Voice = struct {
     phase: u5 = 0,
     volume: u8 = 0,
     envelope: u8 = 0,
+
+    fn clockLength(self: *Voice) void {
+        if (self.length == 0) return;
+        self.length -= 1;
+        if (self.length == 0) self.active = false;
+    }
 };
 
 // Five registers per channel, then NR50 and NR51. Start powered but silent.
@@ -88,7 +94,9 @@ pub fn write(self: *Self, addr: u16, v: u8) void {
         0xff26 => {
             if (self.powered and v & 0x80 == 0) {
                 @memset(&self.regs, 0);
-                @memset(&self.voices, .{});
+                for (&self.voices) |*voice| {
+                    voice.* = .{ .length = if (self.cgb) 0 else voice.length };
+                }
                 self.frame = 0;
                 self.frame_cycles = 0;
                 self.negated = false;
@@ -98,7 +106,8 @@ pub fn write(self: *Self, addr: u16, v: u8) void {
         0xff10...0xff25 => {
             const r = addr - 0xff10;
             const i = r / 5;
-            if (!self.powered and r % 5 != 1) return;
+            if (!self.powered and (self.cgb or r % 5 != 1)) return;
+            const old = self.regs[r];
             if (self.powered) self.regs[r] = v;
             if (i == 4) return;
             const voice = &self.voices[i];
@@ -111,7 +120,13 @@ pub fn write(self: *Self, addr: u16, v: u8) void {
                 2 => if (i != 2 and v & 0xf8 == 0) {
                     voice.active = false;
                 },
-                4 => if (v & 0x80 != 0) self.trigger(i),
+                4 => {
+                    // frame names the next sequencer step. On odd steps the
+                    // enable edge clocks length before a simultaneous trigger.
+                    const extra = self.frame & 1 != 0 and v & 0x40 != 0;
+                    if (extra and old & 0x40 == 0) voice.clockLength();
+                    if (v & 0x80 != 0) self.trigger(i, extra);
+                },
                 else => {},
             }
         },
@@ -133,13 +148,17 @@ fn period(self: *const Self, i: usize) u32 {
     return (2048 - self.frequency(i)) * scale;
 }
 
-fn trigger(self: *Self, i: usize) void {
+fn trigger(self: *Self, i: usize, extra: bool) void {
     const voice = &self.voices[i];
     const env = self.regs[i * 5 + 2];
     voice.active = if (i == 2) self.regs[10] & 0x80 != 0 else env & 0xf8 != 0;
-    if (voice.length == 0) voice.length = if (i == 2) 256 else 64;
+    if (voice.length == 0) {
+        voice.length = if (i == 2) 256 else 64;
+        if (extra) voice.length -= 1;
+    }
     voice.volume = env >> 4;
     voice.envelope = env & 7;
+    if (self.frame == 7 and voice.envelope != 0) voice.envelope += 1;
     voice.timer = self.period(i);
     if (i == 2) {
         voice.phase = 0;
@@ -187,15 +206,13 @@ fn sweep(self: *Self) void {
 
 fn sequence(self: *Self) void {
     for (&self.voices, 0..) |*voice, i| {
-        if (self.frame & 1 == 0 and self.regs[i * 5 + 4] & 0x40 != 0 and voice.length != 0) {
-            voice.length -= 1;
-            if (voice.length == 0) voice.active = false;
-        }
+        if (self.frame & 1 == 0 and self.regs[i * 5 + 4] & 0x40 != 0) voice.clockLength();
         if (self.frame != 7 or !voice.active or i == 2 or voice.envelope == 0) continue;
         voice.envelope -= 1;
         if (voice.envelope == 0) {
             const env = self.regs[i * 5 + 2];
             voice.envelope = env & 7;
+            if (voice.envelope == 0) continue;
             if (env & 8 != 0) {
                 voice.volume = @min(15, voice.volume + 1);
             } else voice.volume -|= 1;
@@ -283,9 +300,15 @@ fn mix(self: *Self, left: i32, right: i32, gba: ?*const Gba) void {
     if (gba) |g| {
         l = pwm(left + l, g.bias);
         r = pwm(right + r, g.bias);
+    } else if (self.regs[2] & 0xf8 != 0 or self.regs[7] & 0xf8 != 0 or self.regs[10] & 0x80 != 0 or self.regs[17] & 0xf8 != 0) {
+        // GB mixer bias follows NR50 gain; the coupling capacitor removes DC.
+        const bias: i32 = 8 * 8 * 12;
+        l = left +| self.highPass(0, l - bias * (1 + ((gain >> 4) & 7)));
+        r = right +| self.highPass(1, r - bias * (1 + (gain & 7)));
     } else {
-        l = left +| self.highPass(0, l);
-        r = right +| self.highPass(1, r);
+        // Disconnecting every DAC isolates the high-pass capacitors.
+        l = left;
+        r = right;
     }
     self.samples[(self.head + self.count) % capacity] = .{
         @intCast(std.math.clamp(l, -32768, 32767)),
@@ -294,6 +317,10 @@ fn mix(self: *Self, left: i32, right: i32, gba: ?*const Gba) void {
     if (self.count == capacity) {
         self.head = (self.head + 1) % capacity;
     } else self.count += 1;
+}
+
+pub fn sampleDue(self: *const Self, cycles: u16) bool {
+    return self.sample_phase + @as(u32, cycles) * sample_rate >= clock;
 }
 
 /// Split at both sequencer and sample boundaries, carrying fractional time.
@@ -324,6 +351,63 @@ pub fn drain(self: *Self, out: [][2]i16) usize {
     self.head = (self.head + n) % capacity;
     self.count -= n;
     return n;
+}
+
+test "DMG DAC bias decays through the high-pass filter" {
+    var a: Self = .{};
+    a.write(0xff12, 0xf0);
+    a.tick(88, 0, 0);
+    try std.testing.expect(a.samples[0][0] < 0);
+    for (0..6) |_| a.tick(30000, 0, 0);
+    try std.testing.expect(@abs(a.samples[a.count - 1][0]) < 8);
+}
+
+test "length enable edge precedes trigger and only clocks once" {
+    for (0..4) |i| {
+        var apu: Self = .{ .frame = 1 };
+        const base: u16 = @intCast(0xff10 + 5 * i);
+        apu.write(if (i == 2) base else base + 2, 0x80);
+        apu.write(base + 1, 0xff);
+        apu.write(base + 4, 0xc0);
+        const reload: u16 = if (i == 2) 255 else 63;
+        try std.testing.expectEqual(reload, apu.voices[i].length);
+        apu.write(base + 4, 0xc0);
+        try std.testing.expectEqual(reload, apu.voices[i].length);
+        try std.testing.expect(apu.voices[i].active);
+        apu.write(base + 4, 0);
+        apu.write(base + 1, 0xff);
+        apu.write(base + 4, 0x40);
+        try std.testing.expect(!apu.voices[i].active);
+    }
+}
+
+test "only DMG retains and accepts length while powered down" {
+    for ([_]bool{ false, true }) |cgb| {
+        var apu: Self = .{ .cgb = cgb };
+        apu.write(0xff11, 63);
+        apu.write(0xff26, 0);
+        apu.write(0xff16, 62);
+        apu.write(0xff26, 0x80);
+        try std.testing.expectEqual(@as(u16, if (cgb) 0 else 1), apu.voices[0].length);
+        try std.testing.expectEqual(@as(u16, if (cgb) 0 else 2), apu.voices[1].length);
+    }
+}
+
+test "trigger before envelope clock skips that clock and DAC cutoff silences output" {
+    var apu: Self = .{ .frame = 7 };
+    apu.write(0xff17, 0x21);
+    apu.write(0xff19, 0x80);
+    apu.tick(8192, 0, 0);
+    try std.testing.expectEqual(2, apu.voices[1].volume);
+    apu.tick(32768, 0, 0);
+    apu.tick(32768, 0, 0);
+    try std.testing.expectEqual(1, apu.voices[1].volume);
+    apu.write(0xff17, 0);
+    const charge = apu.capacitor;
+    const next = apu.count;
+    apu.tick(88, 0, 0);
+    try std.testing.expectEqual([2]i16{ 0, 0 }, apu.samples[next]);
+    try std.testing.expectEqual(charge, apu.capacitor);
 }
 
 test "active wave RAM follows the fetch address and DMG access window" {
@@ -376,6 +460,8 @@ test "power, wave RAM and length counter" {
 
 test "pulse stereo routing, envelope and sweep overflow" {
     var apu: Self = .{};
+    // Start at the settled NR50 bias to isolate routing from the power-on transient.
+    apu.capacitor = @splat(-6144 * 65536);
     apu.write(0xff25, 0x20);
     apu.write(0xff16, 0x80);
     apu.write(0xff17, 0xf1);

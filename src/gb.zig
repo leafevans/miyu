@@ -355,6 +355,20 @@ fn speed(self: *const Self) u1 {
     return @intCast(self.io[0x4d] >> 7);
 }
 
+/// Batch whole HALT machine cycles only when VBlank is the only possible wake event.
+pub fn idleFrame(self: *Self, budget: u64) u8 {
+    if (self.stopped or self.switch_wait != 0 or self.serial != 0 or self.io[7] & 4 != 0 or
+        self.reload != 0 or self.dma != 0 or self.dma_delay != 0 or self.hdma_left != 0 or
+        self.io[0x55] < 128 or self.io[255] & 2 != 0 or self.video.pending != 0 or
+        self.io[15] & self.io[255] & 31 != 0) return 0;
+    const shift = self.speed();
+    const dots: u16 = @intCast(@min(budget, 456 - self.video.dot, @as(u16, 252) >> shift));
+    const cycles: u8 = @intCast((dots << shift) & 0xfc);
+    if (cycles < 8) return 0;
+    self.tick(cycles);
+    return cycles >> shift;
+}
+
 /// Return base-clock dots, not CPU T-cycles. All devices are already advanced.
 pub fn step(self: *Self, cpu: *Cpu) !u8 {
     const shift = self.speed();

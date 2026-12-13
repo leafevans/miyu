@@ -14,6 +14,36 @@ fn replay(core: *miyu.Core, samples: [][2]i16) !usize {
     return n;
 }
 
+test "HALT batches match scalar steps at VBlank and frame boundaries" {
+    const core = try allocator.create(miyu.Core);
+    defer allocator.destroy(core);
+    var rom: [32768]u8 = @splat(0);
+    rom[0x100..][0..3].* = .{ 0x76, 0x18, 0xfd };
+    for ([_]miyu.Model{ .gb, .gbc }) |model| {
+        for ([_]bool{ false, true }) |lcd| {
+            core.* = try .init(model, &rom);
+            const b = &core.gb.bus;
+            b.write(0xff0f, 0);
+            b.write(0xffff, 1);
+            if (!lcd) b.write(0xff40, 0);
+            if (model == .gbc) b.io[0x4d] = 0x80;
+            _ = try core.step();
+            try std.testing.expect(core.gb.cpu.halted);
+            const start = try core.saveState(allocator);
+            defer allocator.free(start);
+            _ = try core.runFrame();
+            try std.testing.expectEqual(70224, core.gb.cycles);
+            const batched = try core.saveState(allocator);
+            defer allocator.free(batched);
+            try core.loadState(allocator, start);
+            while (core.gb.cycles < 70224) _ = try core.step();
+            const scalar = try core.saveState(allocator);
+            defer allocator.free(scalar);
+            try std.testing.expectEqualSlices(u8, scalar, batched);
+        }
+    }
+}
+
 test "mid-frame restore reproduces video, audio and all machine state" {
     const core = try allocator.create(miyu.Core);
     defer allocator.destroy(core);

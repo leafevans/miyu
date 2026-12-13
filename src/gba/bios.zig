@@ -204,12 +204,12 @@ pub const Transfer = struct {
         const count = control & 0x1fffff;
         if (count == 0 or regs[0] < 0x02000000) return null;
         const width: u32 = if (fast or control & (1 << 26) != 0) 4 else 2;
-        const mask = ~(width - 1);
-        const src = regs[0] & mask;
         const fixed = control & (1 << 24) != 0;
+        // The bus aligns normal memory, but SRAM decodes every address bit.
+        const src = if (fixed) regs[0] & ~(width - 1) else regs[0];
         return .{
-            .src = if (width == 2 and !fixed) regs[0] else src,
-            .dst = regs[1] & mask,
+            .src = src,
+            .dst = regs[1],
             .width = width,
             .fast = fast,
             .remaining = if (fast) (count + 7) & ~@as(u32, 7) else count,
@@ -288,6 +288,31 @@ const TestBus = struct {
         std.mem.writeInt(u32, self.mem[addr & 255 ..][0..4], v, .little);
     }
 };
+
+test "CpuSet and CpuFastSet preserve byte addresses on the save bus" {
+    var bus: TestBus = .{};
+    for ([_]bool{ false, true }) |fast| {
+        for (1..4) |offset| {
+            const lane: u32 = @intCast(offset);
+            const regs = [4]u32{ 0x0e000000 + lane, 0x0f000040 + lane % 3 + 1, (1 << 26) | 8, 0 };
+            bus.write32(regs[0], 0x12345678);
+            bus.write32(regs[1], 0);
+            var transfer = Transfer.init(&bus, &regs, fast).?;
+            _ = transfer.advance(&bus);
+            try std.testing.expectEqual(0x12345678, bus.read32(regs[1]));
+        }
+    }
+}
+
+test "CpuSet and CpuFastSet reject BIOS and unmapped sources below EWRAM" {
+    var bus: TestBus = .{};
+    for ([_]bool{ false, true }) |fast| {
+        for ([_]u32{ 0, 0x3fff, 0x4000, 0x01ffffff }) |src| {
+            try std.testing.expect(Transfer.init(&bus, &.{ src, 0x03000000, 8, 0 }, fast) == null);
+        }
+        try std.testing.expect(Transfer.init(&bus, &.{ 0x02000000, 0x03000000, 8, 0 }, fast) != null);
+    }
+}
 
 test "BIOS math accounts for operand-dependent stalls without truncation" {
     var bus: TestBus = .{};

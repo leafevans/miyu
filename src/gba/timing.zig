@@ -23,7 +23,7 @@ pub fn configure(t: *Timing, control: u16) void {
     t.flush();
 }
 
-// A data access breaks Game Pak continuity, not the CPU pipeline.
+// Losing Game Pak continuity does not rewind the CPU pipeline.
 fn interruptFetch(t: *Timing) void {
     t.next = null;
     t.credit = 0;
@@ -67,6 +67,7 @@ fn fetch(t: *Timing, pc: u32, width: u32) u8 {
     t.next = pc +% width;
     const spent = @min(t.credit, cycles);
     t.credit -= spent;
+    if (t.next.? >> 25 != pc >> 25) t.credit = 0;
     if (spent == cycles) t.idle(1);
     return @max(1, cycles - spent);
 }
@@ -90,7 +91,6 @@ pub fn View(comptime Bus: type) type {
         synced: u8 = 0,
         next_data: ?u32 = null,
         extra: u32 = 0,
-        idle_cycles: u16 = 0,
 
         fn access(self: *Self, addr: u32, width: u32, reading: bool) void {
             const t = &self.bus.timing;
@@ -114,9 +114,17 @@ pub fn View(comptime Bus: type) type {
                 self.bus.tick(at - self.synced);
                 self.synced = at;
             }
-            if (!t.prefetch or (addr >= 0x08000000 and addr < 0x10000000)) {
+            if (addr >= 0x08000000 and addr < 0x10000000) {
+                // A Game Pak data request can cancel a partial prefetch except
+                // on the final clock of a halfword already on the bus.
+                if (t.credit != 0) {
+                    const period = t.seq[(t.next.? >> 25) - 4];
+                    if (t.credit % period == period - 1) self.extra += 1;
+                }
                 t.interruptFetch();
-            } else self.idle_cycles += cycles;
+            } else if (t.prefetch) {
+                t.idle(cycles);
+            } else t.interruptFetch();
         }
 
         pub fn execute(self: *Self, cpu: anytype) !u8 {
@@ -127,7 +135,12 @@ pub fn View(comptime Bus: type) type {
             if (self.fallthrough != cpu.r[15] or self.thumb != thumb) {
                 self.extra += t.refill(cpu.r[15], if (thumb) 2 else 4);
             } else {
-                t.idle(self.idle_cycles + (base -| (self.data_count + 1)));
+                // An internal cycle (multiply, register shift or load completion)
+                // breaks the sequential fetch unless the prefetcher owns the bus.
+                const internal = base -| (self.data_count + 1);
+                if (internal != 0) {
+                    if (t.prefetch) t.idle(internal) else t.interruptFetch();
+                }
             }
             // Slow block transfers and BIOS calls can exceed the step budget.
             const total = self.extra + base;
@@ -207,6 +220,50 @@ pub fn View(comptime Bus: type) type {
             self.bus.write32(addr, value);
         }
     };
+}
+
+const TestBus = struct {
+    timing: Timing = .{},
+
+    fn tick(_: *@This(), _: u8) void {}
+};
+
+test "internal cycles break ROM continuity only without prefetch" {
+    const Cpu = struct {
+        r: [16]u32 = @splat(0x08000000),
+        cpsr: u32 = 0,
+
+        fn step(cpu: *@This(), view: *View(TestBus)) !u8 {
+            view.access(cpu.r[15], 4, true);
+            cpu.r[15] += 4;
+            return 3;
+        }
+    };
+    for ([_]u16{ 0, 0x4000 }) |control| {
+        var bus: TestBus = .{};
+        bus.timing.configure(control);
+        var cpu: Cpu = .{};
+        _ = bus.timing.refill(cpu.r[15], 4);
+        var view: View(TestBus) = .{ .bus = &bus };
+        try std.testing.expectEqual(8, try view.execute(&cpu));
+        const expected: u8 = if (control == 0) 8 else 4;
+        try std.testing.expectEqual(expected, bus.timing.fetch(0x0800000c, 4));
+    }
+}
+
+test "ROM data waits only for the final prefetch clock during a block transfer" {
+    for (1..5) |beats| {
+        var bus: TestBus = .{};
+        bus.timing.configure(0x4000);
+        var view: View(TestBus) = .{ .bus = &bus };
+        view.access(0x08001000, 2, true);
+        for (0..beats) |i| view.access(0x08000000 - @as(u32, @intCast((beats - i) * 4)), 4, true);
+        const before = view.extra;
+        view.access(0x08000000, 4, true);
+        try std.testing.expectEqual(@as(u32, if (beats == 2) 8 else 7), view.extra - before);
+        try std.testing.expectEqual(0, bus.timing.credit);
+        try std.testing.expectEqual(5, bus.timing.fetch(0x08001002, 2));
+    }
 }
 
 test "data access breaks sequential fetch without rewinding the pipeline" {

@@ -32,4 +32,28 @@ pub fn main(init: std.process.Init) !void {
         std.mem.sort(u64, &samples, {}, std.sort.asc(u64));
         std.debug.print("{s}: median {d} ns/frame, pixel0={x}\n", .{ @tagName(model), samples[2], core.frame().pixels[0] });
     }
+    // Isolate scheduler overhead from instruction execution.
+    var idle: [32768]u8 = @splat(0);
+    idle[0x100] = 0x76;
+    for ([_]bool{ false, true }) |batch| {
+        core.* = try .init(.gb, &idle);
+        _ = try core.runFrame();
+        var times: [5]u64 = undefined;
+        for (&times) |*sample| {
+            const start = std.Io.Timestamp.now(init.io, .awake);
+            for (0..frames) |_| {
+                if (batch) {
+                    _ = try core.runFrame();
+                } else {
+                    const end = core.gb.cycles + 70224;
+                    while (core.gb.cycles < end) _ = try core.step();
+                }
+            }
+            const elapsed = start.durationTo(.now(init.io, .awake));
+            sample.* = @intCast(@divTrunc(elapsed.toNanoseconds(), frames));
+            std.mem.doNotOptimizeAway(core);
+        }
+        std.mem.sort(u64, &times, {}, std.sort.asc(u64));
+        std.debug.print("gb HALT {s}: median {d} ns/frame\n", .{ if (batch) "batched" else "scalar", times[2] });
+    }
 }

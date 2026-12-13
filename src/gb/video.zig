@@ -144,9 +144,9 @@ pub fn tick(s: *Self, cycles: u8) u8 {
     var left: u16 = cycles;
     while (left != 0 and s.lcdc & 0x80 != 0) {
         if (s.mode == 3) {
-            s.dot += 1;
-            left -= 1;
-            s.transfer();
+            const step = s.transfer(@intCast(left));
+            s.dot += step;
+            left -= step;
             if (s.x == 160) {
                 if (s.window) s.window_y += 1;
                 s.mode = 0;
@@ -241,6 +241,17 @@ fn color(s: *const Self, obj: bool, attr: u8, id: u8) u16 {
     return gray[(reg >> @intCast(id * 2)) & 3];
 }
 
+// Expand the bits of one plane into the low bit of each FIFO byte.
+const plane = blk: {
+    @setEvalBranchQuota(5000);
+    var table: [256]u64 = undefined;
+    for (&table, 0..) |*entry, value| {
+        entry.* = 0;
+        for (0..8) |bit| entry.* |= @as(u64, (value >> bit) & 1) << (bit * 8);
+    }
+    break :blk table;
+};
+
 fn fill(s: *Self) void {
     const u = if (s.window) s.window_x else s.x +% s.scx;
     const v = if (s.window) s.window_y else s.line +% s.scy;
@@ -252,26 +263,40 @@ fn fill(s: *Self) void {
     const attr = if (s.cgb) s.vram[1][map] else 0;
     s.fifo_attr = attr;
     s.fifo_left = 8 - (u & 7);
-    for (0..s.fifo_left) |i|
-        s.fifo[s.fifo_left - i - 1] = s.sample(tile, attr, u + @as(u8, @intCast(i)), if (attr & 0x40 != 0) ~v else v);
+    const data = &s.vram[(attr >> 3) & 1];
+    const y = if (attr & 0x40 != 0) ~v else v;
+    const off = tile * 16 + (y & 7) * 2;
+    const row = plane[data[off]] | (plane[data[off + 1]] << 1);
+    @import("std").mem.writeInt(u64, &s.fifo, row, if (attr & 0x20 != 0) .big else .little);
 }
 
-fn transfer(s: *Self) void {
+fn transfer(s: *Self, budget: u8) u8 {
     if (s.fetch_wait != 0) {
-        s.fetch_wait -= 1;
-        return;
+        const wait = @min(budget, s.fetch_wait);
+        s.fetch_wait -= wait;
+        return wait;
     }
-    if (!s.window and s.windowVisible() and s.x == s.wx -| 7) {
-        s.window = true;
-        s.window_x = 7 -| s.wx;
-        s.fifo_left = 0;
-        s.fetch_wait = 5; // This dot plus five more to restart the fetcher.
-        s.last_tile = null;
-        return;
+    // Never batch across a fetch trigger, a CPU access or the end of a line.
+    var span = @min(budget, 160 - s.x);
+    const wx = s.wx -| 7;
+    if (!s.window and wx >= s.x and s.windowVisible()) {
+        if (wx > s.x) {
+            span = @min(span, wx - s.x);
+        } else {
+            s.window = true;
+            s.window_x = 7 -| s.wx;
+            s.fifo_left = 0;
+            s.fetch_wait = 5; // This dot plus five more to restart the fetcher.
+            s.last_tile = null;
+            return 1;
+        }
     }
     while (s.next_sprite < s.count) {
         const sx = s.oam[s.sprites[s.next_sprite] + 1];
-        if (sx > s.x + 8) break;
+        if (sx > s.x + 8) {
+            span = @min(span, sx - (s.x + 8));
+            break;
+        }
         s.next_sprite += 1;
         if (!s.cgb and s.lcdc & 2 == 0) continue;
         const pos = if (s.window) s.window_x else sx +% s.scx;
@@ -279,17 +304,28 @@ fn transfer(s: *Self) void {
         const extra = if (s.last_tile == pos / 8) 0 else 5 -| (pos & 7);
         s.last_tile = pos / 8;
         s.fetch_wait = 5 + extra;
-        return;
+        return 1;
     }
     if (s.fifo_left == 0) s.fill();
-    s.fifo_left -= 1;
+    span = @min(span, s.fifo_left);
     const enabled = s.cgb or s.lcdc & 1 != 0;
-    const bg = if (enabled) s.fifo[s.fifo_left] else 0;
+    const start = @as(usize, s.line) * 160 + s.x;
+    for (0..span) |i| {
+        const bg = if (enabled) s.fifo[s.fifo_left - 1 - i] else 0;
+        s.pixels[start + i] = s.compose(s.x + @as(u8, @intCast(i)), bg, enabled);
+    }
+    s.fifo_left -= span;
+    s.x += span;
+    if (s.window) s.window_x += span;
+    return span;
+}
+
+fn compose(s: *const Self, x: u8, bg: u8, enabled: bool) u16 {
     var pixel: u16 = if (enabled) s.color(false, s.fifo_attr, bg) else 0x7fff;
     var best: u8 = 255;
     if (s.lcdc & 2 != 0) {
         for (s.sprites[0..s.next_sprite]) |i| {
-            const dx = (s.x + 8) -% s.oam[i + 1];
+            const dx = (x + 8) -% s.oam[i + 1];
             if (dx >= 8 or i >= best) continue;
             const flags = s.oam[i + 3];
             const h = s.height();
@@ -308,9 +344,46 @@ fn transfer(s: *Self) void {
             if (!s.cgb) break;
         }
     }
-    s.pixels[@as(usize, s.line) * 160 + s.x] = pixel;
-    s.x += 1;
-    if (s.window) s.window_x += 1;
+    return pixel;
+}
+
+test "FIFO plane expansion agrees with scalar sampling at each fine scroll" {
+    var s: Self = .{ .cgb = true, .scy = 3 };
+    s.vram[1][6..8].* = .{ 0x52, 0x97 };
+    s.vram[1][8..10].* = .{ 0x8e, 0xb1 };
+    for ([_]u8{ 8, 0x28, 0x48, 0x68 }) |attr| {
+        s.vram[1][0x1800] = attr;
+        for (0..8) |scroll| {
+            s.scx = @intCast(scroll);
+            s.fill();
+            try expect(s.fifo_left == 8 - scroll);
+            for (scroll..8) |x| {
+                const y = if (attr & 0x40 == 0) s.scy else ~s.scy;
+                try expect(s.fifo[7 - x] == s.sample(0, attr, @intCast(x), y));
+            }
+        }
+    }
+}
+
+test "batched transfer matches individual dots across window and OBJ fetches" {
+    for ([_]bool{ false, true }) |cgb| {
+        var s: Self = .{ .cgb = cgb, .lcdc = 0xf3, .scx = 5, .wx = 20, .bgp = 0xe4 };
+        s.write(0xff41, 0x28);
+        s.oam[0..12].* = .{ 16, 11, 1, 0, 16, 21, 1, 0x20, 16, 23, 1, 0 };
+        s.vram[0][0] = 0x57;
+        s.vram[0][16] = 0xc3;
+        s.pal[0][2] = 0x41;
+        s.pal[1][2] = 0x18;
+        var single = s;
+        for ([_]u8{ 98, 25, 13, 151, 169 }) |cycles| {
+            var irq: u8 = 0;
+            for (0..cycles) |_| irq |= single.tick(1);
+            try expect(s.tick(cycles) == irq);
+            try expect(s.dot == single.dot and s.mode == single.mode and s.x == single.x);
+            try expect(s.fetch_wait == single.fetch_wait and s.hblank == single.hblank);
+            try expect(@import("std").mem.eql(u16, s.pixels[0..160], single.pixels[0..160]));
+        }
+    }
 }
 
 test "FIFO palette change affects only pixels yet to leave the FIFO" {
