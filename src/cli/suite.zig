@@ -134,6 +134,7 @@ fn advance(core: *miyu.Core, limit: u32, result: *Result) !void {
             const passed = score(header[21..25]) orelse continue;
             const total = score(header[26..30]) orelse continue;
             if (total == 0 or passed > total) continue;
+            std.debug.print("{s} {d} {d}\n", .{ name[1..22], passed, total });
             result.passed += passed;
             result.total += total;
             result.groups += 1;

@@ -39,8 +39,8 @@ pub const Frame = struct {
     }
 };
 
-pub const GameBoy = Machine(@import("sm83.zig"), @import("gb.zig"), 456 * 154);
-pub const Advance = Machine(@import("arm.zig"), @import("gba.zig"), 1232 * 228);
+pub const GameBoy = Machine(@import("cpu/sm83.zig"), @import("gb.zig"), 456 * 154);
+pub const Advance = Machine(@import("cpu/arm.zig"), @import("gba.zig"), 1232 * 228);
 
 fn Machine(comptime Cpu: type, comptime Bus: type, comptime period: u32) type {
     return struct {
@@ -49,18 +49,8 @@ fn Machine(comptime Cpu: type, comptime Bus: type, comptime period: u32) type {
         cycles: u64 = 0,
 
         pub fn step(self: *@This()) !u8 {
-            if (@hasDecl(Bus, "step")) {
-                const dots = try self.bus.step(&self.cpu);
-                self.cycles +%= dots;
-                return dots;
-            }
-            const wait = if (@hasDecl(Bus, "pollInterrupt")) try self.bus.pollInterrupt(&self.cpu) else null;
-            const elapsed = wait orelse if (@hasDecl(Bus, "stepCpu"))
-                try self.bus.stepCpu(&self.cpu)
-            else
-                try self.cpu.step(&self.bus);
+            const elapsed = try self.bus.step(&self.cpu);
             std.debug.assert(elapsed != 0);
-            self.bus.tick(elapsed);
             self.cycles +%= elapsed;
             return elapsed;
         }
@@ -222,8 +212,8 @@ test "RGB24 preserves channel order and expands five-bit components" {
 }
 
 test {
-    _ = @import("integration.zig");
-    _ = @import("gba_checks.zig");
-    _ = @import("video_test.zig");
-    _ = @import("replay_test.zig");
+    _ = @import("tests/integration.zig");
+    _ = @import("tests/gba_checks.zig");
+    _ = @import("tests/video_test.zig");
+    _ = @import("tests/replay_test.zig");
 }

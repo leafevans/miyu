@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 const std = @import("std");
-const Core = @import("root.zig").Core;
+const Core = @import("../root.zig").Core;
 const testing = std.testing;
 const eq = testing.expectEqual;
 const ram = 0x03000000;
@@ -58,7 +58,7 @@ test "GBA probe: repeated HBlank DMA0 and DMA1 sample a running DMA3 in priority
     b.write32(0x040000d4, 0x02000000);
     b.write32(0x040000d8, ram + 32);
     b.write32(0x040000dc, 0xc4400000 | 350);
-    while (b.read16(0x04000202) & 0x400 == 0) {
+    while (b.read16(0x04000202) & 0x800 == 0) {
         try testing.expect(c.gba.cycles < 3000);
         _ = try c.step();
         try eq(ram, c.pc());
@@ -99,10 +99,88 @@ test "GBA probe: Div and DivArm preserve signed remainder and handle quotient ov
     c.* = try .init(.gba, &.{ 0, 0, 6, 0xef, 0, 0, 7, 0xef });
     const r = &c.gba.cpu.r;
     r[0..4].* = .{ 0xffffffef, 5, 123, 0 }; // -17 / 5
-    _ = try c.step();
+    c.gba.bus.write32(0x04000100, 0x00800000);
+    try eq(255, try c.step());
+    try eq(143, try c.step()); // 14 + 29 * 13 + 7 ROM wait clocks
+    try eq(398, c.gba.bus.read16(0x04000100));
+    try eq(0x08000004, c.pc());
     try testing.expectEqualSlices(u32, &.{ 0xfffffffd, 0xfffffffe, 123, 3 }, r[0..4]);
     r[0] = 0xffffffff; // DivArm reverses operands: INT_MIN / -1
     r[1] = 0x80000000;
-    _ = try c.step();
+    try eq(34, try c.step());
     try testing.expectEqualSlices(u32, &.{ 0x80000000, 0, 123, 0x80000000 }, r[0..4]);
+}
+
+test "GBA probe: ARM word and halfword select the addressed SRAM lane" {
+    const c = try testing.allocator.create(Core);
+    defer testing.allocator.destroy(c);
+    c.* = try .init(.gba, &.{ 0, 0, 0, 0 });
+    const b = &c.gba.bus;
+    const r = &c.gba.cpu.r;
+    r[15] = ram;
+    r[0] = 0x12345678;
+    r[1] = 0x0e000003;
+    b.write32(ram, 0xe5810000); // str r0,[r1]
+    b.write32(ram + 4, 0xe5912000); // ldr r2,[r1]
+    b.write32(ram + 8, 0xe1c100b0); // strh r0,[r1]
+    b.write32(ram + 12, 0xe1d130b0); // ldrh r3,[r1]
+    try eq(6, try c.step());
+    try eq(0x12, b.read8(r[1]));
+    try eq(7, try c.step());
+    try eq(0x12121212, r[2]);
+    try eq(6, try c.step());
+    try eq(0x56, b.read8(r[1]));
+    try eq(7, try c.step());
+    try eq(0x56000056, r[3]);
+}
+
+test "GBA probe: prefetched Thumb instructions leave the cartridge bus free" {
+    const c = try testing.allocator.create(Core);
+    defer testing.allocator.destroy(c);
+    c.* = try .init(.gba, &.{ 8, 0x68, 0, 0x22, 0, 0x22, 0, 0x22, 0, 0x22 });
+    c.gba.cpu.cpsr |= 0x20;
+    c.gba.cpu.r[1] = 0x02000000;
+    c.gba.bus.write16(0x04000204, 0x4000);
+    try eq(12, try c.step()); // ldr r0,[r1]: seven free Game Pak clocks
+    try eq(1, try c.step());
+    try eq(1, try c.step());
+    try eq(1, try c.step());
+    try eq(2, try c.step());
+}
+
+test "GBA probe: STOP freezes timers and LCD until a keypad interrupt" {
+    const c = try testing.allocator.create(Core);
+    defer testing.allocator.destroy(c);
+    c.* = try .init(.gba, &.{ 0, 0, 3, 0xef, 1, 0, 0xa0, 0xe3 });
+    const b = &c.gba.bus;
+    b.write32(0x04000100, 0x00800000);
+    b.write16(0x04000132, 0x4001);
+    b.write16(0x04000200, 0x1008);
+    _ = try c.step();
+    b.io[0x202] = 8; // Timer IRQ cannot wake STOP.
+    const dot = b.dot;
+    try eq(255, try c.step());
+    try eq(dot, b.dot);
+    try eq(dot, b.read16(0x04000100));
+    c.setKeys(1);
+    try eq(7, try c.step());
+    _ = try c.step();
+    try eq(1, c.gba.cpu.r[0]); // IME is clear: resume without vectoring.
+}
+
+test "GBA probe: masking the last pending IRQ resets propagation" {
+    const c = try testing.allocator.create(Core);
+    defer testing.allocator.destroy(c);
+    c.* = try .init(.gba, &.{ 0, 0, 0, 0 });
+    const b = &c.gba.bus;
+    b.write16(0x04000200, 8);
+    b.write16(0x04000208, 1);
+    b.io[0x202] = 8;
+    b.tick(6);
+    b.write16(0x04000200, 0);
+    b.write16(0x04000200, 8);
+    b.halted = true;
+    try eq(7, try c.step());
+    try eq(3, try c.step());
+    try eq(0x18, c.pc());
 }

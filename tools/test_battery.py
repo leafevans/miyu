@@ -18,7 +18,7 @@ def gba(marker, code, literals):
     struct.pack_into("<I", rom, 0, 0xEA00003E)  # B $08000100
     rom[0xB2] = 0x96
     rom[0xBD] = (-sum(rom[0xA0:0xBD]) - 0x19) & 255
-    rom[0xE0:0xE0 + len(marker)] = marker
+    rom[0xE0 : 0xE0 + len(marker)] = marker
     for i, word in enumerate([*code, 0xEAFFFFFE]):
         struct.pack_into("<I", rom, 0x100 + i * 4, word)
     for i, word in enumerate(literals):
@@ -31,9 +31,16 @@ def flash(size):
     code = [0xE59F00F8, 0xE59F10F8, 0xE59F20F8]
 
     def command(op):
-        code.extend([0xE3A030AA, 0xE5C03000,  # $5555 <- AA
-                     0xE3A03055, 0xE5C13000,  # $2AAA <- 55
-                     0xE3A03000 | op, 0xE5C03000])
+        code.extend(
+            [
+                0xE3A030AA,
+                0xE5C03000,  # $5555 <- AA
+                0xE3A03055,
+                0xE5C13000,  # $2AAA <- 55
+                0xE3A03000 | op,
+                0xE5C03000,
+            ]
+        )
 
     if size == 131072:
         command(0xB0)
@@ -56,19 +63,37 @@ def eeprom(size):
         0xE59F20F8,  # r2 = EWRAM
         0xE59F30F8,  # r3 = read packet
         0xE59F40F8,  # r4 = enable | read length
-        0xE5803000, 0xE5801004, 0xE5804008,  # ROM -> EEPROM
+        0xE5803000,
+        0xE5801004,
+        0xE5804008,  # ROM -> EEPROM
         0xE59F40EC,  # r4 = enable | 68
-        0xE5801000, 0xE5802004, 0xE5804008,  # EEPROM -> EWRAM
-        0xE5D25008, 0xE3550001,  # skip four dummy halfwords, CMP bit,#1
-        0x059F30D8, 0x159F30D8,  # LDREQ/LDRNE r3, write packet
+        0xE5801000,
+        0xE5802004,
+        0xE5804008,  # EEPROM -> EWRAM
+        0xE5D25008,
+        0xE3550001,  # skip four dummy halfwords, CMP bit,#1
+        0x059F30D8,
+        0x159F30D8,  # LDREQ/LDRNE r3, write packet
         0xE59F40D8,  # r4 = enable | write length
-        0xE5803000, 0xE5801004, 0xE5804008,
+        0xE5803000,
+        0xE5801004,
+        0xE5804008,
     ]
-    rom = gba(b"EEPROM_V124", code, [
-        0x040000D4, 0x0D000000, 0x02000000, 0x08000300,
-        0x80000000 | len(request), 0x80000044, 0x08000400, 0x08000500,
-        0x80000000 | len(packets[1]),
-    ])
+    rom = gba(
+        b"EEPROM_V124",
+        code,
+        [
+            0x040000D4,
+            0x0D000000,
+            0x02000000,
+            0x08000300,
+            0x80000000 | len(request),
+            0x80000044,
+            0x08000400,
+            0x08000500,
+            0x80000000 | len(packets[1]),
+        ],
+    )
     for i, bits in enumerate(packets):
         struct.pack_into(f"<{len(bits)}H", rom, 0x300 + i * 256, *map(int, bits))
     return rom
@@ -85,11 +110,11 @@ def mbc3():
     rom[0x14D] = (-sum(rom[0x134:0x14D]) - 25) & 255
     code = bytes.fromhex(
         "f3 3e 0a ea 00 00 "  # DI; enable RAM and timer
-        "21 00 a0 34 "        # INC (HL) in RAM
+        "21 00 a0 34 "  # INC (HL) in RAM
         "3e 09 ea 00 40 34 "  # select minutes; INC (HL)
         "18 fe"
     )
-    rom[0x150:0x150 + len(code)] = code
+    rom[0x150 : 0x150 + len(code)] = code
     return rom
 
 
@@ -101,7 +126,7 @@ def run(cmd):
 def reject(cmd, data, error):
     save = cmd[2]
     save.write_bytes(data)
-    result = subprocess.run(cmd, capture_output=True, timeout=30)
+    result = subprocess.run(cmd, capture_output=True, check=False, timeout=30)
     if save.read_bytes() != data:
         raise AssertionError(f"{save.name}: overwritten after {error}")
     if not result.returncode or error not in result.stderr:
@@ -122,7 +147,9 @@ def check_clock(cmd):
     if second[:-12] != expected:
         raise AssertionError("MBC3 RAM or clock lost on host clock rollback")
     reject(cmd, second[:8192] + b"BAD" + second[8195:], b"InvalidClock")
-    reject(cmd, second[:-12] + struct.pack("<I", 4194304) + second[-8:], b"InvalidClock")
+    reject(
+        cmd, second[:-12] + struct.pack("<I", 4194304) + second[-8:], b"InvalidClock"
+    )
     return second
 
 
@@ -135,6 +162,7 @@ def check(miyu, root, kind, size, image):
         data = check_clock(cmd)
     else:
         expected = bytearray(b"\xff" * size)
+        data = b""
         for boot in range(2):
             data = run(cmd)
             if kind == "flash":
@@ -142,8 +170,10 @@ def check(miyu, root, kind, size, image):
             else:
                 expected[-8:] = PAYLOADS[boot].to_bytes(8, "big")
             if data != expected:
-                raise AssertionError(f"{rom.name} boot {boot + 1}: {len(data)} bytes, "
-                                     f"bank starts {data[::65536].hex()}, tail {data[-8:].hex()}")
+                raise AssertionError(
+                    f"{rom.name} boot {boot + 1}: {len(data)} bytes, "
+                    f"bank starts {data[::65536].hex()}, tail {data[-8:].hex()}"
+                )
     for invalid in (data[:-1], data + b"!"):
         reject(cmd, invalid, b"InvalidSaveSize")
     if kind == "eeprom":

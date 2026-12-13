@@ -107,19 +107,20 @@ fn bx(s: *Cpu, target: u32) u8 {
 }
 
 fn word(bus: anytype, a: u32) u32 {
-    return ror(bus.read32(a & 0xfffffffc), @truncate(a << 3));
+    // The bus aligns normal memory but needs the original byte lane for saves.
+    return ror(bus.read32(a), @truncate(a << 3));
 }
 
 // Transfer codes follow Thumb register-offset encodings.
 fn transfer(s: *Cpu, bus: anytype, kind: u3, d: u32, a: u32) u8 {
     const x = if (d == 15) s.r[15] +% 8 else s.r[d];
     switch (kind) {
-        0 => bus.write32(a & 0xfffffffc, x),
-        1 => bus.write16(a & 0xfffffffe, @truncate(x)),
+        0 => bus.write32(a, x),
+        1 => bus.write16(a, @truncate(x)),
         2 => bus.write8(a, @truncate(x)),
         3 => s.r[d] = sx(8, bus.read8(a)),
         4 => s.r[d] = word(bus, a),
-        5 => s.r[d] = ror(bus.read16(a & 0xfffffffe), @truncate((a & 1) << 3)),
+        5 => s.r[d] = ror(bus.read16(a), @truncate((a & 1) << 3)),
         6 => s.r[d] = bus.read8(a),
         7 => s.r[d] = if (a & 1 != 0) sx(8, bus.read8(a)) else sx(16, bus.read16(a)),
     }
@@ -286,7 +287,7 @@ fn arm(s: *Cpu, bus: anytype, o: u32) !u8 {
         if (n == 15 or d == 15 or m == 15) return unsupported;
         const byte = bit(o, 22);
         const old = if (byte) @as(u32, bus.read8(a)) else word(bus, a);
-        if (byte) bus.write8(a, @truncate(b)) else bus.write32(a & 0xfffffffc, b);
+        if (byte) bus.write8(a, @truncate(b)) else bus.write32(a, b);
         s.r[d] = old;
         return 4;
     }
@@ -486,20 +487,24 @@ const TestBus = struct {
     fn read8(b: *TestBus, a: u32) u8 {
         return b.data[a & 255];
     }
-    fn read16(b: *TestBus, a: u32) u16 {
+    fn read16(b: *TestBus, addr: u32) u16 {
+        const a = addr & 0xfffffffe;
         return @as(u16, b.read8(a)) | (@as(u16, b.read8(a +% 1)) << 8);
     }
-    fn read32(b: *TestBus, a: u32) u32 {
+    fn read32(b: *TestBus, addr: u32) u32 {
+        const a = addr & 0xfffffffc;
         return @as(u32, b.read16(a)) | (@as(u32, b.read16(a +% 2)) << 16);
     }
     fn write8(b: *TestBus, a: u32, v: u8) void {
         b.data[a & 255] = v;
     }
-    fn write16(b: *TestBus, a: u32, v: u16) void {
+    fn write16(b: *TestBus, addr: u32, v: u16) void {
+        const a = addr & 0xfffffffe;
         b.write8(a, @truncate(v));
         b.write8(a +% 1, @truncate(v >> 8));
     }
-    fn write32(b: *TestBus, a: u32, v: u32) void {
+    fn write32(b: *TestBus, addr: u32, v: u32) void {
+        const a = addr & 0xfffffffc;
         b.write16(a, @truncate(v));
         b.write16(a +% 2, @truncate(v >> 16));
     }

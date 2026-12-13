@@ -9,7 +9,7 @@ const GBA = @import("gba.zig");
 // MIYU | version (LE16) | model | ROM digest | firmware digest (zero if absent)
 // | machine fields in declaration order | BLAKE3 of all preceding bytes.
 // Bump this version for any field order, width, enum tag or semantics change.
-const version = 1;
+const version = 2;
 const header = 71;
 const Digest = [32]u8;
 

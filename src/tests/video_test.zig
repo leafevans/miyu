@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 const std = @import("std");
-const Core = @import("root.zig").Core;
+const Core = @import("../root.zig").Core;
 
 fn checkPixel(frame: usize, x: usize, y: usize, expected: u16, actual: u16) !void {
     if (actual == expected) return;

@@ -2,15 +2,18 @@
 
 const std = @import("std");
 const Self = @This();
-const expect = @import("std").testing.expect;
-const Mapper = enum { plain, mbc1, mbc2, mbc3, mbc5 };
+const expect = std.testing.expect;
+const Mapper = enum { plain, mbc1, mbc2, mbc3, mbc5, huc1 };
 
 audio: @import("audio.zig") = .{},
-video: @import("gb_video.zig") = .{},
+video: @import("gb/video.zig") = .{},
 rom: []const u8,
 firmware: ?[]const u8 = null,
 boot: ?[]const u8 = null,
 mapper: Mapper,
+rumble: bool = false,
+ir_output: bool = false,
+ir_input: bool = false,
 rom_bank: u16 = 1,
 ram_bank: u8 = 0,
 ram_mode: bool = false,
@@ -20,12 +23,12 @@ sram: [0x20000]u8 = @splat(0xff),
 wram: [0x8000]u8 = @splat(0),
 io: [256]u8 = @splat(0), // Includes HRAM and IE.
 keys: u8 = 0,
-divider: u16 = 0xab00,
+divider: u16 = 0xabc8,
 reload: u8 = 0,
 serial: u16 = 0,
 dma: u16 = 0,
 dma_source: u16 = 0,
-dma_restart: bool = false,
+dma_delay: u8 = 0,
 hblank_dma: bool = false,
 hdma_left: u8 = 0,
 hdma_half: bool = false,
@@ -48,6 +51,7 @@ pub fn init(rom: []const u8, cgb: bool) !Self {
         5, 6 => .mbc2,
         0x0f...0x13 => .mbc3,
         0x19...0x1e => .mbc5,
+        0xff => .huc1,
         else => return error.UnsupportedMapper,
     };
     var self: Self = .{
@@ -64,6 +68,13 @@ pub fn init(rom: []const u8, cgb: bool) !Self {
         },
     };
     self.video.cgb = cgb;
+    self.audio.cgb = cgb;
+    if (!cgb) {
+        // The DMG boot chime has decayed, but channel 1 remains enabled.
+        self.audio.regs[1] = 0x80;
+        self.audio.regs[2] = 0xf3;
+        self.audio.voices[0].active = true;
+    }
     self.io[0x0f] = 1;
     self.io[0x46] = 0xff;
     self.io[0x55] = 0xff;
@@ -101,6 +112,11 @@ pub fn hasClock(self: *const Self) bool {
     return self.rom[0x147] == 0x0f or self.rom[0x147] == 0x10;
 }
 
+// MBC30 extends the MBC3 bank registers for cartridges above 2 MiB / 32 KiB.
+fn extended(self: *const Self) bool {
+    return self.rom.len > 0x200000 or self.ram_size > 0x8000;
+}
+
 fn select(self: *Self, addr: u16, v: u8) void {
     if (self.mapper == .plain) return;
     if (self.mapper == .mbc2) {
@@ -110,14 +126,19 @@ fn select(self: *Self, addr: u16, v: u8) void {
         return;
     }
     switch (addr) {
-        0...0x1fff => self.ram_enabled = v & 15 == 10,
+        0...0x1fff => self.ram_enabled = if (self.mapper == .huc1) v != 14 else v & 15 == 10,
         0x2000...0x3fff => self.rom_bank = switch (self.mapper) {
             .mbc1 => @max(1, v & 31),
-            .mbc3 => @max(1, v & 127),
+            .mbc3 => @max(1, if (self.extended()) v else v & 127),
+            .huc1 => v & 63,
             .mbc5 => if (addr < 0x3000) (self.rom_bank & 0x100) | v else (self.rom_bank & 255) | (@as(u16, v & 1) << 8),
             else => unreachable,
         },
-        0x4000...0x5fff => self.ram_bank = v & @as(u8, if (self.mapper == .mbc1) 3 else if (self.rom[0x147] >= 0x1c) 7 else 15),
+        0x4000...0x5fff => {
+            const motor = self.mapper == .mbc5 and self.rom[0x147] >= 0x1c;
+            self.rumble = motor and v & 8 != 0;
+            self.ram_bank = v & @as(u8, if (self.mapper == .mbc1 or self.mapper == .huc1) 3 else if (motor) 7 else 15);
+        },
         else => if (self.mapper == .mbc1) {
             self.ram_mode = v & 1 != 0;
         } else if (self.hasClock()) {
@@ -131,9 +152,13 @@ fn select(self: *Self, addr: u16, v: u8) void {
 }
 
 fn cartRam(self: *Self, addr: u16, value: ?u8) u8 {
+    if (self.mapper == .huc1 and !self.ram_enabled) {
+        if (value) |v| self.ir_output = v & 1 != 0;
+        return 0xc0 | @as(u8, @intFromBool(self.ir_input));
+    }
     if (!self.ram_enabled) return 0xff;
     const bank: usize = if (self.mapper == .mbc1 and !self.ram_mode) 0 else self.ram_bank;
-    if (self.mapper == .mbc3 and bank >= 4) {
+    if (self.mapper == .mbc3 and bank >= (if (self.extended()) @as(usize, 8) else 4)) {
         if (!self.hasClock() or bank < 8 or bank > 12) return 0xff;
         const i = bank - 8;
         if (value) |v| self.rtc[i] = v & ([_]u8{ 63, 63, 31, 255, 193 })[i];
@@ -172,7 +197,7 @@ pub fn setKeys(self: *Self, keys: u8) void {
 }
 
 fn blocked(self: *const Self, addr: u16) bool {
-    if (self.dma == 0 or (self.dma > 640 and !self.dma_restart) or addr >= 0xff00) return false;
+    if (self.dma == 0 or addr >= 0xff00) return false;
     if (addr >= 0xfe00) return true;
     const vram = addr >= 0x8000 and addr < 0xa000;
     if (vram or (self.dma_source >= 0x8000 and self.dma_source < 0xa000))
@@ -221,13 +246,20 @@ pub fn write(self: *Self, addr: u16, v: u8) void {
     const reg = &self.io[addr & 255];
     switch (addr) {
         0...0x7fff => self.select(addr, v),
-        0x8000...0x9fff, 0xfe00...0xfe9f, 0xff40...0xff45, 0xff47...0xff4b, 0xff4f, 0xff68...0xff6b => self.video.write(addr, v),
+        0x8000...0x9fff, 0xfe00...0xfe9f, 0xff40...0xff45, 0xff47...0xff4b, 0xff4f, 0xff68...0xff6b => {
+            self.video.write(addr, v);
+            if (addr == 0xff40 or addr == 0xff41 or addr == 0xff45) self.io[15] |= self.video.tick(0);
+        },
         0xa000...0xbfff => _ = self.cartRam(addr, v),
         0xc000...0xfdff => self.workRam(addr).* = v,
         0xff00 => self.updateKeys(self.keys, v),
         0xff02 => {
             reg.* = v;
-            self.serial = if (v & 0x81 != 0x81) 0 else if (self.video.cgb and v & 2 != 0) 128 else 4096;
+            // Internal SCLK runs continuously; SC does not reset its phase.
+            const period: u16 = if (self.video.cgb and v & 2 != 0) 16 else 512;
+            // Account for the serial edge within the SC write cycle.
+            const phase = (self.divider +% 4) % period;
+            self.serial = if (v & 0x81 == 0x81) 8 * period - phase else 0;
         },
         0xff04, 0xff07 => {
             const old = self.timerHigh();
@@ -245,9 +277,7 @@ pub fn write(self: *Self, addr: u16, v: u8) void {
         },
         0xff46 => {
             reg.* = v;
-            self.dma_restart = self.dma != 0;
-            self.dma_source = @as(u16, if (v >= 0xe0) v & 0xdf else v) << 8;
-            self.dma = 644;
+            self.dma_delay = 8;
         },
         0xff4d => if (self.video.cgb) {
             reg.* = (reg.* & 0x80) | (v & 1);
@@ -277,7 +307,7 @@ pub fn write(self: *Self, addr: u16, v: u8) void {
     }
 }
 
-const Cpu = @import("sm83.zig");
+const Cpu = @import("cpu/sm83.zig");
 
 // Interrupt arbitration is internal. Instruction accesses, including stack
 // writes, sample the external bus at the end of their own M-cycle.
@@ -398,7 +428,7 @@ pub fn tick(self: *Self, cycles: u8) void {
             self.io[15] |= 8;
         }
     }
-    if (self.io[7] & 4 == 0 and self.reload == 0 and self.dma == 0) {
+    if (self.io[7] & 4 == 0 and self.reload == 0 and self.dma == 0 and self.dma_delay == 0) {
         self.divider +%= cycles;
     } else for (0..cycles) |_| {
         if (self.reload == reloaded) {
@@ -414,16 +444,23 @@ pub fn tick(self: *Self, cycles: u8) void {
         const high = self.timerHigh();
         self.divider +%= 1;
         if (high and !self.timerHigh()) self.increment();
-        if (self.dma != 0) {
-            self.dma -= 1;
-            if (self.dma < 640 and self.dma % 4 == 0) {
-                const i = 159 - self.dma / 4;
-                const src = self.dma_source | i;
-                self.video.oam[i] = if (src >= 0x8000 and src < 0xa000)
-                    self.video.vram[self.video.bank][src & 0x1fff]
-                else
-                    self.readMapped(src);
+        // The old transfer runs until the new page takes over on M2.
+        self.dma -|= 1;
+        if (self.dma_delay != 0) {
+            self.dma_delay -= 1;
+            if (self.dma_delay == 0) {
+                const page = self.io[0x46];
+                self.dma_source = @as(u16, if (page >= 0xe0) page & 0xdf else page) << 8;
+                self.dma = 640;
             }
+        }
+        if (self.dma != 0 and self.dma % 4 == 0) {
+            const i = 160 - self.dma / 4;
+            const src = self.dma_source | i;
+            self.video.oam[i] = if (src >= 0x8000 and src < 0xa000)
+                self.video.vram[self.video.bank][src & 0x1fff]
+            else
+                self.readMapped(src);
         }
     }
     self.tickBase(dots);
@@ -531,13 +568,54 @@ test "OAM DMA starts on the LDH write cycle and leaves CGB cartridge bus free" {
     var cpu = Cpu.init(true);
     cpu.a = 0xc0;
     bus.write(0xc000, 42);
-    try expect(try bus.step(&cpu) == 12 and bus.dma == 644);
+    try expect(try bus.step(&cpu) == 12);
+    bus.tick(4);
+    try expect(bus.read(0xc000) == 42);
     bus.tick(4);
     try expect(bus.read(0xc000) == 255 and bus.read(0x100) == 0xe0);
-    bus.tick(4);
     try expect(bus.video.oam[0] == 42);
     for (0..3) |_| bus.tick(212);
+    try expect(bus.read(0xc000) == 255);
+    bus.tick(4);
     try expect(bus.read(0xc000) == 42);
+}
+
+test "DMA restart keeps the old page on the bus until takeover" {
+    const rom: [0x8000]u8 = @splat(0);
+    var bus = try init(&rom, false);
+    bus.write(0xff40, 0);
+    bus.write(0xc001, 23);
+    bus.write(0x8000, 42);
+    bus.write(0xff46, 0xc0);
+    bus.tick(8);
+    bus.write(0xff46, 0x80);
+    bus.tick(4);
+    try expect(bus.video.oam[1] == 23 and bus.read(0xfe01) == 255);
+    try expect(bus.read(0xc001) == 255 and bus.read(0x8000) == 42);
+    bus.tick(4);
+    try expect(bus.video.oam[0] == 42 and bus.read(0xfe00) == 255);
+    try expect(bus.read(0xc001) == 23 and bus.read(0x8000) == 255);
+}
+
+test "DMG post-boot divider and sound registers" {
+    const rom: [0x8000]u8 = @splat(0);
+    var bus = try init(&rom, false);
+    try expect(bus.read(0xff11) == 0xbf and bus.read(0xff12) == 0xf3 and bus.read(0xff26) == 0xf1);
+    bus.tick(55);
+    try expect(bus.read(0xff04) == 0xab);
+    bus.tick(1);
+    try expect(bus.read(0xff04) == 0xac);
+}
+
+test "serial completion follows the internal clock phase" {
+    const rom: [0x8000]u8 = @splat(0);
+    var bus = try init(&rom, true);
+    bus.divider = 7;
+    bus.write(0xff02, 0x83);
+    bus.tick(116);
+    try expect(bus.io[15] & 8 == 0 and bus.io[2] & 0x80 != 0);
+    bus.tick(1);
+    try expect(bus.io[15] & 8 != 0 and bus.io[2] & 0x80 == 0 and bus.io[1] == 0xff);
 }
 
 test "TAC enable samples the falling edge in the write cycle" {
@@ -552,6 +630,7 @@ test "TAC enable samples the falling edge in the write cycle" {
 test "TIMA writes cancel pending reload but only TMA drives the reload cycle" {
     const rom: [0x8000]u8 = @splat(0);
     var bus = try init(&rom, false);
+    bus.write(0xff04, 0);
     bus.write(0xff07, 5);
     bus.write(0xff05, 255);
     bus.tick(16);
@@ -566,6 +645,47 @@ test "TIMA writes cancel pending reload but only TMA drives the reload cycle" {
     bus.tick(4);
     bus.write(0xff05, 12);
     try expect(bus.io[5] == 12);
+}
+
+test "MBC30 selects eight RAM banks and the upper half of ROM" {
+    const rom = try std.testing.allocator.alloc(u8, 0x400000);
+    defer std.testing.allocator.free(rom);
+    @memset(rom, 0);
+    rom[0x147] = 0x10;
+    rom[0x149] = 5;
+    rom[0x200000] = 42;
+    var b = try init(rom, true);
+    b.write(0x2000, 128);
+    try expect(b.read(0x4000) == 42);
+    b.write(0, 10);
+    b.write(0x4000, 7);
+    b.write(0xa000, 0x77);
+    b.write(0x4000, 3);
+    try expect(b.read(0xa000) == 0xff);
+    b.write(0x4000, 7);
+    try expect(b.read(0xa000) == 0x77);
+}
+
+test "HuC1 IR port and MBC5 motor do not alias cartridge RAM" {
+    var rom: [32768]u8 = @splat(0);
+    rom[0x147] = 0xff;
+    rom[0x149] = 3;
+    var b = try init(&rom, false);
+    b.write(0, 10);
+    b.write(0xa000, 42);
+    b.write(0, 14);
+    b.write(0xa000, 1);
+    try expect(b.ir_output and b.read(0xa000) == 0xc0);
+    b.ir_input = true;
+    try expect(b.read(0xa000) == 0xc1);
+    b.write(0, 0);
+    try expect(b.read(0xa000) == 42);
+    rom[0x147] = 0x1e;
+    b = try init(&rom, true);
+    b.write(0x4000, 11);
+    try expect(b.rumble and b.ram_bank == 3);
+    b.write(0x4000, 3);
+    try expect(!b.rumble and b.ram_bank == 3);
 }
 
 test "timer reload and keypad falling edge" {

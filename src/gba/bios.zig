@@ -4,39 +4,113 @@
 const std = @import("std");
 const decompress = @import("decompress.zig");
 
-pub fn service(bus: anytype, id: u8, regs: *[4]u32) !u8 {
+const io = 0x04000000;
+
+pub fn service(bus: anytype, id: u8, regs: *[4]u32) !u32 {
+    var cycles: u32 = 3;
     switch (id) {
-        0x09 => regs[0] = @bitCast(arcTan(@bitCast(regs[0]), regs)),
+        0x01 => cycles += reset(bus, regs[0]),
+        0x06, 0x07 => cycles += divide(regs, id == 0x07),
+        0x08 => regs[0] = sqrt(regs[0], &cycles),
+        0x09 => regs[0] = @bitCast(arcTan(@bitCast(regs[0]), regs, &cycles)),
         0x0a => {
-            regs[0] = arcTan2(@bitCast(regs[0]), @bitCast(regs[1]), regs);
+            regs[0] = arcTan2(@bitCast(regs[0]), @bitCast(regs[1]), regs, &cycles);
             regs[3] = 0x170;
         },
-        0x0e, 0x0f => affine(bus, regs, id == 0x0f),
-        0x10 => decompress.unpack(bus, regs),
-        0x11...0x15 => decompress.decode(bus, id, regs),
+        0x0d => regs.* = .{ 0xbaae187f, 1, regs[2], 0x4000 },
+        0x0e, 0x0f => {
+            if (regs[2] > 0x10000) return cycles;
+            affine(bus, regs, id == 0x0f);
+            cycles += regs[2] * @as(u32, if (id == 0x0f) 7 else 13);
+        },
+        0x10 => decompress.unpack(bus, regs, &cycles),
+        0x11...0x18 => decompress.decode(bus, id, regs, &cycles),
+        0x19 => {
+            const mode = bus.read16(io + 0x88) & 0xc000;
+            bus.write16(io + 0x88, mode | @as(u16, if (regs[0] == 0) 0 else 0x200));
+        },
+        0x1f => {
+            const freq: f64 = @floatFromInt(bus.read32(regs[0] +% 4));
+            const key: f64 = @floatFromInt(regs[1] & 0xff);
+            const fine: f64 = @floatFromInt(regs[2] & 0xff);
+            regs[0] = @intFromFloat(@min(0xffffffff, freq * @exp2((key + fine / 256 - 180) / 12)));
+        },
         else => return error.UnsupportedInstruction,
     }
-    return 3;
+    return cycles;
+}
+
+fn reset(bus: anytype, flags: u32) u32 {
+    bus.write16(io, 0x80);
+    var cycles: u32 = 1;
+    // Leave the top 512 bytes of IWRAM for BIOS stacks and IRQ state.
+    inline for (.{ .{ 2, 0x40000, 6 }, .{ 3, 0x7e00, 1 }, .{ 5, 0x400, 2 }, .{ 6, 0x18000, 2 }, .{ 7, 0x400, 1 } }, 0..) |region, bit| {
+        if (flags & (1 << bit) != 0) {
+            for (0..region[1] / 4) |i| bus.write32((region[0] << 24) + @as(u32, @intCast(i * 4)), 0);
+            cycles += region[1] / 4 * region[2];
+        }
+    }
+    if (flags & 0x20 != 0) {
+        for ([_]u32{ 0x128, 0x12a, 0x140 }) |i| bus.write16(io + i, 0);
+        bus.write16(io + 0x134, 0x8000);
+        bus.write32(io + 0x150, 0);
+        bus.write32(io + 0x154, 0);
+        cycles += 6;
+    }
+    if (flags & 0x40 != 0) {
+        for (0x60 / 2..0x86 / 2) |i| bus.write16(io + @as(u32, @intCast(i * 2)), 0);
+        bus.write16(io + 0x88, 0x200);
+        for (0..4) |i| bus.write32(io + 0x90 + @as(u32, @intCast(i * 4)), 0);
+        cycles += 24;
+    }
+    if (flags & 0x80 != 0) {
+        bus.write16(io + 4, 0);
+        for (0x08 / 2..0x56 / 2) |i| {
+            const addr: u32 = @intCast(i * 2);
+            bus.write16(io + addr, switch (addr) {
+                0x20, 0x26, 0x30, 0x36 => 0x100,
+                else => 0,
+            });
+        }
+        for (0xb0 / 4..0xe0 / 4) |i| bus.write32(io + @as(u32, @intCast(i * 4)), 0);
+        for (0x100 / 4..0x110 / 4) |i| bus.write32(io + @as(u32, @intCast(i * 4)), 0);
+        bus.write16(io + 0x200, 0);
+        bus.write16(io + 0x202, 0xffff);
+        bus.write16(io + 0x204, 0);
+        bus.write16(io + 0x208, 0);
+        cycles += 60;
+    }
+    return cycles;
+}
+
+fn mulWait(product: i32) u32 {
+    const bits: u32 = @bitCast(if (product < 0) ~product else product);
+    return @max(1, 4 - @clz(bits) / 8);
 }
 
 // Fixed-point polynomial and scratch registers follow mGBA src/gba/bios.c.
-fn arcTan(x: i32, regs: *[4]u32) i32 {
-    const a = -((x *% x) >> 14);
+fn arcTan(x: i32, regs: *[4]u32, cycles: *u32) i32 {
+    const square = x *% x;
+    cycles.* += 37 + mulWait(square);
+    const a = -(square >> 14);
     var b: i32 = 0xa9;
     for ([_]i32{ 0x390, 0x91c, 0xfb6, 0x16aa, 0x2081, 0x3651, 0xa2f9 }) |k| {
-        b = ((b *% a) >> 14) + k;
+        const product = b *% a;
+        cycles.* += mulWait(product);
+        b = (product >> 14) + k;
     }
     regs[1] = @bitCast(a);
     regs[3] = @bitCast(b);
     return (x *% b) >> 16;
 }
 
-fn arcTan2(x: i32, y: i32, regs: *[4]u32) u32 {
+fn arcTan2(x: i32, y: i32, regs: *[4]u32, cycles: *u32) u32 {
+    if (x == 0 or y == 0) cycles.* += 11;
     if (y == 0) return if (x < 0) 0x8000 else 0;
     if (x == 0) return if (y < 0) 0xc000 else 0x4000;
     const horizontal = @abs(x) >= @abs(y);
     const num: i64 = if (horizontal) y else x;
-    const angle = arcTan(@intCast(@divTrunc(num << 14, if (horizontal) x else y)), regs);
+    const angle = arcTan(@intCast(@divTrunc(num << 14, if (horizontal) x else y)), regs, cycles);
     const base: i32 = if (horizontal) (if (x < 0) 0x8000 else 0x10000) else (if (y < 0) 0xc000 else 0x4000);
     return @as(u32, @intCast(if (horizontal) base + angle else base - angle)) & 0xffff;
 }
@@ -46,7 +120,6 @@ fn signed(v: u16) i32 {
 }
 
 fn affine(bus: anytype, regs: *const [4]u32, obj: bool) void {
-    if (regs[2] > 0x10000) return;
     var src = regs[0];
     var dst = regs[1];
     const stride = if (obj) regs[3] else 2;
@@ -79,7 +152,7 @@ fn affine(bus: anytype, regs: *const [4]u32, obj: bool) void {
     }
 }
 
-pub fn divide(regs: *[4]u32, reverse: bool) void {
+fn divide(regs: *[4]u32, reverse: bool) u32 {
     const n: i32 = @bitCast(regs[@intFromBool(reverse)]);
     const d: i32 = @bitCast(regs[@intFromBool(!reverse)]);
     // Match the non-blocking HLE result on division by zero. Widen before dividing.
@@ -87,10 +160,35 @@ pub fn divide(regs: *[4]u32, reverse: bool) void {
     regs[0] = @truncate(@as(u64, @bitCast(q)));
     regs[1] = @bitCast(@as(i32, @intCast(n - q * d)));
     regs[3] = @intCast(@abs(q));
+    const loops: u32 = @max(1, @clz(d) -| @clz(n));
+    return 11 + 13 * loops;
 }
 
-pub fn sqrt(value: u32) u32 {
-    return std.math.sqrt(value);
+fn sqrt(value: u32, cycles: *u32) u32 {
+    if (value == 0) {
+        cycles.* += 53;
+        return 0;
+    }
+    cycles.* += 15;
+    var bound: u32 = 1;
+    var upper = value;
+    while (bound < upper) {
+        upper >>= 1;
+        bound <<= 1;
+        cycles.* += 6;
+    }
+    while (true) {
+        // Count the BIOS shift/subtract loops but use native division.
+        var lower = bound;
+        cycles.* += 6 + 5 + 8;
+        while (lower <= value >> 1) : (lower <<= 1) {
+            cycles.* += 8;
+            if (lower < value >> 1) cycles.* += 5;
+        }
+        const next = (bound + value / bound) >> 1;
+        if (next >= bound) return bound;
+        bound = next;
+    }
 }
 
 pub const Transfer = struct {
@@ -104,7 +202,7 @@ pub const Transfer = struct {
     pub fn init(bus: anytype, regs: *const [4]u32, fast: bool) ?Transfer {
         const control = regs[2];
         const count = control & 0x1fffff;
-        if (count == 0) return null;
+        if (count == 0 or regs[0] < 0x02000000) return null;
         const width: u32 = if (fast or control & (1 << 26) != 0) 4 else 2;
         const mask = ~(width - 1);
         const src = regs[0] & mask;
@@ -155,38 +253,131 @@ test "signed division and HLE edge cases" {
     };
     for (cases) |v| {
         var regs = [4]u32{ @bitCast(@as(i32, @intCast(v[0]))), @bitCast(@as(i32, @intCast(v[1]))), 42, 0 };
-        divide(&regs, false);
+        _ = divide(&regs, false);
         try std.testing.expectEqual(v[2], @as(i32, @bitCast(regs[0])));
         try std.testing.expectEqual(v[3], @as(i32, @bitCast(regs[1])));
         try std.testing.expectEqual(42, regs[2]);
         try std.testing.expectEqual(v[4], regs[3]);
     }
-    for ([_]u32{ 0, 1, 15, 16, 17, 0xffffffff }, [_]u32{ 0, 1, 3, 4, 4, 65535 }) |x, y| try std.testing.expectEqual(y, sqrt(x));
+    var cycles: u32 = 0;
+    for ([_]u32{ 0, 1, 15, 16, 17, 0xffffffff }, [_]u32{ 0, 1, 3, 4, 4, 65535 }) |x, y| try std.testing.expectEqual(y, sqrt(x, &cycles));
 }
 
 const TestBus = struct {
-    mem: [128]u8 = @splat(0),
+    mem: [256]u8 = @splat(0),
     bytes: usize = 0,
     pub fn read8(self: *TestBus, addr: u32) u8 {
-        return self.mem[addr];
+        return self.mem[addr & 255];
     }
     pub fn write8(self: *TestBus, addr: u32, v: u8) void {
         self.bytes += 1;
-        self.mem[addr] = v;
+        self.mem[addr & 255] = v;
     }
     pub fn read16(self: *TestBus, addr: u32) u16 {
-        return std.mem.readInt(u16, self.mem[addr..][0..2], .little);
+        return std.mem.readInt(u16, self.mem[addr & 255 ..][0..2], .little);
     }
     pub fn write16(self: *TestBus, addr: u32, v: u16) void {
-        std.mem.writeInt(u16, self.mem[addr..][0..2], v, .little);
+        std.mem.writeInt(u16, self.mem[addr & 255 ..][0..2], v, .little);
     }
     pub fn read32(self: *TestBus, addr: u32) u32 {
-        return std.mem.readInt(u32, self.mem[addr..][0..4], .little);
+        return std.mem.readInt(u32, self.mem[addr & 255 ..][0..4], .little);
     }
     pub fn write32(self: *TestBus, addr: u32, v: u32) void {
-        std.mem.writeInt(u32, self.mem[addr..][0..4], v, .little);
+        std.mem.writeInt(u32, self.mem[addr & 255 ..][0..4], v, .little);
     }
 };
+
+test "BIOS math accounts for operand-dependent stalls without truncation" {
+    var bus: TestBus = .{};
+    var r = [4]u32{ 1, 0x80000000, 0, 0 };
+    try std.testing.expectEqual(417, try service(&bus, 7, &r));
+    try std.testing.expectEqual(0x80000000, r[0]);
+    r = .{ 0, 0, 0, 0 };
+    try std.testing.expectEqual(56, try service(&bus, 8, &r));
+    try std.testing.expectEqual(48, try service(&bus, 9, &r));
+    try std.testing.expectEqual(14, try service(&bus, 10, &r));
+    r = .{ 0x80000000, 0x80000000, 0, 0 };
+    _ = try service(&bus, 10, &r);
+    try std.testing.expectEqual(0xa000, r[0]);
+    for (0..65536) |i| {
+        const n: u32 = @intCast(i * i);
+        var cycles: u32 = 0;
+        try std.testing.expectEqual(i, sqrt(n, &cycles));
+        if (i != 0) try std.testing.expectEqual(i - 1, sqrt(n - 1, &cycles));
+    }
+}
+
+test "checksum, pitch scaling and sound bias preserve mode bits" {
+    var bus: TestBus = .{};
+    var r = [4]u32{ 0, 0, 99, 0 };
+    _ = try service(&bus, 0x0d, &r);
+    try std.testing.expectEqualSlices(u32, &.{ 0xbaae187f, 1, 99, 0x4000 }, &r);
+    bus.write32(4, 32768);
+    r = .{ 0, 60, 0, 0 };
+    _ = try service(&bus, 0x1f, &r);
+    try std.testing.expectEqual(32, r[0]);
+    bus.write16(io + 0x88, 0x8000);
+    _ = try service(&bus, 0x19, &r);
+    try std.testing.expectEqual(0x8200, bus.read16(io + 0x88));
+    r[0] = 0;
+    _ = try service(&bus, 0x19, &r);
+    try std.testing.expectEqual(0x8000, bus.read16(io + 0x88));
+}
+
+test "RegisterRamReset preserves BIOS stack and resets IO through the bus" {
+    const Probe = struct {
+        last: u32 = 0,
+        ports: [0x210 / 2]u16 = @splat(0xffff),
+        fn write16(self: *@This(), addr: u32, value: u16) void {
+            self.ports[(addr - io) / 2] = value;
+        }
+        fn write32(self: *@This(), addr: u32, value: u32) void {
+            if (addr < io) {
+                self.last = addr;
+            } else {
+                self.write16(addr, @truncate(value));
+                self.write16(addr + 2, @truncate(value >> 16));
+            }
+        }
+    };
+    var probe: Probe = .{};
+    try std.testing.expect(reset(&probe, 0xe2) > 255);
+    try std.testing.expectEqual(0x03007dfc, probe.last);
+    try std.testing.expectEqual(0x80, probe.ports[0]);
+    try std.testing.expectEqual(0x100, probe.ports[0x36 / 2]);
+    try std.testing.expectEqual(0x8000, probe.ports[0x134 / 2]);
+    try std.testing.expectEqual(0x200, probe.ports[0x88 / 2]);
+    try std.testing.expectEqual(0, probe.ports[0x208 / 2]);
+}
+
+test "differential filters wrap at input width and reject partial halfwords" {
+    var bus: TestBus = .{};
+    bus.write32(0, 0x481);
+    bus.write32(4, 0xff0102ff);
+    for ([_]u8{ 0x16, 0x17, 0x18 }) |id| {
+        bus.write32(64, 0);
+        var r = [4]u32{ 0, 64, 7, 9 };
+        _ = try service(&bus, id, &r);
+        try std.testing.expectEqual(@as(u32, if (id == 0x18) 0x020002ff else 0x010201ff), bus.read32(64));
+        try std.testing.expectEqualSlices(u32, &.{ 8, 68, 7, 9 }, &r);
+    }
+    try std.testing.expectEqual(4, bus.bytes);
+    bus.write32(0, 0x382);
+    var r = [4]u32{ 0, 64, 0, 0 };
+    _ = try service(&bus, 0x18, &r);
+    try std.testing.expectEqual(64, r[1]);
+}
+
+test "VRAM LZ handles distance one and a final odd byte" {
+    var bus: TestBus = .{};
+    bus.write32(0, 0x1110);
+    bus.write32(4, 0x00d04140);
+    var r = [4]u32{ 0, 64, 0, 0 };
+    try std.testing.expect(try service(&bus, 0x12, &r) > 255);
+    try std.testing.expectEqualSlices(u8, "AAAAAAAAAAAAAAAAA\x00", bus.mem[64..82]);
+    try std.testing.expectEqual(81, r[1]);
+    try std.testing.expectEqual(0, bus.bytes);
+}
 
 test "ArcTan signed result and ArcTan2 quadrants" {
     var bus: TestBus = .{};

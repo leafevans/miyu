@@ -11,7 +11,7 @@ oam: [160]u8 = @splat(0),
 pal: [2][64]u8 = @splat(@splat(0xff)),
 index: [2]u8 = @splat(0),
 lcdc: u8 = 0x91,
-stat: u8 = 0,
+stat: u8 = 4,
 scy: u8 = 0,
 scx: u8 = 0,
 line: u8 = 0,
@@ -24,6 +24,8 @@ window_y: u8 = 0,
 wy_match: bool = false,
 dot: u16 = 0,
 mode: u8 = 2,
+startup: bool = false,
+hblank: u16 = 0,
 x: u8 = 0,
 window: bool = false,
 window_x: u8 = 0,
@@ -42,13 +44,25 @@ fn ly(s: *const Self) u8 {
     return if (s.line == 153 and s.dot >= 4) 0 else s.line;
 }
 
+// DMG mode bits lag the internal IRQ sources. Read locks can assert
+// earlier than the corresponding write locks at the start of a mode.
+fn busMode(s: *const Self) u8 {
+    if (s.cgb) return s.mode;
+    return switch (s.mode) {
+        2 => if (s.startup or s.dot < 4) 0 else 2,
+        3 => if (s.dot > 80) 3 else if (s.startup) 0 else 2,
+        0 => if (s.dot == s.hblank and s.dot != 0) 3 else 0,
+        else => 1,
+    };
+}
+
 pub fn read(s: *Self, addr: u16) u8 {
     const p = (addr >> 1) & 1;
     return switch (addr) {
-        0x8000...0x9fff => if (s.mode == 3) 0xff else s.vram[s.bank][addr - 0x8000],
-        0xfe00...0xfe9f => if (s.mode >= 2) 0xff else s.oam[addr - 0xfe00],
+        0x8000...0x9fff => if (s.busMode() == 3 or (s.mode == 3 and !s.startup)) 0xff else s.vram[s.bank][addr - 0x8000],
+        0xfe00...0xfe9f => if (s.busMode() == 3 or (s.mode >= 2 and !s.startup)) 0xff else s.oam[addr - 0xfe00],
         0xff40 => s.lcdc,
-        0xff41 => 0x80 | s.stat | s.mode | @as(u8, @intFromBool(s.ly() == s.lyc)) << 2,
+        0xff41 => 0x80 | s.stat | s.busMode(),
         0xff42 => s.scy,
         0xff43 => s.scx,
         0xff44 => s.ly(),
@@ -67,24 +81,26 @@ pub fn read(s: *Self, addr: u16) u8 {
 pub fn write(s: *Self, addr: u16, value: u8) void {
     const p = (addr >> 1) & 1;
     switch (addr) {
-        0x8000...0x9fff => if (s.mode != 3) {
+        0x8000...0x9fff => if (s.busMode() != 3) {
             s.vram[s.bank][addr - 0x8000] = value;
         },
-        0xfe00...0xfe9f => if (s.mode < 2) {
+        0xfe00...0xfe9f => if (s.busMode() < 2 or (!s.cgb and s.dot == 80)) {
             s.oam[addr - 0xfe00] = value;
         },
         0xff40 => {
             if ((s.lcdc ^ value) & 0x80 != 0) {
                 s.line = 0;
-                s.dot = 0;
                 s.window_y = 0;
-                s.wy_match = false;
                 s.mode = if (value & 0x80 != 0) 2 else 0;
+                // DMG starts with a short first line and no visible OAM mode.
+                s.startup = !s.cgb and s.mode == 2;
+                s.dot = if (s.startup) 4 else 0;
+                s.wy_match = false;
                 if (s.mode == 0) @memset(&s.pixels, 0x7fff);
             }
             s.lcdc = value;
         },
-        0xff41 => s.stat = value & 0x78,
+        0xff41 => s.stat = (value & 0x78) | (s.stat & 4),
         0xff42 => s.scy = value,
         0xff43 => s.scx = value,
         0xff45 => s.lyc = value,
@@ -110,9 +126,16 @@ pub fn write(s: *Self, addr: u16, value: u8) void {
 
 // The enabled sources share one edge-triggered STAT line.
 fn updateStat(s: *Self) void {
-    const mask = [_]u8{ 8, 16, 32, 0 };
-    const high = s.lcdc & 0x80 != 0 and (s.stat & mask[s.mode] != 0 or
-        (s.stat & 0x40 != 0 and s.ly() == s.lyc));
+    if (s.lcdc & 0x80 == 0) return; // The comparison latch stops with the LCD.
+    const match = s.ly() == s.lyc and (s.cgb or s.line == 0 or s.dot >= 4);
+    s.stat = (s.stat & ~@as(u8, 4)) | @as(u8, @intFromBool(match)) << 2;
+    const mask: u8 = switch (s.mode) {
+        0 => 8,
+        1 => if (!s.cgb and s.line == 144 and s.dot < 4) 0x30 else 16,
+        2 => if (s.startup) 0 else 32,
+        else => 0,
+    };
+    const high = s.stat & mask != 0 or (s.stat & 0x40 != 0 and match);
     if (high and !s.stat_high) s.pending |= 2;
     s.stat_high = high;
 }
@@ -127,21 +150,24 @@ pub fn tick(s: *Self, cycles: u8) u8 {
             if (s.x == 160) {
                 if (s.window) s.window_y += 1;
                 s.mode = 0;
+                s.hblank = s.dot;
                 s.updateStat();
             }
             continue;
         }
         if (s.mode == 2) {
-            if (s.dot == 0) {
+            const first = s.dot == 0 or (s.startup and s.dot == 4);
+            if (first) {
                 s.count = 0;
                 if (s.line == s.wy) s.wy_match = true;
             }
-            const until = @min(80, s.dot + left);
-            var index = s.dot / 2;
+            const until = @min(if (s.dot < 4) @as(u16, 4) else 80, s.dot + left);
+            var index = if (first) 0 else s.dot / 2;
             while (index < until / 2 and s.count < 10) : (index += 1)
                 s.scan(@intCast(index * 4));
             left -= until - s.dot;
             s.dot = until;
+            if (until == 4) s.updateStat();
             if (until == 80) {
                 s.mode = 3;
                 s.x = 0;
@@ -154,13 +180,14 @@ pub fn tick(s: *Self, cycles: u8) u8 {
             }
             continue;
         }
-        const end: u16 = if (s.line == 153 and s.dot < 4) 4 else 456;
+        const end: u16 = if (s.dot < 4) 4 else 456;
         const step = @min(left, end - s.dot);
         s.dot += step;
         left -= step;
         if (s.dot != end) break;
         if (s.dot == 456) {
             s.dot = 0;
+            s.startup = false;
             s.line += 1;
             if (s.line == 144) s.pending |= 1;
             if (s.line == 154) {
@@ -310,17 +337,34 @@ test "fine scroll and same-tile sprites extend mode 3 without stretching the lin
 test "STAT edges, transfer locks and VBlank" {
     var s: Self = .{};
     s.write(0xff41, 0x60);
-    try expect(s.tick(80) == 2 and s.read(0xff41) & 3 == 3);
+    try expect(s.tick(80) == 2 and s.read(0xff41) & 3 == 2);
     s.write(0x8000, 1);
-    try expect(s.read(0x8000) == 0xff);
-    try expect(s.tick(172) == 0 and s.read(0x8000) == 0);
-    try expect(s.tick(204) == 0);
+    try expect(s.tick(4) == 0 and s.read(0xff41) & 3 == 3);
+    s.write(0x8000, 2);
+    try expect(s.tick(168) == 0 and s.read(0x8000) == 0xff);
+    try expect(s.tick(1) == 0 and s.read(0x8000) == 1);
+    try expect(s.tick(203) == 0);
     s.write(0xff41, 0x10);
     for (1..144) |i| {
         _ = s.tick(228);
         try expect(s.tick(228) == @as(u8, if (i == 143) 3 else 0));
     }
     try expect(s.read(0xff44) == 144);
+}
+
+test "LCD off freezes coincidence until the next startup" {
+    var s: Self = .{};
+    s.write(0xff41, 0x40);
+    try expect(s.tick(4) == 2);
+    s.write(0xff40, 0);
+    s.write(0xff45, 1);
+    try expect(s.read(0xff41) == 0xc4);
+    s.write(0xff40, 0x80);
+    try expect(s.tick(76) == 0 and s.read(0xff41) == 0xc0);
+    try expect(s.tick(4) == 0 and s.read(0xff41) == 0xc3);
+    _ = s.tick(200);
+    try expect(s.tick(172) == 0 and s.read(0xff44) == 1);
+    try expect(s.tick(4) == 2 and s.read(0xff41) == 0xc6);
 }
 
 test "DMG window and sprite transparency" {

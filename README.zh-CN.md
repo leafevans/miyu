@@ -40,18 +40,18 @@ python tools/test_save.py
 
 普通存档为原始 RAM。MBC3 时钟和带 SIIRTC 标记的卡带分别追加 20 和 24 字节的 Miyu 时钟数据，不是即时存档。`saveSize`、`loadSave` 和 `writeSave` 由调用方提供缓冲与 Unix 秒数。Flash 和 EEPROM 暂不模拟写入忙周期。
 
-`Core.drainAudio` 拉取 48 kHz 双声道有符号 16 位 PCM。建议每帧读取，4096 帧缓冲满时覆盖最旧样本。支持 GB 四声道、GBA PSG 和 Direct Sound；模拟滤波、PWM 和波形双银行自动轮换未完整实现。
+`Core.drainAudio` 输出 48 kHz 双声道 i16，缓冲最多 4096 帧。支持高通滤波、GBA 波形双银行和 PWM 幅度量化，未模拟独立 PWM 采样时钟。
 
 | 机型 | 已实现 | 尚未实现 |
 | --- | --- | --- |
-| GB / GBC | SM83、MBC1/2/3/5、CGB 倍速、像素 FIFO、OAM DMA 和 HDMA | 部分总线争用和 LCD 时序边界 |
+| GB / GBC | SM83、MBC1/2/3/5/30, HuC1、CGB 倍速、像素 FIFO、OAM DMA 和 HDMA | 部分总线争用和 LCD 时序边界 |
 | GBA | ARM/Thumb 子集、DMA、定时器、IRQ、模式 0–5、普通和仿射精灵、窗口、马赛克、混色与亮度 | 逐点时序、精确 IRQ 时序和多数 BIOS 调用 |
 
 GBA 支持 `Halt`、`IntrWait` 和 `VBlankIntrWait` 三个 BIOS 调用。后两者需要游戏的 IRQ 处理程序把确认标志写入 `0x03007FF8`，仅清除 IF 不会结束等待。
 
 `Div`、`DivArm` 和 `Sqrt` 提供整数运算。`CpuSet` 按半字或字复制和填充，`CpuFastSet` 将长度向上取整到 8 个字的整数倍。传输期间每次 `step()` 推进一个批次，周期数为近似值。
 
-新增 `ArcTan`、`ArcTan2`、背景与精灵仿射变换、BitUnPack、LZ77、Huffman 和 RLE。同步解压限制为 256 KiB，不模拟真实 BIOS 执行耗时。
+HLE 包括仿射、BitUnPack、LZ77、Huffman、RLE、差分解码、RegisterRamReset、SoundBias 和 MidiKey2Freq。同步解压上限为 256 KiB，耗时为近似值。
 
 ARM 核心支持 ARM7TDMI 七种模式的寄存器分组、访问用户寄存器的 `LDM`/`STM`，以及通过包含 PC 的 `LDM` 从异常返回。部分异常的触发机制尚未实现。
 
@@ -71,7 +71,7 @@ zig build run -Doptimize=ReleaseFast -- --state-out demo.state gba game.gba 10
 zig build run -Doptimize=ReleaseFast -- --state-in demo.state gba game.gba 20 replay.ppm
 ```
 
-`Core.saveState` 返回调用者拥有的缓冲，`Core.loadState` 在临时机器中校验后恢复。版本 1 按小端逐字段保存，包含有效音频队列，不嵌入 ROM 或固件。恢复需匹配机型、ROM、固件及格式版本。仅加载可信文件；BLAKE3 校验不等于来源认证。`--state-in` 不能和 `--save` 同用。
+`Core.saveState` 返回调用者拥有的缓冲，`Core.loadState` 在临时机器中校验后恢复。版本 2 按小端逐字段保存，包含有效音频队列，不嵌入 ROM 或固件。恢复需匹配机型、ROM、固件及格式版本。仅加载可信文件；BLAKE3 校验不等于来源认证。`--state-in` 不能和 `--save` 同用。
 
 ## 验证
 
@@ -84,7 +84,7 @@ python tools/mgba_compare.py --core /path/to/mgba_libretro.dll
 
 `stability.py` 对比连续 3600 帧与第 1800 帧重启恢复的音视频摘要及最终状态。`test_battery.py` 检查原档保护。`mgba_compare.py` 需要 Pillow 和外部 libretro mGBA 核心，对照指定帧每通道 5 位颜色，不代表完整兼容率。
 
-报告区分通过、失败、超时和不支持。Mooneye 仍有未通过用例。独立 mGBA suite 需要额外 ROM，目前未做端到端验证。
+本地 Mooneye acceptance：66 通过、9 不支持。独立 mGBA Suite r94：5,692/6,998，排除手动视频项。即时存档 v2 与 v1 不兼容，电池存档不变。
 
 ```sh
 zig build bench -Doptimize=ReleaseFast

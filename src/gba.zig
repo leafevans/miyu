@@ -22,6 +22,7 @@ io: [0x400]u8 = @splat(0),
 pixels: [240 * 160]u16 = @splat(0),
 dot: u16 = 0,
 halted: bool = false,
+stopped: bool = false,
 irq_delay: u8 = 7,
 wait_mask: ?u16 = null,
 pending: ?bios.Transfer = null,
@@ -95,9 +96,9 @@ fn consumeFlags(self: *Self, mask: u16) bool {
     return true;
 }
 
-pub fn swi(self: *Self, id: u8, regs: *[4]u32) !u8 {
+pub fn swi(self: *Self, id: u8, regs: *[4]u32) !u32 {
     switch (id) {
-        0x02 => self.halted = true, // Halt
+        0x02, 0x03 => self.write8(0x04000301, if (id == 3) 0x80 else 0),
         0x04, 0x05 => { // IntrWait, VBlankIntrWait
             const mask: u16 = if (id == 0x05) 1 else @truncate(regs[1]);
             self.io[0x208] = 1;
@@ -105,23 +106,37 @@ pub fn swi(self: *Self, id: u8, regs: *[4]u32) !u8 {
             self.wait_mask = mask;
             self.halted = true;
         },
-        0x06, 0x07 => bios.divide(regs, id == 0x07),
-        0x08 => regs[0] = bios.sqrt(regs[0]),
         0x0b, 0x0c => self.pending = bios.Transfer.init(self, regs, id == 0x0c),
         else => return bios.service(self, id, regs),
     }
     return 3;
 }
 
+pub fn step(self: *Self, cpu: anytype) !u8 {
+    if (try self.pollInterrupt(cpu)) |elapsed| {
+        self.tick(elapsed);
+        return elapsed;
+    }
+    return self.stepCpu(cpu);
+}
+
 pub fn stepCpu(self: *Self, cpu: anytype) !u8 {
     var view: Timing.View(Self) = .{ .bus = self };
-    return view.execute(cpu);
+    const elapsed = try view.execute(cpu);
+    if (elapsed > view.synced) self.tick(elapsed - view.synced);
+    return elapsed;
 }
 
 pub fn pollInterrupt(self: *Self, cpu: anytype) !?u8 {
     if (self.timing.debt != 0) {
-        defer self.timing.debt = 0;
-        return self.timing.debt;
+        const span = @min(self.timing.debt, 255);
+        self.timing.debt -= span;
+        return @intCast(span);
+    }
+    if (self.stopped) {
+        // Only serial, keypad and Game Pak interrupts restart the oscillator.
+        if (half(&self.io, 0x200) & half(&self.io, 0x202) & 0x3080 == 0) return 255;
+        self.stopped = false;
     }
     if (self.dma.ready != 0) return self.dma.step(self);
     if (self.pending) |*transfer_state| {
@@ -198,6 +213,11 @@ fn store(self: *Self, addr: u32, v: u8) void {
             const i = addr & 0x3ff;
             const old = self.io[i];
             switch (i) {
+                // Reserved display bits must not survive a register readback.
+                0 => self.io[i] = (v & 0xf7) | (old & 8),
+                9, 11 => self.io[i] = v & 0xdf,
+                0x48...0x4b, 0x51 => self.io[i] = v & 0x3f,
+                0x52, 0x53, 0x54 => self.io[i] = v & 0x1f,
                 4 => self.io[i] = (old & 7) | (v & 0x38),
                 5 => {
                     self.io[i] = v;
@@ -238,7 +258,10 @@ fn store(self: *Self, addr: u32, v: u8) void {
                 },
                 0x208 => self.io[i] = v & 1,
                 0x209, 0x20a, 0x20b => {},
-                0x301 => self.halted = v & 0x80 == 0,
+                0x301 => {
+                    self.halted = true;
+                    self.stopped = v & 0x80 != 0;
+                },
                 0x202, 0x203 => self.io[i] &= ~v,
                 0xbb, 0xc7, 0xd3, 0xdf => {
                     self.io[i] = v;
@@ -246,6 +269,7 @@ fn store(self: *Self, addr: u32, v: u8) void {
                 },
                 else => self.io[i] = v,
             }
+            if (i >= 0x200 and i <= 0x203 and !self.irqPending()) self.irq_delay = 7;
         },
         5 => self.palette[addr & 0x3ff] = v,
         6 => self.vram[self.videoOffset(addr) orelse return] = v,
@@ -326,6 +350,10 @@ fn tickTimers(self: *Self, cycles: u8) void {
 }
 
 pub fn tick(self: *Self, cycles: u8) void {
+    if (self.stopped) {
+        if (self.rtc.enabled) self.rtc.tick(cycles);
+        return;
+    }
     var left = cycles;
     while (left != 0) {
         const span = self.nextEvent(left);
@@ -373,7 +401,7 @@ const expect = std.testing.expectEqual;
 
 test "pipeline refill charges target N+S, then fetches sequentially" {
     var b = try init(&.{ 0xfe, 0xff, 0xff, 0xea }); // b .
-    var cpu: @import("arm.zig") = .{};
+    var cpu: @import("cpu/arm.zig") = .{};
     cpu.r[15] = 0x08000000;
     try expect(22, try b.stepCpu(&cpu));
     try expect(20, try b.stepCpu(&cpu));
@@ -389,7 +417,7 @@ test "pipeline refill charges target N+S, then fetches sequentially" {
 
 test "HALT follows prescaler phase, LCD boundaries and IRQ propagation" {
     var b = try init(&.{ 0, 0, 0, 0 });
-    var cpu: @import("arm.zig") = .{};
+    var cpu: @import("cpu/arm.zig") = .{};
     cpu.cpsr = 0x1f;
     b.halted = true;
     try expect(255, (try b.pollInterrupt(&cpu)).?);
@@ -410,8 +438,8 @@ test "HALT follows prescaler phase, LCD boundaries and IRQ propagation" {
 
 test "DMA startup counts from HBlank and IRQ delay from completion" {
     var b = try init(&.{ 0, 0, 0, 0 });
-    var cpu: @import("arm.zig") = .{};
-    b.write16(0x04000200, 0x80);
+    var cpu: @import("cpu/arm.zig") = .{};
+    b.write16(0x04000200, 0x100);
     b.write32(0x040000b0, 0x02000000);
     b.write32(0x040000b4, 0x03000000);
     b.write32(0x040000b8, 0xe4000001);
@@ -422,7 +450,7 @@ test "DMA startup counts from HBlank and IRQ delay from completion" {
     try expect(7, (try b.pollInterrupt(&cpu)).?);
     try expect(0, b.io[0x202]);
     b.tick(7);
-    try expect(0x80, b.io[0x202]);
+    try expect(0x100, b.read16(0x04000202));
     try expect(7, b.irq_delay);
 }
 
@@ -437,6 +465,99 @@ test "KEYCNT recognizes held keys and does not retrigger a held chord" {
     b.setKeys(1);
     b.setKeys(3);
     try expect(0x1000, b.read16(0x04000202));
+}
+
+test "display masks retain affine wrap only on BG2 and BG3" {
+    var b = try init(&.{ 0, 0, 0, 0 });
+    b.write32(0x04000008, 0xffffffff);
+    b.write32(0x0400000c, 0xffffffff);
+    b.write32(0x04000048, 0xffffffff);
+    b.write32(0x04000050, 0xffffffff);
+    try expect(0xdfffdfff, b.read32(0x04000008));
+    try expect(0xffffffff, b.read32(0x0400000c));
+    try expect(0x3f3f3f3f, b.read32(0x04000048));
+    try expect(0x1f1f3fff, b.read32(0x04000050));
+}
+
+test "DMA retains a private latch across transfers and selects the destination lane" {
+    var b = try init(&.{ 0, 0, 0, 0 });
+    b.write32(0x02000000, 0x12345678);
+    for ([_]u32{ 0x040000b0, 0x040000bc, 0x040000b0 }, 0..) |base, i| {
+        b.write32(base, if (i == 0) 0x02000000 else 0);
+        b.write32(base + 4, if (i == 0) 0x03000000 else 0x03000006);
+        b.write32(base + 8, if (i == 0) 0x84000001 else 0x80000001);
+        b.tick(3);
+        _ = b.dma.step(&b);
+        if (i == 1) try expect(0, b.read16(0x03000006));
+    }
+    try expect(0x1234, b.read16(0x03000006));
+}
+
+test "write-only IO exposes ARM fetch lanes without changing DMA registers" {
+    var b = try init(&.{ 0, 0, 0x91, 0xe5, 0, 0, 0, 0, 0x78, 0x56, 0x34, 0x12 });
+    var cpu: @import("cpu/arm.zig") = .{};
+    cpu.r[1] = 0x040000b0;
+    b.write32(cpu.r[1], 0x03000020);
+    _ = try b.stepCpu(&cpu);
+    try expect(0x12345678, cpu.r[0]);
+    try expect(0x03000020, b.read32(cpu.r[1]));
+}
+
+test "Thumb ROM prefetch is replicated on the open bus" {
+    var b = try init(&.{ 8, 0x68, 0, 0, 0xef, 0xbe });
+    var cpu: @import("cpu/arm.zig") = .{};
+    cpu.cpsr |= 0x20;
+    cpu.r[1] = 0x04000010;
+    _ = try b.stepCpu(&cpu);
+    try expect(0xbeefbeef, cpu.r[0]);
+}
+
+test "Thumb IWRAM open bus retains the two instruction lanes" {
+    var b = try init(&.{ 0, 0, 0, 0 });
+    for ([_]u32{ 0x03000000, 0x03000002 }) |pc| {
+        var cpu: @import("cpu/arm.zig") = .{};
+        cpu.r[15] = pc;
+        cpu.cpsr |= 0x20;
+        cpu.r[1] = 0x04000010;
+        b.write16(pc, 0x6808); // ldr r0, [r1]
+        b.write16(pc + 2, 0x1234);
+        b.write16(pc + 4, 0x5678);
+        _ = try b.stepCpu(&cpu);
+        try expect(@as(u32, if (pc & 2 == 0) 0x12345678 else 0x56781234), cpu.r[0]);
+    }
+}
+
+test "timer IO synchronizes the data beat exactly once" {
+    var b = try init(&.{ 0, 0, 0, 0 });
+    var cpu: @import("cpu/arm.zig") = .{};
+    cpu.r[15] = 0x03000000;
+    cpu.r[1] = 0x04000100;
+    cpu.r[0] = 0x00800010;
+    b.write32(0x03000000, 0xe5810000); // str r0, [r1]
+    b.write32(0x03000004, 0xe5912000); // ldr r2, [r1]
+    try expect(2, try b.step(&cpu));
+    try expect(0x10, b.read16(0x04000100));
+    try expect(3, try b.step(&cpu));
+    try expect(0x00800010, cpu.r[2]);
+    // The CPU sampled 0x10, but the live counter advanced through the load.
+    try expect(0x13, b.read16(0x04000100));
+    try expect(5, b.dot);
+}
+
+test "timer read latency does not delay overflow or cascade" {
+    var b = try init(&.{ 0, 0, 0, 0 });
+    var cpu: @import("cpu/arm.zig") = .{};
+    cpu.r[15] = 0x03000000;
+    cpu.r[1] = 0x04000100;
+    cpu.r[0] = 0x00c0ffff;
+    b.write32(0x03000000, 0xe5810000); // str r0, [r1]
+    b.write32(0x03000004, 0xe5912000); // ldr r2, [r1]
+    b.write32(0x04000104, 0x00840000);
+    _ = try b.step(&cpu);
+    try expect(0, b.read16(0x04000104));
+    _ = try b.step(&cpu);
+    try expect(3, b.read16(0x04000104));
+    try expect(8, b.read16(0x04000202));
 }
 
 test "memory, keys and immediate DMA3" {

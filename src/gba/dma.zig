@@ -5,6 +5,7 @@ pub const Trigger = enum(u2) { immediate, vblank, hblank, special };
 
 const Channel = struct {
     src: u32 = 0,
+    latch: u32 = 0,
     dst: u32 = 0,
     reload: u32 = 0,
     left: u32 = 0,
@@ -32,7 +33,7 @@ pub fn configure(self: *Dma, bus: anytype, ch: u2, enabled: bool) void {
     const addr = base(ch);
     const src = bus.read32(addr) & @as(u32, if (ch == 0) 0x07ffffff else 0x0fffffff);
     const dst = bus.read32(addr + 4) & @as(u32, if (ch == 3) 0x0fffffff else 0x07ffffff);
-    self.channels[ch] = .{ .src = src, .dst = dst, .reload = dst };
+    self.channels[ch] = .{ .src = src, .dst = dst, .reload = dst, .latch = self.channels[ch].latch };
     self.request(bus, ch, .immediate);
 }
 
@@ -73,13 +74,20 @@ pub fn tick(self: *Dma, cycles: u8) void {
 
 /// One startup delay or one bus beat. Lower channel numbers win each boundary.
 pub fn step(self: *Dma, bus: anytype) u8 {
-    const ch: u2 = @intCast(@ctz(self.ready));
-    const c = &self.channels[ch];
-    if (c.delay != 0) {
+    var candidates = self.ready;
+    var delay: u8 = 3;
+    while (candidates != 0) : (candidates &= candidates - 1) {
+        const wait = self.channels[@ctz(candidates)].delay;
+        if (wait == 0) break;
+        delay = @min(delay, wait);
+    }
+    if (candidates == 0) {
         self.owner = null;
         bus.timing.flush();
-        return c.delay;
+        return delay;
     }
+    const ch: u2 = @intCast(@ctz(candidates));
+    const c = &self.channels[ch];
     if (self.owner == null) bus.timing.flush();
     const sequential = self.owner == ch;
     self.owner = ch;
@@ -94,12 +102,21 @@ pub fn step(self: *Dma, bus: anytype) u8 {
     c.src +%= if (src >= 0x08000000 and src < 0x0e000000) width else steps[src_mode];
     c.dst +%= steps[dst_mode];
     c.left -= 1;
-    if (width == 4) bus.write32(dst, bus.read32(src)) else bus.write16(dst, bus.read16(src));
+    // DMA cannot read BIOS. An inaccessible source leaves this channel’s data latch intact.
+    if (src >= 0x02000000) {
+        c.latch = if (width == 4) bus.read32(src) else @as(u32, bus.read16(src)) * 0x10001;
+    }
+    if (width == 4) {
+        bus.write32(dst, c.latch);
+    } else {
+        const shift: u5 = if (dst & 2 == 0) 0 else 16;
+        bus.write16(dst, @truncate(c.latch >> shift));
+    }
     if (c.left != 0 or self.ready & bit(ch) == 0) return cycles;
 
     self.ready &= ~bit(ch);
     self.owner = null;
-    if (control & 0x4000 != 0) self.completion_irq = @as(u16, 0x80) << ch;
+    if (control & 0x4000 != 0) self.completion_irq = @as(u16, 0x100) << ch;
     if (control & 0x3000 == 0 or control & 0x200 == 0) {
         bus.io[(base(ch) & 0x3ff) + 11] &= 0x7f;
     } else if (dst_mode == 3) c.dst = c.reload;

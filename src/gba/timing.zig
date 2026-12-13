@@ -6,7 +6,7 @@ const Timing = @This();
 next: ?u32 = null,
 pipeline: bool = false,
 credit: u8 = 0,
-debt: u8 = 0,
+debt: u32 = 0,
 first: [3]u8 = @splat(5),
 seq: [3]u8 = .{ 3, 5, 9 },
 sram: u8 = 5,
@@ -50,7 +50,7 @@ pub fn cost(t: *const Timing, addr: u32, width: u32, sequential: bool) u8 {
             const first = if (sequential and addr & 0x1ffff != 0) t.seq[i] else t.first[i];
             break :blk if (wide) first + t.seq[i] else first;
         },
-        14, 15 => if (wide) 2 * t.sram else t.sram,
+        14, 15 => t.sram, // The save bus selects a single byte lane.
         else => 1,
     };
 }
@@ -62,6 +62,7 @@ fn fetch(t: *Timing, pc: u32, width: u32) u8 {
     t.next = pc +% width;
     const spent = @min(t.credit, cycles);
     t.credit -= spent;
+    if (spent == cycles) t.idle(1);
     return @max(1, cycles - spent);
 }
 
@@ -81,11 +82,12 @@ pub fn View(comptime Bus: type) type {
         fallthrough: ?u32 = null,
         thumb: bool = false,
         data_count: u8 = 0,
+        synced: u8 = 0,
         next_data: ?u32 = null,
-        extra: u16 = 0,
+        extra: u32 = 0,
         idle_cycles: u16 = 0,
 
-        fn access(self: *Self, addr: u32, width: u32) void {
+        fn access(self: *Self, addr: u32, width: u32, reading: bool) void {
             const t = &self.bus.timing;
             if (self.fallthrough == null) {
                 self.fallthrough = addr +% width;
@@ -99,6 +101,14 @@ pub fn View(comptime Bus: type) type {
             const cycles = t.cost(addr, width, self.next_data == addr);
             self.next_data = addr +% width;
             self.extra += cycles - 1;
+            // Timer IO observes time at the data beat, not at instruction decode.
+            if (addr >= 0x04000100 and addr < 0x04000110) {
+                // Counter reads sample two clocks before completion. Writes commit at the beat.
+                const end: u8 = @intCast(self.extra + self.data_count + 1);
+                const at = if (reading and addr & 2 == 0) @max(self.synced, end -| 2) else end;
+                self.bus.tick(at - self.synced);
+                self.synced = at;
+            }
             if (!t.prefetch or (addr >= 0x08000000 and addr < 0x10000000)) {
                 t.flush();
             } else self.idle_cycles += cycles;
@@ -114,9 +124,9 @@ pub fn View(comptime Bus: type) type {
             } else {
                 t.idle(self.idle_cycles + (base -| (self.data_count + 1)));
             }
-            // A full register list in slow ROM can exceed the u8 step budget.
+            // Slow block transfers and BIOS calls can exceed the step budget.
             const total = self.extra + base;
-            t.debt = @intCast(total -| 255);
+            t.debt = total -| 255;
             return @intCast(@min(total, 255));
         }
 
@@ -126,36 +136,69 @@ pub fn View(comptime Bus: type) type {
 
         pub fn swi(self: *Self, id: u8, regs: *[4]u32) !u8 {
             self.bus.timing.flush();
-            return self.bus.swi(id, regs);
+            const total = try self.bus.swi(id, regs);
+            self.extra += total -| 255;
+            return @intCast(@min(total, 255));
+        }
+
+        // Reconstruct the fetch-stage value only for an undriven data read.
+        fn openBus(self: *Self) u32 {
+            const next = self.fallthrough.?;
+            if (next >> 24 == 4 or next >= 0x0d000000) return 0;
+            if (!self.thumb) return self.bus.read32(next +% 4);
+            const ahead: u32 = self.bus.read16(next +% 2);
+            return switch (next >> 24) {
+                0, 7 => (ahead << 16) | self.bus.read16(next),
+                3 => if (next & 2 == 0) (ahead << 16) | self.bus.read16(next) else ahead | (@as(u32, self.bus.read16(next)) << 16),
+                else => ahead * 0x10001,
+            };
+        }
+
+        // DMA and the renderer still need the internal write-only register values.
+        fn ioHalf(self: *Self, address: u32) u16 {
+            const offset = address & 0x00fffffe;
+            return switch (offset) {
+                0x00...0x0e, 0x48, 0x4a, 0x50, 0x52, 0x60...0x8a, 0x90...0x9e, 0x100...0x10e, 0x120...0x12a, 0x130...0x134, 0x140, 0x150...0x158, 0x200...0x204, 0x208, 0x300 => self.bus.read16(address),
+                0xb8, 0xc4, 0xd0, 0xdc, 0x136, 0x142, 0x15a, 0x206, 0x20a, 0x302 => 0,
+                0xba, 0xc6, 0xd2 => self.bus.read16(address) & 0xf7e0,
+                0xde => self.bus.read16(address) & 0xffe0,
+                else => @truncate(self.openBus() >> @as(u5, if (address & 2 == 0) 0 else 16)),
+            };
         }
 
         pub fn read8(self: *Self, addr: u32) u8 {
-            self.access(addr, 1);
+            self.access(addr, 1, true);
+            if (addr >> 24 == 4) return @truncate(self.ioHalf(addr & ~@as(u32, 1)) >> @as(u4, if (addr & 1 == 0) 0 else 8));
             return self.bus.read8(addr);
         }
 
         pub fn write8(self: *Self, addr: u32, value: u8) void {
-            self.access(addr, 1);
+            self.access(addr, 1, false);
             self.bus.write8(addr, value);
         }
 
         pub fn read16(self: *Self, addr: u32) u16 {
-            self.access(addr, 2);
+            self.access(addr, 2, true);
+            if (addr >> 24 == 4) return self.ioHalf(addr & ~@as(u32, 1));
             return self.bus.read16(addr);
         }
 
         pub fn write16(self: *Self, addr: u32, value: u16) void {
-            self.access(addr, 2);
+            self.access(addr, 2, false);
             self.bus.write16(addr, value);
         }
 
         pub fn read32(self: *Self, addr: u32) u32 {
-            self.access(addr, 4);
+            self.access(addr, 4, true);
+            if (addr >> 24 == 4) {
+                const a = addr & ~@as(u32, 3);
+                return self.ioHalf(a) | (@as(u32, self.ioHalf(a + 2)) << 16);
+            }
             return self.bus.read32(addr);
         }
 
         pub fn write32(self: *Self, addr: u32, value: u32) void {
-            self.access(addr, 4);
+            self.access(addr, 4, false);
             self.bus.write32(addr, value);
         }
     };
@@ -184,7 +227,11 @@ test "prefetch credit is bounded and flushed on discontinuities" {
     t.idle(100);
     try std.testing.expectEqual(24, t.credit);
     for (1..9) |i| try std.testing.expectEqual(1, t.fetch(0x08000000 + @as(u32, @intCast(2 * i)), 2));
-    try std.testing.expectEqual(3, t.fetch(0x08000012, 2));
+    try std.testing.expectEqual(1, t.fetch(0x08000012, 2));
+    try std.testing.expectEqual(1, t.fetch(0x08000014, 2));
+    try std.testing.expectEqual(1, t.fetch(0x08000016, 2));
+    try std.testing.expectEqual(1, t.fetch(0x08000018, 2));
+    try std.testing.expectEqual(3, t.fetch(0x0800001a, 2));
     t.idle(9);
     try std.testing.expectEqual(5, t.fetch(0x08001000, 2));
     t.idle(9);

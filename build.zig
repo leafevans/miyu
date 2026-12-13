@@ -10,33 +10,32 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    const exe = b.addExecutable(.{
-        .name = "miyu",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/main.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{.{ .name = "miyu", .module = core }},
-        }),
-    });
-    b.installArtifact(exe);
-    const run = b.addRunArtifact(exe);
-    run.addPassthruArgs();
-    b.step("run", "Run a ROM headlessly").dependOn(&run.step);
-    inline for (.{ "bench", "regress", "suite", "stability" }, .{ "Measure synthetic frame workloads", "Verify Acid2 frames", "Run hardware ROM tests", "Check long-run determinism" }) |name, description| {
-        const tool = b.addExecutable(.{
-            .name = name,
+    const commands = .{
+        .{ "run", "main", "Run a ROM headlessly" },
+        .{ "bench", "bench", "Measure synthetic frame workloads" },
+        .{ "regress", "regress", "Verify Acid2 frames" },
+        .{ "suite", "suite", "Run hardware ROM tests" },
+        .{ "stability", "stability", "Check long-run determinism" },
+        .{ "measure", "measure", "Measure one ROM workload" },
+    };
+    inline for (commands) |command| {
+        const name, const source, const description = command;
+        const install = comptime std.mem.eql(u8, name, "run");
+        const exe = b.addExecutable(.{
+            .name = if (install) "miyu" else name,
             .root_module = b.createModule(.{
-                .root_source_file = b.path("src/" ++ name ++ ".zig"),
+                .root_source_file = b.path("src/cli/" ++ source ++ ".zig"),
                 .target = target,
                 .optimize = optimize,
                 .imports = &.{.{ .name = "miyu", .module = core }},
             }),
         });
-        const check = b.addRunArtifact(tool);
-        check.addPassthruArgs();
-        b.step(name, description).dependOn(&check.step);
+        if (install) b.installArtifact(exe);
+        const run = b.addRunArtifact(exe);
+        run.addPassthruArgs();
+        b.step(name, description).dependOn(&run.step);
     }
+
     const tests = b.addTest(.{ .root_module = core });
     b.step("test", "Test the core").dependOn(&b.addRunArtifact(tests).step);
 }

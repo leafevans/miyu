@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 const std = @import("std");
-const Core = @import("root.zig").Core;
+const Core = @import("../root.zig").Core;
 const expect = std.testing.expect;
 
 test "boot image sizes and irreversible CGB overlay with cartridge header gap" {
@@ -264,15 +264,13 @@ test "HBlank DMA0 preempts DMA3 while CPU stalls and timers advance" {
     try std.testing.expectEqual(4, try core.step());
     try expect(b.dot == 1008 and b.read16(0x03000020) == 0x0201);
     try std.testing.expectEqual(3, try core.step());
-    try expect(b.read16(0x04000202) == 0);
+    try expect(b.read16(0x04000202) == 0 and b.read16(0x03000022) == 0x0403);
     try std.testing.expectEqual(2, try core.step());
-    try expect(b.read16(0x03000010) == 0xabcd and b.read16(0x04000202) == 0x80);
+    try expect(b.read16(0x03000010) == 0xabcd and b.read16(0x04000202) == 0x100);
     try std.testing.expectEqual(4, try core.step()); // restart non-sequentially
-    try expect(b.read16(0x04000202) == 0x80);
-    try std.testing.expectEqual(3, try core.step());
-    try expect(b.read16(0x04000202) == 0x480 and b.read16(0x03000024) == 0x0605);
-    try expect(core.pc() == 0x08000000 and b.read16(0x04000100) == 19);
-    b.write16(0x04000200, 0x480);
+    try expect(b.read16(0x04000202) == 0x900 and b.read16(0x03000024) == 0x0605);
+    try expect(core.pc() == 0x08000000 and b.read16(0x04000100) == 16);
+    b.write16(0x04000200, 0x900);
     b.write16(0x04000208, 1);
     b.halted = true;
     try std.testing.expectEqual(7, try core.step());
@@ -349,7 +347,7 @@ test "audio clock stays synchronized across three video frames" {
     var rom: [32768]u8 = @splat(0);
     rom[0x100] = 0x76;
     rom[0..4].* = .{ 0xfe, 0xff, 0xff, 0xea };
-    for ([_]@import("root.zig").Model{ .gb, .gbc, .gba }) |model| {
+    for ([_]@import("../root.zig").Model{ .gb, .gbc, .gba }) |model| {
         core.* = try .init(model, &rom);
         for (0..3) |_| _ = try core.runFrame();
         const frames = core.drainAudio(&samples);

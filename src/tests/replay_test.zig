@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 const std = @import("std");
-const miyu = @import("root.zig");
+const miyu = @import("../root.zig");
 const allocator = std.testing.allocator;
 
 fn replay(core: *miyu.Core, samples: [][2]i16) !usize {

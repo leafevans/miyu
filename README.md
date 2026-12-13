@@ -40,18 +40,18 @@ python tools/test_save.py
 
 Plain saves contain raw RAM. MBC3 RTC and SIIRTC cartridges append a Miyu-specific 20- or 24-byte clock trailer respectively. These are not save states. Use `saveSize`, `loadSave` and `writeSave` with caller-owned buffers and Unix seconds. Flash and EEPROM writes omit busy delays.
 
-`Core.drainAudio` returns 48 kHz stereo signed 16-bit PCM. Drain each frame; the 4096-frame ring drops the oldest samples on overflow. GB four-channel audio, GBA PSG and Direct Sound are supported; analog filtering, PWM and automatic wave-bank rotation are incomplete.
+`Core.drainAudio` emits 48 kHz stereo i16, with a 4096-frame ring. High-pass filtering, GBA wave bank rotation and PWM amplitude quantization are modeled, not the independent PWM clock.
 
 | System | Implemented | Still missing |
 | --- | --- | --- |
-| GB / GBC | SM83, MBC1/2/3/5, CGB double speed, pixel FIFO, OAM DMA and HDMA | Some bus contention and LCD timing edge cases |
+| GB / GBC | SM83, MBC1/2/3/5/30, HuC1, CGB double speed, pixel FIFO, OAM DMA and HDMA | Some bus contention and LCD timing edge cases |
 | GBA | ARM/Thumb subset, DMA, timers, IRQ, modes 0–5, regular and affine sprites, windows, mosaic, blending and brightness | Dot-level timing, exact IRQ timing and most BIOS calls |
 
 GBA BIOS emulation supports `Halt`, `IntrWait` and `VBlankIntrWait`. For the latter two, the game’s IRQ handler must record acknowledged interrupts at `0x03007FF8`. Clearing IF alone does not complete the wait.
 
 `Div`, `DivArm` and `Sqrt` provide integer math. `CpuSet` copies or fills halfwords or words. `CpuFastSet` rounds up to groups of eight words. A `step()` can advance one transfer batch; timings are approximate.
 
-HLE also supports ArcTan, ArcTan2, BG/OBJ affine transforms, BitUnPack, LZ77, Huffman and RLE. Synchronous decompression is capped at 256 KiB and does not model BIOS execution time.
+HLE includes affine transforms, BitUnPack, LZ77, Huffman, RLE, differential filters, RegisterRamReset, SoundBias and MidiKey2Freq. Synchronous decompression is capped at 256 KiB; timings are approximate.
 
 The ARM core supports banked registers for all seven ARM7TDMI modes, user-bank `LDM`/`STM` and exception return via `LDM` with PC. Register banking does not imply full exception delivery.
 
@@ -71,7 +71,7 @@ zig build run -Doptimize=ReleaseFast -- --state-out demo.state gba game.gba 10
 zig build run -Doptimize=ReleaseFast -- --state-in demo.state gba game.gba 20 replay.ppm
 ```
 
-`Core.saveState` returns a caller-owned buffer. `Core.loadState` validates a temporary machine before replacing the live one. Version 1 stores little-endian fields and queued audio, not ROM or firmware. Match the model, ROM, firmware and version. Only load trusted files: BLAKE3 checks integrity, not authenticity. Do not combine `--state-in` with `--save`.
+`Core.saveState` returns a caller-owned buffer. `Core.loadState` validates a temporary machine before replacing the live one. Version 2 stores little-endian fields and queued audio, not ROM or firmware. Match the model, ROM, firmware and version. Only load trusted files: BLAKE3 checks integrity, not authenticity. Do not combine `--state-in` with `--save`.
 
 ## Verification
 
@@ -84,7 +84,7 @@ python tools/mgba_compare.py --core /path/to/mgba_libretro.dll
 
 `stability.py` compares 3600 frames against a restart at frame 1800 using audio, video and final state. `test_battery.py` checks save protection. `mgba_compare.py` requires Pillow and an external libretro mGBA core. It checks selected frames at five bits per channel, not overall compatibility.
 
-Reports distinguish pass, fail, timeout and unsupported. Some Mooneye cases still fail. The standalone mGBA suite requires a separate ROM and has not been validated end to end.
+Local Mooneye acceptance: 66 passed, 9 unsupported. Standalone mGBA Suite r94: 5,692/6,998 excluding manual video tests. State v2 cannot load v1 snapshots; battery saves are unchanged.
 
 ```sh
 zig build bench -Doptimize=ReleaseFast

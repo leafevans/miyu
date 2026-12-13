@@ -21,10 +21,10 @@ def gb_rom(color):
     rom[0x14D] = (-sum(rom[0x134:0x14D]) - 25) & 0xFF
     code = bytes.fromhex(
         "f3 3e 0a ea 00 00 "  # DI; enable RAM
-        "21 00 a0 34 "        # LD HL,$a000; INC (HL)
-        "18 fe"               # JR self
+        "21 00 a0 34 "  # LD HL,$a000; INC (HL)
+        "18 fe"  # JR self
     )
-    rom[0x150:0x150 + len(code)] = code
+    rom[0x150 : 0x150 + len(code)] = code
     return rom
 
 
@@ -35,7 +35,9 @@ def gba_rom():
     rom[0xB2] = 0x96
     rom[0xBD] = (-sum(rom[0xA0:0xBD]) - 0x19) & 0xFF
     struct.pack_into(
-        "<5I", rom, 0xC0,
+        "<5I",
+        rom,
+        0xC0,
         0xE3A0040E,  # MOV r0, #0x0e000000
         0xE5D01000,  # LDRB r1, [r0]
         0xE2811001,  # ADD r1, r1, #1

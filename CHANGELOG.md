@@ -4,6 +4,10 @@ Changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+- Improve DMG boot, DMA, LCD, GBA interrupt timing, BIOS services and audio. Add HuC1, MBC30 and rumble state.
+- Snapshot version 2 replaces version 1. Battery files are unaffected.
+- Add Windows ROM workload comparisons with the mGBA libretro core.
+
 - Correct timer reload and interrupt stack timing, protect existing EEPROM sizes, and add hardware, replay and mGBA comparison probes.
 
 ### Core compatibility and replay

@@ -25,16 +25,15 @@ const Fifo = struct {
     }
 };
 
-psg: @import("../audio.zig") = .{},
+const Psg = @import("../audio.zig");
+
+psg: Psg = .{ .powered = false, .regs = @splat(0) },
 fifo: [2]Fifo = @splat(.{}),
 enabled: bool = false,
 volume: u8 = 0,
 routing: u8 = 0,
-bias: u16 = 0x200,
+dac: Psg.Gba = .{},
 phase: u2 = 0,
-wave: [2][16]u8 = @splat(@splat(0)),
-wave_control: u8 = 0,
-wave_volume: u8 = 0,
 
 fn address(offset: u16) u16 {
     return switch (offset) {
@@ -51,25 +50,21 @@ fn address(offset: u16) u16 {
     };
 }
 
-fn bank(self: *const Self) u1 {
-    return @truncate(self.wave_control >> 6);
-}
-
 pub fn read(self: *Self, offset: u16) u8 {
     const mask: u8 = switch (offset) {
         0x60 => 0x7f,
         0x62, 0x68 => 0xc0,
         0x63, 0x69, 0x79, 0x7c, 0x81 => 0xff,
         0x65, 0x6d, 0x75, 0x7d => 0x40,
-        0x70 => return self.wave_control,
-        0x73 => return self.wave_volume,
+        0x70 => return self.dac.control,
+        0x73 => return self.dac.volume,
         0x80 => 0x77,
         0x82 => return self.volume,
         0x83 => return self.routing,
         0x84 => return self.psg.read(0xff26) & 0x8f,
-        0x88 => return @truncate(self.bias),
-        0x89 => return @truncate(self.bias >> 8),
-        0x90...0x9f => return self.wave[~self.bank()][offset - 0x90],
+        0x88 => return @truncate(self.dac.bias),
+        0x89 => return @truncate(self.dac.bias >> 8),
+        0x90...0x9f => return self.dac.cpu_wave[offset - 0x90],
         else => return 0,
     };
     return self.psg.read(address(offset)) & mask;
@@ -88,13 +83,13 @@ pub fn write(self: *Self, offset: u16, v: u8) void {
             self.psg.write(0xff26, v & 0x80);
             if (!self.enabled) {
                 self.volume = 0;
-                self.wave_control = 0;
-                self.wave_volume = 0;
+                self.dac.select(&self.psg, 0);
+                self.dac.volume = 0;
             }
         },
-        0x88 => self.bias = (self.bias & 0xff00) | (v & 0xfe),
-        0x89 => self.bias = (self.bias & 0xff) | (@as(u16, v & 0xc3) << 8),
-        0x90...0x9f => self.wave[~self.bank()][offset - 0x90] = v,
+        0x88 => self.dac.bias = (self.dac.bias & 0xff00) | (v & 0xfe),
+        0x89 => self.dac.bias = (self.dac.bias & 0xff) | (@as(u16, v & 0xc3) << 8),
+        0x90...0x9f => self.dac.cpu_wave[offset - 0x90] = v,
         0xa0...0xa7 => self.fifo[(offset - 0xa0) / 4].push(v),
         else => {
             if (!self.enabled) return;
@@ -102,15 +97,11 @@ pub fn write(self: *Self, offset: u16, v: u8) void {
             if (addr == 0) return;
             if (offset == 0x70) {
                 // The CPU sees the bank opposite the one played by channel 3.
-                self.wave_control = v & 0xe0;
-                for (self.wave[self.bank()], 0..) |byte, i| {
-                    self.psg.write(0xff30 + @as(u16, @intCast(i)), byte);
-                }
+                self.dac.select(&self.psg, v);
                 self.psg.write(addr, v & 0x80);
             } else if (offset == 0x73) {
-                self.wave_volume = v & 0xe0;
-                // Approximate forced 75% with the GB full-volume setting.
-                self.psg.write(addr, if (v & 0x80 != 0) 0x20 else v & 0x60);
+                self.dac.volume = v & 0xe0;
+                self.psg.write(addr, v & 0x60);
             } else {
                 self.psg.write(addr, if (offset == 0x80) v & 0x77 else v);
             }
@@ -149,7 +140,7 @@ pub fn tick(self: *Self, cycles: u8) void {
     if (total < 4) return;
     const pcm = self.mix();
     self.psg.psg_shift = 2 -| @as(u2, @truncate(self.volume));
-    self.psg.tick(total >> 2, pcm[0], pcm[1]);
+    self.psg.tickWithGba(total >> 2, pcm[0], pcm[1], &self.dac);
 }
 
 pub fn drain(self: *Self, out: [][2]i16) usize {
@@ -171,6 +162,52 @@ test "GBA masks PSG readback and swaps wave banks" {
     a.write(0x84, 0);
     try std.testing.expectEqual(0, a.read(0x62));
     try std.testing.expectEqual(2, a.read(0x89));
+}
+
+test "64-sample wave swaps the CPU bank at wrap and honors forced volume" {
+    var a: Self = .{};
+    a.write(0x84, 0x80);
+    a.write(0x80, 0x77);
+    a.write(0x81, 0x44);
+    a.write(0x82, 2);
+    for (0x90..0xa0) |addr| a.write(@intCast(addr), 0xff);
+    a.write(0x70, 0xa0);
+    a.write(0x73, 0x80);
+    a.write(0x74, 0xff);
+    a.write(0x75, 0x87);
+    a.tick(255);
+    try std.testing.expectEqual(0xa0, a.read(0x70));
+    a.tick(1);
+    try std.testing.expectEqual(0xe0, a.read(0x70));
+    try std.testing.expectEqual(0, a.read(0x90));
+    a.write(0x90, 0x12);
+    a.tick(96);
+    try std.testing.expectEqual([2]i16{ 5632, 5632 }, a.psg.samples[0]);
+    a.tick(160);
+    try std.testing.expectEqual(0xa0, a.read(0x70));
+    try std.testing.expectEqual(0x12, a.psg.wave[0]);
+    a.write(0x70, 0x80);
+    a.tick(255);
+    a.tick(1);
+    try std.testing.expectEqual(0x80, a.read(0x70));
+}
+
+test "SOUNDBIAS quantizes signed stereo and clips before removing bias" {
+    var a: Self = .{};
+    a.write(0x84, 0x80);
+    a.write(0x83, 0x12);
+    a.fifo[0].sample = 7;
+    a.fifo[1].sample = -7;
+    for ([_]i16{ 896, 768, 512, 0 }, 0..) |positive, i| {
+        a.write(0x89, 2 | (@as(u8, @intCast(i)) << 6));
+        a.tick(176);
+        a.tick(176);
+        try std.testing.expectEqual([2]i16{ positive, if (i == 0) -896 else -1024 }, a.psg.samples[i]);
+    }
+    a.write(0x89, 0);
+    a.tick(176);
+    a.tick(176);
+    try std.testing.expectEqual([2]i16{ 896, 0 }, a.psg.samples[4]);
 }
 
 test "GBA FIFO half-full DMA requests, wraparound and reset" {

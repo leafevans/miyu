@@ -25,24 +25,37 @@ CASES = (
 
 
 class Info(C.Structure):
-    _fields_ = [("name", C.c_char_p), ("version", C.c_char_p),
-                ("extensions", C.c_char_p), ("fullpath", C.c_bool),
-                ("block_extract", C.c_bool)]
+    _fields_ = [
+        ("name", C.c_char_p),
+        ("version", C.c_char_p),
+        ("extensions", C.c_char_p),
+        ("fullpath", C.c_bool),
+        ("block_extract", C.c_bool),
+    ]
 
 
 class Game(C.Structure):
-    _fields_ = [("path", C.c_char_p), ("data", C.c_void_p),
-                ("size", C.c_size_t), ("meta", C.c_char_p)]
+    _fields_ = [
+        ("path", C.c_char_p),
+        ("data", C.c_void_p),
+        ("size", C.c_size_t),
+        ("meta", C.c_char_p),
+    ]
 
 
-def capture(core, rom, count, model):
-    options = {b"mgba_gb_model": model, b"mgba_use_bios": b"OFF",
-               b"mgba_skip_bios": b"ON"}
-    frame = None
+def capture(core, rom, count, model, menu=None):
+    options = {
+        b"mgba_gb_model": model,
+        b"mgba_use_bios": b"OFF",
+        b"mgba_skip_bios": b"ON",
+    }
+    frames_seen: list[tuple[int, int, int, bytes]] = []
     pixel_format = None
 
     def environment(command, data):
         nonlocal pixel_format
+        if menu is not None and command & 0xFFFF == 36:
+            return menu.memory(data)
         if command == 10:  # SET_PIXEL_FORMAT
             pixel_format = C.cast(data, C.POINTER(C.c_int))[0]
             return pixel_format == 2  # RGB565
@@ -53,9 +66,8 @@ def capture(core, rom, count, model):
         return False
 
     def video(data, width, height, pitch):
-        nonlocal frame
         if data and pixel_format == 2 and pitch >= width * 2:
-            frame = (width, height, pitch, C.string_at(data, pitch * height))
+            frames_seen[:] = [(width, height, pitch, C.string_at(data, pitch * height))]
 
     # Keep callback wrappers and the ROM buffer alive until retro_deinit.
     u, ptr = C.c_uint, C.c_void_p
@@ -65,7 +77,11 @@ def capture(core, rom, count, model):
         "audio_sample": C.CFUNCTYPE(None, C.c_short, C.c_short)(lambda l, r: None),
         "audio_sample_batch": C.CFUNCTYPE(C.c_size_t, ptr, C.c_size_t)(lambda p, n: n),
         "input_poll": C.CFUNCTYPE(None)(lambda: None),
-        "input_state": C.CFUNCTYPE(C.c_int16, u, u, u, u)(lambda *args: 0),
+        "input_state": C.CFUNCTYPE(C.c_int16, u, u, u, u)(
+            lambda port, device, index, key: int(
+                menu is not None and port == 0 and key == menu.key
+            )
+        ),
     }
     for name, callback in callbacks.items():
         setter = getattr(core, "retro_set_" + name)
@@ -78,15 +94,18 @@ def capture(core, rom, count, model):
         if not core.retro_load_game(C.byref(game)):
             raise RuntimeError(f"mGBA rejected {rom}")
         try:
-            for _ in range(count):
-                core.retro_run()
+            if menu is not None:
+                menu.run(core, count)
+            else:
+                for _ in range(count):
+                    core.retro_run()
         finally:
             core.retro_unload_game()
     finally:
         core.retro_deinit()
-    if frame is None or pixel_format != 2:
+    if not frames_seen or pixel_format != 2:
         raise RuntimeError(f"expected RGB565 video, format={pixel_format}")
-    width, height, pitch, raw = frame
+    width, height, pitch, raw = frames_seen[0]
     # Pillow raw BGR;16 reads little-endian RGB565 and honors row padding.
     return Image.frombytes("RGB", (width, height), raw, "raw", "BGR;16", pitch)
 
@@ -101,7 +120,9 @@ def compare(expected, actual):
         for x in range(a.width):
             if a.getpixel((x, y)) != b.getpixel((x, y)):
                 if not different:
-                    print(f"first=({x},{y}) mGBA={a.getpixel((x,y))} Miyu={b.getpixel((x,y))}")
+                    print(
+                        f"first=({x},{y}) mGBA={a.getpixel((x, y))} Miyu={b.getpixel((x, y))}"
+                    )
                 different += 1
     return different
 
@@ -121,7 +142,11 @@ def main():
     core.retro_get_system_info(C.byref(info))
     if info.fullpath:
         parser.error("expected an in-memory libretro core")
-    print(info.name.decode(), info.version.decode(), "RGB565, BIOS off, no keys, RGB5 comparison")
+    print(
+        info.name.decode(),
+        info.version.decode(),
+        "RGB565, BIOS off, no keys, RGB5 comparison",
+    )
     for path in [args.core, args.miyu]:
         print(path.name, hashlib.sha256(path.read_bytes()).hexdigest())
     failures = 0
@@ -132,11 +157,17 @@ def main():
         stem = rom.parent.name
         expected.save(CACHE / f"{stem}-mgba.ppm")
         ppm = CACHE / f"{stem}-miyu.ppm"
-        subprocess.run([args.miyu.resolve(), mode, rom, str(count), ppm],
-                       cwd=CACHE, check=True, timeout=30)
+        subprocess.run(
+            [args.miyu.resolve(), mode, rom, str(count), ppm],
+            cwd=CACHE,
+            check=True,
+            timeout=30,
+        )
         with Image.open(ppm) as actual:
             diff = compare(expected, actual.convert("RGB"))
-        print(f"{stem} frame={count} different_pixels={diff}/{expected.width * expected.height}")
+        print(
+            f"{stem} frame={count} different_pixels={diff}/{expected.width * expected.height}"
+        )
         failures += diff != 0
     return int(failures != 0)
 
