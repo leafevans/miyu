@@ -580,6 +580,18 @@ test "scheduled IRQ wakes HALT but rechecks IF before vectoring" {
     try expect(0x08000000, cpu.r[15]);
 }
 
+test "ROM data access keeps the fetch stage two instructions ahead" {
+    var b = try init(&.{ 0, 0, 0x91, 0xe5, 0, 0, 0xa0, 0xe1 });
+    var cpu: @import("cpu/arm.zig") = .{};
+    cpu.r[1] = 0x08000000;
+    _ = b.timing.refill(cpu.r[15], 4);
+    _ = try b.stepCpu(&cpu);
+    try expect(true, b.timing.pipeline);
+    try expect(null, b.timing.next);
+    try expect(8, try b.stepCpu(&cpu));
+    try expect(0x08000010, b.timing.next.?);
+}
+
 test "memory, keys and immediate DMA3" {
     var b = try init(&.{ 1, 2, 3, 4 });
     try expect(@as(u32, 0x04030201), b.read32(0x0c000000));

@@ -23,10 +23,15 @@ pub fn configure(t: *Timing, control: u16) void {
     t.flush();
 }
 
-pub fn flush(t: *Timing) void {
+// A data access breaks Game Pak continuity, not the CPU pipeline.
+fn interruptFetch(t: *Timing) void {
     t.next = null;
-    t.pipeline = false;
     t.credit = 0;
+}
+
+pub fn flush(t: *Timing) void {
+    t.interruptFetch();
+    t.pipeline = false;
 }
 
 // The core already counts the two refill accesses as single cycles.
@@ -93,7 +98,7 @@ pub fn View(comptime Bus: type) type {
                 self.fallthrough = addr +% width;
                 self.thumb = width == 2;
                 const ahead = addr +% (2 * width);
-                if (t.pipeline and t.next != ahead) t.flush();
+                if (t.pipeline and t.next != null and t.next != ahead) t.flush();
                 self.extra = t.fetch(if (t.pipeline) ahead else addr, width) - 1;
                 return;
             }
@@ -110,7 +115,7 @@ pub fn View(comptime Bus: type) type {
                 self.synced = at;
             }
             if (!t.prefetch or (addr >= 0x08000000 and addr < 0x10000000)) {
-                t.flush();
+                t.interruptFetch();
             } else self.idle_cycles += cycles;
         }
 
@@ -202,6 +207,20 @@ pub fn View(comptime Bus: type) type {
             self.bus.write32(addr, value);
         }
     };
+}
+
+test "data access breaks sequential fetch without rewinding the pipeline" {
+    for ([_]u32{ 2, 4 }) |width| {
+        var t: Timing = .{};
+        const start = 0x08020000 - 4 * width;
+        _ = t.refill(start, width);
+        t.interruptFetch();
+        try std.testing.expect(t.pipeline and t.next == null);
+        const first = t.cost(0x08020000, width, false);
+        try std.testing.expectEqual(first, t.fetch(start + 2 * width, width));
+        try std.testing.expectEqual(t.cost(start, width, true), t.fetch(start + 3 * width, width));
+        try std.testing.expectEqual(first, t.fetch(0x08020000, width));
+    }
 }
 
 test "WAITCNT banks, SRAM and 128 KiB boundary" {
