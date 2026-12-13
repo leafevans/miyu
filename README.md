@@ -13,7 +13,7 @@ zig build test
 zig build run -Doptimize=ReleaseFast -- gbc game.gbc 30 frame.ppm
 ```
 
-`miyu [--bios FILE] gb|gbc|gba ROM [frames] [output.ppm]` · Defaults to one frame and skips BIOS startup.
+`miyu [--bios FILE] [--save FILE] [--save-kind TYPE] gb|gbc|gba ROM [frames] [output.ppm]` · Defaults to one frame and skips BIOS startup.
 
 ## Native boot
 
@@ -27,7 +27,20 @@ Optional `--bios` loads a local image: GB 256 bytes, GBC 2304 bytes, GBA 16384 b
 
 ## Compatibility
 
-Early development. No audio or persistent saves yet.
+Early development. The CLI supports battery saves. Audio is available through the core API, not a playback device.
+
+### Saves and audio
+
+```sh
+zig build run -Doptimize=ReleaseFast -- --save game.sav gba game.gba 600
+python tools/test_save.py
+```
+
+`--save` loads at startup and atomically replaces the save on normal exit. Use a separate path per game and back up imports. Omitting it disables file access for saves. GBA detects Flash and EEPROM and defaults to SRAM. Override with `--save-kind` (`none`, `sram`, `flash64`, `flash128`, `eeprom512`, `eeprom8k`).
+
+Plain saves contain raw RAM. MBC3 RTC and SIIRTC cartridges append a Miyu-specific 20- or 24-byte clock trailer respectively. These are not save states. Use `saveSize`, `loadSave` and `writeSave` with caller-owned buffers and Unix seconds. Flash and EEPROM writes omit busy delays.
+
+`Core.drainAudio` returns 48 kHz stereo signed 16-bit PCM. Drain each frame; the 4096-frame ring drops the oldest samples on overflow. GB four-channel audio, GBA PSG and Direct Sound are supported; analog filtering, PWM and automatic wave-bank rotation are incomplete.
 
 | System | Implemented | Still missing |
 | --- | --- | --- |
@@ -40,7 +53,7 @@ GBA BIOS emulation supports `Halt`, `IntrWait` and `VBlankIntrWait`. For the lat
 
 The ARM core supports banked registers for all seven ARM7TDMI modes, user-bank `LDM`/`STM` and exception return via `LDM` with PC. Register banking does not imply full exception delivery.
 
-CPU and DMA accesses use WAITCNT. DMA pauses the CPU, flushes ROM prefetch and arbitrates priority after each halfword or word. Timers and video keep running. Startup uses a fixed two-cycle delay; bus contention and pipeline refills are approximate. FIFO requests are available internally, without audio output.
+CPU and DMA accesses use WAITCNT. DMA pauses the CPU, flushes ROM prefetch and arbitrates priority after each halfword or word. Timers and video keep running. Startup uses a fixed two-cycle delay; bus contention and pipeline refills are approximate.
 
 ## Core API
 
@@ -67,7 +80,7 @@ zig build -Doptimize=ReleaseFast
 python tools/cinema.py .zig-cache/mgba/cinema/gba --bgr555
 ```
 
-Rendering is per scanline; mid-line register changes are not modeled. `2d-wrap` matches, and `disabled-bg-semitrans-blend` matches at five bits per channel but differs by one RGB24 level. `keyirq` still reports a chord detection mismatch.
+Affine references and object budgets are updated per scanline, not mid-line. `2d-wrap` and `keyirq` match exactly; the blend test matches at five bits per channel but differs by one RGB24 level.
 
 Miyu references [mGBA](https://github.com/mgba-emu/mgba) but does not link it or distribute BIOS files or ROMs.
 

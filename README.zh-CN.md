@@ -13,7 +13,7 @@ zig build test
 zig build run -Doptimize=ReleaseFast -- gbc game.gbc 30 frame.ppm
 ```
 
-`miyu [--bios FILE] gb|gbc|gba ROM [frames] [output.ppm]` · 默认运行一帧，跳过 BIOS 启动。
+`miyu [--bios FILE] [--save FILE] [--save-kind TYPE] gb|gbc|gba ROM [frames] [output.ppm]` · 默认运行一帧，跳过 BIOS 启动。
 
 ## 原生启动
 
@@ -27,7 +27,20 @@ zig build run -Doptimize=ReleaseFast -- --bios .zig-cache/bios/gba_bios.bin gba 
 
 ## 兼容性
 
-项目处于早期开发阶段，暂不支持音频和存档持久化。
+项目处于早期开发阶段。命令行可读写电池存档，音频通过核心 API 输出，不直接驱动音频设备。
+
+### 存档与音频
+
+```sh
+zig build run -Doptimize=ReleaseFast -- --save game.sav gba game.gba 600
+python tools/test_save.py
+```
+
+`--save` 在运行前读入存档，正常结束时原子替换。每个游戏使用独立路径，导入旧档前请备份。不传该选项不访问存档文件。GBA 自动检测 Flash 和 EEPROM，未知卡带默认 SRAM；可用 `--save-kind` 覆盖为 `none`、`sram`、`flash64`、`flash128`、`eeprom512` 或 `eeprom8k`。
+
+普通存档为原始 RAM。MBC3 时钟和带 SIIRTC 标记的卡带分别追加 20 和 24 字节的 Miyu 时钟数据，不是即时存档。`saveSize`、`loadSave` 和 `writeSave` 由调用方提供缓冲与 Unix 秒数。Flash 和 EEPROM 暂不模拟写入忙周期。
+
+`Core.drainAudio` 拉取 48 kHz 双声道有符号 16 位 PCM。建议每帧读取，4096 帧缓冲满时覆盖最旧样本。支持 GB 四声道、GBA PSG 和 Direct Sound；模拟滤波、PWM 和波形双银行自动轮换未完整实现。
 
 | 机型 | 已实现 | 尚未实现 |
 | --- | --- | --- |
@@ -40,7 +53,7 @@ GBA 支持 `Halt`、`IntrWait` 和 `VBlankIntrWait` 三个 BIOS 调用。后两�
 
 ARM 核心支持 ARM7TDMI 七种模式的寄存器分组、访问用户寄存器的 `LDM`/`STM`，以及通过包含 PC 的 `LDM` 从异常返回。部分异常的触发机制尚未实现。
 
-CPU 与 DMA 访存共用 WAITCNT。DMA 暂停 CPU 并清空 ROM 预取，每传输一个半字或字就重新仲裁优先级。定时器和视频继续运行。启动延迟固定为两个周期，总线争用和流水线重填仍为近似模拟。已预留 FIFO 请求接口，暂不输出音频。
+CPU 与 DMA 访存共用 WAITCNT。DMA 暂停 CPU 并清空 ROM 预取，每传输一个半字或字就重新仲裁优先级。定时器和视频继续运行。启动延迟固定为两个周期，总线争用和流水线重填仍为近似模拟。
 
 ## 核心接口
 
@@ -67,7 +80,7 @@ zig build -Doptimize=ReleaseFast
 python tools/cinema.py .zig-cache/mgba/cinema/gba --bgr555
 ```
 
-扫描线渲染不模拟行内寄存器变化。当前 `2d-wrap` 通过，`disabled-bg-semitrans-blend` 在 5 位精度下通过，严格 RGB24 有 1 级色差。`keyirq` 的组合键检测仍有差异。
+仿射参考点逐行更新，精灵按扫描线预算绘制，不模拟行内变化。`2d-wrap` 和 `keyirq` 严格匹配；混色用例在 5 位精度下通过，RGB24 有 1 级色差。
 
 Miyu 参考 [mGBA](https://github.com/mgba-emu/mgba)，构建不依赖它，也不分发 BIOS 或 ROM。
 

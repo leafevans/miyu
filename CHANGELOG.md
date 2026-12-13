@@ -4,11 +4,18 @@ Changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+### Fixed
+
+- Re-arm keypad IRQs when KEYCNT adds held keys. Latch affine updates per scanline and budget object rendering.
+
 ### Changed
 
 - GBA DMA now stalls CPU execution and advances one transfer unit at a time, with channel preemption, blanking repeats and completion interrupts.
 
 ### Added
+
+- GB/GBC battery RAM, GBA SRAM, Flash, EEPROM and cartridge clocks with opt-in atomic CLI saves.
+- 48 kHz stereo PCM from GB and GBA PSG channels and GBA timer-driven Direct Sound FIFOs.
 
 - GBA text and affine backgrounds, regular and transformed sprites, windows, mosaic, alpha blending and brightness effects.
 - Multi-frame HBlank scrolling tests and an optional Cinema PNG comparison tool with input replay.
