@@ -3,8 +3,10 @@
 const std = @import("std");
 const bios = @import("gba/bios.zig");
 const Timing = @import("gba/timing.zig");
+const EReader = @import("cartridge/ereader.zig").EReader;
 const Self = @This();
 // Frequently accessed execution state precedes the large backing stores.
+reader: ?EReader = null,
 rom: []const u8,
 keypad: @import("gba/keypad.zig") = .{},
 firmware: ?[]const u8 = null,
@@ -41,6 +43,14 @@ pixels: [240 * 160]u16 = @splat(0),
 pub fn init(rom: []const u8) !Self {
     if (rom.len < 4 or rom.len > 0x2000000) return error.InvalidRom;
     var bus: Self = .{ .rom = rom, .save = .init(rom), .rtc = .init(rom) };
+    if (rom.len >= 0xb0) {
+        const id = rom[0xac..0xb0];
+        if (std.mem.eql(u8, id, "PEAJ") or std.mem.eql(u8, id, "PSAJ") or std.mem.eql(u8, id, "PSAE")) {
+            bus.reader = .{};
+            bus.save.kind = .flash128;
+            EReader.calibrate(bus.save.bytes());
+        }
+    }
     bus.io[0] = 0x80;
     bus.io[4] = 4;
     for ([_]usize{ 0x21, 0x27, 0x31, 0x37, 0x300 }) |i| bus.io[i] = 1;
@@ -63,7 +73,20 @@ fn videoOffset(self: *Self, addr: u32) ?usize {
     return i - 0x8000;
 }
 
+pub fn uartReceive(self: *Self, byte: u8) void {
+    if (self.sio.uartReceive(byte)) self.io[0x202] |= 0x80;
+}
+
+pub fn joyCommand(self: *Self, packet: []const u8) ?@import("gba/sio.zig").JoyBus.Reply {
+    const reply = self.sio.joyCommand(packet) orelse return null;
+    if (reply.irq) self.io[0x202] |= 0x80;
+    return reply;
+}
+
 pub fn read8(self: *Self, addr: u32) u8 {
+    if (self.reader) |*reader| {
+        if (addr >> 25 == 7 and addr & 0xff80 == 0xff80) return reader.readFlash(addr);
+    }
     switch (addr) {
         0x04000120...0x0400012b, 0x04000134...0x04000135, 0x04000140...0x04000141, 0x04000150...0x04000159 => return self.sio.read(@truncate(addr)),
         else => {},
@@ -94,6 +117,7 @@ pub fn hasGpio(self: *const Self) bool {
 }
 
 inline fn linear(self: *const Self, comptime T: type, addr: u32) ?T {
+    if (self.reader != null and addr >> 19 == 0x1bf) return null;
     const width = @sizeOf(T);
     const a = addr & ~@as(u32, width - 1);
     const data: *const [width]u8 = switch (a >> 24) {
@@ -113,6 +137,9 @@ inline fn linear(self: *const Self, comptime T: type, addr: u32) ?T {
 
 // ARM unaligned load rotation belongs to the CPU.
 pub fn read16(self: *Self, addr: u32) u16 {
+    if (addr >> 19 == 0x1bf) {
+        if (self.reader) |*reader| return reader.read(addr);
+    }
     if (self.linear(u16, addr)) |value| return value;
     if (addr >> 24 == 13 and self.save.isEeprom(addr)) return self.save.readBit();
     if (self.hasGpio() and addr >= 0x080000c4 and addr <= 0x080000c9) {
@@ -333,6 +360,13 @@ pub fn read32(self: *Self, addr: u32) u32 {
 }
 
 fn store(self: *Self, addr: u32, v: u8) void {
+    if (self.reader) |*reader| {
+        if (addr >> 25 == 7 and addr & 0xff80 == 0xff80) {
+            reader.writeFlash(addr, v);
+            if (reader.tick(0)) self.io[0x203] |= 0x20;
+            return;
+        }
+    }
     switch (addr >> 24) {
         2 => self.ewram[addr & 0x3ffff] = v,
         3 => self.iwram[addr & 0x7fff] = v,
@@ -425,6 +459,9 @@ pub fn write8(self: *Self, addr: u32, v: u8) void {
 }
 
 pub fn write16(self: *Self, addr: u32, v: u16) void {
+    if (addr >> 19 == 0x1bf) {
+        if (self.reader) |*reader| return reader.write(addr, v);
+    }
     if (addr >> 24 == 13 and self.save.isEeprom(addr)) return self.save.writeBit(v);
     if (self.hasGpio() and addr >= 0x080000c4 and addr <= 0x080000c9) {
         if (self.rtc.enabled) self.rtc.write(addr & ~@as(u32, 1), v) else switch (addr & 0xfe) {
@@ -516,6 +553,9 @@ pub fn tick(self: *Self, cycles: u8) void {
 }
 
 fn advance(self: *Self, cycles: u8) void {
+    if (self.reader) |*reader| {
+        if (reader.tick(cycles)) self.io[0x203] |= 0x20;
+    }
     if (self.sio.remaining != 0 and self.sio.tick(cycles)) self.io[0x202] |= 0x80;
     self.audio.tick(cycles);
     if (self.rtc.enabled) self.rtc.tick(cycles);

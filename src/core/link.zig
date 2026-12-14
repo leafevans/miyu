@@ -6,12 +6,31 @@ const root = @import("../root.zig");
 const Core = root.Core;
 const Sio = @import("../gba/sio.zig");
 const Self = @This();
+const Multiplayer = @import("multiplayer.zig");
+pub const State = Multiplayer.State;
 
 ports: [2]*Core,
 elapsed: [2]u64 = .{ 0, 0 },
 target: u64 = 0,
-multi_end: ?u64 = null,
-multi_data: [4]u8 = undefined,
+transfer: Multiplayer.Transfer = .{},
+
+/// Restore the corresponding Core states separately, in port order.
+pub fn saveState(self: *const Self) State {
+    return .{
+        .count = 2,
+        .gba = self.ports[0].* == .gba,
+        .elapsed = self.elapsed ++ .{ 0, 0 },
+        .target = self.target,
+        .transfer = self.transfer,
+    };
+}
+
+pub fn loadState(self: *Self, state: State) !void {
+    try state.validate(2, self.ports[0].* == .gba);
+    self.elapsed = state.elapsed[0..2].*;
+    self.target = state.target;
+    self.transfer = state.transfer;
+}
 
 /// The first machine is player zero in GBA multiplayer mode.
 pub fn init(a: *Core, b: *Core) !Self {
@@ -124,34 +143,10 @@ fn finish(port: *Core) void {
 fn syncPins(self: *Self) void {
     const a = &self.ports[0].gba.bus.sio;
     const b = &self.ports[1].gba.bus.sio;
-    const ready = a.rcnt & 0x80 == 0 and sameMode(a, b);
-    const multi = ready and a.config & 0x30 == 0x20;
-    if (!multi or a.control & 0x80 == 0) self.multi_end = null;
-    if (multi and a.control & 0x80 != 0 and self.multi_end == null) {
-        // mGBA GBASIOCyclesPerTransfer, one connected peer, baud 0..3.
-        const duration = [_]u16{ 63427, 16241, 10998, 5755 };
-        self.multi_end = self.elapsed[0] + duration[a.control & 3];
-        self.multi_data = a.send ++ b.send;
-        a.multi = @splat(0xff);
-        b.multi = @splat(0xff);
-    }
-    if (self.multi_end) |end| {
-        if (self.now() >= end) {
-            for (self.ports) |port| {
-                port.gba.bus.sio.multi[0..4].* = self.multi_data;
-                finish(port);
-            }
-            self.multi_end = null;
-        }
-    }
-    for ([_]*Sio{ a, b }, [_]*Sio{ b, a }, 0..) |s, peer, id| {
-        s.linked = ready and (multi or normal(s));
-        if (s.config & 0x30 == 0x20) {
-            const role: u8 = if (id == 0) 0 else 0x14;
-            const busy: u8 = if (self.multi_end != null) 0x80 else 0;
-            s.control = (s.control & 3) | role | busy;
-            if (multi) s.control |= 8;
-        } else if (normal(s)) {
+    self.transfer.sync(&self.ports, &self.elapsed);
+    for ([_]*Sio{ a, b }, [_]*Sio{ b, a }) |s, peer| {
+        if (normal(s)) {
+            s.linked = sameMode(s, peer);
             s.control = (s.control & 0x8b) | ((peer.control & 8) >> 1);
         }
     }
@@ -257,6 +252,9 @@ test "local cable: GBA multiplayer busy, player IDs, receive slots and IRQ" {
     y.write16(0x0400012a, 0x5678);
     x.write8(0x04000128, 0x83);
     try link.runCycles(5700);
+    const saved = link.saveState();
+    try link.loadState(saved);
+    try expect(5755, saved.transfer.end.?);
     y.write16(0x0400012a, 0xabcd);
     try expect(0xffff, x.read16(0x04000120));
     try expect(0x80, y.read8(0x04000128) & 0x80);

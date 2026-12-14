@@ -1,3 +1,4 @@
+// Copyright (c) 2013-2015 Jeffrey Pfau
 // SPDX-License-Identifier: MPL-2.0
 
 const std = @import("std");
@@ -11,11 +12,73 @@ control: u8 = 0,
 config: u8 = 0,
 gpio: u8 = 0,
 rcnt: u8 = 0x80,
-joycnt: u8 = 0,
-joystat: u8 = 0,
+joy: JoyBus = .{},
+rx: Queue = .{},
+tx: Queue = .{},
+output: Queue = .{},
+overrun: bool = false,
 remaining: u16 = 0,
 
 const Mode = enum(u2) { normal8, normal32, multi, uart };
+pub const JoyBus = @import("joybus.zig");
+
+const Queue = struct {
+    bytes: [4]u8 = @splat(0),
+    len: u8 = 0,
+
+    fn push(q: *Queue, v: u8) void {
+        q.bytes[q.len] = v;
+        q.len += 1;
+    }
+
+    fn pop(q: *Queue) ?u8 {
+        if (q.len == 0) return null;
+        const byte = q.bytes[0];
+        q.bytes[0..3].* = q.bytes[1..4].*;
+        q.len -= 1;
+        return byte;
+    }
+};
+
+pub fn joyCommand(self: *Self, packet: []const u8) ?JoyBus.Reply {
+    if (self.rcnt & 0xc0 != 0xc0) return null;
+    return self.joy.command(packet);
+}
+
+fn uartActive(self: *const Self) bool {
+    return self.rcnt & 0x80 == 0 and self.mode() == .uart;
+}
+
+fn capacity(self: *const Self) u8 {
+    return if (self.config & 1 != 0) 4 else 1;
+}
+
+fn uartByte(self: *const Self, byte: u8) u8 {
+    return if (self.control & 0x80 != 0) byte else byte & 0x7f;
+}
+
+/// Inject one completed frame. The caller raises IRQ7 on true.
+pub fn uartReceive(self: *Self, byte: u8) bool {
+    if (!self.uartActive() or self.config & 8 == 0) return false;
+    if (self.rx.len == self.capacity()) {
+        self.overrun = true;
+    } else {
+        self.rx.push(self.uartByte(byte));
+    }
+    return self.rx.len == self.capacity() and self.config & 0x40 != 0;
+}
+
+/// The host can drain up to four completed frames between calls.
+pub fn uartTake(self: *Self) ?u8 {
+    return self.output.pop();
+}
+
+fn startFrame(self: *Self) void {
+    if (self.tx.len == 0 or self.config & 4 == 0) return;
+    const baud = [_]u32{ 9600, 38400, 57600, 115200 };
+    const bits: u32 = 9 + @as(u32, self.control >> 7) + ((self.config >> 1) & 1);
+    self.remaining = @intCast((16777216 * bits + baud[self.control & 3] - 1) / baud[self.control & 3]);
+}
 
 fn mode(self: *const Self) Mode {
     return @fromBackingInt(@intCast(@as(u2, @truncate(self.config >> 4))));
@@ -44,15 +107,19 @@ pub fn read(self: *Self, offset: u16) u8 {
         0x128 => self.control | switch (self.mode()) {
             .normal8, .normal32 => @as(u8, 0x04), // SI pulled high
             .multi => @as(u8, 0x0c), // No linked master
-            .uart => @as(u8, 0x20), // Receive buffer empty
+            .uart => @as(u8, if (self.tx.len == self.capacity()) 0x10 else 0) |
+                @as(u8, if (self.rx.len == 0) 0x20 else 0) |
+                @as(u8, if (self.overrun) 0x40 else 0),
         },
         0x129 => self.config,
-        0x12a, 0x12b => if (self.mode() == .uart) 0 else self.send[offset - 0x12a],
+        0x12a, 0x12b => if (self.mode() != .uart) self.send[offset - 0x12a] else blk: {
+            if (offset == 0x12b) return 0;
+            self.overrun = false;
+            break :blk self.rx.pop() orelse 0;
+        },
         0x134 => (self.gpio & 0xf0) | self.pins(),
         0x135 => self.rcnt,
-        0x140 => self.joycnt,
-        0x158 => self.joystat,
-        // No peer supplies multiplayer or JoyBus receive data.
+        0x140, 0x150...0x158 => self.joy.read(offset),
         else => 0,
     };
 }
@@ -63,28 +130,50 @@ pub fn write(self: *Self, offset: u16, v: u8) void {
             self.data[offset - 0x120] = v;
         },
         0x128 => {
+            if (self.linked and self.mode() == .multi) {
+                const mask: u8 = if (self.control & 4 == 0) 0x83 else 3;
+                self.control = (self.control & ~mask) | (v & mask);
+                return;
+            }
             const changed = self.control ^ v;
             self.control = v & 0x8f;
-            if (changed & 0x83 != 0) self.updateClock();
+            if (changed & 0x83 != 0 and !self.uartActive()) self.updateClock();
         },
         0x129 => {
             const changed = self.config ^ v;
             self.config = v & 0x7f;
+            if (changed & 0x30 != 0) self.control &= 0x8f;
+            if (self.uartActive()) {
+                if (changed & 0x39 != 0) {
+                    self.rx = .{};
+                    self.overrun = false;
+                }
+                if (changed & 0x35 != 0) {
+                    self.tx = .{};
+                    self.remaining = 0;
+                }
+            }
             // The bus may deliver START before the mode byte.
             if (changed & 0x30 != 0) self.updateClock();
         },
         0x12a, 0x12b => if (self.mode() != .uart) {
             self.send[offset - 0x12a] = v;
+        } else if (offset == 0x12a and self.uartActive() and self.config & 4 != 0 and self.tx.len < self.capacity()) {
+            self.tx.push(self.uartByte(v));
+            if (self.remaining == 0) self.startFrame();
         },
         0x134 => self.gpio = v,
         0x135 => {
             const changed = self.rcnt ^ v;
             self.rcnt = v & 0xc1;
-            if (changed & 0xc0 != 0) self.updateClock();
+            if (changed & 0xc0 != 0) {
+                self.rx = .{};
+                self.tx = .{};
+                self.overrun = false;
+                self.updateClock();
+            }
         },
-        0x140 => self.joycnt = v & 0x40,
-        0x154...0x157 => self.joystat |= 8,
-        0x158 => self.joystat = (self.joystat & 8) | (v & 0x30),
+        0x140, 0x150...0x158 => self.joy.write(offset, v),
         else => {},
     }
 }
@@ -103,8 +192,16 @@ fn updateClock(self: *Self) void {
 
 pub fn tick(self: *Self, cycles: u8) bool {
     if (self.remaining == 0) return false;
+    const elapsed = self.remaining;
     self.remaining -|= cycles;
     if (self.remaining != 0) return false;
+    if (self.uartActive()) {
+        if (self.output.len == 4) _ = self.output.pop();
+        self.output.push(self.tx.pop().?);
+        self.startFrame();
+        self.remaining -|= cycles - elapsed;
+        return self.tx.len == 0 and self.config & 0x40 != 0;
+    }
 
     self.control &= ~@as(u8, 0x80);
     // Unconnected SI shifts in ones.
@@ -168,4 +265,58 @@ test "unclocked transfers wait, clearing start cancels, IRQ is optional" {
     sio.write(0x128, 0x83);
     try std.testing.expect(!sio.tick(100));
     try std.testing.expectEqual(0xff, sio.read(0x12a));
+}
+
+test "UART timed FIFO transmit and receive interrupts" {
+    var sio: Self = .{};
+    sio.write(0x135, 0);
+    sio.write(0x128, 0x83);
+    sio.write(0x129, 0x7d);
+    for (0..4) |n| {
+        sio.write(0x12a, @intCast(0xf0 + n));
+        try std.testing.expectEqual(n == 3, sio.uartReceive(@intCast(n + 1)));
+    }
+    try std.testing.expectEqual(0x93, sio.read(0x128));
+    try std.testing.expectEqual(1457, sio.remaining);
+    try std.testing.expect(sio.uartReceive(42));
+    try std.testing.expectEqual(0xd3, sio.read(0x128));
+    try std.testing.expectEqual(0, sio.read(0x12b));
+    for (0..4) |n| {
+        try std.testing.expectEqual(n + 1, sio.read(0x12a));
+        for (1..1457) |_| try std.testing.expect(!sio.tick(1));
+        try std.testing.expectEqual(n == 3, sio.tick(1));
+        try std.testing.expectEqual(0xf0 + n, sio.uartTake().?);
+    }
+    try std.testing.expectEqual(0xa3, sio.read(0x128));
+    try std.testing.expect(sio.uartTake() == null);
+}
+
+test "UART seven bit frames, disabled IRQ and mode cancellation" {
+    var sio: Self = .{};
+    sio.write(0x129, 0x3e);
+    try std.testing.expect(!sio.uartReceive(0xff));
+    sio.write(0x135, 0);
+    try std.testing.expect(!sio.uartReceive(0xfe));
+    try std.testing.expectEqual(0x7e, sio.read(0x12a));
+    sio.write(0x12a, 0xff);
+    try std.testing.expectEqual(17477, sio.remaining);
+    while (sio.remaining != 0) try std.testing.expect(!sio.tick(255));
+    try std.testing.expectEqual(0x7f, sio.uartTake().?);
+    sio.write(0x12a, 1);
+    sio.write(0x135, 0xc0);
+    try std.testing.expectEqual(0, sio.remaining);
+    sio.write(0x140, 0x40);
+    try std.testing.expect(sio.joyCommand(&.{ 0x15, 3, 4, 5, 6 }).?.irq);
+    try std.testing.expectEqual(3, sio.read(0x150));
+    sio.write(0x135, 0);
+    try std.testing.expect(sio.joyCommand(&.{0xff}) == null);
+}
+
+test "linked slave writes retain ID, ready and busy" {
+    var sio: Self = .{ .linked = true, .rcnt = 0, .config = 0x20, .control = 0x9c };
+    sio.write(0x128, 3);
+    try std.testing.expectEqual(0x9f, sio.read(0x128));
+    sio.control = 0x1c;
+    sio.write(0x128, 0x80);
+    try std.testing.expectEqual(0x1c, sio.read(0x128));
 }

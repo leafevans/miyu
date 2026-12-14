@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 
 const std = @import("std");
+pub const Multiplayer = @import("core/multiplayer.zig");
+pub const SharkPort = @import("cartridge/sharkport.zig");
+pub const EReader = @import("cartridge/ereader.zig").EReader;
+pub const MapperKind = @import("cartridge/unlicensed.zig").Kind;
 pub const Session = @import("core/session.zig");
 pub const Rewind = @import("core/rewind.zig");
 pub const Input = @import("core/input.zig");
@@ -87,18 +91,27 @@ pub const Core = union(enum) {
     gba: Advance,
 
     /// ROM storage belongs to the caller and must outlive the core.
-    pub fn init(model: Model, rom: []const u8) !Core {
+    pub inline fn init(model: Model, rom: []const u8) !Core {
+        return initWithMapper(model, rom, null);
+    }
+
+    pub fn initWithMapper(model: Model, rom: []const u8, mapper: ?MapperKind) !Core {
+        if (model == .gba and mapper != null) return error.InvalidMapper;
         const cgb = model == .gbc;
         return switch (model) {
-            .gb, .gbc => .{ .gb = .{ .cpu = .init(cgb), .bus = try .init(rom, cgb) } },
+            .gb, .gbc => .{ .gb = .{ .cpu = .init(cgb), .bus = try .initWithMapper(rom, cgb, mapper) } },
             .gba => .{ .gba = .{ .cpu = .{}, .bus = try .init(rom) } },
         };
     }
 
     /// Both images are borrowed. Reset into firmware instead of skipping startup.
-    pub fn initWithBios(model: Model, rom: []const u8, firmware: []const u8) !Core {
+    pub inline fn initWithBios(model: Model, rom: []const u8, firmware: []const u8) !Core {
+        return boot(model, rom, firmware, null);
+    }
+
+    pub fn boot(model: Model, rom: []const u8, firmware: []const u8, mapper: ?MapperKind) !Core {
         _ = try knownFirmware(model, firmware);
-        var core = try init(model, rom);
+        var core = try initWithMapper(model, rom, mapper);
         switch (core) {
             .gb => |*m| {
                 m.bus.boot = firmware;
@@ -174,7 +187,7 @@ pub const Core = union(enum) {
 
     pub fn saveSize(self: *Core) usize {
         return switch (self.*) {
-            .gb => |*m| m.bus.ram_size + @as(usize, if (m.bus.hasClock()) 20 else 0),
+            .gb => |*m| m.bus.ram_size + m.bus.clockSize() + m.bus.flashSize(),
             .gba => |*m| m.bus.save.bytes().len + @as(usize, if (m.bus.rtc.enabled) @import("gba/rtc.zig").save_size else 0),
         };
     }
@@ -186,6 +199,7 @@ pub const Core = union(enum) {
             .gb => |*m| {
                 const b = &m.bus;
                 @memcpy(out[0..b.ram_size], b.sram[0..b.ram_size]);
+                if (b.flashSize() != 0) @memcpy(out[b.ram_size..], b.flash orelse return error.MissingFlashBuffer);
                 if (b.hasClock()) b.writeClock(out[b.ram_size..], now);
             },
             .gba => |*m| {
@@ -204,6 +218,7 @@ pub const Core = union(enum) {
             .gb => |*m| {
                 const b = &m.bus;
                 if (b.hasClock()) try b.loadClock(data[b.ram_size..], now);
+                if (b.flashSize() != 0) @memcpy(b.flash orelse return error.MissingFlashBuffer, data[b.ram_size..]);
                 @memcpy(b.sram[0..b.ram_size], data[0..b.ram_size]);
             },
             .gba => |*m| {
@@ -230,7 +245,40 @@ test "RGB24 preserves channel order and expands five-bit components" {
     try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 0, 132, 0, 0, 0, 255 }, &out);
 }
 
+test "e-Reader maps registers and restores the queued strip" {
+    const a = std.testing.allocator;
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    var rom: [256]u8 = @splat(0);
+    rom[0xac..0xb0].* = "PSAE".*;
+    core.* = try .init(.gba, &rom);
+    const b = &core.gba.bus;
+    try std.testing.expectEqual(131072, core.saveSize());
+    b.write16(0x0df80000, 0x1234);
+    try std.testing.expectEqual(4, b.read16(0x0df80000));
+    const card: [1872]u8 = @splat(0);
+    try std.testing.expect(b.reader.?.queueCard(&card));
+    const snapshot = try core.saveState(a);
+    defer a.free(snapshot);
+    b.reader.?.queued = 0;
+    try core.loadState(a, snapshot);
+    try std.testing.expectEqual(1, b.reader.?.queued);
+}
+
+test "manual mapper overrides an unknown cartridge header" {
+    const a = std.testing.allocator;
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    var rom: [32768]u8 = @splat(0);
+    rom[0x147] = 0xaf;
+    core.* = try .initWithMapper(.gb, &rom, .wisdom_tree);
+    try std.testing.expect(core.gb.bus.mapper == .unlicensed);
+}
+
 test {
+    _ = Multiplayer;
+    _ = SharkPort;
+    _ = EReader;
     _ = Session;
     _ = Rewind;
     _ = Input;

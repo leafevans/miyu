@@ -9,7 +9,7 @@ const GBA = @import("gba.zig");
 // MIYU | version (LE16) | model | ROM digest | firmware digest (zero if absent)
 // | machine fields in declaration order | BLAKE3 of all preceding bytes.
 // Bump this version for any field order, width, enum tag or semantics change.
-const version = 6;
+const version = 7;
 const header = 71;
 const Digest = [32]u8;
 
@@ -75,6 +75,10 @@ pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void
         },
         .gba => |*m| {
             const b = &m.bus;
+            if ((b.reader != null) != (core.gba.bus.reader != null)) return error.InvalidState;
+            if (b.reader) |*device| {
+                if (device.queued > device.cards.len) return error.InvalidState;
+            }
             if (b.dot >= 1232 or b.save.block >= 1024 or (b.save.bank != 0 and b.save.bank != 65536) or
                 b.rtc.index > b.rtc.length or b.rtc.length > b.rtc.buffer.len) return error.InvalidState;
             for (b.audio.fifo) |fifo| if (fifo.len > fifo.data.len) return error.InvalidState;
@@ -125,6 +129,7 @@ fn wireType(comptime T: type) type {
 
 // v4 wire order is independent of hot/cold field placement in the bus.
 const gba_fields = [_][]const u8{
+    "reader",
     "keypad",
     "bios_prefetch",
     "timing",
@@ -198,6 +203,8 @@ fn fields(io: anytype, ptr: anytype) !void {
                 return;
             }
             inline for (s.field_names) |name| {
+                // MBC6 flash is a borrowed, read-only cartridge image.
+                if (comptime T == GB and std.mem.eql(u8, name, "flash")) continue;
                 if (comptime T == GB and (std.mem.eql(u8, name, "rom") or std.mem.eql(u8, name, "firmware"))) continue;
                 if (comptime T == Audio and std.mem.eql(u8, name, "samples")) continue;
                 if (comptime T == GB and std.mem.eql(u8, name, "boot")) {
@@ -248,20 +255,25 @@ test "snapshot round trips all models and wrapped audio" {
     }
 }
 
+// Reuse the same stack frame for successive resets of a large machine.
+noinline fn bootTestCore(core: *Core, rom: []const u8, firmware: []const u8) !void {
+    core.* = try Core.initWithBios(.gb, rom, firmware);
+}
+
 test "snapshot validates identity and restores boot mapping with borrowed images" {
     const a = std.testing.allocator;
     var rom: [512]u8 = @splat(0);
     var fw: [256]u8 = @splat(1);
     const core = try a.create(Core);
     defer a.destroy(core);
-    core.* = try Core.initWithBios(.gb, &rom, &fw);
+    try bootTestCore(core, &rom, &fw);
     const bytes = try encode(a, core);
     defer a.free(bytes);
     core.gb.bus.boot = null;
     const unmounted = try encode(a, core);
     defer a.free(unmounted);
     var copy = fw;
-    core.* = try Core.initWithBios(.gb, &rom, &copy);
+    try bootTestCore(core, &rom, &copy);
     try decode(a, core, unmounted);
     try std.testing.expect(core.gb.bus.boot == null);
     try decode(a, core, bytes);

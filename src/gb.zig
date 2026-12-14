@@ -3,7 +3,9 @@
 const std = @import("std");
 const Self = @This();
 const expect = std.testing.expect;
-const Mapper = enum { plain, mbc1, mbc2, mbc3, mbc5, huc1, mbc7, camera };
+const maps = @import("cartridge/mappers.zig");
+const unl = @import("cartridge/unlicensed.zig");
+const Mapper = enum { plain, mbc1, mbc2, mbc3, mbc5, huc1, mbc7, camera, mbc1m, mmm01, mbc6, m161, huc3, tama5, unlicensed };
 
 audio: @import("audio.zig") = .{},
 video: @import("gb/video.zig") = .{},
@@ -11,6 +13,9 @@ rom: []const u8,
 firmware: ?[]const u8 = null,
 boot: ?[]const u8 = null,
 mapper: Mapper,
+banks: maps.Banks = .{},
+clock_mapper: @import("cartridge/clock_mapper.zig").ClockMapper = .{},
+unlicensed: unl.Mapper = unl.Mapper.init(.wisdom_tree),
 camera: @import("cartridge/camera.zig") = .{},
 mbc7: @import("cartridge/devices.zig").Mbc7 = .{},
 printer: @import("cartridge/devices.zig").Printer = .{},
@@ -23,6 +28,7 @@ ram_mode: bool = false,
 ram_enabled: bool,
 ram_size: usize,
 sram: [0x20000]u8 = @splat(0xff),
+flash: ?*[maps.flash_size]u8 = null,
 wram: [0x8000]u8 = @splat(0),
 io: [256]u8 = @splat(0), // Includes HRAM and IE.
 keys: u8 = 0,
@@ -46,11 +52,39 @@ rtc_cycles: u32 = 0,
 
 const reloaded = 0xff; // Last T-cycle transferred TMA into TIMA.
 
+pub fn setMapper(self: *Self, kind: unl.Kind) void {
+    self.mapper = .unlicensed;
+    self.unlicensed = unl.Mapper.init(kind);
+    self.ram_size = unl.ramSize(kind, headerRamSize(self.rom[0x149]));
+    self.rumble = false;
+}
+
+fn headerRamSize(code: u8) usize {
+    return switch (code) {
+        1 => 0x800,
+        2 => 0x2000,
+        3 => 0x8000,
+        4 => 0x20000,
+        5 => 0x10000,
+        else => 0,
+    };
+}
+
 pub fn init(rom: []const u8, cgb: bool) !Self {
+    return initWithMapper(rom, cgb, null);
+}
+
+pub fn initWithMapper(rom: []const u8, cgb: bool, override: ?unl.Kind) !Self {
     if (rom.len < 0x150) return error.InvalidRom;
-    const mapper: Mapper = switch (rom[0x147]) {
+    const cart = maps.header(rom);
+    const kind = override orelse if (cart.len == rom.len) unl.detect(rom) else null;
+    const mapper: Mapper = if (kind != null) .unlicensed else if (maps.isM161(rom)) .m161 else switch (cart[0x147]) {
         0, 8, 9 => .plain,
-        1...3 => .mbc1,
+        1...3 => if (maps.isMulticart(rom)) .mbc1m else .mbc1,
+        0x0b...0x0d => .mmm01,
+        0x20 => .mbc6,
+        0xfd => .tama5,
+        0xfe => .huc3,
         5, 6 => .mbc2,
         0x0f...0x13 => .mbc3,
         0x19...0x1e => .mbc5,
@@ -63,17 +97,23 @@ pub fn init(rom: []const u8, cgb: bool) !Self {
         .rom = rom,
         .mapper = mapper,
         .ram_enabled = mapper == .plain,
-        .ram_size = if (mapper == .mbc2) 512 else if (mapper == .mbc7) 256 else switch (rom[0x149]) {
-            1 => 0x800,
-            2 => 0x2000,
-            3 => 0x8000,
-            4 => 0x20000,
-            5 => 0x10000,
-            else => 0,
-        },
+        .ram_size = headerRamSize(cart[0x149]),
     };
     self.video.cgb = cgb;
-    if (mapper == .camera) self.ram_size = self.sram.len;
+    switch (mapper) {
+        .camera => self.ram_size = 0x20000,
+        .mbc2 => self.ram_size = 512,
+        .mbc7 => self.ram_size = 256,
+        .mbc6 => self.ram_size = std.math.clamp(self.ram_size, 0x2000, 0x8000),
+        .mmm01 => self.rom_bank = @truncate(rom.len / 0x4000 -| 1),
+        .m161 => self.ram_size = 0,
+        .tama5 => {
+            self.ram_size = 32;
+            self.clock_mapper.tama = true;
+        },
+        .unlicensed => self.setMapper(kind.?),
+        else => {},
+    }
     self.audio.cgb = cgb;
     if (!cgb) {
         // The DMG boot chime has decayed, but channel 1 remains enabled.
@@ -88,7 +128,12 @@ pub fn init(rom: []const u8, cgb: bool) !Self {
     return self;
 }
 
+pub fn flashSize(self: *const Self) usize {
+    return if (self.mapper == .mbc6) maps.flash_size else 0;
+}
+
 pub fn writeClock(self: *const Self, out: []u8, now: i64) void {
+    if (self.mapper == .huc3 or self.mapper == .tama5) return self.clock_mapper.save(out, now);
     @memcpy(out[0..3], "MB1");
     out[3..8].* = self.rtc;
     std.mem.writeInt(u32, out[8..12], self.rtc_cycles, .little);
@@ -96,6 +141,12 @@ pub fn writeClock(self: *const Self, out: []u8, now: i64) void {
 }
 
 pub fn loadClock(self: *Self, data: []const u8, now: i64) !void {
+    if (data.len != self.clockSize()) return error.InvalidClock;
+    if (self.mapper == .huc3 or self.mapper == .tama5) {
+        if (!self.clock_mapper.load(data, now)) return error.InvalidClock;
+        return;
+    }
+    if (data.len != 20) return error.InvalidClock;
     const sub = std.mem.readInt(u32, data[8..12], .little);
     if (!std.mem.eql(u8, data[0..3], "MB1") or sub >= 4194304) return error.InvalidClock;
     self.rtc = data[3..8].*;
@@ -114,8 +165,14 @@ pub fn loadClock(self: *Self, data: []const u8, now: i64) !void {
     if (total / 86400 >= 512) self.rtc[4] |= 128;
 }
 
+pub fn clockSize(self: *const Self) usize {
+    if (self.mapper == .huc3 or self.mapper == .tama5) return self.clock_mapper.saveSize();
+    return if (self.hasClock()) 20 else 0;
+}
+
 pub fn hasClock(self: *const Self) bool {
-    return self.rom[0x147] == 0x0f or self.rom[0x147] == 0x10;
+    return self.mapper == .huc3 or self.mapper == .tama5 or
+        (self.mapper == .mbc3 and (self.rom[0x147] == 0x0f or self.rom[0x147] == 0x10));
 }
 
 // MBC30 extends the MBC3 bank registers for cartridges above 2 MiB / 32 KiB.
@@ -124,6 +181,18 @@ fn extended(self: *const Self) bool {
 }
 
 fn select(self: *Self, addr: u16, v: u8) void {
+    switch (self.mapper) {
+        .m161 => return self.banks.selectM161(v),
+        .mmm01 => return self.banks.selectMmm01(addr, v, &self.rom_bank, &self.ram_bank, &self.ram_enabled),
+        .mbc6 => return self.banks.selectMbc6(addr, v, &self.ram_enabled),
+        .huc3, .tama5 => return self.clock_mapper.control(addr, v, &self.rom_bank, &self.ram_bank),
+        .unlicensed => {
+            self.unlicensed.write(self.sram[0..self.ram_size], addr, v);
+            self.rumble = self.unlicensed.rumble;
+            return;
+        },
+        else => {},
+    }
     if (self.mapper == .camera) {
         switch (addr) {
             0...0x1fff => self.ram_enabled = v & 15 == 10,
@@ -153,6 +222,7 @@ fn select(self: *Self, addr: u16, v: u8) void {
         0...0x1fff => self.ram_enabled = if (self.mapper == .huc1) v != 14 else v & 15 == 10,
         0x2000...0x3fff => self.rom_bank = switch (self.mapper) {
             .mbc1 => @max(1, v & 31),
+            .mbc1m => @max(1, v & 31) & 15,
             .mbc3 => @max(1, if (self.extended()) v else v & 127),
             .huc1 => v & 63,
             .mbc5 => if (addr < 0x3000) (self.rom_bank & 0x100) | v else (self.rom_bank & 255) | (@as(u16, v & 1) << 8),
@@ -161,9 +231,9 @@ fn select(self: *Self, addr: u16, v: u8) void {
         0x4000...0x5fff => {
             const motor = self.mapper == .mbc5 and self.rom[0x147] >= 0x1c;
             self.rumble = motor and v & 8 != 0;
-            self.ram_bank = v & @as(u8, if (self.mapper == .mbc1 or self.mapper == .huc1) 3 else if (motor) 7 else 15);
+            self.ram_bank = v & @as(u8, if (self.mapper == .mbc1 or self.mapper == .mbc1m or self.mapper == .huc1) 3 else if (motor) 7 else 15);
         },
-        else => if (self.mapper == .mbc1) {
+        else => if (self.mapper == .mbc1 or self.mapper == .mbc1m) {
             self.ram_mode = v & 1 != 0;
         } else if (self.hasClock()) {
             if (self.latch_cmd == 0 and v == 1) {
@@ -176,8 +246,18 @@ fn select(self: *Self, addr: u16, v: u8) void {
 }
 
 fn cartRam(self: *Self, addr: u16, value: ?u8) u8 {
+    if (self.mapper == .huc3 or self.mapper == .tama5)
+        return self.clock_mapper.access(addr, value, self.sram[0..self.ram_size], &self.rom_bank, self.ram_bank);
+    if (self.mapper == .unlicensed) {
+        const ram = self.sram[0..self.ram_size];
+        if (value) |v| {
+            self.unlicensed.write(ram, addr, v);
+            return v;
+        }
+        return self.unlicensed.read(self.rom, ram, addr);
+    }
     if (self.mapper == .camera and self.ram_bank >= 16) {
-        if (value) |v| self.camera.write(addr, v, &self.sram);
+        if (value) |v| self.camera.write(addr, v, self.sram[0..0x20000]);
         return if (addr & 0x7f == 0) self.camera.registers[0] else 0;
     }
     if (self.mapper == .huc1 and !self.ram_enabled) {
@@ -190,7 +270,12 @@ fn cartRam(self: *Self, addr: u16, value: ?u8) u8 {
         if (value) |v| self.mbc7.write(addr, v, self.sram[0..256]);
         return self.mbc7.read(addr);
     }
-    const bank: usize = if (self.mapper == .mbc1 and !self.ram_mode) 0 else self.ram_bank;
+    if (self.mapper == .mbc6) {
+        const ptr = &self.sram[self.banks.ramIndex(addr) % self.ram_size];
+        if (value) |v| ptr.* = v;
+        return ptr.*;
+    }
+    const bank: usize = if ((self.mapper == .mbc1 or self.mapper == .mbc1m) and !self.ram_mode) 0 else self.ram_bank;
     if (self.mapper == .mbc3 and bank >= (if (self.extended()) @as(usize, 8) else 4)) {
         if (!self.hasClock() or bank < 8 or bank > 12) return 0xff;
         const i = bank - 8;
@@ -248,11 +333,24 @@ fn readMapped(self: *Self, addr: u16) u8 {
         if (addr < 0x100 or (addr >= 0x200 and addr < image.len)) return image[addr];
         if (addr == 0xff50) return 0xfe;
     }
+    if (addr >= 0xc000 and self.mapper == .unlicensed and self.unlicensed.kind == .sachen_mmc2)
+        _ = self.unlicensed.read(self.rom, self.sram[0..self.ram_size], addr);
     const v = self.io[addr & 255];
     return switch (addr) {
         0...0x7fff => blk: {
             var bank: usize = if (addr < 0x4000) 0 else self.rom_bank;
-            if (self.mapper == .mbc1 and (self.ram_mode or addr >= 0x4000)) bank |= @as(usize, self.ram_bank) << 5;
+            switch (self.mapper) {
+                .mbc1, .mbc1m => if (self.ram_mode or addr >= 0x4000) {
+                    bank |= @as(usize, self.ram_bank) << @as(u5, if (self.mapper == .mbc1m) 4 else 5);
+                },
+                .m161 => bank += self.banks.base,
+                .mmm01 => if (addr < 0x4000) {
+                    bank = if (self.banks.locked) self.banks.base else self.rom.len / 0x4000 -| 2;
+                },
+                .mbc6 => if (addr >= 0x4000) return self.banks.readMbc6(self.rom, if (self.flash) |flash| flash else &.{}, addr),
+                .unlicensed => return self.unlicensed.read(self.rom, self.sram[0..self.ram_size], addr),
+                else => {},
+            }
             const index = bank * 0x4000 + (addr & 0x3fff);
             break :blk self.rom[if (index < self.rom.len) index else index % self.rom.len];
         },
@@ -276,6 +374,8 @@ fn readMapped(self: *Self, addr: u16) u8 {
 pub fn write(self: *Self, addr: u16, v: u8) void {
     if (self.blocked(addr)) return;
     if (addr == 0xff50 and v != 0) self.boot = null;
+    if (addr >= 0xc000 and addr < 0xe000 and self.mapper == .unlicensed and self.unlicensed.kind == .sachen_mmc2)
+        self.unlicensed.write(self.sram[0..self.ram_size], addr, v);
     const reg = &self.io[addr & 255];
     switch (addr) {
         0...0x7fff => self.select(addr, v),
@@ -537,12 +637,101 @@ fn tickBase(self: *Self, dots: u8) void {
 }
 
 fn tickClock(self: *Self, cycles: u8) void {
+    if (self.mapper == .huc3 or self.mapper == .tama5) return self.clock_mapper.tick(cycles);
     if (self.hasClock() and self.rtc[4] & 64 == 0) {
         self.rtc_cycles += cycles;
         if (self.rtc_cycles >= 4194304) {
             self.rtc_cycles -= 4194304;
             self.second();
         }
+    }
+}
+
+test "MBC1M decodes four bank lines after checking all five for zero" {
+    const rom = try std.testing.allocator.alloc(u8, 0x100000);
+    defer std.testing.allocator.free(rom);
+    @memset(rom, 0);
+    rom[0x147] = 1;
+    for (0..64) |i| rom[i * 0x4000] = @intCast(i);
+    for ([_]usize{ 0x40104, 0xc0104 }) |off| @memcpy(rom[off..][0..4], "\xce\xed\x66\x66");
+    var bus = try init(rom, false);
+    try expect(bus.mapper == .mbc1m);
+    bus.write(0x4000, 2);
+    bus.write(0x2000, 0x10);
+    try expect(bus.read(0) == 0 and bus.read(0x4000) == 32);
+    bus.write(0x6000, 1);
+    bus.write(0x2000, 0);
+    try expect(bus.read(0) == 32 and bus.read(0x4000) == 33);
+}
+
+test "MMM01 boots the last pair and locks the game base" {
+    var rom: [0x20000]u8 = @splat(0);
+    rom[0x147] = 0x0d;
+    rom[0x149] = 3;
+    for (0..8) |i| rom[i * 0x4000] = @intCast(i);
+    var bus = try init(&rom, false);
+    try expect(bus.read(0) == 6 and bus.read(0x4000) == 7);
+    bus.write(0x2000, 2);
+    bus.write(0, 0x40);
+    bus.write(0x2000, 3);
+    try expect(bus.read(0) == 2 and bus.read(0x4000) == 5);
+    bus.write(0, 10);
+    bus.write(0x4000, 2);
+    bus.write(0xa000, 7);
+    try expect(bus.sram[0x4000] == 7);
+}
+
+test "MBC6 switches independent ROM, flash and SRAM windows" {
+    var rom: [0x10000]u8 = @splat(0);
+    rom[0x147] = 0x20;
+    rom[0x149] = 3;
+    for (0..8) |i| rom[i * 0x2000] = @intCast(i);
+    var bus = try init(&rom, false);
+    try expect(bus.read(0x4000) == 2 and bus.read(0x6000) == 3);
+    bus.write(0x2000, 6);
+    bus.write(0x3000, 5);
+    bus.write(0x3800, 8);
+    try expect(bus.read(0x4000) == 6 and bus.read(0x6000) == 255);
+    try expect(bus.ram_size + bus.flashSize() == 0x108000);
+    const flash = try std.testing.allocator.create([maps.flash_size]u8);
+    defer std.testing.allocator.destroy(flash);
+    bus.flash = flash;
+    flash[5 * 0x2000] = 77;
+    try expect(bus.read(0x6000) == 77);
+    bus.write(0x3800, 0);
+    try expect(bus.read(0x6000) == 5);
+    bus.write(0x400, 7);
+    bus.write(0x800, 4);
+    bus.write(0, 10);
+    bus.write(0xafff, 9);
+    bus.write(0xbfff, 3);
+    bus.write(0x400, 4);
+    bus.write(0x800, 7);
+    try expect(bus.read(0xafff) == 3 and bus.read(0xbfff) == 9);
+    bus.write(0, 0);
+    try expect(bus.read(0xafff) == 255);
+}
+
+test "unlicensed override takes precedence over a plain header" {
+    var rom: [0x10000]u8 = @splat(0);
+    rom[0x8000] = 3;
+    rom[0xc000] = 5;
+    var bus = try initWithMapper(&rom, false, .wisdom_tree);
+    bus.write(1, 0);
+    try expect(bus.read(0) == 3 and bus.read(0x4000) == 5);
+}
+
+test "clock mapper battery suffixes round trip through the bus" {
+    var rom: [0x8000]u8 = @splat(0);
+    for ([_]u8{ 0xfd, 0xfe, 0x10 }, [_]usize{ 40, 136, 20 }) |kind, size| {
+        rom[0x147] = kind;
+        var bus = try init(&rom, false);
+        try expect(bus.hasClock() and bus.clockSize() == size);
+        var buffer: [136]u8 = undefined;
+        bus.tick(4);
+        bus.writeClock(buffer[0..size], 1);
+        try bus.loadClock(buffer[0..size], 2);
+        try std.testing.expectError(error.InvalidClock, bus.loadClock(buffer[0 .. size - 1], 2));
     }
 }
 

@@ -5,7 +5,7 @@ const miyu = @import("miyu");
 
 pub fn load(io: std.Io, arena: std.mem.Allocator, core: *miyu.Core, path: []const u8) !?usize {
     // Allow room for RTC metadata and saves larger than the autodetected default.
-    const data = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(256 * 1024)) catch |err| switch (err) {
+    const data = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(2 * 1024 * 1024)) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => return err,
     };

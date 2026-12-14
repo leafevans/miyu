@@ -82,7 +82,7 @@ const Reader = struct {
     fn relative(self: *Reader, base: usize) !usize {
         const delta = try self.number();
         const distance = delta >> 1;
-        if (delta & 1 == 0) return base + distance;
+        if (delta & 1 == 0) return std.math.add(usize, base, distance) catch return error.InvalidPatch;
         if (distance > base) return error.InvalidPatch;
         return base - distance;
     }
@@ -222,4 +222,15 @@ test "cartpatch rejects invalid offsets, overflow, incomplete or excess writes" 
         "UPS1\x81\x81\x80X",
         "UPS1\x81\x81\x81X\x00",
     }) |body| try std.testing.expectError(error.InvalidPatch, apply(std.testing.allocator, "a", &fixture(body, "a", "a")));
+}
+
+test "cartpatch rejects oversized images, truncated metadata and out-of-range tails" {
+    const a = std.testing.allocator;
+    try std.testing.expectError(error.RomTooLarge, apply(a, "", &fixture("UPS1\x80\x01\x7f\x7e\x8e", "", "")));
+    try std.testing.expectError(error.InvalidPatch, apply(a, "", &fixture("BPS1\x80\x80\x81", "", "")));
+    try std.testing.expectError(error.InvalidPatch, apply(a, "ab", &fixture("UPS1\x82\x80\x81XY\x00", "ab", "")));
+    try std.testing.expectError(error.InvalidPatch, apply(a, "", "PATCH\x00\x00\x00\x00\x00\x00\x00XEOF"));
+    const empty = try apply(a, "ab", &fixture("UPS1\x82\x80\x80ab\x00", "ab", ""));
+    defer a.free(empty);
+    try std.testing.expectEqual(0, empty.len);
 }
