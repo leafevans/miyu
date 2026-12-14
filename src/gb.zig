@@ -3,7 +3,7 @@
 const std = @import("std");
 const Self = @This();
 const expect = std.testing.expect;
-const Mapper = enum { plain, mbc1, mbc2, mbc3, mbc5, huc1, mbc7 };
+const Mapper = enum { plain, mbc1, mbc2, mbc3, mbc5, huc1, mbc7, camera };
 
 audio: @import("audio.zig") = .{},
 video: @import("gb/video.zig") = .{},
@@ -11,6 +11,7 @@ rom: []const u8,
 firmware: ?[]const u8 = null,
 boot: ?[]const u8 = null,
 mapper: Mapper,
+camera: @import("cartridge/camera.zig") = .{},
 mbc7: @import("cartridge/devices.zig").Mbc7 = .{},
 printer: @import("cartridge/devices.zig").Printer = .{},
 rumble: bool = false,
@@ -54,6 +55,7 @@ pub fn init(rom: []const u8, cgb: bool) !Self {
         0x0f...0x13 => .mbc3,
         0x19...0x1e => .mbc5,
         0x22 => .mbc7,
+        0xfc => .camera,
         0xff => .huc1,
         else => return error.UnsupportedMapper,
     };
@@ -71,6 +73,7 @@ pub fn init(rom: []const u8, cgb: bool) !Self {
         },
     };
     self.video.cgb = cgb;
+    if (mapper == .camera) self.ram_size = self.sram.len;
     self.audio.cgb = cgb;
     if (!cgb) {
         // The DMG boot chime has decayed, but channel 1 remains enabled.
@@ -121,6 +124,15 @@ fn extended(self: *const Self) bool {
 }
 
 fn select(self: *Self, addr: u16, v: u8) void {
+    if (self.mapper == .camera) {
+        switch (addr) {
+            0...0x1fff => self.ram_enabled = v & 15 == 10,
+            0x2000...0x3fff => self.rom_bank = v & 63,
+            0x4000...0x5fff => self.ram_bank = v,
+            else => {},
+        }
+        return;
+    }
     if (self.mapper == .mbc7) {
         switch (addr) {
             0...0x1fff => self.ram_enabled = v & 15 == 10,
@@ -164,6 +176,10 @@ fn select(self: *Self, addr: u16, v: u8) void {
 }
 
 fn cartRam(self: *Self, addr: u16, value: ?u8) u8 {
+    if (self.mapper == .camera and self.ram_bank >= 16) {
+        if (value) |v| self.camera.write(addr, v, &self.sram);
+        return if (addr & 0x7f == 0) self.camera.registers[0] else 0;
+    }
     if (self.mapper == .huc1 and !self.ram_enabled) {
         if (value) |v| self.ir_output = v & 1 != 0;
         return 0xc0 | @as(u8, @intFromBool(self.ir_input));
@@ -717,6 +733,25 @@ test "HuC1 IR port and MBC5 motor do not alias cartridge RAM" {
     try expect(b.rumble and b.ram_bank == 3);
     b.write(0x4000, 3);
     try expect(!b.rumble and b.ram_bank == 3);
+}
+
+test "camera capture converts luminance to tile planes without overwriting the album" {
+    var rom: [32768]u8 = @splat(0);
+    rom[0x147] = 0xfc;
+    var b = try init(&rom, false);
+    b.camera.image = @splat(@splat(255));
+    b.camera.image.?[0][0] = 0;
+    b.camera.image.?[0][1] = 80;
+    b.camera.image.?[0][2] = 160;
+    b.write(0x4000, 0x10);
+    b.write(0xa002, 1);
+    for (0..48) |i| b.write(0xa006 + @as(u16, @intCast(i)), ([_]u8{ 64, 128, 192 })[i % 3]);
+    b.write(0xa000, 3);
+    try expect(b.read(0xa000) == 2);
+    b.write(0x4000, 0);
+    b.write(0, 10);
+    try expect(b.read(0xa100) == 0xa0 and b.read(0xa101) == 0xc0);
+    try expect(b.read(0xa0ff) == 255 and b.read(0xaf00) == 255);
 }
 
 test "timer reload and keypad falling edge" {

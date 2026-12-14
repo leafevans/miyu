@@ -22,7 +22,7 @@ python tools/cinema.py .zig-cache/mgba/cinema/gba --bgr555
 
 `stability.py` compares 3600 frames against a restart at frame 1800 using audio, video and final state. `test_battery.py` checks save protection. `mgba_compare.py` requires Pillow and an external libretro mGBA core. It checks selected frames at five bits per channel, not overall compatibility.
 
-Local Mooneye acceptance: 66 passed, 9 unsupported. Standalone mGBA Suite r94: 6,660/6,998 excluding manual video tests. State v5 cannot load older snapshots; battery saves are unchanged.
+Local Mooneye acceptance: 66 passed, 9 unsupported. Standalone mGBA Suite r94: 6,660/6,998 excluding manual video tests. State v6 cannot load older snapshots; battery saves are unchanged.
 
 `bench` reports median time per frame over five 60-frame batches after ten warm-up frames. These synthetic workloads do not measure game performance. `regress` checks SHA-256 digests of the external dmg-acid2 and cgb-acid2 ROMs and their frame 30 RGB24 output against mGBA Cinema references.
 
@@ -36,7 +36,7 @@ Affine references and object budgets are updated per scanline, not mid-line. `2d
 
 Plain saves contain raw RAM. MBC3 RTC and SIIRTC cartridges append a Miyu-specific 20- or 24-byte clock trailer respectively. These are not save states. Use `saveSize`, `loadSave` and `writeSave` with caller-owned buffers and Unix seconds. Flash and EEPROM writes omit busy delays.
 
-`Core.saveState` returns a caller-owned buffer. `Core.loadState` validates a temporary machine before replacing the live one. Version 5 stores little-endian fields and queued audio, not ROM or firmware. Match the model, ROM, firmware and version. Only load trusted files: BLAKE3 checks integrity, not authenticity. Do not combine `--state-in` with `--save`.
+`Core.saveState` returns a caller-owned buffer. `Core.loadState` validates a temporary machine before replacing the live one. Version 6 stores little-endian fields and queued audio, not ROM or firmware. Match the model, ROM, firmware and version. Only load trusted files: BLAKE3 checks integrity, not authenticity. Do not combine `--state-in` with `--save`.
 
 ## Sessions and devices
 
@@ -44,7 +44,7 @@ Plain saves contain raw RAM. MBC3 RTC and SIIRTC cartridges append a Miyu-specif
 - Use slots 1–9 for manual saves. `autosave_interval` writes slot 0 in memory. `Slots` provides previews and export/import; the host persists files. Rewind budgets exclude temporary serialization buffers.
 - `Cheats` supports subsets of GameShark, Game Genie, CodeBreaker and Action Replay. Apply Game Genie with `patchRom` on a writable copy before initialization.
 - `Debugger` provides registers, memory inspection, stepping, breakpoints, tracing and partial disassembly. `Link` supports two local GB serial or GBA normal/multiplayer peers, not networking or wireless.
-- `bus.mbc7` handles tilt and EEPROM. Enable `bus.printer.enabled` for GB printing or `bus.gpio.solar` / `gyro` for GBA sensors. Camera, e-Reader and full peripheral timing are not supported.
+- `bus.mbc7` handles tilt and EEPROM. Enable `bus.printer.enabled` for GB printing or `bus.gpio.solar` / `gyro` for GBA sensors. Pocket Camera accepts a 128×112 grayscale frame via `bus.camera.image`; capture is immediate. No webcam access, e-Reader or wireless adapter.
 
 ## Hardware notes
 

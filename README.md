@@ -25,7 +25,7 @@ Use `--save` for in-game progress. Miyu loads the file on startup and replaces i
 zig build run -Doptimize=ReleaseFast -- --save game.sav gba game.gba 600
 ```
 
-Use `--state-out` and `--state-in` to resume the entire machine. Use trusted v5 snapshots with the same model, ROM and firmware. Do not combine `--state-in` with `--save`.
+Use `--state-out` and `--state-in` to resume the entire machine. Use trusted v6 snapshots with the same model, ROM and firmware. Do not combine `--state-in` with `--save`.
 
 ```sh
 zig build run -Doptimize=ReleaseFast -- --state-out demo.state gba game.gba 10
