@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-
 const Self = @This();
 const expect = @import("std").testing.expect;
 

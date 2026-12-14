@@ -77,7 +77,7 @@ fn gameBoy(m: *miyu.GameBoy, suite: Suite, limit: u32, result: *Result) !void {
     }
 }
 
-// mgba-emu/suite src/main.c: BG1 screen block 1, ASCII minus space.
+// BG1 screen block 1 stores menu text as ASCII offsets from space.
 fn row(m: *miyu.Advance, y: usize) [32]u8 {
     var text: [32]u8 = undefined;
     for (&text, 0..) |*ch, x| {

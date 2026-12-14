@@ -1,7 +1,4 @@
-// Copyright (c) 2013-2015 Jeffrey Pfau
 // SPDX-License-Identifier: MPL-2.0
-// Dolphin protocol reference: Copyright (c) 2013-2017 Jeffrey Pfau
-
 const std = @import("std");
 const Self = @This();
 

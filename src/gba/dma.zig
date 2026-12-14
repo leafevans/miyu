@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-
 const Dma = @This();
 pub const Trigger = enum(u2) { immediate, vblank, hblank, special };
 

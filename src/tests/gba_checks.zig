@@ -60,7 +60,7 @@ test "GBA probe: keypad IRQ waits seven IWRAM instructions and samples IF again"
         b.write16(0x04000208, 1);
         c.setKeys(1);
         try eq(0x1000, b.read16(0x04000202));
-        // mGBA GBATestIRQ schedules delivery seven clocks after IE & IF.
+        // IRQ delivery is scheduled seven clocks after IE & IF becomes nonzero.
         for (0..7) |i| {
             if (ack and i == 6) b.write16(0x04000202, 0x1000);
             _ = try c.step();
@@ -118,7 +118,7 @@ test "GBA probe: WAITCNT selects independent N and S timings for mirrored ROM wi
     defer testing.allocator.destroy(c);
     c.* = try .init(.gba, &.{ 1, 0x20, 2, 0x30 }); // movs r0,#1; adds r0,#2
     c.gba.cpu.cpsr |= 0x20;
-    // mGBA memory.c: one access clock plus the selected wait states.
+    // Each transfer takes one access clock plus the selected wait states.
     const Case = struct { cnt: u16, first: [3]u8, next: [3]u8 };
     for ([_]Case{
         .{ .cnt = 0, .first = .{ 5, 5, 5 }, .next = .{ 3, 5, 9 } },

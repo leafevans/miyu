@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Machine lifecycle, execution and borrowed frame and cartridge interfaces.
-
 const std = @import("std");
 pub const MapperKind = @import("cartridge/unlicensed.zig").Kind;
 

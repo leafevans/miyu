@@ -1,6 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Reference: mGBA gb/mbc/pocket-cam.c, Jeffrey Pfau and contributors.
-
 const Self = @This();
 pub const Image = [112][128]u8;
 

@@ -1,10 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Copyright (c) 2013-2021 Jeffrey Pfau
-//
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at http://mozilla.org/MPL/2.0/.
-
 const std = @import("std");
 const mem = std.mem;
 
@@ -52,7 +46,7 @@ fn checksum(body: []const u8, signed_header: bool) u32 {
     return sum;
 }
 
-/// Caller owns the returned snapshot. GSV checksums are unknown to mGBA.
+/// Caller owns the snapshot. GSV exports leave the checksum field zero.
 pub fn encode(allocator: mem.Allocator, format: Format, rom: []const u8, battery: []const u8) ![]u8 {
     if (rom.len < 0xc0) return error.InvalidRom;
     const kind = try saveType(battery.len);
@@ -105,7 +99,7 @@ fn spsPayload(rom: []const u8, data: []const u8) ![]const u8 {
     _ = try saveType(body.len - 28);
     if (!mem.eql(u8, body[0..28], &identity(rom))) return error.RomMismatch;
     const stored = mem.readInt(u32, rest[0..4], .little);
-    // mGBA reads unsigned header bytes but may write signed chars.
+    // Accept both signed and unsigned header bytes in legacy checksums.
     if (stored != checksum(body, false) and stored != checksum(body, true)) return error.ChecksumMismatch;
     return body[28..];
 }

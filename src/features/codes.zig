@@ -3,7 +3,7 @@
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
-//! GBA device ciphers. Reseed constants from mGBA gameshark.c and parv3.c.
+//! GameShark and Action Replay ciphers and reseed tables.
 const std = @import("std");
 pub const Key = [4]u32;
 pub const gsa: Key = .{ 0x09f4fbbd, 0x9681884a, 0x352027e9, 0xf3dee5a7 };

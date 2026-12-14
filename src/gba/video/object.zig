@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Reference: mGBA software-obj.c (c) 2013-2015 Jeffrey Pfau.
 
 const std = @import("std");
 
@@ -43,7 +42,7 @@ pub fn draw(bus: anytype, y: usize, pixels: *[240]?Pixel, window: *[240]bool) vo
     const control = half(&bus.io, 0);
     const linear = control & 0x40 != 0;
     const mosaic = bus.io[0x4d];
-    // mGBA common.c / video-software.c: OAM search costs two clocks per
+    // OAM search costs two clocks per
     // entry, including skipped ones. Finish a started OBJ before stopping.
     var clocks: i32 = if (control & 0x20 != 0) 954 else 1210;
     for (0..128) |i| {

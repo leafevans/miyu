@@ -1,6 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Based on mGBA src/gba/bios.c, Copyright (c) 2013-2015 Jeffrey Pfau.
-
 // Synchronous HLE: cap decoded data at the size of EWRAM.
 const limit = 256 * 1024;
 

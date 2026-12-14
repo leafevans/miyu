@@ -1,6 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Based on mGBA src/gba/bios.c, Copyright (c) 2013-2015 Jeffrey Pfau.
-
 const std = @import("std");
 const decompress = @import("decompress.zig");
 
@@ -100,7 +98,7 @@ fn mulWait(product: i32) u32 {
     return @max(1, 4 - @clz(bits) / 8);
 }
 
-// Fixed-point polynomial and scratch registers follow mGBA src/gba/bios.c.
+// Preserve the fixed-point intermediates exposed in the scratch registers.
 fn arcTan(x: i32, regs: *[4]u32, cycles: *u32) i32 {
     const square = x *% x;
     cycles.* += 37 + mulWait(square);

@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-
 const std = @import("std");
 const bios = @import("gba/bios.zig");
 const Timing = @import("gba/timing.zig");

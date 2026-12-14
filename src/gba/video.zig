@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-
 const background = @import("video/background.zig");
 const object = @import("video/object.zig");
 const effects = @import("video/effects.zig");

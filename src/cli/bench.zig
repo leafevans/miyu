@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-
 const std = @import("std");
 const miyu = @import("miyu");
 

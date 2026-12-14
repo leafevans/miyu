@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Public package entry. The emulation core can also be used on its own.
-
 const core = @import("core.zig");
 
 pub const Core = core.Core;

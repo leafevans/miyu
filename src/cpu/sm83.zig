@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-
 const Cpu = @This();
 const Z: u8 = 0x80;
 const N: u8 = 0x40;

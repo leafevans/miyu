@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-
 const std = @import("std");
 const crc = std.hash.Crc32.hash;
 const max_size = 32 * 1024 * 1024; // GBA cartridge window

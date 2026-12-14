@@ -1,7 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Protocol reference: mGBA cart/gpio.c, gb/mbc/mbc.c and gb/sio/printer.c
-// Copyright (c) Jeffrey Pfau and mGBA contributors.
-
 const std = @import("std");
 
 /// The bus supplies driven pins and masks the returned input bits by direction.

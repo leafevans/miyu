@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-
 const std = @import("std");
 
 fn half(data: []const u8, i: usize) u16 {
