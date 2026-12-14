@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 //! HLE implementations of the GBA BIOS SWIs: integer math, affine transforms,
 //! decompression, memory copy and fill, and the reset service. Clock counts
-//! model the BIOS loops approximately; calls without an HLE return
-//! `error.UnsupportedInstruction`.
+//! model the BIOS loops approximately. Calls without an HLE (SoftReset, the
+//! sound driver and music player services, and unknown ids) return safely
+//! without modifying registers.
 const std = @import("std");
 const decompress = @import("decompress.zig");
 
@@ -23,11 +24,17 @@ pub fn dispatchCycles(id: u8) u32 {
 
 /// Runs the HLE BIOS call `id` with r0-r3 from `regs` and returns the clocks it
 /// consumes, including the base dispatch cost. Results are written back through
-/// `regs`; bus accesses go through the borrowed `bus`. Returns
-/// `error.UnsupportedInstruction` when the call has no HLE implementation.
+/// `regs`; bus accesses go through the borrowed `bus`. Unimplemented services
+/// are safe stubs that return without modifying registers.
 pub fn service(bus: anytype, id: u8, regs: *[4]u32) !u32 {
     var cycles: u32 = 3;
     switch (id) {
+        // SoftReset, SoundDriverInit/Mode/Main/VSync/SoundChannelClear,
+        // MusicPlayerOpen/Start/Stop/Continue/FadeOut, MultiBoot, HardReset,
+        // CustomHalt and SoundDriverVsyncOff/On/GetJumpList: these services map to
+        // NopCall (or raise the real BIOS SWI, which is a no-op in the HLE table),
+        // so a plain return is the closest match.
+        0x00, 0x1a...0x1e, 0x20...0x2a => {},
         0x01 => cycles += reset(bus, regs[0]),
         0x06, 0x07 => cycles += divide(regs, id == 0x07),
         0x08 => regs[0] = sqrt(regs[0], &cycles),
@@ -44,6 +51,9 @@ pub fn service(bus: anytype, id: u8, regs: *[4]u32) !u32 {
         },
         0x10 => decompress.unpack(bus, regs, &cycles),
         0x11...0x18 => decompress.decode(bus, id, regs, &cycles),
+        // Transfer SWIs normally queue through the bus (gba.zig); direct HLE
+        // callers still observe the official BIOS clobber of r3.
+        0x0b, 0x0c => regs[3] = 0x170,
         0x19 => {
             const mode = bus.read16(io + 0x88) & 0xc000;
             bus.write16(io + 0x88, mode | @as(u16, if (regs[0] == 0) 0 else 0x200));
@@ -54,7 +64,9 @@ pub fn service(bus: anytype, id: u8, regs: *[4]u32) !u32 {
             const fine: f64 = @floatFromInt(regs[2] & 0xff);
             regs[0] = @intFromFloat(@min(0xffffffff, freq * @exp2((key + fine / 256 - 180) / 12)));
         },
-        else => return error.UnsupportedInstruction,
+        // Unknown SWIs are safe stubs: log and return instead of failing the
+        // machine.
+        else => {},
     }
     return cycles;
 }
@@ -77,6 +89,13 @@ fn reset(bus: anytype, flags: u32) u32 {
         cycles += 6;
     }
     if (flags & 0x40 != 0) {
+        // Channel 3 plays the wave bank the CPU cannot see. Enable the unit so
+        // the bank select and wave RAM writes are honoured, swap once to wipe
+        // the playing bank, swap back, and clear the CPU-visible bank too.
+        bus.write16(io + 0x84, 0x80);
+        bus.write16(io + 0x70, 0x40);
+        for (0..4) |i| bus.write32(io + 0x90 + @as(u32, @intCast(i * 4)), 0);
+        bus.write16(io + 0x70, 0);
         for (0x60 / 2..0x86 / 2) |i| bus.write16(io + @as(u32, @intCast(i * 2)), 0);
         bus.write16(io + 0x88, 0x200);
         for (0..4) |i| bus.write32(io + 0x90 + @as(u32, @intCast(i * 4)), 0);
@@ -231,7 +250,9 @@ pub const Transfer = struct {
     /// Parses the source, destination and control words in `regs` and latches
     /// a fixed-source fill value. `fast` selects CpuFastSet. Returns null when
     /// the count is zero or the source lies below EWRAM, which DMA cannot read.
-    pub fn init(bus: anytype, regs: *const [4]u32, fast: bool) ?Transfer {
+    /// The official BIOS also clobbers r3 with 0x170.
+    pub fn init(bus: anytype, regs: *[4]u32, fast: bool) ?Transfer {
+        regs[3] = 0x170;
         const control = regs[2];
         const count = control & 0x1fffff;
         if (count == 0 or regs[0] < 0x02000000) return null;
@@ -337,11 +358,14 @@ const TestBus = struct {
 
 test "CpuFastSet charges sequential bursts and skips loads on fill" {
     var bus: TestBus = .{};
-    var regs = [4]u32{ 0x08000000, 0x02000040, 8, 0 };
+    var regs = [4]u32{ 0x08000000, 0x02000040, 8, 0x55 };
     var copy = Transfer.init(&bus, &regs, true).?;
+    try std.testing.expectEqual(0x170, regs[3]);
     try std.testing.expectEqual(7 + 8 + 7 * 6 + 8 * 6, copy.advance(&bus));
     regs[2] |= 1 << 24;
+    regs[3] = 0;
     var fill = Transfer.init(&bus, &regs, true).?;
+    try std.testing.expectEqual(0x170, regs[3]);
     try std.testing.expectEqual(5 + 8 * 6, fill.advance(&bus));
 }
 
@@ -350,7 +374,7 @@ test "CpuSet and CpuFastSet preserve byte addresses on the save bus" {
     for ([_]bool{ false, true }) |fast| {
         for (1..4) |offset| {
             const lane: u32 = @intCast(offset);
-            const regs = [4]u32{ 0x0e000000 + lane, 0x0f000040 + lane % 3 + 1, (1 << 26) | 8, 0 };
+            var regs = [4]u32{ 0x0e000000 + lane, 0x0f000040 + lane % 3 + 1, (1 << 26) | 8, 0 };
             bus.write32(regs[0], 0x12345678);
             bus.write32(regs[1], 0);
             var transfer = Transfer.init(&bus, &regs, fast).?;
@@ -364,9 +388,11 @@ test "CpuSet and CpuFastSet reject BIOS and unmapped sources below EWRAM" {
     var bus: TestBus = .{};
     for ([_]bool{ false, true }) |fast| {
         for ([_]u32{ 0, 0x3fff, 0x4000, 0x01ffffff }) |src| {
-            try std.testing.expect(Transfer.init(&bus, &.{ src, 0x03000000, 8, 0 }, fast) == null);
+            var regs = [4]u32{ src, 0x03000000, 8, 0 };
+            try std.testing.expect(Transfer.init(&bus, &regs, fast) == null);
         }
-        try std.testing.expect(Transfer.init(&bus, &.{ 0x02000000, 0x03000000, 8, 0 }, fast) != null);
+        var regs = [4]u32{ 0x02000000, 0x03000000, 8, 0 };
+        try std.testing.expect(Transfer.init(&bus, &regs, fast) != null);
     }
 }
 
@@ -490,7 +516,12 @@ test "ArcTan signed result and ArcTan2 quadrants" {
         try std.testing.expectEqual(angle, r[0]);
         try std.testing.expectEqual(0x170, r[3]);
     }
-    try std.testing.expectError(error.UnsupportedInstruction, service(&bus, 0xff, &r));
+    // Unknown and sound/music SWIs are safe no-op stubs, not fatal errors.
+    for ([_]u8{ 0xff, 0x00, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a }) |id| {
+        r = .{ 0x12345678, 0x9abcdef0, 0x13579bdf, 0x2468ace0 };
+        try std.testing.expectEqual(@as(u32, 3), try service(&bus, id, &r));
+        try std.testing.expectEqualSlices(u32, &.{ 0x12345678, 0x9abcdef0, 0x13579bdf, 0x2468ace0 }, &r);
+    }
 }
 
 test "background origin and strided sprite affine coefficients" {
@@ -555,4 +586,37 @@ test "malformed streams and excessive lengths stop before writes" {
         _ = try service(&bus, id, &r);
         try std.testing.expectEqual(0, bus.read32(64));
     }
+}
+
+test "BitUnPack narrows widths and Huffman accepts 2-bit and zero-depth symbols" {
+    var bus: TestBus = .{};
+    @memcpy(bus.mem[0..8], &[_]u8{ 0x02, 0x04, 0x06, 0x08, 0x0a, 0x0c, 0x0e, 0x00 });
+    bus.write16(16, 8); // eight source bytes
+    bus.write8(18, 8); // from 8 bits
+    bus.write8(19, 4); // to 4 bits (narrower than the source)
+    bus.write32(20, 0);
+    var r = [4]u32{ 0, 64, 16, 0 };
+    _ = try service(&bus, 0x10, &r);
+    try std.testing.expectEqual(0x0eca8642, bus.read32(64));
+    try std.testing.expectEqualSlices(u32, &.{ 8, 68, 16, 0 }, &r);
+    // Two-bit Huffman symbols: alternating left/right leaves give 1 and 2.
+    bus.write32(0, 0x422);
+    bus.write32(4, 0x0201c001);
+    bus.write32(8, 0x55555555);
+    r = .{ 0, 64, 0, 0 };
+    _ = try service(&bus, 0x13, &r);
+    try std.testing.expectEqual(0x99999999, bus.read32(64));
+    // A zero depth nibble means 8-bit symbols.
+    bus.write32(0, 0x420);
+    bus.write32(8, 0x55000000);
+    r = .{ 0, 64, 0, 0 };
+    _ = try service(&bus, 0x13, &r);
+    try std.testing.expectEqual(0x02010201, bus.read32(64));
+    // One-bit symbols stay unsupported and leave the output untouched.
+    bus.write32(64, 0);
+    bus.write32(0, 0x421);
+    bus.write32(8, 0xffffffff);
+    r = .{ 0, 64, 0, 0 };
+    _ = try service(&bus, 0x13, &r);
+    try std.testing.expectEqual(0, bus.read32(64));
 }

@@ -1,13 +1,22 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Composites one GBA scanline into the BGR555 framebuffer from the enabled
 //! backgrounds, objects, windows and color effects, or reuses a cached line
-//! when nothing it depends on changed. Registers are sampled as they stand at
-//! HBlank, so mid-line writes only affect the next scanline.
+//! when nothing it depends on changed.
+//!
+//! The PPU is modelled a scanline at a time: the whole line is rendered at its
+//! HBlank edge from the registers as they stand then. A write during the
+//! visible part of line y (before dot 1008) therefore changes all of that line,
+//! while a write during HBlank only reaches line y+1; hardware instead changes
+//! the remaining pixels of the current line from the written dot onwards.
+//! Layer enables written mid-frame go through the enable pipeline in `Affine`,
+//! so a layer switched on while the display runs appears one to three lines
+//! later, as on hardware.
 const background = @import("video/background.zig");
 const object = @import("video/object.zig");
 const effects = @import("video/effects.zig");
 
-/// Per-line affine reference state for BG2 and BG3, re-exported for the bus.
+/// Per-line scanline state: affine references for BG2 and BG3 plus the enable
+/// pipeline and reference latches, re-exported for the bus.
 pub const Affine = background.Affine;
 
 const Plane = struct {
@@ -23,15 +32,35 @@ const layer_mask = [8]u8{ 15, 7, 12, 4, 4, 4, 0, 0 };
 ///
 /// Honors forced blank, layer enables, windows, blending and the per-line
 /// cache. The caller invokes it once per visible line at HBlank; it advances
-/// the affine references before sampling the line.
+/// the affine references and enable pipelines around the cached composition.
 pub fn draw(bus: anytype, y: usize) void {
-    const row = bus.pixels[y * 240 ..][0..240];
+    const row: *[240]u16 = bus.pixels[y * 240 ..][0..240];
     const io = &bus.io;
     const mode = io[0] & 7;
-    const active = io[1] & layer_mask[mode];
+    bus.affine.beginLine(y);
+    const active = bus.affine.drawn(io[1] & layer_mask[mode]);
     bus.affine.scanline(io, y, active);
     if (bus.video_cache.reuse(bus, y)) return;
     if (io[0] & 0x80 != 0) return @memset(row, 0x7fff);
+    compose(bus, y, io, mode, active, row);
+    if (io[2] & 1 != 0) greenSwap(row);
+    bus.affine.endLine();
+}
+
+/// Swaps the five-bit green channel between adjacent pixel pairs (0-1, 2-3,
+/// ...) of one completed line, as the STEREOCNT (GREENSWAP) register requests.
+fn greenSwap(row: *[240]u16) void {
+    var x: usize = 0;
+    while (x < row.len) : (x += 2) {
+        const a = row[x];
+        const b = row[x + 1];
+        row[x] = (a & 0x7c1f) | (b & 0x03e0);
+        row[x + 1] = (b & 0x7c1f) | (a & 0x03e0);
+    }
+}
+
+/// Composes one uncached, non-blank line into `row`.
+fn compose(bus: anytype, y: usize, io: anytype, mode: u8, active: u8, row: *[240]u16) void {
     const backdrop: effects.Layer = .{ .id = 5, .color = bus.palette[0] | (@as(u16, bus.palette[1] & 127) << 8) };
     // Fast path when no window is enabled and BLDCNT selects no color effect.
     const simple = io[1] & 0xe0 == 0 and io[0x50] & 0xc0 == 0;

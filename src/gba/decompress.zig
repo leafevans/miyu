@@ -134,12 +134,15 @@ fn unfilter(bus: anytype, regs: *[4]u32, start: u32, len: u32, id: u8, cycles: *
 }
 
 // Huffman decode. Each tree node is one byte: bits 0..5 offset its children,
-// bit 7 marks a left leaf and bit 6 a right leaf. Leaves hold 4- or 8-bit
-// symbols packed least significant first into 32-bit words. The bit budget
-// bounds a malformed tree to 8 Mbit of input so a bad stream cannot stall.
+// bit 7 marks a left leaf and bit 6 a right leaf. Leaves hold 2-, 4- or
+// 8-bit symbols packed least significant first into 32-bit words; a zero
+// depth byte means 8 and other depths are rejected. The bit budget bounds a
+// malformed tree to 8 Mbit of input so a bad stream cannot stall.
 fn huffman(bus: anytype, regs: *[4]u32, base: u32, len: u32, kind: u8, cycles: *u32) void {
-    const width = kind & 15;
-    if ((width != 4 and width != 8) or len & 3 != 0) return;
+    var width = kind & 15;
+    if (width == 0) width = 8;
+    if (width == 1 or 32 % width != 0) return;
+    const symbol_mask: u32 = (@as(u32, 1) << @intCast(width)) - 1;
     const tree = base +% 4;
     const size = (@as(u32, bus.read8(tree)) + 1) * 2;
     var src = tree +% size;
@@ -148,7 +151,7 @@ fn huffman(bus: anytype, regs: *[4]u32, base: u32, len: u32, kind: u8, cycles: *
     var left: u8 = 0;
     var budget: u32 = limit * 32;
     defer cycles.* += limit * 32 - budget;
-    for (0..len / 4) |_| {
+    for (0..(len + 3) / 4) |_| {
         var word: u32 = 0;
         var shift: u8 = 0;
         while (shift < 32) : (shift += width) {
@@ -169,7 +172,7 @@ fn huffman(bus: anytype, regs: *[4]u32, base: u32, len: u32, kind: u8, cycles: *
                 if (pos >= size) return;
                 if (node & (if (right == 0) @as(u8, 128) else 64) != 0) {
                     const symbol: u32 = bus.read8(tree +% pos);
-                    word |= (symbol & (if (width == 4) @as(u32, 15) else 255)) << @intCast(shift);
+                    word |= (symbol & symbol_mask) << @intCast(shift);
                     break;
                 }
             }
@@ -192,7 +195,9 @@ pub fn unpack(bus: anytype, regs: *[4]u32, cycles: *u32) void {
     const from = bus.read8(info +% 2);
     const to = bus.read8(info +% 3);
     if (from == 0 or from > 8 or from & (from - 1) != 0) return;
-    if (to < from or to > 32 or to & (to - 1) != 0 or len * to / from > limit) return;
+    // Any to-width from {1, 2, 4, 8, 16, 32} is accepted, including narrower
+    // fields than the source; BitUnPack is not limited to widening.
+    if (to == 0 or to > 32 or to & (to - 1) != 0 or len * to / from > limit) return;
     const fields: u32 = 8 / @as(u32, from);
     cycles.* += len * (fields + 1);
     const bias = bus.read32(info +% 4);

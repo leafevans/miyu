@@ -11,10 +11,10 @@ const GB = @import("gb.zig");
 const GBA = @import("gba.zig");
 
 // Wire layout: MIYU | version (LE16) | model | ROM and firmware digests (zero
-// when absent) | machine fields | BLAKE3 of every preceding byte. Version 7
+// when absent) | machine fields | BLAKE3 of every preceding byte. Version 8
 // hashes only live audio slots and leaves borrowed images out. Bump `version`
 // whenever a field order, width, enum tag or meaning changes.
-const version = 7;
+const version = 8;
 const header = 71;
 const Digest = [32]u8;
 
@@ -172,6 +172,7 @@ const gba_fields = [_][]const u8{
     "timer_reload",
     "timers_enabled",
     "timer_reloaded",
+    "timer_offset",
     "sio",
     "dma",
 };
@@ -208,7 +209,7 @@ fn fields(io: anytype, ptr: anytype) !void {
             if (ptr.*) |*value| try fields(io, value);
         },
         .array => |a| {
-            // Frame pixels and PCM samples already have the v7 wire representation on LE.
+            // Frame pixels and PCM samples already have the current wire representation on LE.
             if (a.child == u8 or (@import("builtin").cpu.arch.endian() == .little and
                 (a.child == u16 or a.child == i16)))
             {

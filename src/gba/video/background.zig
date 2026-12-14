@@ -3,6 +3,8 @@
 //! and the mode 3-5 bitmaps, and advances the BG2/BG3 affine references once
 //! per scanline. References are 20.8 fixed point and advance only between
 //! lines, so scale, rotation and vertical mosaic are constant within a line.
+//! `Affine` also carries the per-layer enable pipeline that delays a mid-frame
+//! DISPCNT layer enable by the same one to three scanlines as the hardware.
 const std = @import("std");
 const builtin = @import("builtin");
 const cache = @import("cache.zig");
@@ -20,17 +22,75 @@ fn reference(data: []const u8, i: usize) i28 {
     return @as(i28, @bitCast(@as(u28, @truncate(bits))));
 }
 
-/// Per-line affine reference state for BG2 and BG3 in 20.8 fixed point.
+/// Per-line video state: affine references for BG2 and BG3 in 20.8 fixed point
+/// plus the enable pipeline for all four background layers.
 ///
 /// The internal references are independent of the CPU-visible BGxX/BGxY reload
 /// values: `next` advances by PB/PD after every line while `origin` holds the
 /// reference latched for the line being sampled.
 pub const Affine = struct {
     const Point = [2]i28;
+    /// Pipeline level that draws a layer. Levels 1-3 are still enabling;
+    /// -2 records a mid-frame disable so a quick re-enable is immediate.
+    pub const enable_max: i8 = 4;
     /// Reference the next scanline will latch, indexed BG2 then BG3.
     next: [2]Point = @splat(@splat(0)),
     /// Reference the current scanline samples, indexed BG2 then BG3.
     origin: [2]Point = @splat(@splat(0)),
+    /// Enable pipeline level per background layer, BG0 to BG3.
+    enabled: [4]i8 = @splat(0),
+    /// Next visible scanline the renderer will draw; zero before line 0 and
+    /// during VBlank.
+    next_line: u8 = 0,
+
+    /// Reacts to a DISPCNT write like the PPU: a layer switched on while the
+    /// display is already running waits one scanline before it is drawn (two in
+    /// the bitmap modes), while a layer switched off disappears at once.
+    pub fn writeDispcnt(self: *Affine, io: []const u8) void {
+        const mode = io[0] & 7;
+        inline for (0..4) |bg| {
+            const active = io[1] & (@as(u8, 1) << bg) != 0;
+            const level = &self.enabled[bg];
+            if (!active) {
+                if (self.next_line == 0 or (level.* > 0 and level.* < enable_max)) {
+                    level.* = 0;
+                } else if (level.* == enable_max) {
+                    level.* = -2;
+                }
+            } else if (level.* == 0) {
+                level.* = if (self.next_line == 0) enable_max else if (mode > 2) 2 else 1;
+            } else if (level.* < 0) {
+                level.* = enable_max;
+            }
+        }
+    }
+
+    /// Starts visible scanline `y`: resets finished pipelines at the frame
+    /// boundary and records which line the next write will affect.
+    pub fn beginLine(self: *Affine, y: usize) void {
+        if (y == 0) inline for (&self.enabled) |*level| {
+            if (level.* > 0) level.* = enable_max;
+        };
+        self.next_line = if (y == 159) 0 else @intCast(y + 1);
+    }
+
+    /// Advances enable pipelines at the end of a drawn line. Cached lines do
+    /// not call this, matching the reference renderer's scanline cache.
+    pub fn endLine(self: *Affine) void {
+        inline for (&self.enabled) |*level| {
+            if (level.* > 0 and level.* < enable_max) level.* += 1;
+        }
+    }
+
+    /// Returns the layers the compositor may draw on this line: those requested
+    /// in `active` whose pipeline has reached `enable_max`.
+    pub fn drawn(self: *const Affine, active: u8) u8 {
+        var mask: u8 = 0;
+        inline for (0..4) |bg| {
+            if (active & (@as(u8, 1) << bg) != 0 and self.enabled[bg] == enable_max) mask |= @as(u8, 1) << bg;
+        }
+        return mask;
+    }
 
     /// Reloads the addressed axis from BG2X/BG2Y or BG3X/BG3Y after a write.
     ///

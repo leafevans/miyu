@@ -5,6 +5,7 @@
 //! The ROM and firmware images are borrowed for the bus's lifetime.
 const std = @import("std");
 const bios = @import("gba/bios.zig");
+const overrides = @import("gba/overrides.zig");
 const Timing = @import("gba/timing.zig");
 const EReader = @import("cartridge/ereader.zig").EReader;
 const Self = @This();
@@ -15,6 +16,8 @@ keypad: @import("gba/keypad.zig") = .{},
 firmware: ?[]const u8 = null,
 bios_prefetch: u32 = 0xe129f000, // Last BIOS fetch after boot.
 timing: Timing = .{},
+/// Scanline state: BG2/BG3 affine references, layer enable pipeline and
+/// reference latches (see `gba/video.zig`).
 affine: @import("gba/video.zig").Affine = .{},
 io: [0x400]u8 = @splat(0),
 /// Position in the current scanline in CPU cycles: 1232 per line, 1008
@@ -37,6 +40,9 @@ timer_reload: [8]u8 = @splat(0),
 timers_enabled: u8 = 0,
 /// Bitmask of timers whose reload latch was fed by the current overflow.
 timer_reloaded: u8 = 0,
+/// One-cycle first-tick delay for a timer enabled from stopped (non-cascade).
+/// Rendered as a prescaler-phase offset so `nextEvent` and `tickTimers` agree.
+timer_offset: [4]u1 = @splat(0),
 sio: @import("gba/sio.zig") = .{},
 dma: @import("gba/dma.zig") = .{},
 
@@ -59,13 +65,28 @@ pixels: [240 * 160]u16 = @splat(0),
 pub fn init(rom: []const u8) !Self {
     if (rom.len < 4 or rom.len > 0x2000000) return error.InvalidRom;
     var bus: Self = .{ .rom = rom, .save = .init(rom), .rtc = .init(rom) };
-    if (rom.len >= 0xb0) {
-        const id = rom[0xac..0xb0];
-        if (std.mem.eql(u8, id, "PEAJ") or std.mem.eql(u8, id, "PSAJ") or std.mem.eql(u8, id, "PSAE")) {
-            bus.reader = .{};
-            bus.save.kind = .flash128;
-            EReader.calibrate(bus.save.bytes());
-        }
+    const override = if (rom.len >= 0xb0) overrides.find(rom) else null;
+    if (override) |o| {
+        bus.save.kind = switch (o.save) {
+            .auto => bus.save.kind,
+            .none => .none,
+            .sram => .sram,
+            .flash64 => .flash64,
+            .flash128 => .flash128,
+            .eeprom512 => .eeprom512,
+        };
+        if (o.hardware.rtc) bus.rtc.enabled = true;
+        if (o.hardware.solar) bus.gpio.solar = true;
+        if (o.hardware.gyro) bus.gpio.gyro = true;
+        if (o.hardware.tilt) bus.gpio.tilt = true;
+        if (o.hardware.rumble) bus.gpio.rumble = true;
+    }
+    const ereader_id = rom.len >= 0xb0 and (std.mem.eql(u8, rom[0xac..0xb0], "PEAJ") or
+        std.mem.eql(u8, rom[0xac..0xb0], "PSAJ") or std.mem.eql(u8, rom[0xac..0xb0], "PSAE"));
+    if (ereader_id or (override != null and override.?.hardware.ereader)) {
+        bus.reader = .{};
+        bus.save.kind = .flash128;
+        EReader.calibrate(bus.save.bytes());
     }
     bus.io[0] = 0x80;
     bus.io[4] = 4;
@@ -131,16 +152,16 @@ pub fn read8(self: *Self, addr: u32) u8 {
             if (i < self.rom.len) return self.rom[i];
             break :blk @truncate(i >> @as(u5, if (i & 1 == 0) 1 else 9));
         },
-        14, 15 => self.save.read(addr),
+        14, 15 => if (self.gpio.tilt) self.gpio.tiltRead(@truncate(addr)) else self.save.read(addr),
         else => 0,
     };
 }
 
-/// Returns true when the cartridge drives the GPIO port for an RTC, solar or
-/// gyro sensor. Those reads have side effects, so fast aligned loads fall
+/// Returns true when the cartridge drives the GPIO port for an RTC, solar,
+/// gyro or rumble device. Those reads have side effects, so fast aligned loads fall
 /// back to the byte bus.
 pub fn hasGpio(self: *const Self) bool {
-    return self.rtc.enabled or self.gpio.solar or self.gpio.gyro;
+    return self.rtc.enabled or self.gpio.solar or self.gpio.gyro or self.gpio.rumble;
 }
 
 // Decode aligned linear accesses once. Cartridge peripherals and partial
@@ -198,7 +219,7 @@ fn consumeFlags(self: *Self, mask: u16) bool {
 /// Dispatches BIOS call `id` with r0-r3 from `regs` and returns the CPU cycles
 /// the call costs. Halt, Stop and IntrWait suspend the CPU; CpuSet and
 /// CpuFastSet queue a `Transfer` that `pollInterrupt` advances. Unimplemented
-/// calls return `error.UnsupportedInstruction`.
+/// services are safe no-op stubs.
 pub fn swi(self: *Self, id: u8, regs: *[4]u32) !u32 {
     self.bios_prefetch = swi_prefetch;
     switch (id) {
@@ -230,7 +251,7 @@ pub fn runUntil(self: *Self, cpu: anytype, cycles: *u64, budget: u64) !void {
         }
         const remaining = budget - (cycles.* -% start);
         const deadline = self.nextEvent(@intCast(@min(remaining, 255)));
-        const single = self.irq_delay != 7 or self.irqPending() or self.wait_mask != null;
+        const single = self.irq_delay != 7 or self.irqPending() or self.wait_mask != null or self.dma.ready != 0;
         if (cpu.cpsr & 0x20 != 0) {
             try self.runBatch(cpu, cycles, &batch, deadline, single, true);
         } else {
@@ -318,12 +339,35 @@ pub fn pollInterrupt(self: *Self, cpu: anytype) !?u8 {
         self.timing.debt -= span;
         return @intCast(span);
     }
+    // An MSR that re-enables interrupts (the libgba dispatcher does this before
+    // acknowledging IF) schedules the pending request again after the normal
+    // seven-cycle propagation delay. Without this, a second IRQ would be taken
+    // between the MSR and the following acknowledgement store.
+    if (cpu.irq_unmasked) {
+        cpu.irq_unmasked = false;
+        if (self.irq_delay == 0 and self.irqPending()) self.irq_delay = 7;
+    }
     if (self.stopped) {
         // Only serial, keypad and Game Pak interrupts restart the oscillator.
         if (half(&self.io, 0x200) & half(&self.io, 0x202) & 0x3080 == 0) return 255;
         self.stopped = false;
     }
-    if (self.dma.ready != 0) return self.dma.step(self);
+    if (self.dma.ready != 0) {
+        // The CPU keeps running from IWRAM while a DMA transfer uses other
+        // buses; the transfer is advanced from `tick` in wall-clock time.
+        const region = cpu.r[15] >> 24;
+        const thumb_prefetch = cpu.cpsr & 0x20 != 0 and self.timing.prefetch and
+            self.timing.seq[0] == 2 and region >= 8 and region <= 13;
+        if (!self.halted and !self.stopped and self.pending == null and self.irq_delay == 7 and
+            !self.irqPending() and ((region == 3 and self.dma.cpu_started) or thumb_prefetch))
+        {
+            self.dma.overlap = true;
+            return null;
+        }
+        return self.dma.step(self);
+    }
+    self.dma.overlap = false;
+    self.dma.cpu_started = false;
     if (self.pending) |*transfer_state| {
         const cycles = transfer_state.advance(self);
         if (transfer_state.remaining == 0) self.pending = null;
@@ -346,7 +390,12 @@ pub fn pollInterrupt(self: *Self, cpu: anytype) !?u8 {
     }
     // Timer requests overlap two pipeline clocks. External requests and HALT
     // retain the full propagation delay.
-    if (self.irq_delay != 0 and self.halted) return self.irq_delay;
+    if (self.irq_delay != 0 and self.halted) {
+        // The real BIOS does its IntrWait bookkeeping and exception return after
+        // the handler; HLE resumes directly. Keep the HLE wake aligned with the
+        // documented hardware path (and with NanoBoyAdvance's timer timeline).
+        return self.irq_delay + (if (self.wait_mask != null) hle_intr_wait_wake else 0);
+    }
     const timer_irq = flags & 0x78 != 0;
     if (self.irq_delay > 2 or (self.irq_delay != 0 and !timer_irq)) return null;
     const waking = self.halted;
@@ -365,6 +414,8 @@ inline fn irqPending(self: *const Self) bool {
 }
 
 const shifts = [_]u5{ 0, 6, 8, 10 };
+/// IntrWait return-path clocks that the HLE wake has to account for.
+const hle_intr_wait_wake: u8 = 43;
 
 inline fn nextEvent(self: *const Self, limit: u8) u8 {
     const edge: u16 = if (self.dot < 1008) 1008 else 1232;
@@ -381,7 +432,7 @@ inline fn nextEvent(self: *const Self, limit: u8) u8 {
             if (control & 0x84 != 0x80) continue;
             const shift = shifts[control & 3];
             const ticks = 0x10000 - @as(u32, half(&self.io, i));
-            const phase = self.timer_phase & ((@as(u32, 1) << shift) - 1);
+            const phase = (@as(u32, self.timer_phase) + 1024 - self.timer_offset[ch]) & ((@as(u32, 1) << shift) - 1);
             left = @min(left, (ticks << shift) - phase);
         }
     }
@@ -412,6 +463,24 @@ pub inline fn read32(self: *Self, addr: u32) u32 {
     return self.read16(a) | (@as(u32, self.read16(a + 2)) << 16);
 }
 
+/// Clamps a WIN0H/WIN1H pair like the PPU: an end past the 240-pixel display
+/// reads back as 240, and a start past it wraps to zero when it also lies
+/// beyond the end. A halfword store lands the end byte first, so the pair is
+/// resolved when the start byte arrives.
+fn clampWindowH(io: *[0x400]u8, i: usize) void {
+    if (i & 1 == 0) return;
+    const base = i & ~@as(usize, 1);
+    var end = io[base];
+    var start = io[base + 1];
+    if (start > 240 and start > end) start = 0;
+    if (end > 240) {
+        end = 240;
+        if (start > 240) start = 240;
+    }
+    io[base] = end;
+    io[base + 1] = start;
+}
+
 fn store(self: *Self, addr: u32, v: u8) void {
     if (self.reader) |*reader| {
         if (addr >> 25 == 7 and addr & 0xff80 == 0xff80) {
@@ -428,10 +497,27 @@ fn store(self: *Self, addr: u32, v: u8) void {
             const old = self.io[i];
             switch (i) {
                 // Reserved display bits must not survive a register readback.
-                0 => self.io[i] = (v & 0xf7) | (old & 8),
+                0 => {
+                    self.io[i] = (v & 0xf7) | (old & 8);
+                    self.affine.writeDispcnt(&self.io);
+                },
+                1 => {
+                    self.io[i] = v;
+                    self.affine.writeDispcnt(&self.io);
+                },
                 9, 11 => self.io[i] = v & 0xdf,
+                // BGxHOFS/VOFS are nine bits wide; the high byte keeps bit 8.
+                0x11, 0x13, 0x15, 0x17, 0x19, 0x1b, 0x1d, 0x1f => self.io[i] = v & 1,
+                0x40...0x43 => {
+                    self.io[i] = v;
+                    clampWindowH(&self.io, i);
+                },
                 0x48...0x4b, 0x51 => self.io[i] = v & 0x3f,
-                0x52, 0x53, 0x54 => self.io[i] = v & 0x1f,
+                0x52, 0x53 => self.io[i] = v & 0x1f,
+                // BLDY (EVY) reads back clamped to the 16/16 maximum; its
+                // reserved upper byte is zero.
+                0x54 => self.io[i] = @min(v & 0x1f, 0x10),
+                0x55 => self.io[i] = 0,
                 4 => self.io[i] = (old & 7) | (v & 0x38),
                 5 => {
                     self.io[i] = v;
@@ -463,9 +549,16 @@ fn store(self: *Self, addr: u32, v: u8) void {
                             self.timer_reloaded &= ~mask;
                             if (v & 0x80 == 0) {
                                 self.timers_enabled &= ~mask;
+                                self.timer_offset[ch] = 0;
                             } else if (old & 0x80 == 0) {
                                 self.timers_enabled |= mask;
                                 @memcpy(self.io[i - 2 .. i], self.timer_reload[offset..][0..2]);
+                                const shift = shifts[v & 3];
+                                const phase_mask: u32 = (@as(u32, 1) << shift) - 1;
+                                // Enabling a non-cascade timer from stopped adds one
+                                // clock before the first prescaler tick, except for the
+                                // documented 0xFFFF-at-boundary pulse case.
+                                self.timer_offset[ch] = if (v & 4 == 0 and !(half(&self.timer_reload, 2 * ch) == 0xffff and self.timer_phase & phase_mask == 0)) 1 else 0;
                             }
                         },
                         else => {},
@@ -494,7 +587,7 @@ fn store(self: *Self, addr: u32, v: u8) void {
         5 => self.video_cache.paletteWrite(&self.palette, addr & 0x3ff, v),
         6 => self.video_cache.vramWrite(&self.vram, self.videoOffset(addr) orelse return, v),
         7 => self.video_cache.store(&self.oam[addr & 0x3ff], v),
-        14, 15 => self.save.write(addr, v),
+        14, 15 => if (self.gpio.tilt) self.gpio.tiltWrite(@truncate(addr), v) else self.save.write(addr, v),
         else => {},
     }
 }
@@ -574,7 +667,8 @@ inline fn tickTimers(self: *Self, cycles: u8) void {
         last_channel = ch;
         overflows = 0;
         const shift = shifts[control & 3];
-        const ticks = if (control & 4 != 0) carried else (end >> shift) - (start >> shift);
+        const off: u32 = self.timer_offset[ch];
+        const ticks = if (control & 4 != 0) carried else ((end + 1024 - off) >> shift) - ((start + 1024 - off) >> shift);
         if (ticks == 0) continue;
 
         var value = half(&self.io, i) + ticks;
@@ -585,6 +679,7 @@ inline fn tickTimers(self: *Self, cycles: u8) void {
             overflows = 1 + extra / period;
             // nextEvent ends the span at the first upstream overflow.
             self.timer_reloaded |= @as(u8, 1) << @as(u3, @intCast(ch));
+            self.timer_offset[ch] = 0;
             if (ch < 2) {
                 const requests = self.audio.overflow(ch, overflows);
                 if (requests & 1 != 0) self.dma.requestFifo(self, 0x040000a0);
@@ -606,14 +701,16 @@ pub fn tick(self: *Self, cycles: u8) void {
         if (self.rtc.enabled) self.rtc.tick(cycles);
         return;
     }
+    if (self.dma.overlap and self.dma.ready != 0) self.dma.background(self, cycles);
     var left = cycles;
     while (left != 0) {
         const span = self.nextEvent(left);
         if (self.irq_delay != 7 or self.irqPending()) self.irq_delay -|= span;
-        if (self.dma.ready != 0) self.dma.tick(span);
+        if (self.dma.ready != 0 and !self.dma.overlap) self.dma.tick(span);
         self.advance(span);
         left -= span;
     }
+    if (self.dma.ready == 0) self.dma.overlap = false;
     // The final DMA beat must finish before its IRQ starts propagating.
     if (self.dma.completion_irq != 0) {
         self.io[0x202] |= @truncate(self.dma.completion_irq);
@@ -684,10 +781,10 @@ test "HALT follows prescaler phase, LCD boundaries and IRQ propagation" {
     b.write32(0x04000100, 0x00c1fffe);
     try expect(8, (try b.pollInterrupt(&cpu)).?);
     b.tick(8);
-    try expect(57, (try b.pollInterrupt(&cpu)).?);
-    b.tick(60); // three cycles past overflow
-    try expect(4, (try b.pollInterrupt(&cpu)).?);
-    b.tick(4);
+    try expect(58, (try b.pollInterrupt(&cpu)).?);
+    b.tick(60); // two cycles past overflow
+    try expect(5, (try b.pollInterrupt(&cpu)).?);
+    b.tick(5);
     try expect(3, (try b.pollInterrupt(&cpu)).?);
     try expect(0x18, cpu.r[15]);
 }
@@ -973,4 +1070,74 @@ test "LCD interrupts and frame wrap" {
     for (0..68 * 8) |_| b.tick(154);
     try expect(@as(u8, 0), b.io[6]);
     try expect(@as(u8, 0), b.io[4] & 7);
+}
+
+test "DMA count latches at enable and reloads on repeat" {
+    var b = try init(&.{ 0, 0, 0, 0 });
+    var cpu: @import("cpu/arm.zig") = .{};
+    for (0..8) |i| b.write16(0x03000100 + @as(u32, @intCast(i * 2)), @intCast(i + 1));
+    b.write32(0x040000d4, 0x03000100);
+    b.write32(0x040000d8, 0x03000200);
+    b.write32(0x040000dc, 0x92600002); // VBlank, repeat, 16-bit, increment/reload destination, count 2
+    b.write16(0x040000dc, 4); // reload latch only; the running first transfer keeps count 2
+    for (0..2) |phase| {
+        b.io[6] = 159;
+        b.dot = 1231;
+        b.tick(1);
+        _ = try b.step(&cpu); // three-cycle startup
+        while (b.dma.ready != 0) _ = try b.step(&cpu);
+        if (phase == 0) {
+            try expect(1, b.read16(0x03000200));
+            try expect(2, b.read16(0x03000202));
+            try expect(0, b.read16(0x03000204));
+        } else {
+            try expect(3, b.read16(0x03000200));
+            try expect(6, b.read16(0x03000206));
+        }
+    }
+}
+
+test "per-title overrides select save and cartridge hardware" {
+    var rom: [0x200]u8 = @splat(0);
+    const cases = [_]struct { code: *const [4]u8, kind: @import("gba/save.zig").Kind, rtc: bool, solar: bool, gyro: bool, tilt: bool, rumble: bool }{
+        .{ .code = "AXVE", .kind = .flash128, .rtc = true, .solar = false, .gyro = false, .tilt = false, .rumble = false },
+        .{ .code = "BPRE", .kind = .flash128, .rtc = false, .solar = false, .gyro = false, .tilt = false, .rumble = false },
+        .{ .code = "U3IE", .kind = .eeprom512, .rtc = true, .solar = true, .gyro = false, .tilt = false, .rumble = false },
+        .{ .code = "KYGE", .kind = .eeprom512, .rtc = false, .solar = false, .gyro = false, .tilt = true, .rumble = false },
+        .{ .code = "RZWE", .kind = .sram, .rtc = false, .solar = false, .gyro = true, .tilt = false, .rumble = true },
+        .{ .code = "AI2E", .kind = .none, .rtc = false, .solar = false, .gyro = false, .tilt = false, .rumble = false },
+    };
+    for (cases) |c| {
+        @memcpy(rom[0xac..0xb0], c.code);
+        const b = try init(&rom);
+        try expect(c.kind, b.save.kind);
+        try expect(c.rtc, b.rtc.enabled);
+        try expect(c.solar, b.gpio.solar);
+        try expect(c.gyro, b.gpio.gyro);
+        try expect(c.tilt, b.gpio.tilt);
+        try expect(c.rumble, b.gpio.rumble);
+    }
+}
+
+test "tilt register window and rumble motor use cartridge GPIO" {
+    var rom: [0x200]u8 = @splat(0);
+    @memcpy(rom[0xac..0xb0], "KYGE");
+    var b = try init(&rom);
+    b.gpio.tilt_input_x = 0x321;
+    b.gpio.tilt_input_y = 0x654;
+    b.write8(0x0e008000, 0x55);
+    b.write8(0x0e008100, 0xaa);
+    try expect(0x21, b.read8(0x0e008200));
+    try expect(0x83, b.read8(0x0e008300));
+    try expect(0x54, b.read8(0x0e008400));
+    try expect(0x06, b.read8(0x0e008500));
+    try expect(0xff, b.read8(0x0e008600));
+
+    @memcpy(rom[0xac..0xb0], "V49E");
+    b = try init(&rom);
+    b.write16(0x080000c6, 8);
+    b.write16(0x080000c4, 8);
+    try expect(true, b.gpio.motor);
+    b.write16(0x080000c4, 0);
+    try expect(false, b.gpio.motor);
 }

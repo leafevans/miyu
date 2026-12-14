@@ -47,6 +47,8 @@ pub const Link = @import("features/link.zig");
 pub const Cheats = @import("features/cheats.zig");
 /// Cartridge devices: solar/gyro GPIO, MBC7 motion and the GB Printer.
 pub const Devices = @import("cartridge/devices.zig");
+/// Per-title GBA save and cartridge hardware overrides.
+pub const GbaOverrides = @import("gba/overrides.zig");
 
 test {
     _ = Multiplayer;
@@ -61,6 +63,7 @@ test {
     _ = Link;
     _ = Cheats;
     _ = Devices;
+    _ = GbaOverrides;
     _ = @import("tests/devices.zig");
     _ = @import("tests/integration.zig");
     _ = @import("tests/gba_checks.zig");

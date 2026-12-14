@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Per-scanline render cache for the GBA. A line is reusable while DISPCNT,
-//! the BG and effect registers and the affine origins are unchanged, and while
-//! no VRAM page it read and no palette byte it used was written.
+//! STEREOCNT, the BG and effect registers and the affine origins are unchanged,
+//! and while no VRAM page it read and no palette byte it used was written.
 const std = @import("std");
 const Self = @This();
 
 const Line = struct {
-    display: [2]u8,
+    display: [4]u8,
     registers: [78]u8,
     origin: [2][2]i28,
 };
@@ -78,8 +78,10 @@ pub fn paletteWrite(self: *Self, palette: *[1024]u8, offset: usize, value: u8) v
 /// Reports whether line `y` can reuse its cached pixels.
 ///
 /// Reloads `colors` first when palette memory changed. A hit also requires the
-/// stored DISPCNT, BG/effect registers and affine origins to match; DISPSTAT
-/// and VCOUNT are excluded because they change even when the output does not.
+/// stored DISPCNT, STEREOCNT, BG/effect registers and affine origins to match;
+/// DISPSTAT and VCOUNT are excluded because they change even when the output
+/// does not. The layer enable pipeline is driven by DISPCNT and the line
+/// counter, so it does not need a separate cache key.
 /// On a miss the current state is stored and the line is marked as depending on
 /// general state.
 pub fn reuse(self: *Self, bus: anytype, y: usize) bool {
@@ -97,11 +99,11 @@ pub fn reuse(self: *Self, bus: anytype, y: usize) bool {
     const line = &self.lines[y];
     // DISPSTAT and VCOUNT change even when the line does not, so including
     // them would defeat reuse.
-    if (bits.* & flag == 0 and line.display[0] == bus.io[0] and line.display[1] == bus.io[1] and
+    if (bits.* & flag == 0 and std.mem.eql(u8, &line.display, bus.io[0..4]) and
         std.mem.eql(u8, &line.registers, bus.io[8..0x56]) and std.meta.eql(line.origin, bus.affine.origin)) return true;
     bits.* &= ~flag;
     self.general[y / 32] |= flag;
-    line.* = .{ .display = bus.io[0..2].*, .registers = bus.io[8..0x56].*, .origin = bus.affine.origin };
+    line.* = .{ .display = bus.io[0..4].*, .registers = bus.io[8..0x56].*, .origin = bus.affine.origin };
     return false;
 }
 

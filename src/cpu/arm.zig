@@ -16,6 +16,10 @@ banks: [6][2]u32 = .{ .{ 0, 0 }, .{ 0, 0 }, .{ 0x03007fa0, 0 }, .{ 0x03007fe0, 0
 /// r8-r12 of the inactive FIQ bank; swapped with `r[8..13]` on every entry to
 /// or exit from FIQ mode.
 inactive_high: [5]u32 = @splat(0),
+/// Set when an MSR clears the IRQ mask. The GBA bus consumes it to delay the
+/// next IRQ by the ARM7TDMI's interrupt-enable latency instead of vectoring
+/// before the instruction that follows the CPSR write.
+irq_unmasked: bool = false,
 
 const N: u32 = 1 << 31;
 const Z: u32 = 1 << 30;
@@ -123,6 +127,73 @@ inline fn mulCycles(multiplier: u32, signed: bool, long: bool, accumulate: bool)
     const bits = if (signed and multiplier & N != 0) ~multiplier else multiplier;
     const extra: u8 = if (bits <= 0xff) 1 else if (bits <= 0xffff) 2 else if (bits <= 0xffffff) 3 else 4;
     return 1 + extra + @as(u8, @intFromBool(long)) + @as(u8, @intFromBool(accumulate));
+}
+
+// The ARM7TDMI multiplier is a Booth carry-save adder; when the multiply
+// starts early termination, the C flag is the final carry of that adder rather
+// than a property of the result. Ported from NanoBoyAdvance's MultiplyCarry.
+inline fn mulFull(multiplier: u32, signed: bool) bool {
+    const bits = if (signed and multiplier & N != 0) ~multiplier else multiplier;
+    return bits > 0xffffff;
+}
+
+fn multiplyCarrySimple(multiplier: u32) bool {
+    // The final Booth addend is negative only when the top two bits are 10.
+    return multiplier >> 30 == 2;
+}
+
+fn multiplyCarryLo(multiplicand: u32, multiplier: u32, accum: u32) bool {
+    const multiplicand_ex = multiplicand | 1;
+    var accum_ex = accum;
+    var booth: i32 = @as(i32, @bitCast(multiplier << 31)) >> 31;
+    var carry: u32 = multiplicand_ex *% @as(u32, @bitCast(booth));
+    var sum: u32 = carry +% accum_ex;
+    var sh: i32 = 29;
+    while (true) {
+        for (0..4) |_| {
+            const s: u5 = @truncate(@as(u32, @bitCast(sh)));
+            const next_booth: i32 = @as(i32, @bitCast(multiplier << s)) >> s;
+            const factor: u32 = @bitCast(next_booth - booth);
+            booth = next_booth;
+            const addend: u32 = multiplicand_ex *% factor;
+            accum_ex ^= carry ^ addend;
+            sum +%= addend;
+            carry = sum -% accum_ex;
+            sh -= 2;
+        }
+        if (booth == @as(i32, @bitCast(multiplier))) break;
+    }
+    return carry >> 31 != 0;
+}
+
+fn multiplyCarryHiImpl(multiplicand: u32, multiplier: u32, accum_hi: u32) bool {
+    const multiplicand_ex = multiplicand | 1;
+    const carry: u32 = ~accum_hi & 0x20000000;
+    var accum: u32 = accum_hi -% 0x08000000;
+    const booth0: i32 = @as(i32, @bitCast(multiplier << 27)) >> 27;
+    const booth1: i32 = @as(i32, @bitCast(multiplier << 29)) >> 29;
+    const booth2: i32 = @as(i32, @bitCast(multiplier << 31)) >> 31;
+    const factor0: u32 = multiplier -% @as(u32, @bitCast(booth0));
+    const factor1: u32 = @as(u32, @bitCast(booth0)) -% @as(u32, @bitCast(booth1));
+    const factor2: u32 = @as(u32, @bitCast(booth1)) -% @as(u32, @bitCast(booth2));
+    var addend: u32 = multiplicand_ex *% factor2;
+    accum -%= addend & 0x10000000;
+    addend = multiplicand_ex *% factor1;
+    accum -%= addend & 0x40000000;
+    var sum: u32 = accum +% (addend & 0x20000000);
+    accum -%= carry;
+    addend = multiplicand_ex *% factor0;
+    sum +%= addend & 0x40000000;
+    return (sum ^ accum) >> 31 != 0;
+}
+
+fn multiplyCarryHi(multiplicand: u32, multiplier: u32, accum_hi: u32, signed: bool) bool {
+    if (signed) {
+        const a: i32 = @bitCast(multiplicand);
+        const b: i32 = @bitCast(multiplier);
+        return multiplyCarryHiImpl(@bitCast(a >> 6), @bitCast(b >> 26), accum_hi);
+    }
+    return multiplyCarryHiImpl(multiplicand >> 6, multiplier >> 26, accum_hi);
 }
 
 inline fn bx(s: *Cpu, target: u32) u8 {
@@ -255,7 +326,12 @@ fn status(s: *Cpu, op: u32, value: u32) !void {
     if (saved) {
         const psr = try s.spsr();
         psr.* = (psr.* & ~mask) | (value & mask);
-    } else try s.switchStatus((s.cpsr & ~mask) | (value & mask));
+    } else {
+        const before = s.cpsr;
+        const after = (before & ~mask) | (value & mask);
+        try s.switchStatus(after);
+        if (before & 0x80 != 0 and after & 0x80 == 0) s.irq_unmasked = true;
+    }
 }
 
 fn swi(s: *Cpu, bus: anytype, id: u8) !u8 {
@@ -312,21 +388,37 @@ fn arm(s: *Cpu, bus: anytype, o: u32, pc: u32) !u8 {
     if (group == 0 and o & 0x90 == 0x90) {
         if (o & 0x0fc000f0 == 0x90) {
             if (n == 15 or m == 15 or rs == 15) return unsupported;
-            const cycles = mulCycles(s.r[rs], true, false, wb);
-            const x = b *% s.r[rs] +% (if (wb) s.r[d] else 0);
-            s.r[n] = if (set) s.nz(x) else x;
+            const rhs = s.r[rs];
+            const acc: u32 = if (wb) s.r[d] else 0;
+            const cycles = mulCycles(rhs, true, false, wb);
+            const x = b *% rhs +% acc;
+            if (set) {
+                _ = s.nz(x);
+                const carry = if (mulFull(rhs, true)) multiplyCarrySimple(rhs) else multiplyCarryLo(b, rhs, acc);
+                s.flag(C, carry);
+            }
+            s.r[n] = x;
             return cycles;
         }
         if (o & 0x0f8000f0 == 0x00800090) {
             if (n == 15 or d == 15 or rs == 15 or m == 15 or d == n) return unsupported;
-            const cycles = mulCycles(s.r[rs], bit(o, 22), true, wb);
-            var x: u64 = if (bit(o, 22)) @bitCast(@as(i64, @as(i32, @bitCast(b))) * @as(i32, @bitCast(s.r[rs]))) else @as(u64, b) * s.r[rs];
+            const signed = bit(o, 22);
+            const rhs = s.r[rs];
+            const accum_lo: u32 = if (wb) s.r[d] else 0;
+            const accum_hi: u32 = if (wb) a else 0;
+            const cycles = mulCycles(rhs, signed, true, wb);
+            var x: u64 = if (signed) @bitCast(@as(i64, @as(i32, @bitCast(b))) * @as(i32, @bitCast(rhs))) else @as(u64, b) * rhs;
             if (wb) x +%= (@as(u64, a) << 32) | s.r[d];
             s.r[n] = @truncate(x >> 32);
             s.r[d] = @truncate(x);
             if (set) {
                 s.flag(N, x >> 63 != 0);
                 s.flag(Z, x == 0);
+                const carry = if (mulFull(rhs, signed))
+                    multiplyCarryHi(b, rhs, accum_hi, signed)
+                else
+                    multiplyCarryLo(b, rhs, accum_lo);
+                s.flag(C, carry);
             }
             return cycles;
         }
@@ -466,7 +558,11 @@ fn thumb(s: *Cpu, bus: anytype, o: u32, pc: u32) !u8 {
             };
             _ = s.nz(result);
             if (k != 8 and k != 10 and k != 11) s.r[d] = result;
-            if (k == 13) return mulCycles(x, true, false, false);
+            if (k == 13) {
+                const carry = if (mulFull(x, true)) multiplyCarrySimple(x) else multiplyCarryLo(y, x, 0);
+                s.flag(C, carry);
+                return mulCycles(x, true, false, false);
+            }
             if (k == 7 or (k >= 2 and k <= 4)) return 2;
         },
         9 => s.r[h] = word(bus, (pc & 0xfffffffc) +% (imm * 4)),
@@ -759,4 +855,31 @@ test "failed condition suppresses undefined and NV instructions" {
     try std.testing.expectEqual(1, try s.step(&bus));
     try std.testing.expectEqual(1, try s.step(&bus));
     try std.testing.expect(s.cpsr == 0x1f and s.r[15] == 0x08000008);
+}
+
+test "long multiply S takes C from the Booth carry-save adder" {
+    const Case = struct { opcode: u32, a: u32, b: u32, carry: bool, hi: u32 };
+    const cases = [_]Case{
+        // UMULLS 1 * 1 -> 0:00000001, carry clear.
+        .{ .opcode = 0xe0932190, .a = 1, .b = 1, .carry = false, .hi = 0 },
+        // UMULLS -1 * -1 -> FFFFFFFE:00000001, carry set.
+        .{ .opcode = 0xe0932190, .a = 0xffffffff, .b = 0xffffffff, .carry = true, .hi = 0xfffffffe },
+        // SMULLS 0 * INT_MIN -> 0, carry set even though the result is zero.
+        .{ .opcode = 0xe0d32190, .a = 0, .b = 0x80000000, .carry = true, .hi = 0 },
+        // SMULLS INT_MIN * 1 -> FFFFFFFF:80000000, carry clear.
+        .{ .opcode = 0xe0d32190, .a = 0x80000000, .b = 1, .carry = false, .hi = 0xffffffff },
+        // SMULLS 0x7FFFFFFF * -1 -> FFFFFFFF:80000001, carry clear.
+        .{ .opcode = 0xe0d32190, .a = 0x7fffffff, .b = 0xffffffff, .carry = false, .hi = 0xffffffff },
+    };
+    for (cases) |v| {
+        var s: Cpu = .{ .cpsr = 0x1f };
+        var bus: TestBus = .{};
+        s.r[0] = v.a;
+        s.r[1] = v.b;
+        bus.write32(0, v.opcode);
+        _ = try s.step(&bus);
+        try std.testing.expectEqual(v.carry, s.cpsr & C != 0);
+        try std.testing.expect(s.cpsr & V == 0);
+        try std.testing.expectEqual(v.hi, s.r[3]);
+    }
 }

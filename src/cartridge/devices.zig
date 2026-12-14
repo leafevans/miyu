@@ -1,19 +1,23 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Cartridge peripherals that share the GB/GBA bus with the mapper: the GBA
-//! solar and gyro GPIO pair, the MBC7 accelerometer with its serial EEPROM and
-//! the Game Boy Printer. Every device is plain state: callers pass the driven
+//! solar, gyro, rumble and tilt devices, the MBC7 accelerometer with its serial
+//! EEPROM and the Game Boy Printer. Every device is plain state: callers pass the driven
 //! pin levels, the EEPROM slice or the serial byte per transfer, and nothing
 //! is allocated.
 const std = @import("std");
 
 /// The bus supplies driven pins and masks the returned input bits by direction.
-/// Models the solar sensor and gyro cartridges, which both sit on GPIO port
-/// 0x080000c4; only bits 2 and 3 of a read carry sensor output.
+/// Models the solar, gyro, rumble and tilt cartridges. The first three sit on
+/// GPIO port 0x080000c4; tilt exposes four byte registers in the SRAM window.
 pub const Gpio = struct {
     /// Enables the solar sensor model.
     solar: bool = false,
     /// Enables the gyro model.
     gyro: bool = false,
+    /// Enables the rumble motor on GPIO pin 3.
+    rumble: bool = false,
+    /// Enables the Koro Koro / Yoshi tilt sensor register window.
+    tilt: bool = false,
     light: u8 = 255, // Clock threshold; smaller means brighter.
     /// Angular velocity in raw sensor counts, shifted out one bit per clock.
     rotation: u16 = 0x6c0,
@@ -28,6 +32,16 @@ pub const Gpio = struct {
     sample: u16 = 0,
     /// Current gyro data bit, presented on bit 2 of a read.
     output: u8 = 0,
+    /// Current rumble motor level, updated from bit 3 of the driven pins.
+    motor: bool = false,
+    /// Host-supplied tilt readings, normalised to 12 bits around 0x3A0.
+    tilt_input_x: u16 = 0x3a0,
+    tilt_input_y: u16 = 0x3a0,
+    /// Latched tilt values returned by the register window.
+    tilt_x: u16 = 0x3a0,
+    tilt_y: u16 = 0x3a0,
+    /// Set by writing 0x55 to 0x8000 and consumed by 0xAA at 0x8100.
+    tilt_armed: bool = false,
 
     /// Latches the pins driven by the bus. With the solar sensor selected (bit
     /// 2 low), a high bit 1 latches the current brightness and clears the pulse
@@ -49,6 +63,7 @@ pub const Gpio = struct {
                 self.sample <<= 1;
             }
         }
+        if (self.rumble) self.motor = pins & 8 != 0;
         self.previous = pins;
     }
 
@@ -59,6 +74,35 @@ pub const Gpio = struct {
         var result: u8 = if (self.gyro) self.output else 0;
         if (self.solar and self.previous & 4 == 0 and self.pulses >= self.threshold) result |= 8;
         return result;
+    }
+
+    /// Reads the tilt sensor registers at byte offsets 0x8200-0x8500 in the
+    /// cartridge SRAM window. The high nibbles carry the sensor values and
+    /// unused bits read as one, matching the GPIO chip.
+    pub fn tiltRead(self: *const Gpio, offset: u16) u8 {
+        return switch (offset) {
+            0x8200 => @truncate(self.tilt_x),
+            0x8300 => @as(u8, @truncate(self.tilt_x >> 8)) | 0x80,
+            0x8400 => @truncate(self.tilt_y),
+            0x8500 => @truncate((self.tilt_y >> 8) & 0xf),
+            else => 0xff,
+        };
+    }
+
+    /// Decodes the tilt latch protocol: 0x55 to 0x8000 arms it, then 0xAA to
+    /// 0x8100 samples the host-supplied readings. Other offsets are ignored.
+    pub fn tiltWrite(self: *Gpio, offset: u16, value: u8) void {
+        switch (offset) {
+            0x8000 => self.tilt_armed = value == 0x55,
+            0x8100 => {
+                if (self.tilt_armed and value == 0xaa) {
+                    self.tilt_x = self.tilt_input_x;
+                    self.tilt_y = self.tilt_input_y;
+                    self.tilt_armed = false;
+                }
+            },
+            else => {},
+        }
     }
 };
 
@@ -400,6 +444,26 @@ test "cartDevices GPIO clocks and samples" {
         word = word << 1 | (g.read() >> 2);
     }
     try std.testing.expectEqual(0xa4c1, word);
+}
+
+test "cartDevices rumble and tilt protocols" {
+    var g: Gpio = .{ .rumble = true, .tilt = true, .tilt_input_x = 0x123, .tilt_input_y = 0x456 };
+    g.write(8);
+    try std.testing.expect(g.motor);
+    g.write(0);
+    try std.testing.expect(!g.motor);
+    g.tiltWrite(0x8000, 0x55);
+    g.tiltWrite(0x8100, 0xaa);
+    g.tilt_input_x = 0;
+    try std.testing.expectEqual(0x23, g.tiltRead(0x8200));
+    try std.testing.expectEqual(0x81, g.tiltRead(0x8300));
+    try std.testing.expectEqual(0x56, g.tiltRead(0x8400));
+    try std.testing.expectEqual(0x04, g.tiltRead(0x8500));
+    try std.testing.expectEqual(0xff, g.tiltRead(0x8600));
+    g.tiltWrite(0x8000, 0x55);
+    g.tiltWrite(0x8100, 0x00);
+    g.tiltWrite(0x8100, 0xaa);
+    try std.testing.expectEqual(0x00, g.tilt_x);
 }
 
 fn clock(dev: *Mbc7, ram: []u8, word: u16, n: usize) u16 {

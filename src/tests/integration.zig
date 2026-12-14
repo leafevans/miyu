@@ -146,14 +146,19 @@ test "IntrWait consumes selected flags only and ignores unacknowledged timer IRQ
     for ([_]u16{ 1, 8, 0 }) |mask| {
         var regs = [4]u32{ 1, mask, 0, 0 };
         _ = try bus.swi(4, &regs);
-        const until = core.gba.cycles + 180;
-        while (core.gba.cycles < until) _ = try core.step();
+        // Run past at least one timer overflow, then stop once the unacknowledged
+        // IRQ has returned to the suspended IntrWait instruction.
+        const start = core.gba.cycles;
+        while (core.gba.cycles < start + 1000) {
+            _ = try core.step();
+            if (core.gba.cycles >= start + 260 and bus.halted and core.gba.cpu.r[15] == 0x08000004) break;
+        }
         try expect(bus.wait_mask == mask and core.gba.cpu.r[15] == 0x08000004);
     }
     try expect(bus.read16(0x03007ff8) == 0);
 }
 
-test "conditional SWI, Halt and unsupported BIOS calls" {
+test "conditional SWI, Halt and stubbed BIOS calls" {
     const core = try std.testing.allocator.create(Core);
     defer std.testing.allocator.destroy(core);
     core.* = try .init(.gba, &.{ 0, 0, 2, 0x0f, 0, 0, 2, 0xef, 0, 0, 0xff, 0xef });
@@ -162,8 +167,12 @@ test "conditional SWI, Halt and unsupported BIOS calls" {
     _ = try core.step();
     try expect(core.gba.bus.halted and core.gba.bus.wait_mask == null);
     core.gba.bus.halted = false;
-    try std.testing.expectError(error.UnsupportedInstruction, core.step());
-    try expect(core.gba.cpu.r[15] == 0x08000008);
+    // An unknown SWI is a safe stub, not a fatal error: it returns with
+    // unchanged registers and continues after the instruction.
+    _ = try core.step();
+    try expect(core.gba.cpu.r[15] == 0x0800000c);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 0, 0, 0 }, core.gba.cpu.r[0..4]);
+    try expect(core.gba.cpu.cpsr == 0x1f);
 }
 
 test "ARM and Thumb BIOS math calls write back registers and advance PC" {

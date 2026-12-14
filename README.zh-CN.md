@@ -20,7 +20,7 @@ zig build run -Doptimize=ReleaseFast -- gbc game.gbc 30 frame.ppm
 | `--bios FILE` | 从固件启动，进入卡带后开始计帧。 |
 | `--patch FILE` | 在内存中应用 IPS、UPS 或 BPS 补丁。 |
 | `--save FILE` | 加载游戏内存档，正常退出时原子替换。 |
-| `--state-out FILE` / `--state-in FILE` | 保存或恢复可信的 v7 整机快照。 |
+| `--state-out FILE` / `--state-in FILE` | 保存或恢复可信的 v8 整机快照。 |
 
 每份卡带使用独立存档。恢复快照需要相同的 ROM、固件和机型。`--state-in` 与 `--save` 不能同时使用。
 

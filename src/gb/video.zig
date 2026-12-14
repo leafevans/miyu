@@ -162,9 +162,12 @@ fn updateStat(s: *Self) void {
     if (s.lcdc & 0x80 == 0) return; // The comparison latch stops with the LCD.
     const match = s.ly() == s.lyc and (s.cgb or s.line == 0 or s.dot >= 4);
     s.stat = (s.stat & ~@as(u8, 4)) | @as(u8, @intFromBool(match)) << 2;
+    // Sources assert the shared STAT line while their own mode/LYC condition holds.
+    // The extra OAM trigger at VBlank entry is a one-shot interrupt in tick(), not
+    // part of the level: it fires only if the line was low when entering VBlank.
     const mask: u8 = switch (s.mode) {
         0 => 8,
-        1 => if (!s.cgb and s.line == 144 and s.dot < 4) 0x30 else 16,
+        1 => 16,
         2 => if (s.startup) 0 else 32,
         else => 0,
     };
@@ -224,7 +227,12 @@ pub fn tick(s: *Self, cycles: u8) u8 {
             s.dot = 0;
             s.startup = false;
             s.line += 1;
-            if (s.line == 144) s.pending |= 1;
+            if (s.line == 144) {
+                s.pending |= 1;
+                // Entering VBlank also fires the OAM STAT source once when the
+                // line was not already asserted (SameBoy display.c:2173).
+                if (!s.stat_high and s.stat & 0x20 != 0) s.pending |= 2;
+            }
             if (s.line == 154) {
                 s.line = 0;
                 s.window_y = 0;

@@ -1,14 +1,25 @@
 // SPDX-License-Identifier: MPL-2.0
-//! GB PSG clocked at 4194304 Hz, with optional GBA Direct Sound mixing and
-//! stereo PCM sampled at 48 kHz. `drain` returns caller-owned i16 stereo frames
-//! from a fixed ring buffer that drops the oldest frames when it overflows.
+//! Game Boy PSG clocked at half-dot resolution (8,388,608 Hz) with optional GBA
+//! Direct Sound mixing and stereo PCM sampled at 48 kHz. `drain` returns
+//! caller-owned i16 stereo frames from a fixed ring buffer that drops the oldest
+//! frames when it overflows.
+//!
+//! Channel timing: every channel keeps an absolute `last_update` (square
+//! duty/LFSR step, or wave fetch) and is settled lazily when it is read, written
+//! or sampled. Frequencies take effect immediately relative to the elapsed time.
+//! The frame sequencer is not free running: the GB bus reports DIV falling edges
+//! through `frameEdge`/`divReset`, while the GBA and standalone paths fall back
+//! to a DIV-like 8192-dot clock.
 const std = @import("std");
 const Self = @This();
 const clock = 4194304;
+const clock_units = clock * 2;
 /// Output sample rate in Hz; `drain` returns stereo frames at this rate.
 pub const sample_rate = 48000;
 const capacity = 4096;
-// Read masks for 0xff10-0xff25 in address order.
+/// One frame-sequencer step is 8192 base-clock dots, i.e. 16384 half-dots.
+const frame_units = 16384;
+/// Read masks for 0xff10-0xff25 in address order.
 const read_masks = [_]u8{
     0x80, 0x3f, 0,    0xff, 0xbf,
     0xff, 0x3f, 0,    0xff, 0xbf,
@@ -16,7 +27,7 @@ const read_masks = [_]u8{
     0xff, 0xff, 0,    0,    0xbf,
     0,    0,
 };
-// Square-wave duty patterns, selected by NRx1 bits 6-7.
+// Square-wave duty patterns, selected by NRx1 bits 6-7. Bit `index` is high.
 const duties = [_]u8{ 0x80, 0x81, 0xe1, 0x7e };
 
 /// GBA Direct Sound view of the shared PSG: wave-bank swap and SOUNDBIAS DAC.
@@ -39,19 +50,29 @@ pub const Gba = struct {
     }
 };
 
+/// State shared by the four channels. Times are absolute half-dot timestamps
+/// (wrapping u32); `last_update` is the last duty/LFSR step or wave fetch.
 const Voice = struct {
+    /// Playing flag mirrored by NR52 bits 0-3.
     active: bool = false,
+    /// Length counter; clocked on even frame-sequencer steps.
     length: u16 = 0,
-    timer: u32 = 0,
-    phase: u5 = 0,
+    /// Current envelope volume, 0-15.
     volume: u8 = 0,
+    /// Steps remaining before the envelope clocks again.
     envelope: u8 = 0,
-
-    fn clockLength(self: *Voice) void {
-        if (self.length == 0) return;
-        self.length -= 1;
-        if (self.length == 0) self.active = false;
-    }
+    /// Envelope inactivity: 0 alive, 1 held at 15, 2 held at 0.
+    dead: u2 = 2,
+    /// Square duty step (0-7).
+    index: u3 = 0,
+    /// Wave RAM sample position (0-31), nibble high first.
+    phase: u5 = 0,
+    /// Current digital output bit for square and noise channels.
+    high: bool = false,
+    /// Current 4-bit PCM value for CGB PCM12/PCM34 readback.
+    sample: u8 = 0,
+    /// Absolute half-dot time of the last step or fetch.
+    last_update: u32 = 0,
 };
 
 /// Five registers per channel, then NR50 and NR51; starts powered but silent.
@@ -63,33 +84,41 @@ regs: [22]u8 = init: {
 },
 /// Wave RAM: 32 four-bit samples, two per byte, fetched as channel 3 plays.
 wave: [16]u8 = @splat(0),
-/// Selects CGB behaviour for wave-RAM access and power-down register writes.
+/// Selects CGB behaviour for wave-RAM access, zombie envelopes and power writes.
 cgb: bool = false,
-/// Dots left in the DMG wave-RAM access window after channel 3 fetches a sample.
-wave_window: u2 = 0,
+/// GBA-style PSG: wave RAM is always readable while playing and channel 3
+/// starts without the DMG/CGB 6-dot fetch delay. Set by the GBA audio wrapper.
+gba_style: bool = false,
+/// True when the GB bus clocks the frame sequencer from DIV falling edges.
+external_frame: bool = false,
 /// High-pass filter state per stereo side, in 16.16 fixed point.
 capacitor: [2]i32 = @splat(0),
 /// Right shift applied to PSG output for the GBA SOUNDCNT_H PSG volume.
 psg_shift: u2 = 0,
-/// NR52 bit 7; clearing it resets the register file and silences all voices.
+/// NR52 bit 7; clearing it resets the register file and silences all channels.
 powered: bool = true,
-/// The four channels in NR1x order: two pulses, wave and noise.
+/// The four channels in NRx0 order: two pulses, wave and noise.
 voices: [4]Voice = @splat(.{}),
-/// 15-bit noise LFSR, reset to 0x7fff on trigger.
+/// 15-bit noise LFSR in complemented form (reset to 0x7fff on trigger).
 lfsr: u16 = 0x7fff,
-/// Sweep shadow frequency for channel 1.
-shadow: u16 = 0,
-/// Sweep steps remaining before the next frequency update.
-sweep_timer: u8 = 0,
-/// Sweep is armed on trigger when NR10's pace, direction or shift bits are set.
-sweep_enabled: bool = false,
-/// Set once sweep negates; clearing the direction bit then stops channel 1.
-negated: bool = false,
-/// Frame sequencer step, 0-7, advanced every 8192 T-cycles.
+/// Absolute half-dot timestamp; wrapping.
+now: u32 = 0,
+/// Last frame-sequencer step executed (0-7).
 frame: u3 = 0,
-/// T-cycles accumulated toward the next frame-sequencer step.
+/// T-cycles since reset in standalone/GBA mode; drives the automatic clock.
 frame_cycles: u32 = 0,
-/// Fractional 4194304 Hz phase carried toward the next 48 kHz sample.
+/// Suppresses the first frame-sequencer step after NR52 powers on.
+frame_skip: bool = false,
+/// Channel 1 sweep: steps left until the next calculation, shadow frequency and
+/// the "a negate calculation happened" latch.
+sweep_step: u8 = 8,
+sweep_real: u16 = 0,
+sweep_enabled: bool = false,
+sweep_occurred: bool = false,
+/// Channel 3: DMG wave-RAM access window and time of the next sample fetch.
+readable: bool = false,
+next_update: u32 = 0,
+/// Fractional phase of the 48 kHz resampler, in half-dot units.
 sample_phase: u32 = 0,
 /// Stereo sample ring buffer; the oldest frame is evicted when full.
 samples: [capacity][2]i16 = undefined,
@@ -97,6 +126,13 @@ samples: [capacity][2]i16 = undefined,
 head: usize = 0,
 /// Queued sample frames, at most `capacity`.
 count: usize = 0,
+
+const Style = enum { dmg, cgb, gba };
+
+inline fn style(self: *const Self) Style {
+    if (self.gba_style) return .gba;
+    return if (self.cgb) .cgb else .dmg;
+}
 
 /// Reads an audio register at `addr` (FF10-FF3F), applying the unreadable-bit
 /// masks; wave RAM reads return the byte visible to the CPU. Unused addresses
@@ -116,58 +152,137 @@ pub fn read(self: *Self, addr: u16) u8 {
     }
 }
 
-fn waveIndex(self: *const Self, addr: u16) ?usize {
-    const voice = self.voices[2];
+/// Returns the wave-RAM byte the CPU maps at `addr`, or null when a DMG fetch
+/// lockout hides it. Playing channels on CGB/GBA expose the fetch position.
+fn waveIndex(self: *Self, addr: u16) ?usize {
+    self.run(0x4, null);
+    const voice = &self.voices[2];
     if (!voice.active) return addr - 0xff30;
-    if (!self.cgb and self.wave_window == 0) return null;
-    return voice.phase >> 1;
+    if (self.readable or self.cgb or self.gba_style) return voice.phase >> 1;
+    return null;
+}
+
+/// Applies a write to NR52: powering down clears registers and channels, while
+/// powering up restarts the frame sequencer at step 7 (one step before length).
+fn writeNR52(self: *Self, v: u8) void {
+    const enable = v & 0x80 != 0;
+    const was = self.powered;
+    self.powered = enable;
+    if (was and !enable) {
+        @memset(&self.regs, 0);
+        for (&self.voices) |*voice| {
+            voice.* = .{ .length = if (self.cgb or self.gba_style) 0 else voice.length };
+        }
+        self.sweep_occurred = false;
+        self.sweep_enabled = false;
+        self.readable = false;
+    } else if (!was and enable) {
+        self.frame = 7;
+        self.frame_skip = false;
+    }
 }
 
 /// Writes an audio register or wave RAM byte, applying power-down masking,
-/// length reloads and channel triggers.
+/// length reloads, envelope zombie behaviour and channel triggers.
 pub fn write(self: *Self, addr: u16, v: u8) void {
-    switch (addr) {
-        0xff30...0xff3f => self.wave[self.waveIndex(addr) orelse return] = v,
-        0xff26 => {
-            if (self.powered and v & 0x80 == 0) {
-                @memset(&self.regs, 0);
-                for (&self.voices) |*voice| {
-                    voice.* = .{ .length = if (self.cgb) 0 else voice.length };
+    if (addr >= 0xff30 and addr <= 0xff3f) {
+        if (self.waveIndex(addr)) |idx| self.wave[idx] = v;
+        return;
+    }
+    if (addr == 0xff26) return self.writeNR52(v);
+    if (addr < 0xff10 or addr > 0xff25) return;
+    const r = addr - 0xff10;
+    if (r >= 20) {
+        // NR50 and NR51: settle the channels under the old routing first.
+        if (!self.powered) return;
+        self.run(0xF, null);
+        self.regs[r] = v;
+        return;
+    }
+    const i: usize = r / 5;
+    const pos = r % 5;
+    const voice = &self.voices[i];
+    if (pos == 1) {
+        // NRx1 reloads the length counter even while powered down on DMG, but
+        // the register itself ignores the write: only the length counter is
+        // updated, readback stays masked.
+        if (!self.powered) {
+            if (self.cgb or self.gba_style) return;
+            voice.length = if (i == 2) 256 - @as(u16, v) else 64 - @as(u16, v & 63);
+            return;
+        }
+        self.regs[r] = v;
+        voice.length = if (i == 2) 256 - @as(u16, v) else 64 - @as(u16, v & 63);
+        return;
+    }
+    if (!self.powered) return;
+    const old = self.regs[r];
+    const channel_mask: u8 = @as(u8, 1) << @intCast(i);
+    switch (pos) {
+        0 => switch (i) {
+            0 => {
+                // NR10: settle channel 1 under the old sweep, then latch.
+                self.run(0x1, null);
+                self.regs[0] = v;
+                if (self.sweep_occurred and old & 8 != 0 and v & 8 == 0) voice.active = false;
+                self.sweep_occurred = false;
+            },
+            2 => {
+                // NR30: DAC enable; disabling stops channel 3 immediately.
+                self.run(0x4, null);
+                self.regs[10] = v;
+                if (v & 0x80 == 0) voice.active = false;
+            },
+            else => self.regs[r] = v,
+        },
+        2 => {
+            self.run(channel_mask, null);
+            self.regs[r] = v;
+            if (i == 2) {
+                self.updateWaveSample();
+            } else {
+                // Envelope zombie: writing NRx2 while playing can nudge the
+                // current volume, with different rules on DMG and CGB.
+                const env = v;
+                if (env & 7 == 0) {
+                    switch (self.style()) {
+                        .dmg => voice.volume +%= 1,
+                        .cgb => {
+                            if ((env & 8 != 0) == (old & 8 != 0)) {
+                                voice.volume +%= if (env & 8 != 0) 1 else 2;
+                            } else voice.volume = 0;
+                        },
+                        .gba => {},
+                    }
+                    voice.volume &= 0x0f;
                 }
-                self.frame = 0;
-                self.frame_cycles = 0;
-                self.negated = false;
-            }
-            self.powered = v & 0x80 != 0;
-        },
-        0xff10...0xff25 => {
-            const r = addr - 0xff10;
-            const i = r / 5;
-            if (!self.powered and (self.cgb or r % 5 != 1)) return;
-            const old = self.regs[r];
-            if (self.powered) self.regs[r] = v;
-            if (i == 4) return;
-            const voice = &self.voices[i];
-            switch (r % 5) {
-                0 => {
-                    if (i == 0 and self.negated and v & 8 == 0) voice.active = false;
-                    if (i == 2 and v & 0x80 == 0) voice.active = false;
-                },
-                1 => voice.length = if (i == 2) 256 - @as(u16, v) else 64 - (v & 63),
-                2 => if (i != 2 and v & 0xf8 == 0) {
-                    voice.active = false;
-                },
-                4 => {
-                    // `frame` names the next sequencer step. On odd steps the
-                    // length-enable edge clocks length before a simultaneous trigger.
-                    const extra = self.frame & 1 != 0 and v & 0x40 != 0;
-                    if (extra and old & 0x40 == 0) voice.clockLength();
-                    if (v & 0x80 != 0) self.trigger(i, extra);
-                },
-                else => {},
+                self.updateEnvelopeDead(env, i);
+                if (env >> 4 == 0 and env & 8 == 0) voice.active = false;
             }
         },
-        else => {},
+        3 => {
+            self.run(channel_mask, null);
+            self.regs[r] = v;
+        },
+        4 => {
+            // NRx4: settle under the old stop/length state, apply the stop-bit
+            // edge and then trigger the channel. Bit 7 latches the frequency
+            // upper bits before the trigger handler reads them.
+            self.run(channel_mask, null);
+            self.regs[r] = v;
+            const was_stop = old & 0x40 != 0;
+            const stop = v & 0x40 != 0;
+            if (!was_stop and stop and voice.length != 0 and self.frame & 1 == 0) {
+                voice.length -= 1;
+                if (voice.length == 0) voice.active = false;
+            }
+            if (v & 0x80 != 0) switch (i) {
+                0, 1 => self.triggerSquare(i),
+                2 => self.triggerWave(),
+                else => self.triggerNoise(),
+            };
+        },
+        else => unreachable,
     }
 }
 
@@ -175,125 +290,356 @@ inline fn frequency(self: *const Self, i: usize) u16 {
     return self.regs[i * 5 + 3] | (@as(u16, self.regs[i * 5 + 4] & 7) << 8);
 }
 
-inline fn period(self: *const Self, i: usize) u32 {
-    if (i == 3) {
-        const poly = self.regs[18];
-        const divisor: u32 = @max(8, @as(u32, poly & 7) * 16);
-        return divisor << @intCast(poly >> 4);
-    }
-    const scale: u32 = if (i == 2) 2 else 4;
-    return (2048 - self.frequency(i)) * scale;
+/// Returns the current envelope volume of channel 3 after its NR32 shift, or 0
+/// when the DAC is off. Kept separate from `level` so PCM34 readback matches
+/// hardware while the mixer keeps its signed, zero-centred wave scale.
+fn wavePcm(self: *const Self) u8 {
+    const voice = &self.voices[2];
+    const byte = self.wave[voice.phase >> 1];
+    const nibble: u8 = if (voice.phase & 1 == 0) byte >> 4 else byte & 0x0f;
+    const volume = (self.regs[12] >> 5) & 3;
+    const shift: u3 = switch (volume) {
+        0 => 4,
+        1 => 0,
+        2 => 1,
+        else => 2,
+    };
+    return (nibble >> shift) & 0x0f;
 }
 
-fn trigger(self: *Self, i: usize, extra: bool) void {
+fn updateWaveSample(self: *Self) void {
+    self.voices[2].sample = self.wavePcm();
+}
+
+fn updateSquareSample(self: *Self, i: usize) void {
     const voice = &self.voices[i];
-    const env = self.regs[i * 5 + 2];
-    voice.active = if (i == 2) self.regs[10] & 0x80 != 0 else env & 0xf8 != 0;
-    if (voice.length == 0) {
-        voice.length = if (i == 2) 256 else 64;
-        if (extra) voice.length -= 1;
+    const duty = (self.regs[i * 5 + 1] >> 6) & 3;
+    voice.high = (duties[duty] >> voice.index) & 1 != 0;
+    voice.sample = if (voice.high) voice.volume else 0;
+}
+
+// Envelope dead-state bookkeeping, shared by trigger and NRx2 writes. `dead`
+// is 1 when the volume is pinned at 15 and 2 when pinned at 0; only a live
+// envelope clocks on step 7 of the frame sequencer.
+fn updateEnvelopeDead(self: *Self, env: u8, i: usize) void {
+    const voice = &self.voices[i];
+    const step = env & 7;
+    const direction = env & 8 != 0;
+    if (step == 0) {
+        voice.dead = if (voice.volume != 0) 1 else 2;
+    } else if (!direction and voice.volume == 0) {
+        voice.dead = 2;
+    } else if (direction and voice.volume == 0x0f) {
+        voice.dead = 1;
+    } else if (voice.dead != 0) {
+        if (self.gba_style) voice.envelope = step;
+        voice.dead = 0;
     }
+}
+
+/// Resets the envelope countdown for a trigger; returns whether the DAC/envelope
+/// combination leaves the channel playing.
+fn resetEnvelope(self: *Self, env: u8, i: usize) bool {
+    const voice = &self.voices[i];
     voice.volume = env >> 4;
     voice.envelope = env & 7;
-    if (self.frame == 7 and voice.envelope != 0) voice.envelope += 1;
-    voice.timer = self.period(i);
-    if (i == 2) {
-        voice.phase = 0;
-        self.wave_window = 0;
-    }
-    if (i == 3) self.lfsr = 0x7fff;
-    if (i == 0) {
-        self.shadow = self.frequency(0);
-        self.sweep_timer = self.sweepPeriod();
-        self.sweep_enabled = self.regs[0] & 0x77 != 0;
-        self.negated = false;
-        if (self.regs[0] & 7 != 0) _ = self.sweepTarget();
-    }
+    self.updateEnvelopeDead(env, i);
+    return env >> 4 != 0 or env & 8 != 0;
 }
 
-fn sweepPeriod(self: *const Self) u8 {
-    const pace = (self.regs[0] >> 4) & 7;
-    return if (pace == 0) 8 else pace;
+/// Settles a square channel up to `now`: duty steps are free running and
+/// anchored at `last_update`, so frequency writes take effect immediately.
+fn runSquare(self: *Self, i: usize, now: u32, mask: u8) void {
+    const voice = &self.voices[i];
+    if (!((voice.active and voice.dead != 2) or
+        @as(i32, @bitCast(now -% voice.last_update)) > 0x40000000 or
+        mask == @as(u8, 1) << @intCast(i))) return;
+    const period: i32 = 8 * (2048 - @as(i32, self.frequency(i)));
+    const diff: i32 = @bitCast(now -% voice.last_update);
+    if (diff < period) return;
+    const steps: u32 = @intCast(@divTrunc(diff, period));
+    voice.index = @truncate(@as(u32, voice.index) + steps);
+    voice.last_update +%= steps * @as(u32, @intCast(period));
+    self.updateSquareSample(i);
 }
 
-fn sweepTarget(self: *Self) u16 {
-    const delta = self.shadow >> @intCast(self.regs[0] & 7);
-    if (self.regs[0] & 8 != 0) {
-        self.negated = true;
-        return self.shadow - delta;
-    }
-    const target = self.shadow + delta;
-    if (target > 2047) self.voices[0].active = false;
-    return target;
-}
-
-fn sweep(self: *Self) void {
-    if (!self.voices[0].active or !self.sweep_enabled) return;
-    self.sweep_timer -= 1;
-    if (self.sweep_timer != 0) return;
-    self.sweep_timer = self.sweepPeriod();
-    if (self.regs[0] & 0x70 == 0) return;
-    const target = self.sweepTarget();
-    if (target > 2047 or self.regs[0] & 7 == 0) return;
-    self.shadow = target;
-    self.regs[3] = @truncate(target);
-    self.regs[4] = (self.regs[4] & 0xf8) | @as(u8, @intCast(target >> 8));
-    _ = self.sweepTarget(); // A second overflow check can stop the channel.
-}
-
-fn sequence(self: *Self) void {
-    for (&self.voices, 0..) |*voice, i| {
-        if (self.frame & 1 == 0 and self.regs[i * 5 + 4] & 0x40 != 0) voice.clockLength();
-        if (self.frame != 7 or !voice.active or i == 2 or voice.envelope == 0) continue;
-        voice.envelope -= 1;
-        if (voice.envelope == 0) {
-            const env = self.regs[i * 5 + 2];
-            voice.envelope = env & 7;
-            if (voice.envelope == 0) continue;
-            if (env & 8 != 0) {
-                voice.volume = @min(15, voice.volume + 1);
-            } else voice.volume -|= 1;
-        }
-    }
-    if (self.frame == 2 or self.frame == 6) self.sweep();
-    self.frame +%= 1;
-}
-
-inline fn advance(self: *Self, cycles: u32, gba: ?*Gba) void {
-    self.wave_window = @intCast(@as(u32, self.wave_window) -| cycles);
-    inline for (0..4) |i| {
-        const voice = &self.voices[i];
-        if (voice.active) {
-            var remaining = cycles;
-            while (remaining >= voice.timer) {
-                remaining -= voice.timer;
-                voice.timer = self.period(i);
-                if (i == 3) {
-                    const bit = (self.lfsr ^ (self.lfsr >> 1)) & 1;
-                    self.lfsr = (self.lfsr >> 1) | (bit << 14);
-                    if (self.regs[18] & 8 != 0) self.lfsr = (self.lfsr & 0xffbf) | (bit << 6);
-                } else {
-                    voice.phase +%= 1;
-                    if (i == 2) {
-                        if (gba) |g| {
-                            if (voice.phase == 0 and g.control & 0x20 != 0) g.select(self, g.control ^ 0x40);
-                        } else self.wave_window = @intCast(2 -| remaining);
-                    }
-                }
+/// Settles channel 3: each fetch advances one 4-bit sample. On GBA, a wrap of
+/// the 32-sample window re-requests the wave-bank swap.
+fn runWave(self: *Self, now: u32, gba: ?*Gba) void {
+    const voice = &self.voices[2];
+    if (!voice.active) return;
+    const cycles: u32 = 4 * (2048 - @as(u32, self.frequency(2)));
+    const diff: i32 = @bitCast(now -% self.next_update);
+    if (diff >= 0) {
+        const steps: u32 = @as(u32, @intCast(diff)) / cycles + 1;
+        const old_window: u32 = voice.phase;
+        voice.phase = @truncate(old_window + steps);
+        if (gba) |g| {
+            var wraps = (old_window + steps) >> 5;
+            while (wraps != 0) : (wraps -= 1) {
+                if (g.control & 0x20 != 0) g.select(self, g.control ^ 0x40);
             }
-            voice.timer -= remaining;
+        }
+        self.updateWaveSample();
+        self.next_update +%= steps * cycles;
+        self.readable = true;
+    }
+    // On DMG the CPU only sees wave RAM for two dots after a fetch.
+    if (self.style() == .dmg and self.readable) {
+        const late: i32 = @as(i32, @bitCast(now -% self.next_update)) + @as(i32, @intCast(cycles));
+        if (late >= 4) self.readable = false;
+    }
+}
+
+/// Settles the noise channel: each step shifts the LFSR; the fed-back inverted
+/// bit is also the digital output and the PCM34 nibble.
+fn runNoise(self: *Self, now: u32) void {
+    const voice = &self.voices[3];
+    if (!voice.active) return;
+    const poly = self.regs[18];
+    const ratio: u32 = poly & 7;
+    const divisor: u32 = if (ratio == 0) 1 else 2 * ratio;
+    const cycles: u32 = (divisor << @intCast((poly >> 4) & 15)) * 16;
+    const diff: i32 = @bitCast(now -% voice.last_update);
+    if (diff < @as(i32, @intCast(cycles))) return;
+    var steps: u32 = @as(u32, @intCast(diff)) / cycles;
+    voice.last_update +%= steps * cycles;
+    var bit: u1 = 0;
+    while (steps != 0) : (steps -= 1) {
+        bit = @truncate((self.lfsr ^ (self.lfsr >> 1)) & 1);
+        self.lfsr = (self.lfsr >> 1) | (@as(u16, bit) << 14);
+        if (poly & 8 != 0) self.lfsr = (self.lfsr & 0xffbf) | (@as(u16, bit) << 6);
+    }
+    voice.high = bit == 0;
+    voice.sample = if (voice.high) voice.volume else 0;
+}
+
+/// Advances channels selected by `mask` to the absolute time `now`. Mask bits
+/// select channels: 1/2/4/8 per-channel writes, 3 and 12 for PCM readback, 7
+/// before frame sequencer steps, 0xF for NR50/NR51 and 0x1F for sampling.
+fn run(self: *Self, mask: u8, gba: ?*Gba) void {
+    if (!self.powered) return;
+    const now = self.now;
+    if (mask & 1 != 0) self.runSquare(0, now, mask);
+    if (mask & 2 != 0) self.runSquare(1, now, mask);
+    if (mask & 4 != 0) self.runWave(now, gba);
+    if (mask & 8 != 0) self.runNoise(now);
+}
+
+fn triggerSquare(self: *Self, i: usize) void {
+    const voice = &self.voices[i];
+    const env = self.regs[i * 5 + 2];
+    voice.active = self.resetEnvelope(env, i);
+    if (i == 0) {
+        self.sweep_real = self.frequency(0);
+        const pace = (self.regs[0] >> 4) & 7;
+        self.sweep_step = if (pace == 0) 8 else pace;
+        self.sweep_enabled = self.sweep_step != 8 or self.regs[0] & 7 != 0;
+        self.sweep_occurred = false;
+        if (voice.active and self.regs[0] & 7 != 0) {
+            if (!self.updateSweep(true)) voice.active = false;
         }
     }
-    self.frame_cycles += cycles;
-    if (self.frame_cycles == 8192) {
-        self.frame_cycles = 0;
-        self.sequence();
+    const ctrl = self.regs[i * 5 + 4];
+    if (voice.length == 0) {
+        voice.length = 64;
+        if (ctrl & 0x40 != 0 and self.frame & 1 == 0) voice.length -= 1;
+    }
+    self.updateSquareSample(i);
+}
+
+fn triggerWave(self: *Self) void {
+    const voice = &self.voices[2];
+    const was_playing = voice.active;
+    voice.active = self.regs[10] & 0x80 != 0;
+    const ctrl = self.regs[14];
+    if (voice.length == 0) {
+        voice.length = 256;
+        if (ctrl & 0x40 != 0 and self.frame & 1 == 0) voice.length -= 1;
+    }
+    // DMG quirk: retriggering while a fetch window is open copies the byte
+    // being fetched over the start of wave RAM (four bytes when past sample 7).
+    if (self.style() == .dmg and was_playing and voice.active and self.readable) {
+        const window = voice.phase;
+        if (window < 8) {
+            self.wave[0] = self.wave[window >> 1];
+        } else {
+            const base = (window >> 1) & ~@as(u8, 3);
+            self.wave[0..4].* = self.wave[base..][0..4].*;
+        }
+    }
+    voice.phase = 0;
+    if (self.style() == .dmg) voice.sample = 0;
+    if (voice.active) {
+        const cycles: u32 = 4 * (2048 - @as(u32, self.frequency(2)));
+        self.readable = self.style() != .dmg;
+        self.next_update = self.now +% cycles + (if (self.gba_style) @as(u32, 0) else 12);
+    }
+}
+
+fn triggerNoise(self: *Self) void {
+    const voice = &self.voices[3];
+    voice.active = self.resetEnvelope(self.regs[17], 3);
+    self.lfsr = 0x7fff;
+    const ctrl = self.regs[19];
+    if (voice.length == 0) {
+        voice.length = 64;
+        if (ctrl & 0x40 != 0 and self.frame & 1 == 0) voice.length -= 1;
+    }
+    if (voice.active) voice.last_update = self.now;
+}
+
+/// Applies one sweep calculation. `initial` is the trigger-time overflow check,
+/// which never updates the live frequency. Returns false when the channel must
+/// be disabled (frequency overflowed).
+fn updateSweep(self: *Self, initial: bool) bool {
+    const r10 = self.regs[0];
+    const shift: u3 = @truncate(r10 & 7);
+    const negate = r10 & 8 != 0;
+    const pace = (r10 >> 4) & 7;
+    const time: u8 = if (pace == 0) 8 else pace;
+    if (initial or time != 8) {
+        var freq: i32 = self.sweep_real;
+        if (negate) {
+            freq -= freq >> shift;
+            if (!initial and freq >= 0) self.setSweepFrequency(@intCast(freq));
+        } else {
+            freq += freq >> shift;
+            if (freq < 2048) {
+                if (!initial and shift != 0) {
+                    self.setSweepFrequency(@intCast(freq));
+                    if (!self.updateSweep(true)) return false;
+                }
+            } else return false;
+        }
+        self.sweep_occurred = true;
+    }
+    self.sweep_step = time;
+    return true;
+}
+
+fn setSweepFrequency(self: *Self, freq: u16) void {
+    self.sweep_real = freq;
+    self.regs[3] = @truncate(freq);
+    self.regs[4] = (self.regs[4] & 0xf8) | @as(u8, @intCast(freq >> 8));
+}
+
+/// Clocked by a DIV falling edge or the automatic GBA clock: advance the frame
+/// sequencer one step (length on steps 0/2/4/6, sweep on 2/6, envelope on 7).
+fn frameEdgeGba(self: *Self, gba: ?*Gba) void {
+    if (!self.powered) return;
+    if (self.frame_skip) {
+        self.frame_skip = false;
+        return;
+    }
+    self.run(0x7, gba);
+    const step: u3 = self.frame +% 1;
+    self.frame = step;
+    if (step == 2 or step == 6) {
+        if (self.sweep_enabled and self.voices[0].active) {
+            self.sweep_step -|= 1;
+            if (self.sweep_step == 0) {
+                if (!self.updateSweep(false)) self.voices[0].active = false;
+            }
+        }
+    }
+    if (step & 1 == 0) {
+        inline for (0..4) |i| {
+            const voice = &self.voices[i];
+            if (voice.length != 0 and self.regs[i * 5 + 4] & 0x40 != 0) {
+                voice.length -= 1;
+                if (voice.length == 0) voice.active = false;
+            }
+        }
+    }
+    if (step == 7) {
+        for ([_]usize{ 0, 1, 3 }) |i| {
+            const voice = &self.voices[i];
+            if (!voice.active or voice.dead != 0 or voice.envelope == 0) continue;
+            voice.envelope -= 1;
+            if (voice.envelope != 0) continue;
+            const env = self.regs[i * 5 + 2];
+            const direction = env & 8 != 0;
+            const next_step = env & 7;
+            var volume: i32 = voice.volume;
+            if (direction) volume += 1 else volume -= 1;
+            if (volume >= 15) {
+                voice.volume = 15;
+                voice.dead = 1;
+            } else if (volume <= 0) {
+                voice.volume = 0;
+                voice.dead = 2;
+            } else {
+                voice.volume = @intCast(volume);
+                voice.envelope = next_step;
+            }
+            if (i == 3) {
+                const was_high = voice.sample != 0;
+                voice.sample = if (was_high) voice.volume else 0;
+                voice.high = voice.sample != 0;
+            } else {
+                self.updateSquareSample(i);
+            }
+        }
+    }
+}
+
+/// Public hook for the GB bus: clock the frame sequencer at the current time.
+pub fn frameEdge(self: *Self) void {
+    self.frameEdgeGba(null);
+}
+
+/// Public hook for GB DIV writes: resetting DIV while bit 4 (bit 5 in double
+/// speed) is set produces the falling edge that clocks the frame sequencer once.
+pub fn divReset(self: *Self, old_div: u16, speed_bit: u1) void {
+    if (old_div & (@as(u16, 0x1000) << speed_bit) != 0) self.frameEdge();
+}
+
+/// CGB PCM12/PCM34 readback: settles the selected channels to now and returns
+/// their 4-bit digital outputs. `second` selects channels 3/4.
+pub fn pcm(self: *Self, second: bool) u8 {
+    if (!self.powered) return 0;
+    self.run(if (second) 0xC else 0x3, null);
+    return if (second)
+        (self.voices[2].sample & 0x0f) | ((self.voices[3].sample & 0x0f) << 4)
+    else
+        (self.voices[0].sample & 0x0f) | ((self.voices[1].sample & 0x0f) << 4);
+}
+
+/// Advances audio state by `units` half-dots. In automatic mode (GBA and
+/// standalone tests) the frame sequencer is clocked every 8192 dots here.
+fn tickUnits(self: *Self, units: u32, left: i32, right: i32, gba: ?*Gba, mix_samples: bool) void {
+    var remaining = units;
+    while (remaining != 0) {
+        const to_sample = (clock_units - self.sample_phase + sample_rate - 1) / sample_rate;
+        var step = @min(remaining, to_sample);
+        if (!self.external_frame) step = @min(step, frame_units - self.frame_cycles);
+        if (step == 0) {
+            self.frame_cycles = 0;
+            self.frameEdgeGba(gba);
+            continue;
+        }
+        self.now +%= step;
+        self.sample_phase += step * sample_rate;
+        remaining -= step;
+        if (!self.external_frame) self.frame_cycles += step;
+        if (self.sample_phase >= clock_units) {
+            self.sample_phase -= clock_units;
+            if (mix_samples) {
+                if (self.powered) self.run(0x1F, gba);
+                self.mix(left, right, gba);
+            }
+        }
+        if (!self.external_frame and self.frame_cycles == frame_units) {
+            self.frame_cycles = 0;
+            self.frameEdgeGba(gba);
+        }
     }
 }
 
 inline fn level(self: *const Self, i: usize, gba: ?*const Gba) i32 {
-    const voice = self.voices[i];
     if (i == 2) {
+        const voice = self.voices[2];
         const volume = (self.regs[12] >> 5) & 3;
         const byte = self.wave[voice.phase >> 1];
         const nibble: i32 = if (voice.phase & 1 == 0) byte >> 4 else byte & 15;
@@ -303,8 +649,8 @@ inline fn level(self: *const Self, i: usize, gba: ?*const Gba) i32 {
         if (volume == 0) return 0;
         return (2 * nibble - 15) >> @intCast(volume - 1);
     }
-    const high = if (i == 3) self.lfsr & 1 == 0 else duties[self.regs[i * 5 + 1] >> 6] & (@as(u8, 1) << @truncate(voice.phase)) != 0;
-    return if (high) voice.volume else -@as(i32, voice.volume);
+    const voice = self.voices[i];
+    return if (voice.high) voice.volume else -@as(i32, voice.volume);
 }
 
 fn highPass(self: *Self, side: usize, input: i32) i32 {
@@ -360,52 +706,35 @@ inline fn mix(self: *Self, left: i32, right: i32, gba: ?*const Gba) void {
     } else self.count += 1;
 }
 
-/// Returns true when `cycles` T-cycles would cross the next 48 kHz sample boundary.
+/// Returns true when `cycles` base dots would cross the next 48 kHz boundary.
 pub inline fn sampleDue(self: *const Self, cycles: u16) bool {
-    return self.sample_phase + @as(u32, cycles) * sample_rate >= clock;
+    return self.sample_phase + @as(u32, cycles) * 2 * sample_rate >= clock_units;
 }
 
-/// Advances by `cycles` T-cycles, splitting at sequencer and sample boundaries
+/// Advances by `cycles` base dots, splitting at sequencer and sample boundaries
 /// and carrying fractional time. `left` and `right` are external stereo PCM
 /// added after the PSG mix (zero for GB).
 pub fn tick(self: *Self, cycles: u16, left: i32, right: i32) void {
-    self.tickWithGba(cycles, left, right, null);
+    self.tickUnits(@as(u32, cycles) * 2, left, right, null, true);
 }
 
 /// Same as `tick`, but also exchanges wave RAM with the GBA DAC bank selected by
 /// `gba` and routes the output through its SOUNDBIAS stage.
 pub inline fn tickWithGba(self: *Self, cycles: u16, left: i32, right: i32, gba: ?*Gba) void {
-    var remaining: u32 = cycles;
-    while (remaining != 0) {
-        const to_sample = (clock - self.sample_phase + sample_rate - 1) / sample_rate;
-        const step = @min(remaining, to_sample, 8192 - self.frame_cycles);
-        if (self.powered) self.advance(step, gba);
-        remaining -= step;
-        self.sample_phase += step * sample_rate;
-        if (self.sample_phase >= clock) {
-            self.sample_phase -= clock;
-            self.mix(left, right, gba);
-        }
-    }
+    self.tickUnits(@as(u32, cycles) * 2, left, right, gba, true);
 }
 
 /// Advances PSG state when `sampleDue` already proved no output sample falls in
-/// `cycles`. Skips the sample-boundary division and mix, matching `tickWithGba`
-/// minus the sample that would not be produced.
+/// `cycles` dots. GBA keeps channel state (and wave-bank swaps) live here too.
 pub inline fn tickNoSample(self: *Self, cycles: u16, gba: ?*Gba) void {
-    const to_frame = 8192 - self.frame_cycles;
-    if (cycles < to_frame) {
-        if (self.powered) self.advance(cycles, gba);
-        self.sample_phase += @as(u32, cycles) * sample_rate;
-        return;
-    }
-    var remaining: u32 = cycles;
-    while (remaining != 0) {
-        const step = @min(remaining, 8192 - self.frame_cycles);
-        if (self.powered) self.advance(step, gba);
-        remaining -= step;
-        self.sample_phase += step * sample_rate;
-    }
+    self.tickUnits(@as(u32, cycles) * 2, 0, 0, gba, false);
+    if (gba != null and self.powered) self.run(0x1F, gba);
+}
+
+/// Advances the PSG by an exact number of half-dots from the GB bus, which
+/// splits a tick around DIV falling edges so the frame sequencer stays aligned.
+pub fn tickUnitsGb(self: *Self, units: u16) void {
+    self.tickUnits(units, 0, 0, null, true);
 }
 
 /// Copies up to `out.len` queued stereo frames to caller-owned `out` and returns
@@ -420,39 +749,42 @@ pub fn drain(self: *Self, out: [][2]i16) usize {
     return n;
 }
 
+const expect = std.testing.expect;
+const expectEqual = std.testing.expectEqual;
+
 test "DMG step response decays over one millisecond at the output rate" {
     var apu: Self = .{};
     for (0..sample_rate / 1000) |_| _ = apu.highPass(0, 10000);
     const remaining = apu.highPass(0, 10000);
-    try std.testing.expect(remaining >= 7120 and remaining <= 7170);
-    try std.testing.expectEqual(0, apu.highPass(1, 0));
+    try expect(remaining >= 7120 and remaining <= 7170);
+    try expectEqual(0, apu.highPass(1, 0));
 }
 
 test "DMG DAC bias decays through the high-pass filter" {
     var a: Self = .{};
     a.write(0xff12, 0xf0);
     a.tick(88, 0, 0);
-    try std.testing.expect(a.samples[0][0] < 0);
+    try expect(a.samples[0][0] < 0);
     for (0..6) |_| a.tick(30000, 0, 0);
-    try std.testing.expect(@abs(a.samples[a.count - 1][0]) < 8);
+    try expect(@abs(a.samples[a.count - 1][0]) < 8);
 }
 
 test "length enable edge precedes trigger and only clocks once" {
     for (0..4) |i| {
-        var apu: Self = .{ .frame = 1 };
+        var apu: Self = .{ .frame = 0 };
         const base: u16 = @intCast(0xff10 + 5 * i);
         apu.write(if (i == 2) base else base + 2, 0x80);
         apu.write(base + 1, 0xff);
         apu.write(base + 4, 0xc0);
         const reload: u16 = if (i == 2) 255 else 63;
-        try std.testing.expectEqual(reload, apu.voices[i].length);
+        try expectEqual(reload, apu.voices[i].length);
         apu.write(base + 4, 0xc0);
-        try std.testing.expectEqual(reload, apu.voices[i].length);
-        try std.testing.expect(apu.voices[i].active);
+        try expectEqual(reload, apu.voices[i].length);
+        try expect(apu.voices[i].active);
         apu.write(base + 4, 0);
         apu.write(base + 1, 0xff);
         apu.write(base + 4, 0x40);
-        try std.testing.expect(!apu.voices[i].active);
+        try expect(!apu.voices[i].active);
     }
 }
 
@@ -463,8 +795,8 @@ test "only DMG retains and accepts length while powered down" {
         apu.write(0xff26, 0);
         apu.write(0xff16, 62);
         apu.write(0xff26, 0x80);
-        try std.testing.expectEqual(@as(u16, if (cgb) 0 else 1), apu.voices[0].length);
-        try std.testing.expectEqual(@as(u16, if (cgb) 0 else 2), apu.voices[1].length);
+        try expectEqual(@as(u16, if (cgb) 0 else 1), apu.voices[0].length);
+        try expectEqual(@as(u16, if (cgb) 0 else 2), apu.voices[1].length);
     }
 }
 
@@ -473,16 +805,16 @@ test "trigger before envelope clock skips that clock and DAC cutoff silences out
     apu.write(0xff17, 0x21);
     apu.write(0xff19, 0x80);
     apu.tick(8192, 0, 0);
-    try std.testing.expectEqual(2, apu.voices[1].volume);
+    try expectEqual(2, apu.voices[1].volume);
     apu.tick(32768, 0, 0);
     apu.tick(32768, 0, 0);
-    try std.testing.expectEqual(1, apu.voices[1].volume);
+    try expectEqual(1, apu.voices[1].volume);
     apu.write(0xff17, 0);
     const charge = apu.capacitor;
     const next = apu.count;
     apu.tick(88, 0, 0);
-    try std.testing.expectEqual([2]i16{ 0, 0 }, apu.samples[next]);
-    try std.testing.expectEqual(charge, apu.capacitor);
+    try expectEqual([2]i16{ 0, 0 }, apu.samples[next]);
+    try expectEqual(charge, apu.capacitor);
 }
 
 test "active wave RAM follows the fetch address and DMG access window" {
@@ -492,15 +824,18 @@ test "active wave RAM follows the fetch address and DMG access window" {
         apu.write(0xff31, 0x34);
         apu.write(0xff1a, 0x80);
         apu.write(0xff1e, 0x80);
-        try std.testing.expectEqual(@as(u8, if (cgb) 0x12 else 0xff), apu.read(0xff3f));
-        apu.tick(8193, 0, 0);
-        try std.testing.expectEqual(0x34, apu.read(0xff3f));
+        // The first fetch happens 6 + 2*(2048-rate) dots after the trigger.
+        try expectEqual(@as(u8, if (cgb) 0x12 else 0xff), apu.read(0xff3f));
+        apu.tick(4102, 0, 0);
+        try expectEqual(@as(u8, 0x12), apu.read(0xff3f));
+        apu.tick(4096, 0, 0);
+        try expectEqual(@as(u8, 0x34), apu.read(0xff3f));
         apu.write(0xff3f, 0x56);
-        apu.tick(1, 0, 0);
+        apu.tick(3, 0, 0);
         apu.write(0xff3f, 0x78);
         apu.write(0xff1a, 0);
-        try std.testing.expectEqual(@as(u8, if (cgb) 0x78 else 0x56), apu.read(0xff31));
-        try std.testing.expectEqual(0, apu.read(0xff3f));
+        try expectEqual(@as(u8, if (cgb) 0x78 else 0x56), apu.read(0xff31));
+        try expectEqual(0, apu.read(0xff3f));
     }
 }
 
@@ -508,29 +843,47 @@ test "stereo high-pass removes DC independently" {
     var apu: Self = .{};
     for (0..4096) |_| {
         _ = apu.highPass(0, 7680);
-        try std.testing.expectEqual(0, apu.highPass(1, 0));
+        try expectEqual(0, apu.highPass(1, 0));
     }
-    try std.testing.expectEqual(0, apu.highPass(0, 7680));
-    try std.testing.expectEqual(-7680, apu.highPass(0, 0));
+    try expectEqual(0, apu.highPass(0, 7680));
+    try expectEqual(-7680, apu.highPass(0, 0));
 }
 
 test "power, wave RAM and length counter" {
     var apu: Self = .{};
     apu.write(0xff30, 0xf0);
+    apu.write(0xff31, 0xf0);
     apu.write(0xff1a, 0x80);
-    apu.write(0xff1b, 255);
+    apu.write(0xff1b, 0xff);
     apu.write(0xff1c, 0x20);
-    apu.write(0xff1e, 0xc0);
-    try std.testing.expectEqual(15, apu.level(2, null));
+    apu.write(0xff1e, 0x80);
+    // DMG starts at 0 until the first fetch: the low nibble of 0xf0, then high.
+    try expectEqual(0, apu.voices[2].sample);
+    apu.tick(4102, 0, 0);
+    _ = apu.read(0xff3f);
+    try expectEqual(0, apu.voices[2].sample);
+    try expectEqual(-15, apu.level(2, null));
     apu.tick(4096, 0, 0);
-    try std.testing.expectEqual(-15, apu.level(2, null));
-    apu.tick(4096, 0, 0);
-    try std.testing.expectEqual(0xf0, apu.read(0xff26));
+    _ = apu.read(0xff3f);
+    try expectEqual(15, apu.voices[2].sample);
+    try expectEqual(15, apu.level(2, null));
     apu.write(0xff26, 0);
     apu.write(0xff24, 0x77);
-    try std.testing.expectEqual(0, apu.read(0xff24));
-    try std.testing.expectEqual(0xf0, apu.read(0xff30));
-    try std.testing.expectEqual(0x70, apu.read(0xff26));
+    try expectEqual(0, apu.read(0xff24));
+    try expectEqual(0xf0, apu.read(0xff30));
+    try expectEqual(0x70, apu.read(0xff26));
+
+    // Length: enabling stop with a one-step counter and powering on sets
+    // frame = 7, so the first frame edge (step 0) clocks the counter to zero.
+    apu.write(0xff26, 0x80);
+    apu.write(0xff1a, 0x80);
+    apu.write(0xff1b, 0xff);
+    apu.write(0xff1c, 0x20);
+    apu.write(0xff1e, 0xc0);
+    try expectEqual(@as(u16, 1), apu.voices[2].length);
+    try expect(apu.voices[2].active);
+    apu.tick(8192, 0, 0);
+    try expectEqual(0, apu.read(0xff26) & 4);
 }
 
 test "pulse stereo routing, envelope and sweep overflow" {
@@ -543,22 +896,22 @@ test "pulse stereo routing, envelope and sweep overflow" {
     apu.write(0xff19, 0x80);
     apu.tick(88, 32767, -11);
     var out: [1][2]i16 = undefined;
-    try std.testing.expectEqual(1, apu.drain(&out));
-    try std.testing.expectEqual([2]i16{ 32767, -11 }, out[0]);
+    try expectEqual(1, apu.drain(&out));
+    try expectEqual([2]i16{ 32767, -11 }, out[0]);
     apu.psg_shift = 2;
     apu.tick(88, 10, -13);
-    try std.testing.expectEqual(1, apu.drain(&out));
+    try expectEqual(1, apu.drain(&out));
     // The first sample charges the capacitor by floor(7680 * 458 / 65536) = 53.
-    try std.testing.expectEqual([2]i16{ 1920 - 53 + 10, -13 }, out[0]);
+    try expectEqual([2]i16{ 1920 - 53 + 10, -13 }, out[0]);
     apu.tick(65536 - 176, 0, 0);
-    try std.testing.expectEqual(14, apu.voices[1].volume);
+    try expectEqual(14, apu.voices[1].volume);
     apu.write(0xff10, 0x11);
     apu.write(0xff12, 0xf0);
     apu.write(0xff14, 0x84);
-    try std.testing.expectEqual(0xf3, apu.read(0xff26));
+    try expectEqual(0xf3, apu.read(0xff26));
     apu.tick(8192 * 3, 0, 0);
-    try std.testing.expectEqual(1536, apu.frequency(0));
-    try std.testing.expectEqual(0xf2, apu.read(0xff26));
+    try expectEqual(1536, apu.frequency(0));
+    try expectEqual(0xf2, apu.read(0xff26));
 }
 
 test "short noise feedback and DAC disable" {
@@ -567,9 +920,10 @@ test "short noise feedback and DAC disable" {
     apu.write(0xff22, 8);
     apu.write(0xff23, 0x80);
     apu.tick(8, 0, 0);
-    try std.testing.expectEqual(0x3fbf, apu.lfsr);
+    apu.run(0x8, null);
+    try expectEqual(0x3fbf, apu.lfsr);
     apu.write(0xff21, 0);
-    try std.testing.expectEqual(0xf0, apu.read(0xff26));
+    try expectEqual(0xf0, apu.read(0xff26));
 }
 
 test "exact 48 kHz and oldest frame eviction" {
@@ -580,11 +934,11 @@ test "exact 48 kHz and oldest frame eviction" {
         apu.tick(32768, 0, 0);
         total += apu.drain(&out);
     }
-    try std.testing.expectEqual(sample_rate, total);
+    try expectEqual(sample_rate, total);
     for (0..12) |_| apu.tick(32768, 1, -1);
     apu.tick(88, 2, -2);
-    try std.testing.expectEqual(capacity, apu.drain(&out));
-    try std.testing.expectEqual([2]i16{ 1, -1 }, out[capacity - 2]);
-    try std.testing.expectEqual([2]i16{ 2, -2 }, out[capacity - 1]);
-    try std.testing.expectEqual(0, apu.drain(&out));
+    try expectEqual(capacity, apu.drain(&out));
+    try expectEqual([2]i16{ 1, -1 }, out[capacity - 2]);
+    try expectEqual([2]i16{ 2, -2 }, out[capacity - 1]);
+    try expectEqual(0, apu.drain(&out));
 }

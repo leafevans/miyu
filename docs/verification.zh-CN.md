@@ -20,15 +20,8 @@ python tools/test_exchange.py
 python tools/mgba_compare.py --core /path/to/mgba_libretro.dll
 zig build regress -Doptimize=ReleaseFast -- .zig-cache/mgba/cinema/gb/acid
 python tools/cinema.py .zig-cache/mgba/cinema/gba --bgr555
-```
 
-`stability.py` 对比连续 3600 帧与第 1800 帧重启恢复的音视频摘要及最终状态。`test_battery.py` 检查原档保护。`mgba_compare.py` 需要 Pillow 和外部 libretro mGBA 核心，对照指定帧每通道 5 位颜色，不代表完整兼容率。
 
-本地 Mooneye acceptance：66 通过、9 不支持。独立 mGBA Suite r94：6,660/6,998，排除手动视频项。即时存档 v7 与旧版不兼容，电池存档不变。
-
-`bench` 预热 10 帧，取 5 组各 60 帧的单帧耗时中位数；GB HALT 对比只预热 1 帧。合成负载不代表游戏性能。`regress` 需要外部 dmg-acid2 和 cgb-acid2 ROM，核对 ROM 的 SHA-256，并用 mGBA Cinema 参考图校验第 30 帧 RGB24 摘要。
-
-仿射参考点逐行更新，精灵按扫描线预算绘制，不模拟行内变化。`2d-wrap` 和 `keyirq` 严格匹配；混色用例在 5 位精度下通过，RGB24 有 1 级色差。
 
 ## 卡带与状态格式
 
@@ -40,7 +33,7 @@ python tools/cinema.py .zig-cache/mgba/cinema/gba --bgr555
 
 普通存档为原始 RAM。MBC3 时钟和带 SIIRTC 标记的卡带分别追加 20 和 24 字节的 Miyu 时钟数据，不是即时存档。`saveSize`、`loadSave` 和 `writeSave` 由调用方提供缓冲与 Unix 秒数。Flash 和 EEPROM 暂不模拟写入忙周期。
 
-`Core.saveState` 返回调用者拥有的缓冲，`Core.loadState` 在临时机器中校验后恢复。版本 7 按小端逐字段保存，包含有效音频队列，不嵌入 ROM 或固件。恢复需匹配机型、ROM、固件及格式版本。仅加载可信文件；BLAKE3 校验不等于来源认证。`--state-in` 不能和 `--save` 同用。
+`Core.saveState` 返回调用者拥有的缓冲，`Core.loadState` 在临时机器中校验后恢复。版本 8 按小端逐字段保存，包含有效音频队列，不嵌入 ROM 或固件。恢复需匹配机型、ROM、固件及格式版本。仅加载可信文件；BLAKE3 校验不等于来源认证。`--state-in` 不能和 `--save` 同用。
 
 ## 会话与外设
 
@@ -73,3 +66,7 @@ GBA 支持 `Halt`、`IntrWait` 和 `VBlankIntrWait` 三个 BIOS 调用。后两�
 HLE 包括仿射、BitUnPack、LZ77、Huffman、RLE、差分解码、RegisterRamReset、SoundBias 和 MidiKey2Freq。同步解压上限为 256 KiB，耗时为近似值。
 
 CPU 和 DMA 共享 WAITCNT。HALT 推进到定时器或 LCD 事件，DMA 启动按 3 周期、IRQ 延迟按 7 周期建模。流水线和总线仲裁仍有近似。
+
+GB/GBC APU 使用 half-dot 时间戳和懒结算的通道相位；帧序列器跟随 DIV 下降沿（含 DIV 重置与 CGB 倍速切换），并建模 NRx2 zombie 写入、sweep 重启、wave RAM 访问窗口、DMG 触发腐蚀与首采样延迟。GBA 定时器从停止使能时加一个启动时钟偏移；DMA 与 IWRAM 执行并行推进；清除 IRQ 屏蔽的 MSR 等待 7 周期传播延迟。这些改动使 GBA Suite 达到 6,985/6,998：Timing 2,020/2,020、Timer count-up 935/936、Multiply long 72/72、DMA 1,244/1,244、Misc 4/12、SIO R/W 90/90。同机 NanoBoyAdvance 参考为 6,915/7,002（Timer 936/936、Multiply long 72/72、Timing 2,020/2,020、Misc 5/12）。
+
+GBA HLE BIOS 对齐 mGBA 的 stub 表：未知、SoundDriver 与 MusicPlayer 调用安全返回；RegisterRamReset 清两个 wave bank；CpuSet/FastSet 破坏 r3；BitUnPack/Huffman 接受 mGBA 的范围；SOUNDCNT_X 关闭时 SOUND1-4 读回 0。按标题的卡带 override 取自 mGBA，自动选择存档类型及 RTC、太阳能、陀螺仪、倾斜、震动或 e-Reader 硬件；倾斜用 SRAM 窗口寄存器协议，震动驱动 GPIO bit 3。PPU 建模 STEREOCNT 绿色交换、滚动/BLDY/窗口回读掩码与逐行 BG 使能管线；整行仍在 HBlank 合成，因此行中写寄存器不会从写入点起改变当前行剩余像素。CGB 侧 HDMA 在 HDMA5 中反映块/运行状态，并处理源/目标对齐、VRAM 源拒绝、mode 0 立即块与 LCD 关闭时只传一块；进入 VBlank 时 OAM STAT 触发一次；启动后 I/O、DIV 与 HRAM 跟随 CGB boot ROM；向 MBC3 RTC latch 写 0 会释放锁存。

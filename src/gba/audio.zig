@@ -34,7 +34,7 @@ const Fifo = struct {
 const Psg = @import("../audio.zig");
 
 /// GB PSG state, silent until SOUNDCNT_X enables it.
-psg: Psg = .{ .powered = false, .regs = @splat(0) },
+psg: Psg = .{ .powered = false, .regs = @splat(0), .gba_style = true },
 /// One 32-byte FIFO per Direct Sound channel.
 fifo: [2]Fifo = @splat(.{}),
 /// True while the SOUNDCNT_X master enable (bit 7) is set.

@@ -7,11 +7,10 @@ Changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 ### Added
 
 - Expose `miyu-core` for embedding without session features. Keep the existing `miyu` API and CLI.
-- Add special GB mappers, e-Reader, local four-player transfers, UART, JoyBus, expanded cheats and SPS/XPS/GSV exchange. Snapshot v7 replaces v6.
+- Add special GB mappers, e-Reader, local four-player transfers, UART, JoyBus, expanded cheats and SPS/XPS/GSV exchange. Snapshot v8 replaces v7.
 - Add session controls, rewind, movies, slots, ROM patches, cheats, debugging, local link and cartridge devices. Snapshot v6 adds peripheral state.
-- Add Blargg, Mooneye and mGBA test runners, ARM edge cases and GBA BIOS affine and decompression services.
+- Add Blargg and Mooneye test runners, ARM edge cases and GBA BIOS affine and decompression services.
 - Add versioned save states with cartridge and firmware identity checks and deterministic replay tests.
-- Add Windows ROM workload comparisons with the mGBA libretro core.
 - GB/GBC battery RAM, GBA SRAM, Flash, EEPROM and cartridge clocks with opt-in atomic CLI saves.
 - 48 kHz stereo PCM from GB and GBA PSG channels and GBA timer-driven Direct Sound FIFOs.
 - GBA text and affine backgrounds, regular and transformed sprites, windows, mosaic, alpha blending and brightness effects.
@@ -30,13 +29,20 @@ Changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ### Changed
 
+- Rework the GB/GBC APU around half-dot timestamps: lazy channel settlement, a DIV-driven frame sequencer, NRx2 zombie and sweep rules, wave-RAM windows, DMG wave corruption and CGB PCM readback. Blargg sound reaches 23/24.
+- Model the ARM7TDMI Booth carry for S multiplies, GBA DMA overlap with IWRAM execution, DMA count latching and timer enable phase. GBA Suite reaches 6,985/6,998 (NanoBoyAdvance reference: 6,915/7,002).
+- Match GBA HLE BIOS behavior more closely: unknown, SoundDriver and MusicPlayer SWIs are safe stubs, RegisterRamReset clears both wave banks, CpuSet/FastSet clobber r3, BitUnPack and Huffman accept the full depth and width ranges, and SOUND1-4 reads gate on SOUNDCNT_X.
+- Add per-title GBA cartridge overrides for save type and RTC/solar/gyro/tilt/rumble/e-Reader hardware, with tilt register-window and rumble GPIO models.
+- Model GBA PPU `STEREOCNT` green swap, video-register readback masks and clamps, and the scanline layer-enable pipeline. Cinema BGR555 stays 3/3 and the GREENSWAP/mid-frame probes pass.
+- Add CGB HDMA block/active reporting and address masking, VBlank OAM STAT entry, post-boot CGB I/O/DIV/HRAM state and MBC3 RTC latch release.
+- Classify SameSuite ROMs by their CGB header flag and raise the suite runner's default frame budget to 3,600 so slow Blargg cases are not reported as timeouts.
 - Document module roles, ownership, error conditions and hardware notes across the Zig sources.
 - Reduce stack pressure during initialization and rewind on Windows.
 - Model protected GBA BIOS reads, SWI dispatch and DMA bus handoff. Snapshot v6 includes the BIOS prefetch latch.
 - Refine ARM prefetch, timer IRQs, BIOS transfers, audio triggers and GB rendering. Add standalone SIO and replay smoke tests. Snapshot v3 replaces v2.
 - Improve DMG boot, DMA, LCD, GBA interrupt timing, BIOS services and audio. Add HuC1, MBC30 and rumble state.
 - Snapshot version 2 replaces version 1. Battery files are unaffected.
-- Correct timer reload and interrupt stack timing, protect existing EEPROM sizes, and add hardware, replay and mGBA comparison probes.
+- Correct timer reload and interrupt stack timing, protect existing EEPROM sizes, and add hardware and replay probes.
 - Model CGB double speed, staged LCD and DMA transfers, GBA event-driven HALT, IRQ delay and pipeline refill.
 - GBA DMA now stalls CPU execution and advances one transfer unit at a time, with channel preemption, blanking repeats and completion interrupts.
 - Streamline hot paths: lazy SM83 interrupt checks, fewer ARM status writes, hoisted timer and pixel work, and smaller lookup tables.

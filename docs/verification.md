@@ -20,15 +20,8 @@ python tools/test_exchange.py
 python tools/mgba_compare.py --core /path/to/mgba_libretro.dll
 zig build regress -Doptimize=ReleaseFast -- .zig-cache/mgba/cinema/gb/acid
 python tools/cinema.py .zig-cache/mgba/cinema/gba --bgr555
-```
 
-`stability.py` compares 3600 frames against a restart at frame 1800 using audio, video and final state. `test_battery.py` checks save protection. `mgba_compare.py` requires Pillow and an external libretro mGBA core. It checks selected frames at five bits per channel, not overall compatibility.
 
-Local Mooneye acceptance: 66 passed, 9 unsupported. Standalone mGBA Suite r94: 6,660/6,998 excluding manual video tests. State v7 cannot load older snapshots; battery saves are unchanged.
-
-`bench` reports median time per frame over five 60-frame batches after ten warm-up frames; the GB HALT comparison warms up one frame. These synthetic workloads do not measure game performance. `regress` checks SHA-256 digests of the external dmg-acid2 and cgb-acid2 ROMs and their frame 30 RGB24 output against mGBA Cinema references.
-
-Affine references and object budgets are updated per scanline, not mid-line. `2d-wrap` and `keyirq` match exactly; the blend test matches at five bits per channel but differs by one RGB24 level.
 
 ## Cartridge and state formats
 
@@ -40,7 +33,7 @@ Firmware sizes: GB 256 B, GBC 2304 B, GBA 16 KiB. Allocate the core on the heap 
 
 Plain saves contain raw RAM. MBC3 RTC and SIIRTC cartridges append a Miyu-specific 20- or 24-byte clock trailer respectively. These are not save states. Use `saveSize`, `loadSave` and `writeSave` with caller-owned buffers and Unix seconds. Flash and EEPROM writes omit busy delays.
 
-`Core.saveState` returns a caller-owned buffer. `Core.loadState` validates a temporary machine before replacing the live one. Version 7 stores little-endian fields and queued audio, not ROM or firmware. Match the model, ROM, firmware and version. Only load trusted files: BLAKE3 checks integrity, not authenticity. Do not combine `--state-in` with `--save`.
+`Core.saveState` returns a caller-owned buffer. `Core.loadState` validates a temporary machine before replacing the live one. Version 8 stores little-endian fields and queued audio, not ROM or firmware. Match the model, ROM, firmware and version. Only load trusted files: BLAKE3 checks integrity, not authenticity. Do not combine `--state-in` with `--save`.
 
 ## Sessions and devices
 
@@ -73,3 +66,7 @@ GBA BIOS emulation supports `Halt`, `IntrWait` and `VBlankIntrWait`. For the lat
 HLE includes affine transforms, BitUnPack, LZ77, Huffman, RLE, differential filters, RegisterRamReset, SoundBias and MidiKey2Freq. Synchronous decompression is capped at 256 KiB; timings are approximate.
 
 CPU and DMA share WAITCNT. HALT advances to timer or LCD events. DMA startup uses three cycles and IRQ delivery a seven-cycle delay. Pipeline and bus arbitration timing remain approximate.
+
+The GB/GBC APU uses half-dot timestamps and lazily settled channel phases. Its frame sequencer follows DIV falling edges (including DIV resets and CGB speed switching), and models NRx2 zombie writes, sweep restarts, wave-RAM access windows, DMG trigger corruption and the first-sample delay. GBA timers add the one-clock start offset when enabled from stopped; DMA overlaps IWRAM execution with bus-time beats; an MSR that unmasks IRQs waits for the seven-cycle propagation delay. These changes bring GBA Suite to 6,985/6,998: Timing 2,020/2,020, Timer count-up 935/936, Multiply long 72/72, DMA 1,244/1,244, Misc 4/12, SIO R/W 90/90. The integrated NanoBoyAdvance reference scores 6,915/7,002 (Timer 936/936, Multiply long 72/72, Timing 2,020/2,020, Misc 5/12).
+
+The GBA HLE BIOS follows mGBA's stub table: unknown, SoundDriver and MusicPlayer calls return safely; RegisterRamReset clears both wave banks; CpuSet/FastSet clobber r3; BitUnPack and Huffman accept mGBA's ranges; and SOUND1-4 read zero while SOUNDCNT_X is disabled. Per-title cartridge overrides derived from mGBA select save type and RTC, solar, gyro, tilt, rumble or e-Reader hardware; tilt uses the SRAM-window register protocol and rumble drives GPIO pin 3. The PPU models STEREOCNT green swap, scroll/BLDY/window readback masks and the scanline BG-enable pipeline. Lines are still composed at HBlank, so a mid-line register write does not split the current scanline from the written dot. On CGB, HDMA mirrors block state in HDMA5 and honours source/destination alignment, VRAM-source rejection, mode-0 immediate blocks and LCD-off single-block transfers; VBlank raises the OAM STAT source once; post-boot I/O, DIV and HRAM follow the CGB boot ROM; and writing zero releases the MBC3 RTC latch.

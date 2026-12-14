@@ -228,3 +228,63 @@ test "GBA probe: re-enabling IE preserves the pending IRQ deadline" {
     try eq(3, try c.step());
     try eq(0x18, c.pc());
 }
+
+test "GBA probe: RegisterRamReset clears both wave banks and disables sound" {
+    const c = try testing.allocator.create(Core);
+    defer testing.allocator.destroy(c);
+    c.* = try .init(.gba, &.{ 0, 0, 0, 0 });
+    const b = &c.gba.bus;
+    b.audio.dac.cpu_wave = @splat(0xaa);
+    b.audio.psg.wave = @splat(0xbb);
+    var regs = [4]u32{ 0x40, 0, 0, 0 };
+    _ = try b.swi(1, &regs);
+    try testing.expectEqualSlices(u8, &@as([16]u8, @splat(0)), &b.audio.dac.cpu_wave);
+    try testing.expectEqualSlices(u8, &@as([16]u8, @splat(0)), &b.audio.psg.wave);
+    try testing.expect(!b.audio.enabled);
+}
+
+test "GBA probe: sound registers read zero while SOUNDCNT_X is clear" {
+    const c = try testing.allocator.create(Core);
+    defer testing.allocator.destroy(c);
+    const rom = [_]u8{
+        0x08, 0x00, 0x9f, 0xe5, // ldr r0, [pc, #8] -> 0x04000060
+        0xb0, 0x10, 0xd0, 0xe1, // ldrh r1, [r0]
+        0xb2, 0x20, 0xd0, 0xe1, // ldrh r2, [r0, #2]
+        0xb4, 0x30, 0xd0, 0xe1, // ldrh r3, [r0, #4]
+        0x60, 0x00, 0x00, 0x04,
+    };
+    c.* = try .init(.gba, &rom);
+    const b = &c.gba.bus;
+    b.write16(0x04000060, 0xffff);
+    b.write16(0x04000062, 0xffff);
+    b.write16(0x04000064, 0xffff);
+    for (0..4) |_| _ = try c.step();
+    try eq(0, c.gba.cpu.r[1]);
+    try eq(0, c.gba.cpu.r[2]);
+    try eq(0, c.gba.cpu.r[3]);
+    b.write16(0x04000084, 0x80);
+    b.write16(0x04000060, 0xffff);
+    b.write16(0x04000062, 0xffff);
+    b.write16(0x04000064, 0xffff);
+    c.gba.cpu.r[15] = 0x08000000;
+    c.gba.cpu.r[1] = 0;
+    c.gba.cpu.r[2] = 0;
+    c.gba.cpu.r[3] = 0;
+    for (0..4) |_| _ = try c.step();
+    try eq(0x007f, c.gba.cpu.r[1]);
+    try eq(0xffc0, c.gba.cpu.r[2]);
+    try eq(0x4000, c.gba.cpu.r[3]);
+}
+
+test "GBA probe: CpuSet SWI clobbers r3 with 0x170" {
+    const c = try testing.allocator.create(Core);
+    defer testing.allocator.destroy(c);
+    c.* = try .init(.gba, &.{ 0, 0, 0x0b, 0xef }); // swi 0x0b
+    c.gba.cpu.r[0] = 0x02000000;
+    c.gba.cpu.r[1] = 0x03000000;
+    c.gba.cpu.r[2] = 8;
+    c.gba.cpu.r[3] = 0x1234;
+    _ = try c.step();
+    try eq(0x170, c.gba.cpu.r[3]);
+    try eq(0x08000004, c.pc());
+}

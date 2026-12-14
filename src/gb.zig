@@ -80,6 +80,10 @@ hblank_dma: bool = false,
 hdma_left: u8 = 0,
 /// Toggles each dot so one 16-byte HDMA block takes 32 dots.
 hdma_half: bool = false,
+/// Blocks still queued for the active HDMA/GDMA transfer (up to 128).
+hdma_steps: u8 = 0,
+/// True while a block is actively being copied (GDMA or an HDMA block).
+hdma_on: bool = false,
 /// CGB half-dot remainder carried between ticks at double speed.
 half_dot: u1 = 0,
 /// Remaining steps of the CGB speed-switch settling period entered through STOP.
@@ -100,6 +104,18 @@ rtc_cycles: u32 = 0,
 const reloaded = 0xff; // Marks the last T-cycle of a TIMA reload, once TMA has been copied.
 // TAC clock select masks: 4096, 262144, 65536 and 16384 Hz.
 const timer_masks = [4]u16{ 512, 8, 32, 128 };
+
+// Post-boot HRAM left by the CGB boot ROM.
+const cgb_bios_hram = [127]u8{
+    0xCE, 0xED, 0x66, 0x66, 0xCC, 0x0D, 0x00, 0x0B, 0x03, 0x73, 0x00, 0x83, 0x00, 0x0C, 0x00, 0x0D,
+    0x00, 0x08, 0x11, 0x1F, 0x88, 0x89, 0x00, 0x0E, 0xDC, 0xCC, 0x6E, 0xE6, 0xDD, 0xDD, 0xD9, 0x99,
+    0xBB, 0xBB, 0x67, 0x63, 0x6E, 0x0E, 0xEC, 0xCC, 0xDD, 0xDC, 0x99, 0x9F, 0xBB, 0xB9, 0x33, 0x3E,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x71, 0x02, 0x4D, 0x01, 0xC1, 0xFF, 0x0D, 0x00, 0xD3, 0x05, 0xF9, 0x00, 0x00,
+};
 
 /// Switches to an unlicensed mapper and recomputes RAM size from the cartridge header.
 pub fn setMapper(self: *Self, kind: unl.Kind) void {
@@ -170,16 +186,36 @@ pub fn initWithMapper(rom: []const u8, cgb: bool, override: ?unl.Kind) !Self {
         else => {},
     }
     self.audio.cgb = cgb;
-    if (!cgb) {
-        // The DMG boot chime has decayed, but channel 1 remains enabled.
-        self.audio.regs[1] = 0x80;
-        self.audio.regs[2] = 0xf3;
-        self.audio.voices[0].active = true;
-    }
+    // The bus clocks the PSG frame sequencer from DIV falling edges.
+    self.audio.external_frame = true;
+    // Post-boot sound state (DMG and CGB): the boot chime has decayed, but
+    // channel 1 remains enabled with NR11=0x80/NR12=0xF3, so NR52 reads 0xF1.
+    self.audio.regs[1] = 0x80;
+    self.audio.regs[2] = 0xf3;
+    self.audio.voices[0].active = true;
     self.io[0x0f] = 1;
     self.io[0x46] = 0xff;
     self.io[0x55] = 0xff;
     self.io[0x70] = 1;
+    if (cgb) {
+        // CGB post-boot state: the boot ROM leaves DIV at 0x2F, the HDMA registers
+        // at 0xFF, palette indices at 0x80/0x00 and its own HRAM image. Switching a
+        // CGB to DMG compatibility for DMG-only carts is left to the caller's model
+        // choice; only the silent hardware state is initialised here.
+        self.divider = 0x2f00;
+        self.io[0x00] = 0xff;
+        self.io[0x4f] = 0;
+        self.io[0x50] = 0xff;
+        self.io[0x51] = 0xff;
+        self.io[0x52] = 0xff;
+        self.io[0x53] = 0xff;
+        self.io[0x54] = 0xff;
+        self.io[0x68] = 0x80;
+        self.io[0x6a] = 0;
+        self.video.index[0] = 0x80;
+        self.video.index[1] = 0;
+        self.io[0x80..0xff].* = cgb_bios_hram;
+    }
     return self;
 }
 
@@ -299,7 +335,11 @@ fn select(self: *Self, addr: u16, v: u8) void {
         else => if (self.mapper == .mbc1 or self.mapper == .mbc1m) {
             self.ram_mode = v & 1 != 0;
         } else if (self.hasClock()) {
-            if (self.latch_cmd == 0 and v == 1) {
+            // A 0-to-1 write latches a snapshot; writing 0 releases it so later
+            // reads return the running RTC again.
+            if (v == 0) {
+                self.latched = false;
+            } else if (v == 1 and self.latch_cmd == 0) {
                 self.snapshot = self.rtc;
                 self.latched = true;
             }
@@ -422,13 +462,21 @@ fn readMapped(self: *Self, addr: u16) u8 {
         0xa000...0xbfff => self.cartRam(addr, null),
         0xc000...0xfdff => self.workRam(addr).*,
         0xff00 => self.joypad(),
-        0xff02 => self.io[2] | @as(u8, if (self.video.cgb) 0x7c else 0x7e),
+        0xff02 => self.io[2] | 0x7e,
         0xff04 => @truncate(self.divider >> 8),
         0xff07 => self.io[7] | 0xf8,
         0xff0f => self.io[15] | 0xe0,
         0xff4d => if (self.video.cgb) self.io[0x4d] | 0x7e else 0xff,
+        0xff51...0xff54 => if (self.video.cgb) self.io[addr & 255] else 0xff,
         0xff55 => if (self.video.cgb) self.io[0x55] else 0xff,
+        0xff56 => if (self.video.cgb) 0x3e else 0xff,
+        0xff6c => if (self.video.cgb) self.io[0x6c] | 0xfe else 0xff,
         0xff70 => if (self.video.cgb) self.io[0x70] | 0xf8 else 0xff,
+        0xff72 => if (self.video.cgb) self.io[0x72] else 0xff,
+        0xff73 => if (self.video.cgb) self.io[0x73] else 0xff,
+        0xff75 => if (self.video.cgb) self.io[0x75] | 0x8f else 0xff,
+        0xff76 => if (self.video.cgb) self.audio.pcm(false) else 0xff,
+        0xff77 => if (self.video.cgb) self.audio.pcm(true) else 0xff,
         0xff10...0xff3f => self.audio.read(addr),
         0xff01, 0xff05, 0xff06, 0xff46, 0xff80...0xffff => self.io[addr & 255],
         else => 0xff,
@@ -461,8 +509,10 @@ pub fn write(self: *Self, addr: u16, v: u8) void {
         },
         0xff04, 0xff07 => {
             const old = self.timerHigh();
+            const old_div = self.divider;
             if (addr == 0xff04) self.divider = 0 else reg.* = v & 7;
             if (old and !self.timerHigh()) self.increment();
+            if (addr == 0xff04) self.audio.divReset(old_div, self.speed());
         },
         0xff05 => {
             if (self.reload == reloaded) return;
@@ -480,26 +530,60 @@ pub fn write(self: *Self, addr: u16, v: u8) void {
         0xff4d => if (self.video.cgb) {
             reg.* = (reg.* & 0x80) | (v & 1);
         },
-        0xff51...0xff54 => if (self.video.cgb) {
+        0xff51...0xff54, 0xff6c, 0xff72...0xff75 => if (self.video.cgb) {
             reg.* = v;
         },
         0xff55 => if (self.video.cgb) {
-            if (reg.* < 128 and v < 128) {
-                reg.* |= 128;
+            // Writing with bit 7 clear while an HBlank transfer is armed cancels
+            // it; the low seven bits reload the remaining block count and bit 7
+            // of HDMA5 reads back set.
+            if (v & 0x80 == 0 and self.hblank_dma) {
+                self.hdma_steps = (v & 0x7f) + 1;
+                self.hblank_dma = false;
+                self.hdma_on = false;
+                self.hdma_left = 0;
+                self.syncHdma55();
                 return;
             }
-            reg.* = v & 127;
+            // The source is aligned to 16 bytes; a source inside VRAM is invalid
+            // and rejects the write (HDMA5 reads back with bit 7 set).
+            const src: u16 = (@as(u16, self.io[0x51]) << 8 | self.io[0x52]) & 0xfff0;
+            if (src >= 0x8000 and src < 0xa000) {
+                self.io[0x55] = v | 0x80;
+                return;
+            }
+            self.hdma_steps = (v & 0x7f) + 1;
+            // Mask the destination to VRAM (0x8000-0x9FF0) and the source low
+            // nibble, as the hardware does when a transfer starts.
             self.io[0x52] &= 0xf0;
-            self.io[0x53] &= 31;
+            self.io[0x53] = (self.io[0x53] & 0x1f) | 0x80;
             self.io[0x54] &= 0xf0;
-            self.hblank_dma = v >= 128 and self.video.lcdc & 128 != 0;
             self.hdma_half = false;
-            if (!self.hblank_dma or self.video.mode == 0) self.hdma_left = 16;
+            self.hdma_left = 0;
+            if (v & 0x80 != 0) {
+                self.hblank_dma = true;
+                self.hdma_on = false;
+                // Starting during mode 0 (which also reads as 0 while the LCD is
+                // off) transfers the first block immediately; the rest wait for
+                // HBlank, so a stopped LCD leaves it mid-transfer.
+                if (self.video.mode == 0) self.startHdmaBlock();
+            } else {
+                self.hblank_dma = false;
+                self.startHdmaBlock();
+            }
+            self.syncHdma55();
         },
         0xff70 => if (self.video.cgb) {
             reg.* = v & 7;
         },
-        0xff10...0xff3f => self.audio.write(addr, v),
+        0xff10...0xff3f => {
+            const was_powered = self.audio.powered;
+            self.audio.write(addr, v);
+            // Powering the APU on while DIV bit 4 (bit 5 at double speed) is
+            // set swallows the first frame-sequencer step.
+            if (addr == 0xff26 and !was_powered and self.audio.powered and
+                self.divider & (@as(u16, 0x1000) << self.speed()) != 0) self.audio.frame_skip = true;
+        },
         0xff01, 0xff0f, 0xff80...0xffff => reg.* = v,
         else => {},
     }
@@ -586,7 +670,7 @@ pub fn step(self: *Self, cpu: *Cpu) !u8 {
     if (self.switch_wait != 0) {
         self.switch_wait -= 1;
         const dots = @as(u8, 4) >> (shift ^ 1);
-        self.tickBase(dots);
+        self.tickBase(dots, self.divider, 0);
         return dots;
     }
     if (self.hdma_left != 0) {
@@ -599,6 +683,22 @@ pub fn step(self: *Self, cpu: *Cpu) !u8 {
     return cycles >> shift;
 }
 
+/// Mirrors the HDMA state into HDMA5 as the hardware reports it: bit 7 is set
+/// when idle, bits 0-6 hold blocks remaining minus one. Steps == 0 wraps to
+/// 0x7F, which is also the idle readback (0xFF).
+fn syncHdma55(self: *Self) void {
+    self.io[0x55] = (if (self.hdma_on or self.hblank_dma) @as(u8, 0) else 0x80) |
+        ((self.hdma_steps -% 1) & 0x7f);
+}
+
+/// Starts copying one 16-byte HDMA block (or the next GDMA block).
+fn startHdmaBlock(self: *Self) void {
+    if (self.hdma_steps == 0) return;
+    self.hdma_on = true;
+    self.hdma_left = 16;
+    self.hdma_half = false;
+}
+
 fn copyByte(self: *Self) void {
     const src = @as(u16, self.io[0x51]) << 8 | self.io[0x52];
     const dst = @as(u16, self.io[0x53]) << 8 | self.io[0x54];
@@ -608,10 +708,25 @@ fn copyByte(self: *Self) void {
     self.io[0x53] = @truncate((dst +% 1) >> 8);
     self.io[0x54] +%= 1;
     self.hdma_left -= 1;
-    if (self.hdma_left == 0) {
-        self.io[0x55] -%= 1;
-        if (self.io[0x55] < 128 and !self.hblank_dma) self.hdma_left = 16;
+    if (self.hdma_left != 0) return;
+    self.hdma_steps -= 1;
+    if (self.hdma_steps == 0) {
+        // Transfer complete: HDMA5 reads 0xFF and HDMA1-4 hold the final addresses.
+        self.hdma_on = false;
+        self.hblank_dma = false;
+        self.io[0x51] = @truncate(src +% 1 >> 8);
+        self.io[0x52] = @truncate(src +% 1);
+        self.io[0x53] = @truncate((dst +% 1) >> 8);
+        self.io[0x54] = @truncate(dst +% 1);
+    } else if (self.hblank_dma) {
+        // Armed HBlank: stop at the block boundary and wait for the next mode 0.
+        self.hdma_on = false;
+    } else {
+        // GDMA keeps the CPU blocked and starts the next block immediately.
+        self.hdma_left = 16;
+        self.hdma_half = false;
     }
+    self.syncHdma55();
 }
 
 fn timerHigh(self: *Self) bool {
@@ -641,6 +756,7 @@ fn second(self: *Self) void {
 /// At CGB double speed the internal dot count advances by half as much, with the
 /// remainder carried in `half_dot`.
 pub fn tick(self: *Self, cycles: u8) void {
+    const old_div = self.divider;
     const total = @as(u16, cycles) + self.half_dot;
     const dots: u8 = @intCast(total >> self.speed());
     self.half_dot = @truncate(total & self.speed());
@@ -692,19 +808,32 @@ pub fn tick(self: *Self, cycles: u8) void {
             }
         }
     }
-    self.tickBase(dots);
+    self.tickBase(dots, old_div, cycles);
 }
 
-fn tickBase(self: *Self, dots: u8) void {
-    self.audio.tick(dots, 0, 0);
+fn tickBase(self: *Self, dots: u8, old_div: u16, advance: u16) void {
+    // Split the audio tick around a DIV falling edge so the PSG frame sequencer
+    // is clocked at the exact half-dot. Edges occur every 8192 dots (16384 in
+    // double speed), so at most one fits in one bus tick.
+    const speed_bit = self.speed();
+    const period: u16 = @as(u16, 0x2000) << speed_bit;
+    const total_units: u32 = @as(u32, dots) * 2;
+    if (advance != 0 and (old_div & (period - 1)) + advance >= period) {
+        const distance: u32 = @as(u32, period) - @as(u32, old_div & (period - 1));
+        const edge_units: u32 = distance * (@as(u32, 2) >> speed_bit);
+        if (edge_units <= total_units) {
+            self.audio.tickUnitsGb(@intCast(edge_units));
+            self.audio.frameEdge();
+            self.audio.tickUnitsGb(@intCast(total_units - edge_units));
+        } else {
+            self.audio.tickUnitsGb(@intCast(total_units));
+            self.audio.frameEdge();
+        }
+    } else self.audio.tickUnitsGb(@intCast(total_units));
     self.tickClock(dots);
     if (self.io[0x55] >= 128) {
         self.io[15] |= self.video.tick(dots);
         return;
-    }
-    if (self.video.lcdc & 128 == 0) {
-        self.hblank_dma = false;
-        if (self.hdma_left == 0) self.hdma_left = 16;
     }
     for (0..dots) |_| {
         if (self.hdma_left != 0) {
@@ -713,8 +842,9 @@ fn tickBase(self: *Self, dots: u8) void {
         }
         const mode = self.video.mode;
         self.io[15] |= self.video.tick(1);
-        if (mode == 3 and self.video.mode == 0 and self.hblank_dma and self.io[0x55] < 128)
-            self.hdma_left = 16;
+        // An armed HBlank transfer starts a block at each mode 3 -> mode 0 edge.
+        if (mode == 3 and self.video.mode == 0 and self.hblank_dma and
+            self.hdma_left == 0 and self.hdma_steps != 0) self.startHdmaBlock();
     }
 }
 
@@ -855,6 +985,7 @@ test "GDMA holds CPU for 32 dots at either speed and wraps VRAM" {
         bus.io[0x4d] = @intCast(128 * shift);
         bus.write(0xc010, 42);
         bus.write(0xff51, 0xc0);
+        bus.write(0xff52, 0x00);
         bus.write(0xff53, 0xff);
         bus.write(0xff54, 0xff);
         bus.write(0xff55, 1);
@@ -869,6 +1000,9 @@ test "HBlank DMA waits for transfer completion and cancels between blocks" {
     var bus = try init(&rom, true);
     bus.write(0xc000, 42);
     bus.write(0xff51, 0xc0);
+    bus.write(0xff52, 0x00);
+    bus.write(0xff53, 0x00);
+    bus.write(0xff54, 0x00);
     bus.write(0xff55, 0x81);
     bus.tick(253);
     try expect(bus.hdma_left == 16 and bus.video.vram[0][0] == 0);
@@ -1077,7 +1211,75 @@ test "DMA bypasses CPU video locks" {
     bus.tick(88);
     bus.write(0xff4f, 1);
     bus.write(0xff51, 0xc0);
+    bus.write(0xff52, 0x00);
+    bus.write(0xff53, 0x00);
+    bus.write(0xff54, 0x00);
     bus.write(0xff55, 0);
     bus.tick(32);
     try expect(bus.video.vram[1][0] == 42 and bus.read(0xff55) == 255);
+}
+
+test "CGB post-boot IO, DIV, HRAM and sound state" {
+    const rom: [0x8000]u8 = @splat(0);
+    var bus = try init(&rom, true);
+    try expect(bus.read(0xff04) == 0x2f);
+    try expect(bus.read(0xff00) == 0xff and bus.read(0xff02) == 0x7e);
+    try expect(bus.read(0xff0f) == 0xe1);
+    try expect(bus.read(0xff11) == 0xbf and bus.read(0xff12) == 0xf3 and bus.read(0xff26) == 0xf1);
+    try expect(bus.read(0xff51) == 0xff and bus.read(0xff54) == 0xff and bus.read(0xff55) == 0xff);
+    try expect(bus.read(0xff68) == 0xc0 and bus.read(0xff6a) == 0x40 and bus.read(0xff70) == 0xf9);
+    try expect(bus.read(0xff56) == 0x3e and bus.read(0xff6c) == 0xfe);
+    try expect(bus.read(0xff72) == 0 and bus.read(0xff73) == 0 and bus.read(0xff75) == 0x8f);
+    try expect(bus.io[0x80] == 0xce and bus.io[0x86] == 0x00 and bus.io[0xfe] == 0x00);
+}
+
+test "HDMA address masks, readback, VRAM source rejection and LCD-off block" {
+    const rom: [0x8000]u8 = @splat(0);
+    var bus = try init(&rom, true);
+    for (0..16) |i| bus.write(0xc000 + @as(u16, @intCast(i)), @intCast(i + 1));
+    bus.write(0xff51, 0xc0);
+    bus.write(0xff52, 0x0f);
+    bus.write(0xff53, 0x68);
+    bus.write(0xff54, 0x0f);
+    try expect(bus.read(0xff51) == 0xc0 and bus.read(0xff52) == 0x0f);
+    try expect(bus.read(0xff53) == 0x68 and bus.read(0xff54) == 0x0f);
+    // A source inside VRAM is rejected and HDMA5 reads back with bit 7 set.
+    bus.write(0xff51, 0x80);
+    bus.write(0xff55, 0x00);
+    try expect(bus.read(0xff55) == 0x80 and bus.hdma_left == 0 and !bus.hdma_on);
+    // Restore the WRAM source and turn the LCD off. HBlank mode started while
+    // mode reads 0 transfers exactly one block, then waits for HBlank.
+    bus.write(0xff51, 0xc0);
+    bus.write(0xff40, 0x11);
+    bus.write(0xff55, 0x83);
+    try expect(bus.hdma_on and bus.hdma_left == 16);
+    bus.tick(32);
+    try expect(bus.hdma_left == 0 and !bus.hdma_on and bus.hblank_dma);
+    try expect(bus.read(0xff55) == 0x02);
+    try expect(bus.read(0xff51) == 0xc0 and bus.read(0xff52) == 0x10);
+    try expect(bus.read(0xff53) == 0x88 and bus.read(0xff54) == 0x10);
+    for (0..16) |i| try expect(bus.video.vram[0][0x800 + i] == i + 1);
+    try expect(bus.video.vram[0][0x810] == 0);
+    // Cancelling reloads the block count from the written low bits.
+    bus.write(0xff55, 0x00);
+    try expect(bus.read(0xff55) == 0x80 and !bus.hblank_dma);
+    for (0..3) |_| bus.tick(200);
+    try expect(bus.video.vram[0][0x810] == 0);
+}
+
+test "MBC3 RTC latch releases on a zero write" {
+    var rom: [0x8000]u8 = @splat(0);
+    rom[0x147] = 0x10;
+    var bus = try init(&rom, false);
+    bus.write(0x0000, 0x0a);
+    bus.write(0x4000, 8);
+    bus.write(0xa000, 5);
+    bus.write(0x6000, 0);
+    bus.write(0x6000, 1);
+    try expect(bus.latched and bus.read(0xa000) == 5);
+    bus.rtc_cycles = 4194300;
+    bus.tick(4);
+    try expect(bus.rtc[0] == 6 and bus.read(0xa000) == 5);
+    bus.write(0x6000, 0);
+    try expect(!bus.latched and bus.read(0xa000) == 6);
 }

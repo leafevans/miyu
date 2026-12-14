@@ -324,7 +324,10 @@ pub fn View(comptime Bus: type) type {
         fn ioHalf(self: *Self, address: u32) u16 {
             const offset = address & 0x00fffffe;
             return switch (offset) {
-                0x00...0x0e, 0x48, 0x4a, 0x50, 0x52, 0x60...0x8a, 0x90...0x9e, 0x100...0x10e, 0x120...0x12a, 0x130...0x134, 0x140, 0x150...0x158, 0x200...0x204, 0x208, 0x300 => self.bus.read16(address),
+                // Sound1-4 and SOUNDCNT_L read back zero while the master
+                // SOUNDCNT_X enable is clear.
+                0x60...0x80 => if (self.bus.read8(0x04000084) & 0x80 != 0) self.bus.read16(address) else 0,
+                0x00...0x0e, 0x48, 0x4a, 0x50, 0x52, 0x82...0x8a, 0x90...0x9e, 0x100...0x10e, 0x120...0x12a, 0x130...0x134, 0x140, 0x150...0x158, 0x200...0x204, 0x208, 0x300 => self.bus.read16(address),
                 0xb8, 0xc4, 0xd0, 0xdc, 0x136, 0x142, 0x15a, 0x206, 0x20a, 0x302 => 0,
                 0xba, 0xc6, 0xd2 => self.bus.read16(address) & 0xf7e0,
                 0xde => self.bus.read16(address) & 0xffe0,
@@ -359,7 +362,9 @@ pub fn View(comptime Bus: type) type {
         /// Writes one byte through the timed bus and charges the access.
         pub fn write8(self: *Self, addr: u32, value: u8) void {
             self.access(addr, 1, false);
+            self.bus.dma.cpu_write = true;
             self.bus.write8(addr, value);
+            self.bus.dma.cpu_write = false;
         }
 
         /// Reads one halfword through the timed bus and charges the access.
@@ -375,7 +380,9 @@ pub fn View(comptime Bus: type) type {
         /// Writes one halfword through the timed bus and charges the access.
         pub inline fn write16(self: *Self, addr: u32, value: u16) void {
             self.access(addr, 2, false);
+            self.bus.dma.cpu_write = true;
             self.bus.write16(addr, value);
+            self.bus.dma.cpu_write = false;
         }
 
         /// Reads one word through the timed bus and charges the access.
@@ -394,7 +401,9 @@ pub fn View(comptime Bus: type) type {
         /// Writes one word through the timed bus and charges the access.
         pub inline fn write32(self: *Self, addr: u32, value: u32) void {
             self.access(addr, 4, false);
+            self.bus.dma.cpu_write = true;
             self.bus.write32(addr, value);
+            self.bus.dma.cpu_write = false;
         }
     };
 }

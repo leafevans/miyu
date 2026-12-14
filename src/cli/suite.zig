@@ -172,7 +172,7 @@ pub fn main(init: std.process.Init) !void {
     }
     if (args.len < 3 or args.len > 5) return error.ExpectedSuiteRomFramesModel;
     const suite = std.meta.stringToEnum(Suite, args[1]) orelse return error.InvalidSuite;
-    const limit = if (args.len >= 4) try std.fmt.parseInt(u32, args[3], 10) else 600;
+    const limit = if (args.len >= 4) try std.fmt.parseInt(u32, args[3], 10) else 3600;
     var result: Result = .{ .model = if (args.len == 5) std.meta.stringToEnum(miyu.Model, args[4]) orelse return error.InvalidModel else if (suite == .mgba) .gba else if (std.ascii.endsWithIgnoreCase(args[2], ".gbc")) .gbc else .gb };
     run(init, suite, args[2], limit, &result) catch |err| result.finish(.unsupported, @errorName(err));
     try std.json.Stringify.value(result, .{}, out);
