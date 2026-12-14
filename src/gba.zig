@@ -7,7 +7,7 @@ const std = @import("std");
 const bios = @import("gba/bios.zig");
 const overrides = @import("gba/overrides.zig");
 const Timing = @import("gba/timing.zig");
-const EReader = @import("cartridge/ereader.zig").EReader;
+const EReader = @import("gba/ereader.zig").EReader;
 const Self = @This();
 // Frequently accessed execution state precedes the large backing stores.
 reader: ?EReader = null,

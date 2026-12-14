@@ -11,12 +11,13 @@ const GB = @import("gb.zig");
 const GBA = @import("gba.zig");
 
 // Wire layout: MIYU | version (LE16) | model | ROM and firmware digests (zero
-// when absent) | machine fields | BLAKE3 of every preceding byte. Version 9
+// when absent) | machine fields | BLAKE3 of every preceding byte. Version 10
 // hashes only live audio slots and leaves borrowed images out. Bump `version`
 // whenever a field order, width, enum tag or meaning changes.
-// Version 9 separates CGB hardware in DMG compatibility mode from DMG
-// hardware and records the new `cgb_hw` flags.
-const version = 9;
+// Version 10 nests the GB timer, serial, DMA and RTC peripheral state into
+// their `src/gb/` modules and keeps the v9 model tag (`cgb_hw` separates CGB
+// DMG compatibility mode from DMG hardware).
+const version = 10;
 const header = 71;
 const Digest = [32]u8;
 

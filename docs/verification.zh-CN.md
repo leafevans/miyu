@@ -22,7 +22,7 @@ zig build regress -Doptimize=ReleaseFast -- .zig-cache/mgba/cinema/gb/acid
 python tools/cinema.py .zig-cache/mgba/cinema/gba --bgr555
 ```
 
-本地最新结果：Mooneye 99 通过、14 不支持（SGB/MGB/AGB/DMG0/CGB0 机型变体与视觉测试）；acceptance 66 通过、9 不支持。Blargg 40 通过、1 失败（`dmg_sound/10`，mGBA 也 xfail）、0 超时。SameSuite 12 通过、62 失败、5 不支持。GBA Suite r94 6,985/6,998，排除视频项（NanoBoyAdvance 6,915/7,002；Timer count-up 935/936）。即时存档 v9 与旧版不兼容，电池存档不变。
+本地最新结果：Mooneye 99 通过、14 不支持（SGB/MGB/AGB/DMG0/CGB0 机型变体与视觉测试）；acceptance 66 通过、9 不支持。Blargg 40 通过、1 失败（`dmg_sound/10`，mGBA 也 xfail）、0 超时。SameSuite 12 通过、62 失败、5 不支持。GBA Suite r94 6,985/6,998，排除视频项（NanoBoyAdvance 6,915/7,002；Timer count-up 935/936）。即时存档 v10 与旧版不兼容，电池存档不变。
 
 ## 卡带与状态格式
 
@@ -34,7 +34,7 @@ python tools/cinema.py .zig-cache/mgba/cinema/gba --bgr555
 
 普通存档为原始 RAM。MBC3 时钟和带 SIIRTC 标记的卡带分别追加 20 和 24 字节的 Miyu 时钟数据，不是即时存档。`saveSize`、`loadSave` 和 `writeSave` 由调用方提供缓冲与 Unix 秒数。Flash 和 EEPROM 暂不模拟写入忙周期。
 
-`Core.saveState` 返回调用者拥有的缓冲，`Core.loadState` 在临时机器中校验后恢复。版本 9 按小端逐字段保存，包含有效音频队列，不嵌入 ROM 或固件；机型标签区分 DMG 硬件、CGB 模式和 CGB 硬件运行 DMG 兼容模式。恢复需匹配机型、ROM、固件及格式版本。仅加载可信文件；BLAKE3 校验不等于来源认证。`--state-in` 不能和 `--save` 同用。
+`Core.saveState` 返回调用者拥有的缓冲，`Core.loadState` 在临时机器中校验后恢复。版本 10 按小端逐字段保存，包含有效音频队列，不嵌入 ROM 或固件；GB 外设状态嵌套在 `timer`、`serial`、`dma`、`rtc` 下，机型标签区分 DMG 硬件、CGB 模式和 CGB 硬件运行 DMG 兼容模式。恢复需匹配机型、ROM、固件及格式版本。仅加载可信文件；BLAKE3 校验不等于来源认证。`--state-in` 不能和 `--save` 同用。
 
 ## 会话与外设
 

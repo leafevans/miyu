@@ -360,7 +360,7 @@ test "MBC3 battery clock advances offline and rejects truncated saves" {
     rom[0x147] = 0x10;
     rom[0x149] = 2;
     core.* = try .init(.gbc, &rom);
-    core.gb.bus.rtc = .{ 59, 59, 23, 255, 1 };
+    core.gb.bus.rtc.regs = .{ 59, 59, 23, 255, 1 };
     core.gb.bus.sram[1] = 42;
     var data: [8192 + 20]u8 = undefined;
     try core.writeSave(&data, 100);
@@ -368,7 +368,7 @@ test "MBC3 battery clock advances offline and rejects truncated saves" {
     try std.testing.expectError(error.InvalidSaveSize, core.loadSave(data[0..8000], 101));
     try core.loadSave(&data, 101);
     try expect(core.gb.bus.sram[1] == 42);
-    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 128 }, &core.gb.bus.rtc);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 128 }, &core.gb.bus.rtc.regs);
 }
 
 test "audio clock stays synchronized across three video frames" {

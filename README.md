@@ -22,7 +22,7 @@ Tests need no external ROM. The second command exports frame 30. By default Miyu
 | `--bios FILE` | Boot local firmware before counting frames. |
 | `--patch FILE` | Apply IPS, UPS or BPS in memory. |
 | `--save FILE` | Load battery data and replace it atomically on normal exit. |
-| `--state-out FILE` / `--state-in FILE` | Save or resume a trusted v9 machine snapshot. |
+| `--state-out FILE` / `--state-in FILE` | Save or resume a trusted v10 machine snapshot. |
 
 Use a separate save per cartridge. A snapshot requires the same ROM, firmware and model. Do not combine `--state-in` with `--save`.
 

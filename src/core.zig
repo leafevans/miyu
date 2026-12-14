@@ -182,7 +182,7 @@ pub const Core = union(enum) {
                 m.bus.firmware = firmware;
                 m.bus.video.write(0xff40, 0);
                 m.bus.io[15] = 0;
-                m.bus.divider = 0;
+                m.bus.timer.divider = 0;
                 m.cpu = .{ .pc = 0, .sp = 0, .a = 0, .f = 0, .bc = 0, .de = 0, .hl = 0, .cgb_mode = m.bus.video.cgb };
             },
             .gba => |*m| {

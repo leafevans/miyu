@@ -83,13 +83,13 @@ fn advance(self: *Self) !void {
         .gb => {
             const master = &a.gb.bus;
             const peer = &b.gb.bus;
-            const remaining = master.serial;
+            const remaining = master.serial.remaining;
             const sent = master.io[1];
             const speed: u1 = @intCast(master.io[0x4d] >> 7);
             const dots = try a.step();
             self.elapsed[i] += dots;
             // The internal clock already raised IF and shifted in open-bus ones.
-            if (remaining != 0 and remaining <= @as(u16, dots) << speed and master.serial == 0 and
+            if (remaining != 0 and remaining <= @as(u16, dots) << speed and master.serial.remaining == 0 and
                 master.io[2] & 0x81 == 1 and peer.io[2] & 0x81 == 0x80)
             {
                 master.io[1] = peer.io[1];
@@ -192,7 +192,7 @@ test "local cable: GB and GBC exchange bytes in both clock directions" {
         p.write(0xff01, 0x87);
         p.write(0xff02, 0x80);
         m.write(0xff02, sc);
-        try link.runCycles(m.serial - 4);
+        try link.runCycles(m.serial.remaining - 4);
         try expect(0x80, p.read(0xff02) & 0x80);
         try link.runCycles(4);
         try expect(0x87, m.read(0xff01));

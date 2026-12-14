@@ -51,10 +51,10 @@ fn gameBoy(m: *miyu.GameBoy, suite: Suite, limit: u32, result: *Result) !void {
         result.frames += 1;
         while (m.cycles < @as(u64, result.frames) * 70224) {
             const pc = m.cpu.pc;
-            const transferring = m.bus.serial != 0;
+            const transferring = m.bus.serial.remaining != 0;
             const byte = m.bus.io[1];
             _ = try m.step();
-            const completed = transferring and m.bus.serial == 0 and m.bus.io[1] == 0xff;
+            const completed = transferring and m.bus.serial.remaining == 0 and m.bus.io[1] == 0xff;
             if (suite == .mooneye) {
                 // Earlier Mooneye failures send six $42 bytes without setting BC/DE/HL.
                 if (completed) {

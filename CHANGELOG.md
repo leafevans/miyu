@@ -7,7 +7,7 @@ Changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 ### Added
 
 - Expose `miyu-core` for embedding without session features. Keep the existing `miyu` API and CLI.
-- Add special GB mappers, e-Reader, local four-player transfers, UART, JoyBus, expanded cheats and SPS/XPS/GSV exchange. Snapshot v9 replaces v7.
+- Add special GB mappers, e-Reader, local four-player transfers, UART, JoyBus, expanded cheats and SPS/XPS/GSV exchange. Snapshot v10 replaces v7.
 - Add session controls, rewind, movies, slots, ROM patches, cheats, debugging, local link and cartridge devices. Snapshot v6 adds peripheral state.
 - Add Blargg and Mooneye test runners, ARM edge cases and GBA BIOS affine and decompression services.
 - Add versioned save states with cartridge and firmware identity checks and deterministic replay tests.
@@ -29,7 +29,8 @@ Changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ### Changed
 
-- Finish the GB core P0: add `Model.gbc_auto` CGB hardware with DMG-compatibility boot state, early VBlank OAM STAT, unused CGB I/O masks and an 8 KiB fallback for RAM-capable boards with a zero RAM-size byte. Mooneye reaches 99 passed/14 unsupported; Blargg reaches 40 passed/1 failed/0 timeouts. Snapshot v9 distinguishes DMG hardware, CGB mode and CGB DMG compatibility.
+- Finish the GB core P0: add `Model.gbc_auto` CGB hardware with DMG-compatibility boot state, early VBlank OAM STAT, unused CGB I/O masks and an 8 KiB fallback for RAM-capable boards with a zero RAM-size byte. Mooneye reaches 99 passed/14 unsupported; Blargg reaches 40 passed/1 failed/0 timeouts.
+- Refactor the project layout: the GB bus is a small `src/gb.zig` facade over `src/gb/{timer,serial,dma,rtc,io,tests}.zig`; GBA e-Reader and dot code live under `src/gba/`, and ROM patch/save-exchange formats under `src/format/`. Snapshot v10 stores the nested GB peripheral state and uses the v9 model tags for DMG hardware, CGB mode and CGB DMG compatibility.
 - Rework the GB/GBC APU around half-dot timestamps: lazy channel settlement, a DIV-driven frame sequencer, NRx2 zombie and sweep rules, wave-RAM windows, DMG wave corruption and CGB PCM readback. Blargg sound reaches 23/24.
 - Model the ARM7TDMI Booth carry for S multiplies, GBA DMA overlap with IWRAM execution, DMA count latching and timer enable phase. GBA Suite reaches 6,985/6,998 (NanoBoyAdvance reference: 6,915/7,002).
 - Match GBA HLE BIOS behavior more closely: unknown, SoundDriver and MusicPlayer SWIs are safe stubs, RegisterRamReset clears both wave banks, CpuSet/FastSet clobber r3, BitUnPack and Huffman accept the full depth and width ranges, and SOUND1-4 reads gate on SOUNDCNT_X.

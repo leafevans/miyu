@@ -27,9 +27,9 @@ pub const knownFirmware = core.knownFirmware;
 /// Two to four locally linked GBA systems sharing one cable clock.
 pub const Multiplayer = @import("features/multiplayer.zig");
 /// Import and export SharkPort SPS and GSV battery files.
-pub const SharkPort = @import("cartridge/sharkport.zig");
+pub const SharkPort = @import("format/sharkport.zig");
 /// e-Reader card and dot-code strip emulation.
-pub const EReader = @import("cartridge/ereader.zig").EReader;
+pub const EReader = @import("gba/ereader.zig").EReader;
 /// One machine plus rewind, slots, movies, cheats and speed control.
 pub const Session = @import("features/session.zig");
 /// Bounded snapshot history for frame-accurate rewind.
@@ -39,7 +39,7 @@ pub const Input = @import("features/input.zig");
 /// Ten in-memory save slots with frame previews.
 pub const Slots = @import("features/slots.zig");
 /// IPS, UPS and BPS ROM patches applied before construction.
-pub const Patch = @import("cartridge/patch.zig");
+pub const Patch = @import("format/patch.zig");
 /// Registers, memory inspection, breakpoints and tracing.
 pub const Debugger = @import("features/debug.zig");
 /// Two-machine GB/GBC or GBA link cable.

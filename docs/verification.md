@@ -22,7 +22,7 @@ zig build regress -Doptimize=ReleaseFast -- .zig-cache/mgba/cinema/gb/acid
 python tools/cinema.py .zig-cache/mgba/cinema/gba --bgr555
 ```
 
-Latest local results: Mooneye 99 passed and 14 unsupported (SGB/MGB/AGB/DMG0/CGB0 hardware variants and visual fixtures); acceptance 66 passed and 9 unsupported. Blargg 40 passed, 1 failed (`dmg_sound/10`, also xfail in mGBA) and 0 timeouts. SameSuite 12 passed, 62 failed, 5 unsupported. GBA Suite r94 6,985/6,998 excluding video tests (NanoBoyAdvance 6,915/7,002; Timer count-up 935/936). State v9 cannot load older snapshots; battery saves are unchanged.
+Latest local results: Mooneye 99 passed and 14 unsupported (SGB/MGB/AGB/DMG0/CGB0 hardware variants and visual fixtures); acceptance 66 passed and 9 unsupported. Blargg 40 passed, 1 failed (`dmg_sound/10`, also xfail in mGBA) and 0 timeouts. SameSuite 12 passed, 62 failed, 5 unsupported. GBA Suite r94 6,985/6,998 excluding video tests (NanoBoyAdvance 6,915/7,002; Timer count-up 935/936). State v10 cannot load older snapshots; battery saves are unchanged.
 
 ## Cartridge and state formats
 
@@ -34,7 +34,7 @@ Firmware sizes: GB 256 B, GBC 2304 B, GBA 16 KiB. Allocate the core on the heap 
 
 Plain saves contain raw RAM. MBC3 RTC and SIIRTC cartridges append a Miyu-specific 20- or 24-byte clock trailer respectively. These are not save states. Use `saveSize`, `loadSave` and `writeSave` with caller-owned buffers and Unix seconds. Flash and EEPROM writes omit busy delays.
 
-`Core.saveState` returns a caller-owned buffer. `Core.loadState` validates a temporary machine before replacing the live one. Version 9 stores little-endian fields and queued audio, not ROM or firmware; its model tag distinguishes DMG hardware, CGB hardware in CGB mode and CGB hardware in DMG compatibility mode. Match the model, ROM, firmware and version. Only load trusted files: BLAKE3 checks integrity, not authenticity. Do not combine `--state-in` with `--save`.
+`Core.saveState` returns a caller-owned buffer. `Core.loadState` validates a temporary machine before replacing the live one. Version 10 stores little-endian fields and queued audio, not ROM or firmware; the GB peripheral state is nested under `timer`, `serial`, `dma` and `rtc`, and the model tag distinguishes DMG hardware, CGB hardware in CGB mode and CGB hardware in DMG compatibility mode. Match the model, ROM, firmware and version. Only load trusted files: BLAKE3 checks integrity, not authenticity. Do not combine `--state-in` with `--save`.
 
 ## Sessions and devices
 
