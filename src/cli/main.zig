@@ -79,8 +79,8 @@ pub fn main(init: std.process.Init) !void {
         const image = try cwd.readFileAlloc(init.io, path, arena, .limited(16385));
         const known = try miyu.knownFirmware(model, image);
         std.debug.print("BIOS: {s}\n", .{if (known) "known" else "custom"});
-        core.* = try .boot(model, rom, image, mapper);
-    } else core.* = try .initWithMapper(model, rom, mapper);
+        try core.bootInto(model, rom, image, mapper);
+    } else try core.initInto(model, rom, mapper);
     if (core.* == .gb and core.gb.bus.flashSize() != 0) {
         const flash = try arena.create([0x100000]u8);
         @memset(flash, 0xff);

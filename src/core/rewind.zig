@@ -130,7 +130,7 @@ test "rewind46 branch, variable audio size and failed restore" {
     var rom: [512]u8 = @splat(0);
     const core = try a.create(Core);
     defer a.destroy(core);
-    core.* = try Core.init(.gb, &rom);
+    try core.initInto(.gb, &rom, null);
     core.gb.bus.audio.samples[0] = .{ 4, -7 };
     core.gb.bus.audio.count = 1;
     try history.push(core);
@@ -161,7 +161,7 @@ test "rewind46 byte budget evicts oldest and clear permits reuse" {
     const rom: [512]u8 = @splat(0);
     const core = try a.create(Core);
     defer a.destroy(core);
-    core.* = try Core.init(.gba, &rom);
+    try core.initInto(.gba, &rom, null);
     const snapshot = try core.saveState(a);
     defer a.free(snapshot);
     var history = try init(a, snapshot.len + @sizeOf(Patch));

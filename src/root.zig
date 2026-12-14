@@ -104,15 +104,36 @@ pub const Core = union(enum) {
         };
     }
 
+    /// Initialize caller-owned storage. The ROM remains borrowed.
+    pub noinline fn initInto(self: *Core, model: Model, rom: []const u8, mapper: ?MapperKind) !void {
+        if (model == .gba and mapper != null) return error.InvalidMapper;
+        switch (model) {
+            .gb, .gbc => {
+                self.* = .{ .gb = .{ .cpu = .init(model == .gbc), .bus = undefined } };
+                self.gb.bus = try .initWithMapper(rom, model == .gbc, mapper);
+            },
+            .gba => {
+                self.* = .{ .gba = .{ .cpu = .{}, .bus = undefined } };
+                self.gba.bus = try .init(rom);
+            },
+        }
+    }
+
     /// Both images are borrowed. Reset into firmware instead of skipping startup.
     pub inline fn initWithBios(model: Model, rom: []const u8, firmware: []const u8) !Core {
         return boot(model, rom, firmware, null);
     }
 
     pub fn boot(model: Model, rom: []const u8, firmware: []const u8, mapper: ?MapperKind) !Core {
+        var core: Core = undefined;
+        try core.bootInto(model, rom, firmware, mapper);
+        return core;
+    }
+
+    pub fn bootInto(core: *Core, model: Model, rom: []const u8, firmware: []const u8, mapper: ?MapperKind) !void {
         _ = try knownFirmware(model, firmware);
-        var core = try initWithMapper(model, rom, mapper);
-        switch (core) {
+        try core.initInto(model, rom, mapper);
+        switch (core.*) {
             .gb => |*m| {
                 m.bus.boot = firmware;
                 m.bus.firmware = firmware;
@@ -129,7 +150,6 @@ pub const Core = union(enum) {
                 m.cpu.cpsr = 0xd3;
             },
         }
-        return core;
     }
 
     /// Caller owns the returned snapshot. ROM and firmware bytes are excluded.
