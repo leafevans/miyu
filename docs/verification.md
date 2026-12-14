@@ -15,6 +15,7 @@ python tools/suite.py .zig-cache/mgba/cinema/gb/blargg/cpu_instrs --output repor
 python tools/stability.py
 python tools/compatibility.py --frames 3600 game.gba
 python tools/test_battery.py
+python tools/test_exchange.py
 python tools/mgba_compare.py --core /path/to/mgba_libretro.dll
 zig build regress -Doptimize=ReleaseFast -- .zig-cache/mgba/cinema/gb/acid
 python tools/cinema.py .zig-cache/mgba/cinema/gba --bgr555
@@ -22,7 +23,7 @@ python tools/cinema.py .zig-cache/mgba/cinema/gba --bgr555
 
 `stability.py` compares 3600 frames against a restart at frame 1800 using audio, video and final state. `test_battery.py` checks save protection. `mgba_compare.py` requires Pillow and an external libretro mGBA core. It checks selected frames at five bits per channel, not overall compatibility.
 
-Local Mooneye acceptance: 66 passed, 9 unsupported. Standalone mGBA Suite r94: 6,660/6,998 excluding manual video tests. State v6 cannot load older snapshots; battery saves are unchanged.
+Local Mooneye acceptance: 66 passed, 9 unsupported. Standalone mGBA Suite r94: 6,660/6,998 excluding manual video tests. State v7 cannot load older snapshots; battery saves are unchanged.
 
 `bench` reports median time per frame over five 60-frame batches after ten warm-up frames. These synthetic workloads do not measure game performance. `regress` checks SHA-256 digests of the external dmg-acid2 and cgb-acid2 ROMs and their frame 30 RGB24 output against mGBA Cinema references.
 
@@ -36,15 +37,27 @@ Affine references and object budgets are updated per scanline, not mid-line. `2d
 
 Plain saves contain raw RAM. MBC3 RTC and SIIRTC cartridges append a Miyu-specific 20- or 24-byte clock trailer respectively. These are not save states. Use `saveSize`, `loadSave` and `writeSave` with caller-owned buffers and Unix seconds. Flash and EEPROM writes omit busy delays.
 
-`Core.saveState` returns a caller-owned buffer. `Core.loadState` validates a temporary machine before replacing the live one. Version 6 stores little-endian fields and queued audio, not ROM or firmware. Match the model, ROM, firmware and version. Only load trusted files: BLAKE3 checks integrity, not authenticity. Do not combine `--state-in` with `--save`.
+`Core.saveState` returns a caller-owned buffer. `Core.loadState` validates a temporary machine before replacing the live one. Version 7 stores little-endian fields and queued audio, not ROM or firmware. Match the model, ROM, firmware and version. Only load trusted files: BLAKE3 checks integrity, not authenticity. Do not combine `--state-in` with `--save`.
 
 ## Sessions and devices
 
 - Call `Session.deinit()`. Set `mode` to `live`, `record` or `playback`. `Input.Movie` stores inputs only; replay from the same starting state. Use `input.combos` and `turbo_mask` for bindings.
 - Use slots 1–9 for manual saves. `autosave_interval` writes slot 0 in memory. `Slots` provides previews and export/import; the host persists files. Rewind budgets exclude temporary serialization buffers.
 - `Cheats` supports subsets of GameShark, Game Genie, CodeBreaker and Action Replay. Apply Game Genie with `patchRom` on a writable copy before initialization.
-- `Debugger` provides registers, memory inspection, stepping, breakpoints, tracing and partial disassembly. `Link` supports two local GB serial or GBA normal/multiplayer peers, not networking or wireless.
-- `bus.mbc7` handles tilt and EEPROM. Enable `bus.printer.enabled` for GB printing or `bus.gpio.solar` / `gyro` for GBA sensors. Pocket Camera accepts a 128×112 grayscale frame via `bus.camera.image`; capture is immediate. No webcam access, e-Reader or wireless adapter.
+- `Debugger` provides registers, memory inspection, stepping, breakpoints, tracing and partial disassembly. `Link` connects two local systems. `Multiplayer` supports 2–4 local GBA systems.
+- `bus.mbc7` handles tilt and EEPROM. Enable `bus.printer.enabled` for GB printing or `bus.gpio.solar` / `gyro` for GBA sensors. Pocket Camera accepts a 128×112 grayscale frame via `bus.camera.image`; capture is immediate. No webcam access or wireless adapter.
+
+## Phase 19–22 coverage
+
+| Area | Tested scope | Limits |
+| --- | --- | --- |
+| GB mappers | Synthetic MBC1M, MMM01, MBC6, M161, HuC3, TAMA5 and selected unlicensed boards. Override with `--mapper`. | Read-only MBC6 Flash; no HuC3 infrared or buzzer. |
+| e-Reader | `--card FILE` for PEAJ, PSAJ and PSAE. Register, strip and queue tests. | No physical card, firmware or photo verification. |
+| Link | Local 2–4 player GBA, UART bytes and JoyBus commands. Restore each core and the scheduler in original port order. | No Dolphin TCP transport, wireless or bit-level signaling. |
+| Exchange | `--import-save FILE` and `--export-save FILE.sps` support SPS/XPS/GSV battery bytes, excluding RTC and CPU state. | GSV checksum unknown; no hardware interoperability test. |
+| Cheats | Conditional blocks, pointers, fills, reseeding and static ROM patches. | No execution hooks, full master-code support or arbitrary I/O writes. |
+
+MBC6 hosts attach a 1 MiB buffer at `bus.flash`; the CLI allocates it automatically. Snapshots omit external Flash. HuC3 and TAMA5 append 136 and 40 clock bytes respectively.
 
 ## Hardware notes
 

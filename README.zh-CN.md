@@ -25,7 +25,7 @@ zig build run -Doptimize=ReleaseFast -- gbc game.gbc 30 frame.ppm
 zig build run -Doptimize=ReleaseFast -- --save game.sav gba game.gba 600
 ```
 
-用 `--state-out` 和 `--state-in` 保存或恢复整机状态。仅加载可信的 v6 即时存档，机型、ROM 和固件必须一致。`--state-in` 不能与 `--save` 同用。
+用 `--state-out` 和 `--state-in` 保存或恢复整机状态。仅加载可信的 v7 即时存档，机型、ROM 和固件必须一致。`--state-in` 不能与 `--save` 同用。
 
 ```sh
 zig build run -Doptimize=ReleaseFast -- --state-out demo.state gba game.gba 10
