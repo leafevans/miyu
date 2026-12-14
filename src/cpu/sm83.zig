@@ -34,6 +34,16 @@ pub fn init(cgb: bool) Cpu {
     return .{ .a = 0x11, .f = Z, .bc = 0, .de = 0xff56, .hl = 0xd, .cgb_mode = true };
 }
 
+/// Returns a CPU in the post-boot register state for the given hardware and
+/// mode. A CGB running a DMG-only cartridge in compatibility mode leaves
+/// A/F as the CGB boot ROM does, but sets DE=0x0008 and HL=0x007C, and does
+/// not record CGB mode.
+pub fn initModel(cgb_hw: bool, cgb_mode: bool) Cpu {
+    if (!cgb_hw) return .{};
+    if (cgb_mode) return init(true);
+    return .{ .a = 0x11, .f = Z, .bc = 0, .de = 0x0008, .hl = 0x007c };
+}
+
 fn pair(self: *Cpu, p: u2) *u16 {
     return switch (p) {
         0 => &self.bc,

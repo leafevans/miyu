@@ -19,6 +19,10 @@ rom: []const u8,
 firmware: ?[]const u8 = null,
 /// Active boot mapping while firmware is still mapped; FF50 clears it.
 boot: ?[]const u8 = null,
+/// True when the hardware is a CGB, even if a DMG-only cartridge puts it in
+/// DMG compatibility mode. CGB-only hardware registers (BGPI/OBPI, PCM and
+/// the VRAM bank readback) stay visible; `video.cgb` selects CGB mode.
+cgb_hw: bool = false,
 /// Cartridge mapper selected from the header, or forced by `initWithMapper`.
 mapper: Mapper,
 /// Latched mapper bank state for MMM01, MBC6 and M161.
@@ -136,6 +140,16 @@ fn headerRamSize(code: u8) usize {
     };
 }
 
+/// True when the cartridge type wires external RAM. Test/homebrew ROMs built on
+/// RAM-capable boards sometimes leave the RAM-size header byte at zero
+/// (blargg's halt_bug and interrupt_time write their report to A000 that way).
+fn typeHasRam(kind: u8) bool {
+    return switch (kind) {
+        0x02, 0x03, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x10, 0x12, 0x13, 0x1a, 0x1b, 0x1d, 0x1e, 0xfe, 0xff => true,
+        else => false,
+    };
+}
+
 /// Creates a bus for `rom` without firmware and borrows the ROM slice.
 /// Returns `error.InvalidRom` for images shorter than 0x150 bytes and
 /// `error.UnsupportedMapper` when the header names an unknown mapper.
@@ -146,6 +160,14 @@ pub fn init(rom: []const u8, cgb: bool) !Self {
 /// Creates a bus for `rom`, forcing `override` as the unlicensed mapper when set.
 /// Borrows `rom` for the lifetime of the bus and returns the same errors as `init`.
 pub fn initWithMapper(rom: []const u8, cgb: bool, override: ?unl.Kind) !Self {
+    return initWithModes(rom, cgb, cgb, override);
+}
+
+/// Creates a bus for a CGB that may be in DMG compatibility mode. `cgb_hw`
+/// enables CGB hardware registers; `cgb_mode` selects CGB mode for the PPU,
+/// APU, register writes, speed switch and post-boot register values. A
+/// DMG-only cartridge on CGB hardware uses `cgb_hw = true, cgb_mode = false`.
+pub fn initWithModes(rom: []const u8, cgb_hw: bool, cgb_mode: bool, override: ?unl.Kind) !Self {
     if (rom.len < 0x150) return error.InvalidRom;
     const cart = maps.header(rom);
     const kind = override orelse if (cart.len == rom.len) unl.detect(rom) else null;
@@ -169,8 +191,13 @@ pub fn initWithMapper(rom: []const u8, cgb: bool, override: ?unl.Kind) !Self {
         .mapper = mapper,
         .ram_enabled = mapper == .plain,
         .ram_size = headerRamSize(cart[0x149]),
+        .cgb_hw = cgb_hw,
     };
-    self.video.cgb = cgb;
+    // A RAM-capable board with a zero size byte still has its RAM chip wired;
+    // assume the smallest bank so reports/saves written there are kept.
+    if (self.ram_size == 0 and typeHasRam(cart[0x147])) self.ram_size = 0x2000;
+    self.video.cgb = cgb_mode;
+    self.video.cgb_hw = cgb_hw;
     switch (mapper) {
         .camera => self.ram_size = 0x20000,
         .mbc2 => self.ram_size = 512,
@@ -185,7 +212,7 @@ pub fn initWithMapper(rom: []const u8, cgb: bool, override: ?unl.Kind) !Self {
         .unlicensed => self.setMapper(kind.?),
         else => {},
     }
-    self.audio.cgb = cgb;
+    self.audio.cgb = cgb_mode;
     // The bus clocks the PSG frame sequencer from DIV falling edges.
     self.audio.external_frame = true;
     // Post-boot sound state (DMG and CGB): the boot chime has decayed, but
@@ -197,12 +224,10 @@ pub fn initWithMapper(rom: []const u8, cgb: bool, override: ?unl.Kind) !Self {
     self.io[0x46] = 0xff;
     self.io[0x55] = 0xff;
     self.io[0x70] = 1;
-    if (cgb) {
-        // CGB post-boot state: the boot ROM leaves DIV at 0x2F, the HDMA registers
-        // at 0xFF, palette indices at 0x80/0x00 and its own HRAM image. Switching a
-        // CGB to DMG compatibility for DMG-only carts is left to the caller's model
-        // choice; only the silent hardware state is initialised here.
-        self.divider = 0x2f00;
+    if (cgb_hw) {
+        // CGB state shared by CGB mode and DMG compatibility: JOYP reads 0xFF,
+        // the HDMA registers read 0xFF, VRAM bank 0 is mapped and the boot ROM's
+        // HRAM image is left behind.
         self.io[0x00] = 0xff;
         self.io[0x4f] = 0;
         self.io[0x50] = 0xff;
@@ -210,10 +235,24 @@ pub fn initWithMapper(rom: []const u8, cgb: bool, override: ?unl.Kind) !Self {
         self.io[0x52] = 0xff;
         self.io[0x53] = 0xff;
         self.io[0x54] = 0xff;
-        self.io[0x68] = 0x80;
-        self.io[0x6a] = 0;
-        self.video.index[0] = 0x80;
-        self.video.index[1] = 0;
+        if (cgb_mode) {
+            // CGB mode: the boot ROM leaves DIV at 0x2F and palette indices at
+            // 0x80/0x00.
+            self.divider = 0x2f00;
+            self.io[0x68] = 0x80;
+            self.io[0x6a] = 0;
+            self.video.index[0] = 0x80;
+            self.video.index[1] = 0;
+        } else {
+            // DMG compatibility: the CGB boot ROM leaves DIV at 0x26 with this
+            // phase (mooneye boot_div-cgbABCDE) and its faked 4-entry BG /
+            // 8-entry OBJ palette writes leave BGPI=0x88 and OBPI=0x90.
+            self.divider = 0x2674;
+            self.io[0x68] = 0x88;
+            self.io[0x6a] = 0x90;
+            self.video.index[0] = 0x88;
+            self.video.index[1] = 0x90;
+        }
         self.io[0x80..0xff].* = cgb_bios_hram;
     }
     return self;
@@ -472,11 +511,11 @@ fn readMapped(self: *Self, addr: u16) u8 {
         0xff56 => if (self.video.cgb) 0x3e else 0xff,
         0xff6c => if (self.video.cgb) self.io[0x6c] | 0xfe else 0xff,
         0xff70 => if (self.video.cgb) self.io[0x70] | 0xf8 else 0xff,
-        0xff72 => if (self.video.cgb) self.io[0x72] else 0xff,
-        0xff73 => if (self.video.cgb) self.io[0x73] else 0xff,
-        0xff75 => if (self.video.cgb) self.io[0x75] | 0x8f else 0xff,
-        0xff76 => if (self.video.cgb) self.audio.pcm(false) else 0xff,
-        0xff77 => if (self.video.cgb) self.audio.pcm(true) else 0xff,
+        0xff72 => if (self.cgb_hw) self.io[0x72] else 0xff,
+        0xff73 => if (self.cgb_hw) self.io[0x73] else 0xff,
+        0xff75 => if (self.cgb_hw) self.io[0x75] | 0x8f else 0xff,
+        0xff76 => if (self.cgb_hw) self.audio.pcm(false) else 0xff,
+        0xff77 => if (self.cgb_hw) self.audio.pcm(true) else 0xff,
         0xff10...0xff3f => self.audio.read(addr),
         0xff01, 0xff05, 0xff06, 0xff46, 0xff80...0xffff => self.io[addr & 255],
         else => 0xff,
@@ -530,7 +569,12 @@ pub fn write(self: *Self, addr: u16, v: u8) void {
         0xff4d => if (self.video.cgb) {
             reg.* = (reg.* & 0x80) | (v & 1);
         },
-        0xff51...0xff54, 0xff6c, 0xff72...0xff75 => if (self.video.cgb) {
+        0xff51...0xff54, 0xff6c => if (self.video.cgb) {
+            reg.* = v;
+        },
+        // FF72-FF75 are CGB hardware registers even in DMG compatibility mode:
+        // FF72/FF73/FF75 are writable PCM latches and FF74 is write-only storage.
+        0xff72...0xff75 => if (self.cgb_hw) {
             reg.* = v;
         },
         0xff55 => if (self.video.cgb) {
@@ -1282,4 +1326,19 @@ test "MBC3 RTC latch releases on a zero write" {
     try expect(bus.rtc[0] == 6 and bus.read(0xa000) == 5);
     bus.write(0x6000, 0);
     try expect(!bus.latched and bus.read(0xa000) == 6);
+}
+
+test "RAM-capable cartridge type with zero RAM size keeps an 8 KiB bank" {
+    var rom: [0x8000]u8 = @splat(0);
+    rom[0x147] = 0x02;
+    var bus = try init(&rom, false);
+    try expect(bus.ram_size == 0x2000);
+    bus.write(0x0000, 0x0a);
+    bus.write(0xa000, 0x5a);
+    try expect(bus.read(0xa000) == 0x5a);
+    try expect(typeHasRam(0x0a) and typeHasRam(0x0b) and typeHasRam(0x12) and typeHasRam(0x1e));
+    try expect(!typeHasRam(0x00) and !typeHasRam(0x01) and !typeHasRam(0x19));
+    rom[0x147] = 0x00;
+    bus = try init(&rom, false);
+    try expect(bus.ram_size == 0);
 }

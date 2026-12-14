@@ -20,8 +20,9 @@ python tools/test_exchange.py
 python tools/mgba_compare.py --core /path/to/mgba_libretro.dll
 zig build regress -Doptimize=ReleaseFast -- .zig-cache/mgba/cinema/gb/acid
 python tools/cinema.py .zig-cache/mgba/cinema/gba --bgr555
+```
 
-
+Latest local results: Mooneye 99 passed and 14 unsupported (SGB/MGB/AGB/DMG0/CGB0 hardware variants and visual fixtures); acceptance 66 passed and 9 unsupported. Blargg 40 passed, 1 failed (`dmg_sound/10`, also xfail in mGBA) and 0 timeouts. SameSuite 12 passed, 62 failed, 5 unsupported. GBA Suite r94 6,985/6,998 excluding video tests (NanoBoyAdvance 6,915/7,002; Timer count-up 935/936). State v9 cannot load older snapshots; battery saves are unchanged.
 
 ## Cartridge and state formats
 
@@ -33,7 +34,7 @@ Firmware sizes: GB 256 B, GBC 2304 B, GBA 16 KiB. Allocate the core on the heap 
 
 Plain saves contain raw RAM. MBC3 RTC and SIIRTC cartridges append a Miyu-specific 20- or 24-byte clock trailer respectively. These are not save states. Use `saveSize`, `loadSave` and `writeSave` with caller-owned buffers and Unix seconds. Flash and EEPROM writes omit busy delays.
 
-`Core.saveState` returns a caller-owned buffer. `Core.loadState` validates a temporary machine before replacing the live one. Version 8 stores little-endian fields and queued audio, not ROM or firmware. Match the model, ROM, firmware and version. Only load trusted files: BLAKE3 checks integrity, not authenticity. Do not combine `--state-in` with `--save`.
+`Core.saveState` returns a caller-owned buffer. `Core.loadState` validates a temporary machine before replacing the live one. Version 9 stores little-endian fields and queued audio, not ROM or firmware; its model tag distinguishes DMG hardware, CGB hardware in CGB mode and CGB hardware in DMG compatibility mode. Match the model, ROM, firmware and version. Only load trusted files: BLAKE3 checks integrity, not authenticity. Do not combine `--state-in` with `--save`.
 
 ## Sessions and devices
 
@@ -70,3 +71,5 @@ CPU and DMA share WAITCNT. HALT advances to timer or LCD events. DMA startup use
 The GB/GBC APU uses half-dot timestamps and lazily settled channel phases. Its frame sequencer follows DIV falling edges (including DIV resets and CGB speed switching), and models NRx2 zombie writes, sweep restarts, wave-RAM access windows, DMG trigger corruption and the first-sample delay. GBA timers add the one-clock start offset when enabled from stopped; DMA overlaps IWRAM execution with bus-time beats; an MSR that unmasks IRQs waits for the seven-cycle propagation delay. These changes bring GBA Suite to 6,985/6,998: Timing 2,020/2,020, Timer count-up 935/936, Multiply long 72/72, DMA 1,244/1,244, Misc 4/12, SIO R/W 90/90. The integrated NanoBoyAdvance reference scores 6,915/7,002 (Timer 936/936, Multiply long 72/72, Timing 2,020/2,020, Misc 5/12).
 
 The GBA HLE BIOS follows mGBA's stub table: unknown, SoundDriver and MusicPlayer calls return safely; RegisterRamReset clears both wave banks; CpuSet/FastSet clobber r3; BitUnPack and Huffman accept mGBA's ranges; and SOUND1-4 read zero while SOUNDCNT_X is disabled. Per-title cartridge overrides derived from mGBA select save type and RTC, solar, gyro, tilt, rumble or e-Reader hardware; tilt uses the SRAM-window register protocol and rumble drives GPIO pin 3. The PPU models STEREOCNT green swap, scroll/BLDY/window readback masks and the scanline BG-enable pipeline. Lines are still composed at HBlank, so a mid-line register write does not split the current scanline from the written dot. On CGB, HDMA mirrors block state in HDMA5 and honours source/destination alignment, VRAM-source rejection, mode-0 immediate blocks and LCD-off single-block transfers; VBlank raises the OAM STAT source once; post-boot I/O, DIV and HRAM follow the CGB boot ROM; and writing zero releases the MBC3 RTC latch.
+
+`Model.gbc_auto` selects CGB hardware and lets the cartridge header's CGB flag choose CGB or DMG compatibility mode; `.gbc` still forces CGB mode and `.gb` stays DMG hardware. A DMG-only cartridge on CGB hardware gets the CGB boot ROM's compatibility state (DIV=0x2674, AF=0x1180, BC=0, DE=8, HL=0x7C, palette indices 0x88/0x90, CGB I/O readable) and keeps CGB hardware features such as the early VBlank OAM STAT edge. RAM-capable cartridge types with a zero RAM-size header byte receive the smallest 8 KiB bank so test and homebrew reports are kept.

@@ -9,7 +9,8 @@ const core = @import("core.zig");
 // Machine API, re-exported so embedders need a single import.
 /// Runtime machine union; construct it with `Core.init` or `Core.boot`.
 pub const Core = core.Core;
-/// Hardware model passed at construction: `gb`, `gbc` or `gba`.
+/// Hardware model passed at construction: `gb`, `gbc`, `gbc_auto` (CGB
+/// hardware that follows the cartridge header's CGB flag) or `gba`.
 pub const Model = core.Model;
 /// Borrowed pixels and dimensions of one displayed frame.
 pub const Frame = core.Frame;

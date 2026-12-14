@@ -11,10 +11,12 @@ const GB = @import("gb.zig");
 const GBA = @import("gba.zig");
 
 // Wire layout: MIYU | version (LE16) | model | ROM and firmware digests (zero
-// when absent) | machine fields | BLAKE3 of every preceding byte. Version 8
+// when absent) | machine fields | BLAKE3 of every preceding byte. Version 9
 // hashes only live audio slots and leaves borrowed images out. Bump `version`
 // whenever a field order, width, enum tag or meaning changes.
-const version = 8;
+// Version 9 separates CGB hardware in DMG compatibility mode from DMG
+// hardware and records the new `cgb_hw` flags.
+const version = 9;
 const header = 71;
 const Digest = [32]u8;
 
@@ -26,7 +28,9 @@ fn digest(bytes: []const u8) Digest {
 
 fn model(core: *const Core) u8 {
     return switch (core.*) {
-        .gb => |*m| if (m.cpu.cgb_mode) 1 else 0,
+        // 0: DMG hardware, 1: CGB hardware in CGB mode, 3: CGB hardware in
+        // DMG compatibility mode, 2: GBA.
+        .gb => |*m| if (!m.bus.cgb_hw) 0 else if (m.bus.video.cgb) 1 else 3,
         .gba => 2,
     };
 }
@@ -82,7 +86,8 @@ pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void
         .gb => |*m| {
             const v = &m.bus.video;
             if (m.bus.ram_size != core.gb.bus.ram_size or m.bus.mapper != core.gb.bus.mapper or
-                v.cgb != core.gb.bus.video.cgb or v.bank > 1 or v.count > v.sprites.len or
+                v.cgb != core.gb.bus.video.cgb or v.cgb_hw != core.gb.bus.video.cgb_hw or
+                m.bus.cgb_hw != core.gb.bus.cgb_hw or v.bank > 1 or v.count > v.sprites.len or
                 v.line >= 154 or v.dot >= 456 or v.mode > 3) return error.InvalidState;
             for (v.sprites[0..v.count]) |offset| if (offset >= v.oam.len or offset % 4 != 0) return error.InvalidState;
         },
@@ -253,7 +258,7 @@ test "snapshot round trips all models and wrapped audio" {
     const rom: [512]u8 = @splat(0);
     const core = try a.create(Core);
     defer a.destroy(core);
-    for ([_]@import("core.zig").Model{ .gb, .gbc, .gba }) |kind| {
+    for ([_]@import("core.zig").Model{ .gb, .gbc, .gbc_auto, .gba }) |kind| {
         core.* = try Core.init(kind, &rom);
         _ = try core.step();
         const audio = switch (core.*) {

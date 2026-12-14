@@ -51,7 +51,7 @@ pub fn main(init: std.process.Init) !void {
     }
     const replay = input != null;
     if (args.len < 3 or args.len > 5) {
-        std.debug.print("usage: miyu [--bios FILE] [--patch FILE] [--card FILE] [--mapper TYPE] [--import-save FILE] [--export-save FILE.sps|FILE.gsv] [--input FRAME:KEYS,...] [--save FILE] [--state-in FILE] [--state-out FILE] [--save-kind TYPE] gb|gbc|gba ROM [frames] [output.ppm]\n", .{});
+        std.debug.print("usage: miyu [--bios FILE] [--patch FILE] [--card FILE] [--mapper TYPE] [--import-save FILE] [--export-save FILE.sps|FILE.gsv] [--input FRAME:KEYS,...] [--save FILE] [--state-in FILE] [--state-out FILE] [--save-kind TYPE] gb|gbc|gbc_auto|gba ROM [frames] [output.ppm]\n", .{});
         return error.InvalidArguments;
     }
     const model = std.meta.stringToEnum(miyu.Model, args[1]) orelse return error.InvalidModel;

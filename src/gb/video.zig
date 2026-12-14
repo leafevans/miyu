@@ -7,6 +7,11 @@ const std = @import("std");
 const expect = std.testing.expect;
 
 cgb: bool = false,
+/// True when the hardware is a CGB even if `cgb` (CGB mode) is off. A CGB
+/// running a DMG-only cartridge in DMG compatibility mode keeps the CGB-only
+/// register behaviour: VBK reads back with bank 0, and BGPI/OBPI stay
+/// accessible and read bit 6 as one.
+cgb_hw: bool = false,
 /// BGR555 framebuffer, 160x144, with red in bits 0-4.
 pixels: [160 * 144]u16 = @splat(0x7fff),
 /// Two 8 KiB VRAM banks; DMG uses only bank 0.
@@ -102,8 +107,8 @@ pub fn read(s: *Self, addr: u16) u8 {
         0xff48, 0xff49 => s.obp[addr & 1],
         0xff4a => s.wy,
         0xff4b => s.wx,
-        0xff4f => if (s.cgb) 0xfe | s.bank else 0xff,
-        0xff68, 0xff6a => if (s.cgb) 0x40 | s.index[p] else 0xff,
+        0xff4f => if (s.cgb_hw) 0xfe | s.bank else 0xff,
+        0xff68, 0xff6a => if (s.cgb_hw) 0x40 | s.index[p] else 0xff,
         0xff69, 0xff6b => if (s.cgb and s.mode != 3) s.pal[p][s.index[p] & 63] else 0xff,
         else => 0xff,
     };
@@ -144,7 +149,7 @@ pub fn write(s: *Self, addr: u16, value: u8) void {
         0xff4f => if (s.cgb) {
             s.bank = value & 1;
         },
-        0xff68, 0xff6a => if (s.cgb) {
+        0xff68, 0xff6a => if (s.cgb_hw) {
             s.index[p] = value & 0xbf;
         },
         0xff69, 0xff6b => if (s.cgb) {
@@ -219,6 +224,16 @@ pub fn tick(s: *Self, cycles: u8) u8 {
             continue;
         }
         const end: u16 = if (s.dot < 4) 4 else 456;
+        // CGB hardware raises the OAM STAT source four dots before VBlank
+        // entry, even in DMG compatibility mode. The pre-trigger is skipped
+        // while the shared STAT line is already high (STAT blocking).
+        if (s.cgb_hw and s.line == 143 and s.dot < 452) {
+            const step = @min(left, @min(end, 452) - s.dot);
+            s.dot += step;
+            left -= step;
+            if (s.dot == 452 and !s.stat_high and s.stat & 0x20 != 0) s.pending |= 2;
+            continue;
+        }
         const step = @min(left, end - s.dot);
         s.dot += step;
         left -= step;
@@ -230,7 +245,8 @@ pub fn tick(s: *Self, cycles: u8) u8 {
             if (s.line == 144) {
                 s.pending |= 1;
                 // Entering VBlank also fires the OAM STAT source once when the
-                // line was not already asserted (SameBoy display.c:2173).
+                // line was not already asserted; on CGB hardware that happened
+                // four dots earlier above, and this only refreshes a pending bit.
                 if (!s.stat_high and s.stat & 0x20 != 0) s.pending |= 2;
             }
             if (s.line == 154) {
@@ -502,7 +518,7 @@ test "DMG window and sprite transparency" {
 }
 
 test "CGB bank, flipped signed tile and palette auto increment" {
-    var s: Self = .{ .cgb = true };
+    var s: Self = .{ .cgb = true, .cgb_hw = true };
     s.write(0xff40, 0);
     s.write(0xff4f, 1);
     s.write(0x9800, 0x69);
@@ -514,4 +530,20 @@ test "CGB bank, flipped signed tile and palette auto increment" {
     s.write(0xff40, 0x80);
     _ = s.tick(252);
     try expect(s.pixels[0] == 0x1234 and s.pixels[1] == 0x7fff);
+}
+
+test "CGB hardware raises the OAM STAT source four dots before VBlank" {
+    for ([_]bool{ false, true }) |cgb_hw| {
+        var s: Self = .{ .cgb_hw = cgb_hw };
+        s.write(0xff41, 0x20);
+        while (s.line != 143 or s.dot != 448) _ = s.tick(1);
+        try expect(s.mode == 0);
+        if (cgb_hw) {
+            try expect(s.tick(4) == 2 and s.line == 143 and s.dot == 452);
+            try expect(s.tick(4) == 3 and s.line == 144 and s.dot == 0);
+        } else {
+            try expect(s.tick(4) == 0 and s.line == 143 and s.dot == 452);
+            try expect(s.tick(4) == 3 and s.line == 144 and s.dot == 0);
+        }
+    }
 }

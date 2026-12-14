@@ -49,7 +49,8 @@ def classify(rom, forced, model):
             suite = "mooneye"
         elif parts & BLARGG or any(p.startswith("blargg") for p in parts):
             suite = "blargg"
-    if not suite or parts & {"manual-only", "sgb"}:
+    # Mooneye's `madness` ROMs are visual fixtures without a pass/fail protocol.
+    if not suite or parts & {"manual-only", "sgb"} or (suite == "mooneye" and "madness" in parts):
         return None, model
     suffix = name.rsplit("-", 1)[-1]
     if suite == "mooneye" and suffix in {
@@ -63,20 +64,28 @@ def classify(rom, forced, model):
     }:
         return None, model
     samesuite = any(p.startswith("samesuite") for p in parts)
+    # A CGB boot ROM only enables CGB mode when the cartridge requests it in
+    # bit 7 of 0x143.  Mooneye's -C/-cgb tests run on CGB *hardware*, but ship
+    # DMG-only headers so the hardware stays in DMG compatibility mode; route
+    # those to gbc_auto.  SameSuite ships CGB-only and DMG-only ROMs side by
+    # side and its DMG tests must not be forced into CGB mode.
+    with rom.open("rb") as source:
+        source.seek(0x143)
+        flag = source.read(1)
+    color_flag = bool(flag and flag[0] & 0x80)
     if samesuite:
-        # SameSuite ships CGB-only and DMG-only ROMs side by side.  Its DMG
-        # tests carry no CGB flag and must not be forced into CGB mode.
-        with rom.open("rb") as source:
-            source.seek(0x143)
-            flag = source.read(1)
-        color = bool(flag and flag[0] & 0x80)
+        color = color_flag
     else:
         color = (
             rom.suffix.lower() == ".gbc"
             or "cgb_sound" in parts
             or suffix == "C"
             or suffix.startswith("cgb")
+            # interrupt_time requires CGB hardware to exercise its fast-CPU path.
+            or "interrupt_time" in parts
         )
+    if color and suite == "mooneye" and not color_flag:
+        return suite, model or "gbc_auto"
     return suite, model or ("gbc" if color else "gb")
 
 
@@ -126,7 +135,7 @@ def main():
         "paths", nargs="*", type=Path, default=[ROOT / ".zig-cache/mgba/cinema"]
     )
     parser.add_argument("--suite", choices=("blargg", "mooneye", "mgba"))
-    parser.add_argument("--model", choices=("gb", "gbc", "gba"))
+    parser.add_argument("--model", choices=("gb", "gbc", "gbc_auto", "gba"))
     parser.add_argument("--frames", type=int, default=3600)
     parser.add_argument("--timeout", type=int, default=30, help="seconds per ROM")
     parser.add_argument(

@@ -8,9 +8,12 @@ const std = @import("std");
 /// Cartridge mapper override for boards with a missing or wrong header.
 pub const MapperKind = @import("cartridge/unlicensed.zig").Kind;
 
-/// Machine model selected at construction: `gb` boots in DMG mode and `gbc`
-/// enables CGB mode regardless of the cartridge header.
-pub const Model = enum { gb, gbc, gba };
+/// Machine model selected at construction: `gb` boots DMG hardware, `gbc`
+/// boots CGB hardware in CGB mode regardless of the cartridge header, and
+/// `gbc_auto` boots CGB hardware that runs in CGB mode only when the cartridge
+/// header requests it (a DMG-only cartridge gets DMG compatibility mode).
+/// `gba` selects the Game Boy Advance.
+pub const Model = enum { gb, gbc, gbc_auto, gba };
 
 /// Validate firmware for `model`. Returns true when the MD5 matches a known
 /// dump; custom images are accepted when the size is correct, and any other
@@ -18,13 +21,13 @@ pub const Model = enum { gb, gbc, gba };
 pub fn knownFirmware(model: Model, bytes: []const u8) !bool {
     const size: usize = switch (model) {
         .gb => 256,
-        .gbc => 2304,
+        .gbc, .gbc_auto => 2304,
         .gba => 16384,
     };
     if (bytes.len != size) return error.InvalidBiosSize;
     const expected = switch (model) {
         .gb => "32fbbd84168d3482956eb3c5051637f5",
-        .gbc => "dbfce9db9deaa2567f6a84fde55f9680",
+        .gbc, .gbc_auto => "dbfce9db9deaa2567f6a84fde55f9680",
         .gba => "a860e8c0b6d573d191e4ec7db1b1e4f6",
     };
     var digest: [16]u8 = undefined;
@@ -101,6 +104,21 @@ pub const Core = union(enum) {
     gb: GameBoy,
     gba: Advance,
 
+    /// CGB hardware capability and effective mode for a model and cartridge.
+    /// `gbc_auto` inspects the CGB flag in the cartridge header (bit 7 of
+    /// 0x143); a DMG-only cartridge leaves the CGB hardware in DMG
+    /// compatibility mode. Short ROMs fall through to `error.InvalidRom`
+    /// when the bus is created.
+    const Modes = struct { cgb_hw: bool, cgb_mode: bool };
+    fn modes(model: Model, rom: []const u8) Modes {
+        return switch (model) {
+            .gb => .{ .cgb_hw = false, .cgb_mode = false },
+            .gbc => .{ .cgb_hw = true, .cgb_mode = true },
+            .gbc_auto => .{ .cgb_hw = true, .cgb_mode = rom.len >= 0x150 and rom[0x143] & 0x80 != 0 },
+            .gba => .{ .cgb_hw = false, .cgb_mode = false },
+        };
+    }
+
     /// Create a machine from a cartridge image, skipping firmware startup.
     /// `rom` stays borrowed and must outlive the returned core; validation
     /// errors such as `error.InvalidRom` and `error.UnsupportedMapper` are
@@ -114,9 +132,9 @@ pub const Core = union(enum) {
     pub fn initWithMapper(model: Model, rom: []const u8, mapper: ?MapperKind) !Core {
         // Return directly: a local Core would duplicate the machine on small stacks.
         if (model == .gba and mapper != null) return error.InvalidMapper;
-        const cgb = model == .gbc;
+        const m = modes(model, rom);
         return switch (model) {
-            .gb, .gbc => .{ .gb = .{ .cpu = .init(cgb), .bus = try .initWithMapper(rom, cgb, mapper) } },
+            .gb, .gbc, .gbc_auto => .{ .gb = .{ .cpu = .initModel(m.cgb_hw, m.cgb_mode), .bus = try .initWithModes(rom, m.cgb_hw, m.cgb_mode, mapper) } },
             .gba => .{ .gba = .{ .cpu = .{}, .bus = try .init(rom) } },
         };
     }
@@ -127,9 +145,10 @@ pub const Core = union(enum) {
     pub noinline fn initInto(self: *Core, model: Model, rom: []const u8, mapper: ?MapperKind) !void {
         if (model == .gba and mapper != null) return error.InvalidMapper;
         switch (model) {
-            .gb, .gbc => {
-                self.* = .{ .gb = .{ .cpu = .init(model == .gbc), .bus = undefined } };
-                self.gb.bus = try .initWithMapper(rom, model == .gbc, mapper);
+            .gb, .gbc, .gbc_auto => {
+                const m = modes(model, rom);
+                self.* = .{ .gb = .{ .cpu = .initModel(m.cgb_hw, m.cgb_mode), .bus = undefined } };
+                self.gb.bus = try .initWithModes(rom, m.cgb_hw, m.cgb_mode, mapper);
             },
             .gba => {
                 self.* = .{ .gba = .{ .cpu = .{}, .bus = undefined } };
@@ -164,7 +183,7 @@ pub const Core = union(enum) {
                 m.bus.video.write(0xff40, 0);
                 m.bus.io[15] = 0;
                 m.bus.divider = 0;
-                m.cpu = .{ .pc = 0, .sp = 0, .a = 0, .f = 0, .bc = 0, .de = 0, .hl = 0, .cgb_mode = model == .gbc };
+                m.cpu = .{ .pc = 0, .sp = 0, .a = 0, .f = 0, .bc = 0, .de = 0, .hl = 0, .cgb_mode = m.bus.video.cgb };
             },
             .gba => |*m| {
                 m.bus.firmware = firmware;
@@ -331,4 +350,56 @@ test "manual mapper overrides an unknown cartridge header" {
     rom[0x147] = 0xaf;
     core.* = try .initWithMapper(.gb, &rom, .wisdom_tree);
     try std.testing.expect(core.gb.bus.mapper == .unlicensed);
+}
+
+test "gbc_auto with a DMG-only header boots CGB hardware in compatibility mode" {
+    const a = std.testing.allocator;
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    var rom: [0x8000]u8 = @splat(0);
+    core.* = try .init(.gbc_auto, &rom);
+    const compat = &core.gb;
+    try std.testing.expect(compat.bus.cgb_hw and !compat.bus.video.cgb and !compat.cpu.cgb_mode);
+    try std.testing.expectEqual(@as(u8, 0x11), compat.cpu.a);
+    try std.testing.expectEqual(@as(u8, 0x80), compat.cpu.f);
+    try std.testing.expectEqual(@as(u16, 0x0000), compat.cpu.bc);
+    try std.testing.expectEqual(@as(u16, 0x0008), compat.cpu.de);
+    try std.testing.expectEqual(@as(u16, 0x007c), compat.cpu.hl);
+    try std.testing.expectEqual(@as(u8, 0x26), compat.bus.read(0xff04));
+    try std.testing.expectEqual(@as(u8, 0xc8), compat.bus.read(0xff68));
+    try std.testing.expectEqual(@as(u8, 0xd0), compat.bus.read(0xff6a));
+    try std.testing.expectEqual(@as(u8, 0xfe), compat.bus.read(0xff4f));
+    try std.testing.expectEqual(@as(u8, 0xff), compat.bus.read(0xff4d));
+    try std.testing.expectEqual(@as(u8, 0xff), compat.bus.read(0xff70));
+    try std.testing.expectEqual(@as(u8, 0x00), compat.bus.read(0xff72));
+    try std.testing.expectEqual(@as(u8, 0x8f), compat.bus.read(0xff75));
+}
+
+test "gbc_auto with a CGB header matches forced CGB mode" {
+    const a = std.testing.allocator;
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    var rom: [0x8000]u8 = @splat(0);
+    rom[0x143] = 0x80;
+    core.* = try .init(.gbc_auto, &rom);
+    try std.testing.expect(core.gb.bus.cgb_hw and core.gb.bus.video.cgb and core.gb.cpu.cgb_mode);
+    try std.testing.expectEqual(@as(u8, 0x2f), core.gb.bus.read(0xff04));
+    try std.testing.expectEqual(@as(u8, 0xc0), core.gb.bus.read(0xff68));
+    try std.testing.expectEqual(@as(u16, 0xff56), core.gb.cpu.de);
+}
+
+test "gbc forces CGB mode while gb stays DMG hardware" {
+    const a = std.testing.allocator;
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    var rom: [0x8000]u8 = @splat(0);
+    rom[0x143] = 0x80;
+    core.* = try .init(.gb, &rom);
+    try std.testing.expect(!core.gb.bus.cgb_hw and !core.gb.bus.video.cgb);
+    try std.testing.expectEqual(@as(u8, 0xab), core.gb.bus.read(0xff04));
+    try std.testing.expectEqual(@as(u8, 0xff), core.gb.bus.read(0xff4f));
+    rom[0x143] = 0;
+    core.* = try .init(.gbc, &rom);
+    try std.testing.expect(core.gb.bus.cgb_hw and core.gb.bus.video.cgb and core.gb.cpu.cgb_mode);
+    try std.testing.expectEqual(@as(u8, 0x2f), core.gb.bus.read(0xff04));
 }

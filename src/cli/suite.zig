@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Hardware test suite runner: classify Blargg, Mooneye and mGBA suite results.
 //!
-//! Run `zig build suite -- <blargg|mooneye|mgba> ROM [frames] [gb|gbc|gba]`.
+//! Run `zig build suite -- <blargg|mooneye|mgba> ROM [frames] [gb|gbc|gbc_auto|gba]`.
 //! The command prints one JSON object with status, reason, frame count and, for
 //! the mGBA suite, the scored group totals.
 const std = @import("std");

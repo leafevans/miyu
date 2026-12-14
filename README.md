@@ -13,14 +13,16 @@ zig build run -Doptimize=ReleaseFast -- gbc game.gbc 30 frame.ppm
 
 Tests need no external ROM. The second command exports frame 30. By default Miyu runs one frame and skips BIOS startup.
 
-`miyu [options] gb|gbc|gba ROM [frames] [output.ppm]`
+`miyu [options] gb|gbc|gbc_auto|gba ROM [frames] [output.ppm]`
+
+`gb` selects DMG hardware, `gbc` forces CGB mode even on a DMG-only header, `gbc_auto` selects CGB or DMG compatibility from the cartridge header, and `gba` selects Game Boy Advance.
 
 | Option | Purpose |
 | --- | --- |
 | `--bios FILE` | Boot local firmware before counting frames. |
 | `--patch FILE` | Apply IPS, UPS or BPS in memory. |
 | `--save FILE` | Load battery data and replace it atomically on normal exit. |
-| `--state-out FILE` / `--state-in FILE` | Save or resume a trusted v8 machine snapshot. |
+| `--state-out FILE` / `--state-in FILE` | Save or resume a trusted v9 machine snapshot. |
 
 Use a separate save per cartridge. A snapshot requires the same ROM, firmware and model. Do not combine `--state-in` with `--save`.
 
@@ -38,8 +40,8 @@ Choose one package module: `miyu-core` for emulation and snapshots, or `miyu` fo
 
 | System | Implemented | Still missing |
 | --- | --- | --- |
-| GB / GBC | SM83, MBC1/2/3/5/30, MBC1M, MMM01, MBC6, M161, HuC1, HuC3, TAMA5, MBC7, Game Boy Camera, selected unlicensed boards, CGB double speed, pixel FIFO, OAM DMA and HDMA | Some bus contention and LCD timing edge cases |
-| GBA | ARM/Thumb subset, DMA, timers, IRQ, modes 0–5, regular and affine sprites, windows, mosaic, blending and brightness | Dot-level timing, exact IRQ timing and most BIOS calls |
+| GB / GBC | SM83, MBC1/2/3/5/30, MBC1M, MMM01, MBC6, M161, HuC1, HuC3, TAMA5, MBC7, Game Boy Camera, selected unlicensed boards, CGB double speed, DMG compatibility on CGB hardware, pixel FIFO, OAM/HDMA, VBlank STAT edges, MBC3 RTC | SGB; a few bus-contention and LCD/APU timing edges |
+| GBA | ARM7TDMI/Thumb, WAITCNT timing, DMA, timers, IRQ, HLE BIOS and real BIOS boot, modes 0–5, regular and affine sprites, windows, mosaic, blending, brightness, GREENSWAP, title overrides and tilt/rumble/solar/gyro devices | SGB is GB-only; mid-line raster effects, some SIO/Misc timing edges, host input for sensors/rumble and wireless/Battle Chip Gate |
 
 [Verification and format notes](docs/verification.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
 
