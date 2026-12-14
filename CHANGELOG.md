@@ -41,6 +41,7 @@ Changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 - GBA DMA now stalls CPU execution and advances one transfer unit at a time, with channel preemption, blanking repeats and completion interrupts.
 - Streamline hot paths: lazy SM83 interrupt checks, fewer ARM status writes, hoisted timer and pixel work, and smaller lookup tables.
 - Speed up GBA rendering with text-layer scanline rows, uniform window masks and a full-screen no-effect compositor. Add an ARM condition table, active-timer loops and a no-sample audio fast path.
+- Streamline GBA CPU and bus timing: group dispatch, deferred register loads, reused per-instruction state, and specialized wait/access fast paths.
 - Enable the CLI suite tests in `zig build test`.
 
 ### Fixed

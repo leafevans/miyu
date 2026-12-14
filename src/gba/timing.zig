@@ -60,7 +60,7 @@ pub fn refill(t: *Timing, pc: u32, width: u32) u8 {
 /// banks use the configured first or sequential wait, and a 32-bit access
 /// pays both; save accesses pay one SRAM wait because the bus selects a
 /// single byte lane.
-pub fn cost(t: *const Timing, addr: u32, width: u32, sequential: bool) u8 {
+pub inline fn cost(t: *const Timing, addr: u32, width: u32, sequential: bool) u8 {
     const region = addr >> 24;
     const wide = width == 4;
     return switch (region) {
@@ -76,7 +76,13 @@ pub fn cost(t: *const Timing, addr: u32, width: u32, sequential: bool) u8 {
     };
 }
 
-fn fetch(t: *Timing, pc: u32, width: u32) u8 {
+inline fn fetch(t: *Timing, pc: u32, width: u32) u8 {
+    if (t.credit == 0) {
+        const sequential = t.next == pc and pc & 0x1ffff != 0;
+        const cycles = t.cost(pc, width, sequential);
+        t.next = pc +% width;
+        return cycles;
+    }
     const sequential = t.next == pc and pc & 0x1ffff != 0;
     if (!sequential) t.credit = 0;
     const cycles = t.cost(pc, width, sequential);
@@ -90,7 +96,7 @@ fn fetch(t: *Timing, pc: u32, width: u32) u8 {
 }
 
 // Credit represents Game Pak cycles spent fetching up to eight halfwords.
-fn idle(t: *Timing, cycles: u16) void {
+inline fn idle(t: *Timing, cycles: u16) void {
     const addr = t.next orelse return;
     if (!t.prefetch or addr < 0x08000000 or addr >= 0x0e000000) return;
     const limit = 8 * t.seq[(addr >> 25) - 4];
@@ -109,7 +115,7 @@ pub const Batch = struct {
     /// Set by `sync`; the enclosing run must return to the regular bus.
     barrier: bool = false,
 
-    fn map(self: *Batch, bus: anytype, addr: u32) void {
+    inline fn map(self: *Batch, bus: anytype, addr: u32) void {
         switch (addr >> 24) {
             2 => {
                 self.base = addr & 0xfffc0000;
@@ -130,18 +136,22 @@ pub const Batch = struct {
         }
     }
 
-    fn load(self: *Batch, bus: anytype, comptime T: type, addr: u32) ?T {
+    inline fn load(self: *Batch, bus: anytype, comptime T: type, addr: u32) ?T {
         const size = @sizeOf(T);
         const a = addr & ~@as(u32, size - 1);
-        if (a -% self.base >= self.bytes.len) self.map(bus, a);
         const offset = a -% self.base;
-        if (offset >= self.bytes.len or self.bytes.len - offset < size) return null;
+        if (offset >= self.bytes.len or self.bytes.len - offset < size) {
+            self.map(bus, a);
+            const mapped = a -% self.base;
+            if (mapped >= self.bytes.len or self.bytes.len - mapped < size) return null;
+            return std.mem.readInt(T, self.bytes[mapped..][0..size], .little);
+        }
         return std.mem.readInt(T, self.bytes[offset..][0..size], .little);
     }
 
     /// Charges pending cycles through the bus and marks a barrier so the
     /// caller returns to the byte bus for the next access.
-    pub fn sync(self: *Batch, bus: anytype) void {
+    pub inline fn sync(self: *Batch, bus: anytype) void {
         if (self.pending != 0) bus.tick(self.pending);
         self.pending = 0;
         self.barrier = true;
@@ -156,24 +166,33 @@ pub fn View(comptime Bus: type) type {
         const Self = @This();
         bus: *Bus,
         batch: ?*Batch = null,
-        fallthrough: ?u32 = null,
+        fallthrough: u32 = 0,
         thumb: bool = false,
         swi_return: bool = false,
         data_count: u8 = 0,
         synced: u8 = 0,
-        next_data: ?u32 = null,
+        next_data: u32 = 0,
         extra: u32 = 0,
+
+        /// Resets the per-instruction state. The next fetch overwrites
+        /// `fallthrough`, `thumb` and `extra`; `next_data` is only meaningful
+        /// once `data_count` records an earlier access.
+        pub inline fn beginInstruction(self: *Self) void {
+            self.swi_return = false;
+            self.data_count = 0;
+            self.synced = 0;
+        }
 
         /// Fetches an instruction of type `T` from `addr` and charges its bus
         /// cost. A `Batch` mapping serves most fetches; IO returns the internal
         /// register value even for write-only lanes because DMA needs it.
-        pub fn fetch(self: *Self, comptime T: type, addr: u32) T {
+        pub inline fn fetch(self: *Self, comptime T: type, addr: u32) T {
             self.beginFetch(addr, @sizeOf(T));
-            const io = addr >> 24 == 4;
             if (self.batch) |batch| {
                 if (batch.load(self.bus, T, addr)) |value| return value;
-                if (io) batch.sync(self.bus);
+                if (addr >> 24 == 4) batch.sync(self.bus);
             }
+            const io = addr >> 24 == 4;
             if (io) {
                 if (T == u16) return self.ioHalf(addr);
                 return self.ioHalf(addr) | (@as(u32, self.ioHalf(addr + 2)) << 16);
@@ -181,7 +200,7 @@ pub fn View(comptime Bus: type) type {
             return if (T == u16) self.bus.read16(addr) else self.bus.read32(addr);
         }
 
-        fn beginFetch(self: *Self, addr: u32, width: u32) void {
+        inline fn beginFetch(self: *Self, addr: u32, width: u32) void {
             const t = &self.bus.timing;
             self.fallthrough = addr +% width;
             self.thumb = width == 2;
@@ -190,14 +209,26 @@ pub fn View(comptime Bus: type) type {
             self.extra = t.fetch(if (t.pipeline) ahead else addr, width) - 1;
         }
 
-        fn access(self: *Self, addr: u32, width: u32, reading: bool) void {
+        inline fn access(self: *Self, addr: u32, width: u32, reading: bool) void {
             const t = &self.bus.timing;
+            const sequential = self.data_count != 0 and self.next_data == addr;
             self.data_count += 1;
-            switch (addr >> 24) {
-                4, 8, 13 => if (self.batch) |batch| batch.sync(self.bus),
-                else => {},
+            const region = addr >> 24;
+            if (region == 2 or region == 3 or (region >= 5 and region <= 7)) {
+                const cycles: u8 = switch (region) {
+                    2 => if (width == 4) 6 else 3,
+                    5, 6 => if (width == 4) 2 else 1,
+                    else => 1,
+                };
+                self.next_data = addr +% width;
+                self.extra += cycles - 1;
+                if (t.prefetch) t.idle(cycles) else t.interruptFetch();
+                return;
             }
-            const cycles = t.cost(addr, width, self.next_data == addr);
+            if (region == 4 or region == 8 or region == 13) {
+                if (self.batch) |batch| batch.sync(self.bus);
+            }
+            const cycles = t.cost(addr, width, sequential);
             self.next_data = addr +% width;
             self.extra += cycles - 1;
             // Timer IO observes time at the data beat, not at instruction decode.
@@ -208,7 +239,7 @@ pub fn View(comptime Bus: type) type {
                 self.bus.tick(at - self.synced);
                 self.synced = at;
             }
-            if (addr >= 0x08000000 and addr < 0x10000000) {
+            if (region >= 8 and region <= 15) {
                 // A Game Pak data request can cancel a partial prefetch except
                 // on the final clock of a halfword already on the bus.
                 if (t.credit != 0) {
@@ -229,7 +260,7 @@ pub fn View(comptime Bus: type) type {
         /// Executes one instruction with the specialized `mode` decoder when
         /// `mode` is non-null, and returns the charged cycles capped at 255.
         /// Refills the pipeline when the instruction branched or changed ISA.
-        pub fn executeMode(self: *Self, cpu: anytype, comptime mode: ?bool) !u8 {
+        pub inline fn executeMode(self: *Self, cpu: anytype, comptime mode: ?bool) !u8 {
             const t = &self.bus.timing;
             errdefer t.flush();
             const base = if (mode) |thumb_mode| try cpu.stepMode(self, thumb_mode) else try cpu.step(self);
@@ -263,7 +294,7 @@ pub fn View(comptime Bus: type) type {
         pub fn swi(self: *Self, id: u8, regs: *[4]u32) !u8 {
             if (self.batch) |batch| batch.sync(self.bus);
             const t = &self.bus.timing;
-            const resume_pc = self.fallthrough.?;
+            const resume_pc = self.fallthrough;
             const width: u32 = if (self.thumb) 2 else 4;
             // The BIOS reads the service byte at LR-2, then returns by
             // restoring PC. HLE includes the base clocks, not bus waits.
@@ -278,7 +309,7 @@ pub fn View(comptime Bus: type) type {
 
         // Reconstruct the fetch-stage value only for an undriven data read.
         fn openBus(self: *Self) u32 {
-            const next = self.fallthrough.?;
+            const next = self.fallthrough;
             if (next >> 24 == 4 or next >= 0x0d000000) return 0;
             if (!self.thumb) return self.bus.read32(next +% 4);
             const ahead: u32 = self.bus.read16(next +% 2);
@@ -305,7 +336,7 @@ pub fn View(comptime Bus: type) type {
             // The first access is instruction fetch, not a CPU data read.
             if (self.data_count == 0) return null;
             const word = if (addr < 0x4000) blk: {
-                const pc = self.fallthrough.? -% @as(u32, if (self.thumb) 2 else 4);
+                const pc = self.fallthrough -% @as(u32, if (self.thumb) 2 else 4);
                 if (pc < 0x4000) return null;
                 break :blk self.bus.bios_prefetch;
             } else self.openBus();
@@ -332,7 +363,7 @@ pub fn View(comptime Bus: type) type {
         }
 
         /// Reads one halfword through the timed bus and charges the access.
-        pub fn read16(self: *Self, addr: u32) u16 {
+        pub inline fn read16(self: *Self, addr: u32) u16 {
             self.access(addr, 2, true);
             if (addr < 0x02000000 or addr >= 0x10000000) {
                 if (self.protectedRead(u16, addr)) |value| return value;
@@ -342,13 +373,13 @@ pub fn View(comptime Bus: type) type {
         }
 
         /// Writes one halfword through the timed bus and charges the access.
-        pub fn write16(self: *Self, addr: u32, value: u16) void {
+        pub inline fn write16(self: *Self, addr: u32, value: u16) void {
             self.access(addr, 2, false);
             self.bus.write16(addr, value);
         }
 
         /// Reads one word through the timed bus and charges the access.
-        pub fn read32(self: *Self, addr: u32) u32 {
+        pub inline fn read32(self: *Self, addr: u32) u32 {
             self.access(addr, 4, true);
             if (addr < 0x02000000 or addr >= 0x10000000) {
                 if (self.protectedRead(u32, addr)) |value| return value;
@@ -361,7 +392,7 @@ pub fn View(comptime Bus: type) type {
         }
 
         /// Writes one word through the timed bus and charges the access.
-        pub fn write32(self: *Self, addr: u32, value: u32) void {
+        pub inline fn write32(self: *Self, addr: u32, value: u32) void {
             self.access(addr, 4, false);
             self.bus.write32(addr, value);
         }

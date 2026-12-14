@@ -24,24 +24,24 @@ const V: u32 = 1 << 28;
 const T: u32 = 1 << 5;
 const unsupported = error.UnsupportedInstruction;
 
-fn bit(x: u32, n: u5) bool {
+inline fn bit(x: u32, n: u5) bool {
     return x & (@as(u32, 1) << n) != 0;
 }
 
-fn sx(comptime width: comptime_int, x: u32) u32 {
+inline fn sx(comptime width: comptime_int, x: u32) u32 {
     const s: i32 = @bitCast(x << (32 - width));
     return @bitCast(s >> (32 - width));
 }
 
-fn ror(x: u32, n: u5) u32 {
+inline fn ror(x: u32, n: u5) u32 {
     return (x >> n) | (x << (0 -% n));
 }
 
-fn flag(s: *Cpu, mask: u32, on: bool) void {
+inline fn flag(s: *Cpu, mask: u32, on: bool) void {
     s.cpsr = if (on) s.cpsr | mask else s.cpsr & ~mask;
 }
 
-fn nz(s: *Cpu, x: u32) u32 {
+inline fn nz(s: *Cpu, x: u32) u32 {
     s.cpsr = (s.cpsr & ~(N | Z)) | (x & N) | (if (x == 0) Z else 0);
     return x;
 }
@@ -75,12 +75,12 @@ const cond_masks = blk: {
     break :blk masks;
 };
 
-fn cond(s: *const Cpu, k: u4) bool {
+inline fn cond(s: *const Cpu, k: u4) bool {
     return (cond_masks[k] >> @truncate(s.cpsr >> 28)) & 1 != 0;
 }
 
 // Addition with complemented operands also implements subtraction without borrow.
-fn add(s: *Cpu, a: u32, b: u32, carry: bool, set: bool) u32 {
+inline fn add(s: *Cpu, a: u32, b: u32, carry: bool, set: bool) u32 {
     const sum = @as(u64, a) + b + @as(u64, @intFromBool(carry));
     const x: u32 = @truncate(sum);
     if (set) {
@@ -92,7 +92,7 @@ fn add(s: *Cpu, a: u32, b: u32, carry: bool, set: bool) u32 {
     return x;
 }
 
-fn shift(s: *Cpu, x: u32, kind: u2, amount: u32, reg: bool, set: bool) u32 {
+inline fn shift(s: *Cpu, x: u32, kind: u2, amount: u32, reg: bool, set: bool) u32 {
     if (amount == 0) {
         if (reg or kind == 0) return x;
         if (kind == 3) {
@@ -119,26 +119,26 @@ fn shift(s: *Cpu, x: u32, kind: u2, amount: u32, reg: bool, set: bool) u32 {
 // ARM7TDMI consumes one multiplier byte per internal cycle. Unsigned multiplies
 // terminate on zero high bytes; signed multiplies terminate on zero for a
 // positive multiplier and all ones for a negative one.
-fn mulCycles(multiplier: u32, signed: bool, long: bool, accumulate: bool) u8 {
+inline fn mulCycles(multiplier: u32, signed: bool, long: bool, accumulate: bool) u8 {
     const bits = if (signed and multiplier & N != 0) ~multiplier else multiplier;
     const extra: u8 = if (bits <= 0xff) 1 else if (bits <= 0xffff) 2 else if (bits <= 0xffffff) 3 else 4;
     return 1 + extra + @as(u8, @intFromBool(long)) + @as(u8, @intFromBool(accumulate));
 }
 
-fn bx(s: *Cpu, target: u32) u8 {
+inline fn bx(s: *Cpu, target: u32) u8 {
     const to_thumb = target & 1 != 0;
     s.flag(T, to_thumb);
     s.r[15] = target & (if (to_thumb) @as(u32, 0xfffffffe) else @as(u32, 0xfffffffc));
     return 3;
 }
 
-fn word(bus: anytype, a: u32) u32 {
+inline fn word(bus: anytype, a: u32) u32 {
     // The bus aligns normal memory but loads need the original byte lane.
     return ror(bus.read32(a), @truncate(a << 3));
 }
 
 // Transfer codes follow Thumb register-offset encodings.
-fn transfer(s: *Cpu, bus: anytype, kind: u3, d: u32, a: u32) u8 {
+inline fn transfer(s: *Cpu, bus: anytype, kind: u3, d: u32, a: u32) u8 {
     const x = if (d == 15) s.r[15] +% 8 else s.r[d];
     switch (kind) {
         0 => bus.write32(a, x),
@@ -267,77 +267,91 @@ fn swi(s: *Cpu, bus: anytype, id: u8) !u8 {
     return unsupported;
 }
 
-fn arm(s: *Cpu, bus: anytype, o: u32) !u8 {
+fn arm(s: *Cpu, bus: anytype, o: u32, pc: u32) !u8 {
     if (!s.cond(@truncate(o >> 28))) return 1;
-    const pc = s.r[15] +% 4;
     const n = o >> 16 & 15;
     const d = o >> 12 & 15;
     const m = o & 15;
     const rs = o >> 8 & 15;
-    const a = if (n == 15) pc else s.r[n];
-    const b = if (m == 15) pc else s.r[m];
     const pre = bit(o, 24);
     const up = bit(o, 23);
     const wb = bit(o, 21);
     const set = bit(o, 20);
     const group = o >> 25 & 7;
-    if (group == 5) {
-        if (pre) s.r[14] = s.r[15];
-        s.r[15] = pc +% (sx(24, o) << 2);
-        return 3;
+    switch (group) {
+        0, 1 => {},
+        2, 3 => {
+            const kind: u2 = @truncate(o >> 5);
+            const imm = o >> 7 & 31;
+            if (group == 3 and bit(o, 4)) return s.undef();
+            const a = if (n == 15) pc else s.r[n];
+            const offset = if (group == 2) o & 4095 else s.shift(if (m == 15) pc else s.r[m], kind, imm, false, false);
+            const dest = if (up) a +% offset else a -% offset;
+            const code: u3 = if (bit(o, 22)) (if (set) 6 else 2) else if (set) 4 else 0;
+            if (n == 15 and (!pre or wb)) return unsupported;
+            const cycles = s.transfer(bus, code, d, if (pre) dest else a);
+            if ((!pre or wb) and !(set and n == d)) s.r[n] = dest;
+            return cycles;
+        },
+        4 => return s.block(bus, n, @truncate(o), set, up, pre, wb, bit(o, 22)),
+        5 => {
+            if (pre) s.r[14] = s.r[15];
+            s.r[15] = pc +% (sx(24, o) << 2);
+            return 3;
+        },
+        else => {
+            if (group == 7 and pre) return s.swi(bus, @truncate(o >> 16));
+            return s.undef();
+        },
     }
-    if (group == 4) {
-        return s.block(bus, n, @truncate(o), set, up, pre, wb, bit(o, 22));
-    }
-    if (group == 7 and pre) return s.swi(bus, @truncate(o >> 16));
-    if (group >= 6) return s.undef();
-    if (o & 0x0ffffff0 == 0x012fff10) return s.bx(b);
-    if (o & 0x0fc000f0 == 0x90) {
-        if (n == 15 or m == 15 or rs == 15) return unsupported;
-        const cycles = mulCycles(s.r[rs], true, false, wb);
-        const x = b *% s.r[rs] +% (if (wb) s.r[d] else 0);
-        s.r[n] = if (set) s.nz(x) else x;
-        return cycles;
-    }
-    if (o & 0x0f8000f0 == 0x00800090) {
-        if (n == 15 or d == 15 or rs == 15 or m == 15 or d == n) return unsupported;
-        const cycles = mulCycles(s.r[rs], bit(o, 22), true, wb);
-        var x: u64 = if (bit(o, 22)) @bitCast(@as(i64, @as(i32, @bitCast(b))) * @as(i32, @bitCast(s.r[rs]))) else @as(u64, b) * s.r[rs];
-        if (wb) x +%= (@as(u64, a) << 32) | s.r[d];
-        s.r[n] = @truncate(x >> 32);
-        s.r[d] = @truncate(x);
-        if (set) {
-            s.flag(N, x >> 63 != 0);
-            s.flag(Z, x == 0);
-        }
-        return cycles;
-    }
-    if (o & 0x0fb00ff0 == 0x01000090) {
-        if (n == 15 or d == 15 or m == 15) return unsupported;
-        const byte = bit(o, 22);
-        const old = if (byte) @as(u32, bus.read8(a)) else word(bus, a);
-        if (byte) bus.write8(a, @truncate(b)) else bus.write32(a, b);
-        s.r[d] = old;
-        return 4;
-    }
+    const a = if (n == 15) pc else s.r[n];
+    const b = if (m == 15) pc else s.r[m];
     const kind: u2 = @truncate(o >> 5);
     const imm = o >> 7 & 31;
-    const half = group == 0 and o & 0x90 == 0x90;
-    if (half or group == 2 or group == 3) {
-        if (group == 3 and bit(o, 4)) return s.undef();
-        const offset = if (half) (if (bit(o, 22)) ((o >> 4 & 0xf0) | m) else b) else if (group == 2) o & 4095 else s.shift(b, kind, imm, false, false);
+    // Group 0 with bits 4 and 7 set holds multiply, swap and halfword transfers.
+    if (group == 0 and o & 0x90 == 0x90) {
+        if (o & 0x0fc000f0 == 0x90) {
+            if (n == 15 or m == 15 or rs == 15) return unsupported;
+            const cycles = mulCycles(s.r[rs], true, false, wb);
+            const x = b *% s.r[rs] +% (if (wb) s.r[d] else 0);
+            s.r[n] = if (set) s.nz(x) else x;
+            return cycles;
+        }
+        if (o & 0x0f8000f0 == 0x00800090) {
+            if (n == 15 or d == 15 or rs == 15 or m == 15 or d == n) return unsupported;
+            const cycles = mulCycles(s.r[rs], bit(o, 22), true, wb);
+            var x: u64 = if (bit(o, 22)) @bitCast(@as(i64, @as(i32, @bitCast(b))) * @as(i32, @bitCast(s.r[rs]))) else @as(u64, b) * s.r[rs];
+            if (wb) x +%= (@as(u64, a) << 32) | s.r[d];
+            s.r[n] = @truncate(x >> 32);
+            s.r[d] = @truncate(x);
+            if (set) {
+                s.flag(N, x >> 63 != 0);
+                s.flag(Z, x == 0);
+            }
+            return cycles;
+        }
+        if (o & 0x0fb00ff0 == 0x01000090) {
+            if (n == 15 or d == 15 or m == 15) return unsupported;
+            const byte = bit(o, 22);
+            const old = if (byte) @as(u32, bus.read8(a)) else word(bus, a);
+            if (byte) bus.write8(a, @truncate(b)) else bus.write32(a, b);
+            s.r[d] = old;
+            return 4;
+        }
+        const offset = if (bit(o, 22)) ((o >> 4 & 0xf0) | m) else b;
         const dest = if (up) a +% offset else a -% offset;
-        const code: u3 = if (half) switch (kind) {
+        const code: u3 = switch (kind) {
             0 => return s.undef(),
             1 => if (set) 5 else 1,
             2 => if (set) 3 else return s.undef(),
             3 => if (set) 7 else return s.undef(),
-        } else if (bit(o, 22)) (if (set) 6 else 2) else if (set) 4 else 0;
+        };
         if (n == 15 and (!pre or wb)) return unsupported;
         const cycles = s.transfer(bus, code, d, if (pre) dest else a);
         if ((!pre or wb) and !(set and n == d)) s.r[n] = dest;
         return cycles;
     }
+    if (o & 0x0ffffff0 == 0x012fff10) return s.bx(b);
     const rot: u5 = @truncate(rs * 2);
     const literal = ror(o & 255, rot);
     if (o & 0x0fbf0fff == 0x010f0000 and d != 15) {
@@ -388,20 +402,18 @@ fn arm(s: *Cpu, bus: anytype, o: u32) !u8 {
     return if (reg) 2 else 1;
 }
 
-fn thumb(s: *Cpu, bus: anytype, o: u32) !u8 {
-    const pc = s.r[15] +% 2;
+fn thumb(s: *Cpu, bus: anytype, o: u32, pc: u32) !u8 {
     const d = o & 7;
     const n = o >> 3 & 7;
     const m = o >> 6 & 7;
     const h = o >> 8 & 7;
     const imm = o & 255;
     const off = o >> 6 & 31;
-    const x = s.r[d];
-    const y = s.r[n];
-    const c = s.cpsr & C != 0;
-    switch (o >> 11) {
-        0...2 => s.r[d] = s.nz(s.shift(y, @truncate(o >> 11), off, false, true)),
+    const group = o >> 11;
+    switch (group) {
+        0...2 => s.r[d] = s.nz(s.shift(s.r[n], @truncate(o >> 11), off, false, true)),
         3 => {
+            const y = s.r[n];
             const b = if (bit(o, 10)) m else s.r[m];
             const sub = bit(o, 9);
             s.r[d] = s.add(y, if (sub) ~b else b, sub, true);
@@ -434,6 +446,9 @@ fn thumb(s: *Cpu, bus: anytype, o: u32) !u8 {
                 }
                 return 1;
             }
+            const x = s.r[d];
+            const y = s.r[n];
+            const c = s.cpsr & C != 0;
             const k: u4 = @truncate(o >> 6);
             const result = switch (k) {
                 0, 8 => x & y,
@@ -455,12 +470,12 @@ fn thumb(s: *Cpu, bus: anytype, o: u32) !u8 {
             if (k == 7 or (k >= 2 and k <= 4)) return 2;
         },
         9 => s.r[h] = word(bus, (pc & 0xfffffffc) +% (imm * 4)),
-        10, 11 => return s.transfer(bus, @truncate(o >> 9), d, y +% s.r[m]),
+        10, 11 => return s.transfer(bus, @truncate(o >> 9), d, s.r[n] +% s.r[m]),
         12...17 => {
-            const codes = [_]u3{ 0, 4, 2, 6, 1, 5 };
+            const codes = transfer_codes;
             const i = (o >> 11) - 12;
-            const size = [_]u32{ 4, 4, 1, 1, 2, 2 };
-            return s.transfer(bus, codes[i], d, y +% (off * size[i]));
+            const size = transfer_sizes;
+            return s.transfer(bus, codes[i], d, s.r[n] +% (off * size[i]));
         },
         18, 19 => return s.transfer(bus, if (bit(o, 11)) 4 else 0, h, s.r[13] +% (imm * 4)),
         20, 21 => s.r[h] = (if (bit(o, 11)) s.r[13] else pc & 0xfffffffc) +% (imm * 4),
@@ -497,8 +512,11 @@ fn thumb(s: *Cpu, bus: anytype, o: u32) !u8 {
         },
         else => return s.undef(),
     }
-    return if (o >> 11 == 9) 3 else 1;
+    return if (group == 9) 3 else 1;
 }
+
+const transfer_codes = [_]u3{ 0, 4, 2, 6, 1, 5 };
+const transfer_sizes = [_]u32{ 4, 4, 1, 1, 2, 2 };
 
 /// Executes one instruction in the current instruction set and returns its cost
 /// in CPU cycles. An error propagates, and r15 is restored so the instruction
@@ -510,15 +528,17 @@ pub fn step(s: *Cpu, bus: anytype) !u8 {
 /// Executes one instruction with the decoder chosen by `is_thumb`, ignoring the
 /// CPSR T bit. The bus supplies `fetch` when available and the word or halfword
 /// accessors otherwise; returns the same errors and cycles as `step`.
-pub fn stepMode(s: *Cpu, bus: anytype, comptime is_thumb: bool) !u8 {
+pub inline fn stepMode(s: *Cpu, bus: anytype, comptime is_thumb: bool) !u8 {
     const pc = s.r[15];
     errdefer s.r[15] = pc;
     if (is_thumb) {
-        s.r[15] +%= 2;
-        return s.thumb(bus, if (@hasDecl(@TypeOf(bus.*), "fetch")) bus.fetch(u16, pc) else bus.read16(pc));
+        const next = pc +% 2;
+        s.r[15] = next;
+        return s.thumb(bus, if (@hasDecl(@TypeOf(bus.*), "fetch")) bus.fetch(u16, pc) else bus.read16(pc), next +% 2);
     }
-    s.r[15] +%= 4;
-    return s.arm(bus, if (@hasDecl(@TypeOf(bus.*), "fetch")) bus.fetch(u32, pc) else bus.read32(pc));
+    const next = pc +% 4;
+    s.r[15] = next;
+    return s.arm(bus, if (@hasDecl(@TypeOf(bus.*), "fetch")) bus.fetch(u32, pc) else bus.read32(pc), next +% 4);
 }
 
 const TestBus = struct {

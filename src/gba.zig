@@ -167,7 +167,7 @@ inline fn linear(self: *const Self, comptime T: type, addr: u32) ?T {
 /// Reads the little-endian halfword containing `addr`. Unaligned addresses
 /// select the aligned halfword and leave rotation to the CPU. EEPROM and RTC
 /// cartridge reads can change device state.
-pub fn read16(self: *Self, addr: u32) u16 {
+pub inline fn read16(self: *Self, addr: u32) u16 {
     if (addr >> 19 == 0x1bf) {
         if (self.reader) |*reader| return reader.read(addr);
     }
@@ -242,8 +242,9 @@ pub fn runUntil(self: *Self, cpu: anytype, cycles: *u64, budget: u64) !void {
 // A mode switch ends the specialized loop before the next instruction fetch.
 fn runBatch(self: *Self, cpu: anytype, cycles: *u64, batch: *Timing.Batch, deadline: u8, single: bool, comptime thumb: bool) !void {
     batch.barrier = false;
+    var view: Timing.View(Self) = .{ .bus = self, .batch = batch };
     while (true) {
-        var view: Timing.View(Self) = .{ .bus = self, .batch = batch };
+        view.beginInstruction();
         const elapsed = self.executeCpu(cpu, &view, thumb) catch |err| {
             batch.sync(self);
             return err;
@@ -292,7 +293,7 @@ pub fn stepCpu(self: *Self, cpu: anytype) !u8 {
     return elapsed;
 }
 
-fn executeCpu(self: *Self, cpu: anytype, view: *Timing.View(Self), comptime mode: ?bool) !u8 {
+inline fn executeCpu(self: *Self, cpu: anytype, view: *Timing.View(Self), comptime mode: ?bool) !u8 {
     const pc = cpu.r[15];
     const elapsed = try view.executeMode(cpu, mode);
     if (pc < 0x4000 and cpu.r[15] >= 0x4000) {
@@ -390,7 +391,7 @@ fn nextEvent(self: *const Self, limit: u8) u8 {
 /// Reads the little-endian word containing `addr`. Unaligned addresses select
 /// the aligned word. Without firmware, the low BIOS exception vectors are
 /// synthesized so the ARM decoder can run them.
-pub fn read32(self: *Self, addr: u32) u32 {
+pub inline fn read32(self: *Self, addr: u32) u32 {
     if (self.linear(u32, addr)) |value| return value;
     // Synthetic IRQ vector for firmware-less runs. The normal ARM decoder
     // executes it, so stack and return semantics stay accurate.
@@ -515,7 +516,7 @@ pub fn write8(self: *Self, addr: u32, v: u8) void {
 
 /// Writes one halfword at `addr`. IO registers see two separate byte stores,
 /// so this does not behave like half of a 32-bit write.
-pub fn write16(self: *Self, addr: u32, v: u16) void {
+pub inline fn write16(self: *Self, addr: u32, v: u16) void {
     if (addr >> 19 == 0x1bf) {
         if (self.reader) |*reader| return reader.write(addr, v);
     }
@@ -539,7 +540,7 @@ pub fn write16(self: *Self, addr: u32, v: u16) void {
 /// Writes one word at `addr` as two halfword stores, so IO side effects and
 /// save-bus timing match two 16-bit writes. Save-bus addresses (`addr >> 25
 /// == 7`) use one byte store in the addressed lane instead.
-pub fn write32(self: *Self, addr: u32, v: u32) void {
+pub inline fn write32(self: *Self, addr: u32, v: u32) void {
     if (addr >> 25 == 7) return self.store(addr, @truncate(v >> @as(u5, @intCast((addr & 3) * 8))));
     const a = addr & ~@as(u32, 3);
     self.write16(a, @truncate(v));
