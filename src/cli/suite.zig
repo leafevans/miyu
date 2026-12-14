@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
-// zig build suite -- <blargg|mooneye|mgba> ROM [frames] [gb|gbc|gba]
+//! Hardware test suite runner: classify Blargg, Mooneye and mGBA suite results.
+//!
+//! Run `zig build suite -- <blargg|mooneye|mgba> ROM [frames] [gb|gbc|gba]`.
+//! The command prints one JSON object with status, reason, frame count and, for
+//! the mGBA suite, the scored group totals.
 const std = @import("std");
 const miyu = @import("miyu");
 const Suite = enum { blargg, mooneye, mgba };
@@ -19,6 +23,7 @@ const Result = struct {
     }
 };
 
+// Accumulate serial bytes until CR or LF, then classify the completed line.
 const Line = struct {
     buf: [64]u8 = undefined,
     len: usize = 0,

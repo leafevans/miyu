@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
-
+//! Cross-module integration tests spanning boot images, BIOS calls, DMA, IRQs,
+//! timers, audio, battery clocks and rendering.
 const std = @import("std");
-const Core = @import("../root.zig").Core;
+const root = @import("../root.zig");
+const Core = root.Core;
 const expect = std.testing.expect;
 
 test "boot image sizes and irreversible CGB overlay with cartridge header gap" {
@@ -367,7 +369,7 @@ test "audio clock stays synchronized across three video frames" {
     var rom: [32768]u8 = @splat(0);
     rom[0x100] = 0x76;
     rom[0..4].* = .{ 0xfe, 0xff, 0xff, 0xea };
-    for ([_]@import("../root.zig").Model{ .gb, .gbc, .gba }) |model| {
+    for ([_]root.Model{ .gb, .gbc, .gba }) |model| {
         core.* = try .init(model, &rom);
         for (0..3) |_| _ = try core.runFrame();
         const frames = core.drainAudio(&samples);

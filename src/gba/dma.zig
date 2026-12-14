@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
+//! GBA DMA channels 0-3. A channel takes the bus after a three-cycle startup,
+//! moves one unit per `step` and queues its completion IRQ until the final
+//! beat; lower channel numbers win arbitration. DMA cannot read BIOS, and
+//! EEPROM transfers update the save device's transfer count.
 const Dma = @This();
+/// Start condition selected by the channel's control register: an immediate
+/// write, VBlank, HBlank, or a sound FIFO request.
 pub const Trigger = enum(u2) { immediate, vblank, hblank, special };
 
 const Channel = struct {
@@ -13,8 +19,11 @@ const Channel = struct {
 };
 
 channels: [4]Channel = @splat(.{}),
+/// Bitmask of channels waiting for a startup delay or a bus beat.
 ready: u4 = 0,
+/// Channel that issued the previous beat, used to charge sequential waits.
 owner: ?u2 = null,
+/// IF bits of channels that finished in the current span, applied by `tick`.
 completion_irq: u16 = 0,
 
 fn bit(ch: u2) u4 {
@@ -25,6 +34,9 @@ fn base(ch: u2) u32 {
     return 0x040000b0 + 12 * @as(u32, ch);
 }
 
+/// Applies a control-register write: reloads the channel's addresses from its
+/// IO registers and requests an immediate transfer when `enabled` is true.
+/// Disabling the channel drops pending work but keeps the address registers.
 pub fn configure(self: *Dma, bus: anytype, ch: u2, enabled: bool) void {
     self.ready &= ~bit(ch);
     if (self.owner == ch) self.owner = null;
@@ -36,11 +48,15 @@ pub fn configure(self: *Dma, bus: anytype, ch: u2, enabled: bool) void {
     self.request(bus, ch, .immediate);
 }
 
+/// Requests `event` on every channel whose control register selects that start
+/// condition; channels that are already pending are left alone.
 pub fn trigger(self: *Dma, bus: anytype, event: Trigger) void {
     for (0..4) |i| self.request(bus, @intCast(i), event);
 }
 
-/// Sound hardware requests four words on DMA1 or DMA2.
+/// Requests a four-word, fixed-destination transfer on DMA1 or DMA2 when its
+/// destination matches the sound FIFO at `dest`. The sound unit requests it when
+/// its FIFO runs low on a timer overflow.
 pub fn requestFifo(self: *Dma, bus: anytype, dest: u32) void {
     for ([_]u2{ 1, 2 }) |ch| {
         if (self.channels[ch].dst == dest) self.request(bus, ch, .special);
@@ -66,12 +82,15 @@ fn request(self: *Dma, bus: anytype, ch: u2, event: Trigger) void {
     self.ready |= bit(ch);
 }
 
-// Startup overlaps other bus traffic, including another channel startup.
+/// Ages every pending channel's startup delay by `cycles`. Startup overlaps
+/// other bus traffic, including another channel's startup.
 pub fn tick(self: *Dma, cycles: u8) void {
     for (&self.channels) |*c| c.delay -|= cycles;
 }
 
-/// One startup delay or one bus beat. Lower channel numbers win each boundary.
+/// Advances one startup delay or one bus beat and returns the CPU cycles it
+/// costs. Lower channel numbers win each arbitration boundary, and a finished
+/// channel's IRQ is queued on `completion_irq` instead of IF.
 pub fn step(self: *Dma, bus: anytype) u8 {
     var candidates = self.ready;
     var delay: u8 = 3;

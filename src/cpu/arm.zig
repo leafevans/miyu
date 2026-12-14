@@ -1,11 +1,20 @@
 // SPDX-License-Identifier: MPL-2.0
 //! ARM7TDMI interpreter. r15 holds the next fetch address between steps.
+//! The bus supplies instruction fetch and data accessors; unsupported
+//! operations and illegal bank switches return `error.UnsupportedInstruction`.
 const std = @import("std");
 const Cpu = @This();
+/// The 16 architectural registers; r13, r14 and r15 are SP, LR and PC.
 r: [16]u32 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x03007f00, 0, 0x08000000 },
+/// Current program status register: condition flags, interrupt masks and mode.
 cpsr: u32 = 0x1f,
+/// Saved status register for each banked exception mode.
 saved: [6]u32 = @splat(0),
+/// Banked SP and LR per mode, indexed by `bank()`: 0 User/System, 1 FIQ, 2 IRQ,
+/// 3 Supervisor, 4 Abort and 5 Undefined.
 banks: [6][2]u32 = .{ .{ 0, 0 }, .{ 0, 0 }, .{ 0x03007fa0, 0 }, .{ 0x03007fe0, 0 }, .{ 0, 0 }, .{ 0, 0 } },
+/// r8-r12 of the inactive FIQ bank; swapped with `r[8..13]` on every entry to
+/// or exit from FIQ mode.
 inactive_high: [5]u32 = @splat(0),
 
 const N: u32 = 1 << 31;
@@ -33,8 +42,7 @@ fn flag(s: *Cpu, mask: u32, on: bool) void {
 }
 
 fn nz(s: *Cpu, x: u32) u32 {
-    s.flag(N, x & N != 0);
-    s.flag(Z, x == 0);
+    s.cpsr = (s.cpsr & ~(N | Z)) | (x & N) | (if (x == 0) Z else 0);
     return x;
 }
 
@@ -61,9 +69,10 @@ fn add(s: *Cpu, a: u32, b: u32, carry: bool, set: bool) u32 {
     const sum = @as(u64, a) + b + @as(u64, @intFromBool(carry));
     const x: u32 = @truncate(sum);
     if (set) {
-        s.flag(C, sum >> 32 != 0);
-        s.flag(V, (a ^ x) & (b ^ x) & N != 0);
-        _ = s.nz(x);
+        s.cpsr = (s.cpsr & ~(N | Z | C | V)) |
+            (if (sum >> 32 != 0) C else 0) |
+            (if ((a ^ x) & (b ^ x) & N != 0) V else 0) |
+            (if (x == 0) Z else 0) | (x & N);
     }
     return x;
 }
@@ -92,8 +101,9 @@ fn shift(s: *Cpu, x: u32, kind: u2, amount: u32, reg: bool, set: bool) u32 {
     };
 }
 
-// ARM7TDMI consumes one multiplier byte per internal cycle. Only unsigned
-// long multiplies require the remaining bytes to be zero rather than all ones.
+// ARM7TDMI consumes one multiplier byte per internal cycle. Unsigned multiplies
+// terminate on zero high bytes; signed multiplies terminate on zero for a
+// positive multiplier and all ones for a negative one.
 fn mulCycles(multiplier: u32, signed: bool, long: bool, accumulate: bool) u8 {
     const bits = if (signed and multiplier & N != 0) ~multiplier else multiplier;
     const extra: u8 = if (bits <= 0xff) 1 else if (bits <= 0xffff) 2 else if (bits <= 0xffffff) 3 else 4;
@@ -101,13 +111,14 @@ fn mulCycles(multiplier: u32, signed: bool, long: bool, accumulate: bool) u8 {
 }
 
 fn bx(s: *Cpu, target: u32) u8 {
-    s.flag(T, target & 1 != 0);
-    s.r[15] = target & (if (target & 1 != 0) @as(u32, 0xfffffffe) else @as(u32, 0xfffffffc));
+    const to_thumb = target & 1 != 0;
+    s.flag(T, to_thumb);
+    s.r[15] = target & (if (to_thumb) @as(u32, 0xfffffffe) else @as(u32, 0xfffffffc));
     return 3;
 }
 
 fn word(bus: anytype, a: u32) u32 {
-    // The bus aligns normal memory but needs the original byte lane for saves.
+    // The bus aligns normal memory but loads need the original byte lane.
     return ror(bus.read32(a), @truncate(a << 3));
 }
 
@@ -153,13 +164,13 @@ fn block(s: *Cpu, bus: anytype, n: u32, mask: u16, load: bool, up: bool, pre: bo
     var a = if (up) base else end;
     if (pre == up) a +%= 4;
     var left = list;
+    const pc_offset: u32 = if (s.cpsr & T != 0) 4 else 8;
     while (left != 0) : (left &= left - 1) {
         const d = @ctz(left);
         const reg = if (user) s.userRegister(d) else &s.r[d];
         if (load) {
             reg.* = bus.read32(a & 0xfffffffc);
         } else {
-            const pc_offset: u32 = if (s.cpsr & T != 0) 4 else 8;
             const value = if (d == 15) s.r[15] +% pc_offset else if (wb and reg == &s.r[n] and left != list) end else reg.*;
             bus.write32(a & 0xfffffffc, value);
         }
@@ -210,6 +221,9 @@ fn exception(s: *Cpu, mode: u32, vector: u32, link: u32) !void {
     s.r[15] = vector;
 }
 
+/// Takes the IRQ exception when CPSR does not mask interrupts: LR receives the
+/// return address and PC the vector at 0x18. Returns `error.UnsupportedInstruction`
+/// when the banked status registers cannot be switched.
 pub fn irq(s: *Cpu) !void {
     if (s.cpsr & 0x80 == 0) try s.exception(0x12, 0x18, s.r[15] +% 4);
 }
@@ -471,10 +485,16 @@ fn thumb(s: *Cpu, bus: anytype, o: u32) !u8 {
     return if (o >> 11 == 9) 3 else 1;
 }
 
+/// Executes one instruction in the current instruction set and returns its cost
+/// in CPU cycles. An error propagates, and r15 is restored so the instruction
+/// can be retried.
 pub fn step(s: *Cpu, bus: anytype) !u8 {
     return if (s.cpsr & T != 0) s.stepMode(bus, true) else s.stepMode(bus, false);
 }
 
+/// Executes one instruction with the decoder chosen by `is_thumb`, ignoring the
+/// CPSR T bit. The bus supplies `fetch` when available and the word or halfword
+/// accessors otherwise; returns the same errors and cycles as `step`.
 pub fn stepMode(s: *Cpu, bus: anytype, comptime is_thumb: bool) !u8 {
     const pc = s.r[15];
     errdefer s.r[15] = pc;

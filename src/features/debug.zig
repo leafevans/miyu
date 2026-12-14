@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Non-invasive debugger. Breakpoints match logical PC, not bank or ISA.
+//! A non-invasive debugger whose breakpoints match logical PC, not bank or ISA.
 //! Trace entries describe the next fetch, not retirement: an interrupt or
-//! idle cycle can take the place of the displayed instruction.
+//! idle cycle can take the place of the displayed instruction. The core is
+//! borrowed and must outlive the debugger.
 const std = @import("std");
 const Core = @import("../core.zig").Core;
 const Self = @This();
@@ -10,15 +11,20 @@ core: *Core,
 points: [32]u32 = undefined,
 count: usize = 0,
 
+/// Creates a debugger over a borrowed core. The caller keeps ownership and must
+/// not free the core while the debugger is in use.
 pub fn init(core: *Core) Self {
     return .{ .core = core };
 }
 
+/// Copy of either CPU's register file, tagged with the active model.
 pub const Registers = union(enum) {
     gb: @import("../cpu/sm83.zig"),
     gba: @import("../cpu/arm.zig"),
 };
 
+/// Returns a snapshot of the active CPU's registers by value; no reference into
+/// the core is kept.
 pub fn registers(self: *const Self) Registers {
     return switch (self.core.*) {
         .gb => |*m| .{ .gb = m.cpu },
@@ -40,6 +46,10 @@ fn index(self: *const Self, addr: u32) ?usize {
     return null;
 }
 
+/// Adds a logical PC breakpoint, ignoring duplicates. Returns
+/// `error.InvalidAddress` for GB addresses above 0xffff and
+/// `error.BreakpointsFull`
+/// once 32 entries are present.
 pub fn addBreakpoint(self: *Self, addr: u32) !void {
     if (self.core.* == .gb and addr > 0xffff) return error.InvalidAddress;
     if (self.index(addr) != null) return;
@@ -48,6 +58,8 @@ pub fn addBreakpoint(self: *Self, addr: u32) !void {
     self.count += 1;
 }
 
+/// Removes a breakpoint and returns whether it was present. Removal swaps the
+/// last entry into the freed slot, so insertion order is not preserved.
 pub fn removeBreakpoint(self: *Self, addr: u32) bool {
     const i = self.index(addr) orelse return false;
     self.count -= 1;
@@ -55,12 +67,18 @@ pub fn removeBreakpoint(self: *Self, addr: u32) bool {
     return true;
 }
 
+/// A debugger snapshot: register copies, elapsed dots and the next instruction.
 pub const Trace = struct {
+    /// Copy of the CPU registers at capture time.
     regs: Registers,
+    /// Elapsed console dots at capture time: GB base clock or GBA clock.
     cycles: u64,
+    /// Disassembly of the next fetch; its text() borrows this field.
     instruction: Instruction,
 };
 
+/// Returns the current registers, dot count and disassembly of the next fetch
+/// without stepping the core.
 pub fn trace(self: *const Self) Trace {
     return .{
         .regs = self.registers(),
@@ -71,25 +89,34 @@ pub fn trace(self: *const Self) Trace {
     };
 }
 
-/// Ignore the current breakpoint and return the pre-step snapshot.
+/// Steps once and returns the pre-step snapshot, ignoring a breakpoint at the
+/// current PC. Errors from Core.step are propagated.
 pub fn step(self: *Self) !Trace {
     const before = self.trace();
     _ = try self.core.step();
     return before;
 }
 
+/// Outcome of run or runTraced: why it stopped, how many steps ran and the PC
+/// that was checked when it stopped.
 pub const Stop = struct {
+    /// Breakpoint or budget, whichever the check reached first.
     reason: enum { breakpoint, budget },
+    /// Number of completed Core.step calls in this run.
     steps: usize,
+    /// PC inspected at the stop; that instruction has not run yet.
     pc: u32,
 };
 
+/// Runs until a breakpoint or until `budget` steps have run, without recording a
+/// trace. Shared semantics live in runTraced.
 pub fn run(self: *Self, budget: usize) !Stop {
     return self.runTraced(budget, &.{});
 }
 
-/// Record the first min(out.len, steps) snapshots. Each Core.step costs
+/// Records the first min(out.len, steps) snapshots. Each Core.step costs
 /// one unit even in HALT. A breakpoint wins ties with budget exhaustion.
+/// Entries past the stop stay untouched, and Core.step errors propagate.
 pub fn runTraced(self: *Self, budget: usize, out: []Trace) !Stop {
     var n: usize = 0;
     while (true) : (n += 1) {
@@ -104,14 +131,23 @@ pub fn runTraced(self: *Self, budget: usize, out: []Trace) !Stop {
     }
 }
 
+/// One decoded instruction: fetch address, ISA, width and formatted text. The
+/// text buffer is inline, so a copied Instruction keeps its text; text() borrows
+/// the value and is invalidated when the instruction is decoded again.
 pub const Instruction = struct {
+    /// Logical address used for decoding; GB addresses are masked to 16 bits.
     address: u32,
+    /// Instruction set selected from the current CPU mode.
     isa: enum { sm83, arm, thumb },
+    /// Fetch width in bytes, 1 to 4.
     size: u8,
+    /// Raw fetched bytes; only the first `size` are meaningful.
     bytes: [4]u8 = @splat(0),
     buffer: [64]u8 = undefined,
     len: usize = 0,
 
+    /// Returns the mnemonic and operands in the inline buffer. The slice borrows
+    /// this instruction and is invalidated when it is decoded again or destroyed.
     pub fn text(self: *const Instruction) []const u8 {
         return self.buffer[0..self.len];
     }
@@ -121,8 +157,9 @@ pub const Instruction = struct {
     }
 };
 
-/// Use the current CPU mode. Decode common loads, arithmetic and control
-/// flow; preserve other encodings as data with their actual fetch width.
+/// Uses the current CPU mode. Decodes common loads, arithmetic and control
+/// flow; preserves other encodings as data with their actual fetch width.
+/// Decoding uses only byte reads, so GBA save and GPIO registers are not clocked.
 pub fn disassemble(self: *const Self, addr: u32) Instruction {
     var ins: Instruction = switch (self.core.*) {
         .gb => .{ .address = addr & 0xffff, .isa = .sm83, .size = gbSize(self.peek(addr)) },

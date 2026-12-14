@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
+//! Samples GBA background layers: text tiles in 4bpp and 8bpp, affine tiles
+//! and the mode 3-5 bitmaps, and advances the BG2/BG3 affine references once
+//! per scanline. References are 20.8 fixed point and advance only between
+//! lines, so scale, rotation and vertical mosaic are constant within a line.
 const std = @import("std");
+const builtin = @import("builtin");
+const cache = @import("cache.zig");
 
 fn half(data: []const u8, i: usize) u16 {
-    return data[i] | (@as(u16, data[i + 1]) << 8);
+    return std.mem.readInt(u16, data[i..][0..2], .little);
 }
 
 fn signed(data: []const u8, i: usize) i32 {
@@ -10,17 +16,26 @@ fn signed(data: []const u8, i: usize) i32 {
 }
 
 fn reference(data: []const u8, i: usize) i28 {
-    const bits = @as(u32, half(data, i + 2)) << 16 | half(data, i);
+    const bits = std.mem.readInt(u32, data[i..][0..4], .little);
     return @as(i28, @bitCast(@as(u28, @truncate(bits))));
 }
 
-// Internal 20.8 references are independent of the CPU-visible reload values.
+/// Per-line affine reference state for BG2 and BG3 in 20.8 fixed point.
+///
+/// The internal references are independent of the CPU-visible BGxX/BGxY reload
+/// values: `next` advances by PB/PD after every line while `origin` holds the
+/// reference latched for the line being sampled.
 pub const Affine = struct {
     const Point = [2]i28;
+    /// Reference the next scanline will latch, indexed BG2 then BG3.
     next: [2]Point = @splat(@splat(0)),
+    /// Reference the current scanline samples, indexed BG2 then BG3.
     origin: [2]Point = @splat(@splat(0)),
 
-    // Even a same-value or partial write reloads the addressed axis only.
+    /// Reloads the addressed axis from BG2X/BG2Y or BG3X/BG3Y after a write.
+    ///
+    /// Even a same-value or partial write reloads the addressed axis only; the
+    /// other axis keeps its internal reference.
     pub fn write(self: *Affine, io: []const u8, i: usize) void {
         const n = (i - 0x28) >> 4;
         const axis = (i >> 2) & 1;
@@ -28,12 +43,18 @@ pub const Affine = struct {
         self.origin[n][axis] = self.next[n][axis];
     }
 
+    /// Advances the BG2 and BG3 references for visible line `y`.
+    ///
+    /// `y == 0` reloads `next` from BGxX/BGxY; `active` is the DISPCNT
+    /// layer-enable mask. References advance only while the display is on and
+    /// the layer is enabled.
     pub fn scanline(self: *Affine, io: []const u8, y: usize, active: u8) void {
         inline for (0..2) |n| {
             const r = 0x20 + 16 * n;
             if (y == 0) self.next[n] = .{ reference(io, r + 8), reference(io, r + 12) };
             if (io[0] & 7 != 0 and io[0] & 0x80 == 0 and active & (4 << n) != 0) {
-                // Keep the first origin throughout a mosaic group, but advance every line.
+                // Mosaic holds the group's first origin while `next` advances
+                // every line.
                 if (io[12 + n * 2] & 0x40 == 0 or y % ((io[0x4c] >> 4) + 1) == 0) {
                     self.origin[n] = self.next[n];
                 }
@@ -44,16 +65,21 @@ pub const Affine = struct {
     }
 };
 
-fn indexed(bus: anytype, index: usize) ?u16 {
-    if (index == 0) return null;
+fn color(bus: anytype, index: usize) u16 {
     if (@hasField(@TypeOf(bus.*), "video_cache")) return bus.video_cache.colors[index];
     return half(&bus.palette, index * 2) & 0x7fff;
+}
+
+fn indexed(bus: anytype, index: usize) ?u16 {
+    if (index == 0) return null;
+    return color(bus, index);
 }
 
 fn text(bus: anytype, bg: usize, cnt: usize, x: usize, y: usize) ?u16 {
     const u = x + half(&bus.io, 0x10 + bg * 4);
     const v = y + half(&bus.io, 0x12 + bg * 4);
-    // Each screen block contains 32x32 entries, even on a wide map.
+    // Screen blocks hold 32x32 entries; a 512-pixel-wide or -tall map selects
+    // an extra block per axis.
     const wide = (cnt >> 14) & 1;
     const tall = cnt >> 15;
     const block = ((u >> 8) & wide) + ((v >> 8) & tall) * (1 + wide);
@@ -66,7 +92,7 @@ fn text(bus: anytype, bg: usize, cnt: usize, x: usize, y: usize) ?u16 {
     const pixel = (entry & 0x3ff) * 64 + py * 8 + px;
     if (cnt & 0x80 != 0) return indexed(bus, bus.vram[(base + pixel) & 0xffff]);
     const pair = bus.vram[(base + pixel / 2) & 0xffff];
-    const nibble = @import("cache.zig").nibble(pair, px);
+    const nibble = cache.nibble(pair, px);
     if (nibble == 0) return null;
     return indexed(bus, (entry >> 12) * 16 + nibble);
 }
@@ -92,11 +118,12 @@ fn bitmap(bus: anytype, mode: u8, x: usize, y: usize) ?u16 {
     return half(&bus.vram, page + p * 2) & 0x7fff;
 }
 
-// Unaligned loads are intentional: VRAM is byte-addressed.
+// VRAM is byte-addressed, so bitmap rows may start at an odd byte offset; the
+// vector path loads 16 bytes at a time and masks the BGR555 palette bit.
 fn copyPixels(dst: []u16, bytes: []const u8) void {
     const Lanes = @Vector(8, u16);
     var i: usize = 0;
-    if (@import("builtin").cpu.arch.endian() == .little) {
+    if (builtin.cpu.arch.endian() == .little) {
         while (i + 8 <= dst.len) : (i += 8) {
             const pixels: Lanes = @bitCast(bytes[2 * i ..][0..16].*);
             dst[i..][0..8].* = pixels & @as(Lanes, @splat(0x7fff));
@@ -113,7 +140,14 @@ test "unaligned bitmap spans preserve little endian colors and scalar tails" {
     for (out, 0..) |pixel, i| try std.testing.expectEqual(half(&bytes, 1 + i * 2) & 0x7fff, pixel);
 }
 
-/// Unscaled horizontal scanout. PB/PD and the page may still change each line.
+/// Copies an unrotated bitmap line straight into `row` and reports whether the
+/// fast path applied.
+///
+/// Requires BG2 to be enabled by the caller, an X origin of zero, no BG2
+/// mosaic, PA = 1.0 and PC = 0, so every source pixel on the line comes from
+/// one VRAM row. Mode 5 pixels past 160 and rows outside the bitmap use
+/// `backdrop`. Returns false for a scaled, rotated or horizontally scrolled
+/// transform, leaving `row` untouched.
 pub fn bitmapRow(bus: anytype, mode: u8, row: *[240]u16, backdrop: u16) bool {
     const origin = bus.affine.origin[0];
     if (origin[0] != 0 or bus.io[12] & 0x40 != 0 or half(&bus.io, 0x20) != 256 or half(&bus.io, 0x24) != 0) return false;
@@ -125,7 +159,7 @@ pub fn bitmapRow(bus: anytype, mode: u8, row: *[240]u16, backdrop: u16) bool {
     }
     const page: usize = if (mode != 3 and bus.io[0] & 16 != 0) 0xa000 else 0;
     if (mode == 4) {
-        for (row, bus.vram[page + y * width ..][0..240]) |*out, index| out.* = half(&bus.palette, 2 * @as(usize, index)) & 0x7fff;
+        for (row, bus.vram[page + y * width ..][0..240]) |*out, index| out.* = color(bus, index);
     } else {
         const start = page + y * width * 2;
         copyPixels(row[0..width], bus.vram[start..]);
@@ -134,7 +168,15 @@ pub fn bitmapRow(bus: anytype, mode: u8, row: *[240]u16, backdrop: u16) bool {
     return true;
 }
 
-/// Caller selects a valid background for the display mode.
+/// Samples background `bg` at screen pixel (`x`, `y`) and returns its BGR555
+/// color, or null where the background is transparent.
+///
+/// `mode` is the DISPCNT display mode; the caller must pass a background that
+/// the mode implements: BG0-3 in mode 0, BG0-1 text or BG2-3 affine in modes
+/// 1-2, and BG2 in modes 3-5. Horizontal mosaic applies to every layer;
+/// vertical mosaic applies to text layers here and to affine layers through the
+/// latched origin in `Affine.scanline`. For affine layers `y` is ignored: the
+/// line origin already selected the row.
 pub fn sample(bus: anytype, mode: u8, bg: usize, x: usize, y: usize) ?u16 {
     const cnt: usize = half(&bus.io, 8 + bg * 2);
     var sx = x;
@@ -151,7 +193,8 @@ pub fn sample(bus: anytype, mode: u8, bg: usize, x: usize, y: usize) ?u16 {
     const origin = bus.affine.origin[bg - 2];
     const fx = origin[0] + col * signed(&bus.io, r);
     const fy = origin[1] + col * signed(&bus.io, r + 4);
-    // Negative coordinates fail unsigned bounds checks but still wrap by masking.
+    // Bitcasting to unsigned turns negative references into huge coordinates:
+    // bitmap bounds checks reject them, while affine wrapping masks them back.
     const u = @as(u32, @bitCast(fx)) >> 8;
     const v = @as(u32, @bitCast(fy)) >> 8;
     return if (mode < 3) affine(bus, cnt, u, v) else bitmap(bus, mode, u, v);

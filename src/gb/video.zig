@@ -1,42 +1,72 @@
 // SPDX-License-Identifier: MPL-2.0
+//! GB/GBC PPU implementing the pixel FIFO and per-dot LCD timing. It owns VRAM,
+//! OAM, CGB palette RAM and the 160x144 BGR555 framebuffer that the caller reads.
+//! `tick` advances base-clock dots and returns pending VBlank and STAT IRQ bits.
 const Self = @This();
-const expect = @import("std").testing.expect;
+const std = @import("std");
+const expect = std.testing.expect;
 
 cgb: bool = false,
+/// BGR555 framebuffer, 160x144, with red in bits 0-4.
 pixels: [160 * 144]u16 = @splat(0x7fff),
+/// Two 8 KiB VRAM banks; DMG uses only bank 0.
 vram: [2][8192]u8 = @splat(@splat(0)),
+/// VBK (FF4F) bit 0: the VRAM bank mapped to the CPU.
 bank: u8 = 0,
 oam: [160]u8 = @splat(0),
+/// CGB palette RAM: 64 bytes for BG and 64 for OBJ, as BGR555 byte pairs.
 pal: [2][64]u8 = @splat(@splat(0xff)),
+/// BCPS and OCPS write index, including the auto-increment bit.
 index: [2]u8 = @splat(0),
 lcdc: u8 = 0x91,
+/// STAT bits 3-6 plus the coincidence flag; mode bits come from `busMode`.
 stat: u8 = 4,
 scy: u8 = 0,
 scx: u8 = 0,
+/// Internal LY; `ly` reports 153 for the first four dots of line 153 and 0 after.
 line: u8 = 0,
 lyc: u8 = 0,
 bgp: u8 = 0xfc,
 obp: [2]u8 = @splat(0xff),
 wy: u8 = 0,
 wx: u8 = 0,
+/// Internal window line counter, incremented after each drawn window row.
 window_y: u8 = 0,
+/// Set once LY reaches WY, keeping the window eligible for the rest of the frame.
 wy_match: bool = false,
+/// Dots elapsed in the current scanline, from 0 to 455.
 dot: u16 = 0,
+/// Internal PPU mode 0-3; DMG bus reads use `busMode` instead.
 mode: u8 = 2,
+/// DMG startup quirk: the first line starts four dots in and reports mode 0.
 startup: bool = false,
+/// Dot where mode 3 ended, used to delay the DMG mode-0 report by one dot.
 hblank: u16 = 0,
+/// Pixels emitted so far on the current line.
 x: u8 = 0,
+/// True once the window became active on the current line.
 window: bool = false,
+/// Horizontal position inside the active window.
 window_x: u8 = 0,
+/// Dots the fetcher still stalls before it can produce the next pixel.
 fetch_wait: u8 = 0,
+/// Background FIFO: eight pixels, each byte holding both bit-plane bits.
 fifo: [8]u8 = @splat(0),
+/// Pixels still valid in the FIFO before a new tile fetch.
 fifo_left: u8 = 0,
+/// CGB attribute byte of the tile currently in the FIFO.
 fifo_attr: u8 = 0,
+/// Index into `sprites` of the next OBJ whose fetch interrupts the BG fetcher.
 next_sprite: u8 = 0,
+/// Map position of the previous OBJ fetch, for the same-tile fetch penalty.
 last_tile: ?u8 = null,
+/// Previous level of the shared STAT interrupt line, for edge detection.
 stat_high: bool = false,
+/// Pending interrupt bits: VBlank in bit 0 and STAT in bit 1.
 pending: u8 = 0,
+/// OAM indices of the up to ten sprites selected for this line, sorted by X.
 sprites: [10]u8 = @splat(0),
+/// Number of entries used in `sprites`.
 count: u8 = 0,
 
 fn ly(s: *const Self) u8 {
@@ -55,6 +85,8 @@ fn busMode(s: *const Self) u8 {
     };
 }
 
+/// Returns the byte at `addr` from VRAM, OAM or an LCD register, or 0xff where the
+/// PPU locks the CPU out. Reads use the bus-visible mode, which lags on DMG.
 pub fn read(s: *Self, addr: u16) u8 {
     const p = (addr >> 1) & 1;
     return switch (addr) {
@@ -77,6 +109,8 @@ pub fn read(s: *Self, addr: u16) u8 {
     };
 }
 
+/// Writes VRAM, OAM, palettes or an LCD register and updates the STAT edge state.
+/// Writes during locked modes are ignored.
 pub fn write(s: *Self, addr: u16, value: u8) void {
     const p = (addr >> 1) & 1;
     switch (addr) {
@@ -139,6 +173,8 @@ fn updateStat(s: *Self) void {
     s.stat_high = high;
 }
 
+/// Advances the PPU by `cycles` base-clock dots and returns the interrupt bits
+/// raised (VBlank bit 0, STAT bit 1). The caller adds them to IF.
 pub fn tick(s: *Self, cycles: u8) u8 {
     var left: u16 = cycles;
     while (left != 0 and s.lcdc & 0x80 != 0) {
@@ -240,7 +276,7 @@ fn color(s: *const Self, obj: bool, attr: u8, id: u8) u16 {
     return gray[(reg >> @intCast(id * 2)) & 3];
 }
 
-// Expand the bits of one plane into the low bit of each FIFO byte.
+// Expands the bits of one plane into the low bit of each FIFO byte.
 const plane = blk: {
     @setEvalBranchQuota(5000);
     var table: [256]u64 = undefined;
@@ -266,7 +302,7 @@ fn fill(s: *Self) void {
     const y = if (attr & 0x40 != 0) ~v else v;
     const off = tile * 16 + (y & 7) * 2;
     const row = plane[data[off]] | (plane[data[off + 1]] << 1);
-    @import("std").mem.writeInt(u64, &s.fifo, row, if (attr & 0x20 != 0) .big else .little);
+    std.mem.writeInt(u64, &s.fifo, row, if (attr & 0x20 != 0) .big else .little);
 }
 
 fn transfer(s: *Self, budget: u8) u8 {
@@ -285,7 +321,7 @@ fn transfer(s: *Self, budget: u8) u8 {
             s.window = true;
             s.window_x = 7 -| s.wx;
             s.fifo_left = 0;
-            s.fetch_wait = 5; // This dot plus five more to restart the fetcher.
+            s.fetch_wait = 5; // The window takes this dot plus five more to restart the fetcher.
             s.last_tile = null;
             return 1;
         }
@@ -320,14 +356,15 @@ fn transfer(s: *Self, budget: u8) u8 {
 }
 
 fn compose(s: *const Self, x: u8, bg: u8, enabled: bool) u16 {
-    var pixel: u16 = if (enabled) s.color(false, s.fifo_attr, bg) else 0x7fff;
+    const background: u16 = if (enabled) s.color(false, s.fifo_attr, bg) else 0x7fff;
+    var pixel = background;
     var best: u8 = 255;
     if (s.lcdc & 2 != 0) {
+        const h = s.height();
         for (s.sprites[0..s.next_sprite]) |i| {
             const dx = (x + 8) -% s.oam[i + 1];
             if (dx >= 8 or i >= best) continue;
             const flags = s.oam[i + 3];
-            const h = s.height();
             var dy = (s.line + 16) -% s.oam[i];
             if (dy >= h) continue;
             if (flags & 0x40 != 0) dy = h - 1 - dy;
@@ -339,7 +376,7 @@ fn compose(s: *const Self, x: u8, bg: u8, enabled: bool) u16 {
             if (bg == 0 or s.lcdc & 1 == 0 or (flags | s.fifo_attr) & 0x80 == 0)
                 pixel = s.color(true, flags, id)
             else
-                pixel = s.color(false, s.fifo_attr, bg);
+                pixel = background;
             if (!s.cgb) break;
         }
     }
@@ -380,7 +417,7 @@ test "batched transfer matches individual dots across window and OBJ fetches" {
             try expect(s.tick(cycles) == irq);
             try expect(s.dot == single.dot and s.mode == single.mode and s.x == single.x);
             try expect(s.fetch_wait == single.fetch_wait and s.hblank == single.hblank);
-            try expect(@import("std").mem.eql(u16, s.pixels[0..160], single.pixels[0..160]));
+            try expect(std.mem.eql(u16, s.pixels[0..160], single.pixels[0..160]));
         }
     }
 }

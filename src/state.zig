@@ -1,13 +1,19 @@
 // SPDX-License-Identifier: MPL-2.0
+//! Versioned machine snapshots: magic, model, image digests, machine fields and
+//! a BLAKE3 trailer.
+//!
+//! Snapshots never embed ROM or firmware bytes, and BLAKE3 only detects damage:
+//! it does not authenticate a file, so only load snapshots from trusted sources.
 const std = @import("std");
 const Core = @import("core.zig").Core;
 const Audio = @import("audio.zig");
 const GB = @import("gb.zig");
 const GBA = @import("gba.zig");
 
-// MIYU | version (LE16) | model | ROM digest | firmware digest (zero if absent)
-// | machine fields in declaration order | BLAKE3 of all preceding bytes.
-// Bump this version for any field order, width, enum tag or semantics change.
+// Wire layout: MIYU | version (LE16) | model | ROM and firmware digests (zero
+// when absent) | machine fields | BLAKE3 of every preceding byte. Version 7
+// hashes only live audio slots and leaves borrowed images out. Bump `version`
+// whenever a field order, width, enum tag or meaning changes.
 const version = 7;
 const header = 71;
 const Digest = [32]u8;
@@ -31,6 +37,9 @@ fn imageIds(core: *const Core) [64]u8 {
     }
 }
 
+/// Serialize `core` into a caller-owned buffer. ROM, firmware and other
+/// borrowed images are represented by digests, never copied. The caller frees
+/// the result with the same allocator.
 pub fn encode(allocator: std.mem.Allocator, core: *const Core) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
@@ -48,6 +57,11 @@ pub fn encode(allocator: std.mem.Allocator, core: *const Core) ![]u8 {
     return out.toOwnedSlice(allocator);
 }
 
+/// Restore a snapshot written by `encode` for the same version, model, ROM and
+/// firmware. The payload is decoded into a scratch machine first, so `core`
+/// keeps its previous state on any failure. Returns `error.InvalidState`,
+/// `error.UnsupportedStateVersion`, `error.StateModelMismatch`,
+/// `error.StateImageMismatch` or `error.OutOfMemory`.
 pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void {
     if (data.len < header + 32 or !std.mem.eql(u8, data[0..4], "MIYU")) return error.InvalidState;
     if (std.mem.readInt(u16, data[4..6], .little) != version) return error.UnsupportedStateVersion;
@@ -58,7 +72,7 @@ pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void
 
     const next = try allocator.create(Core);
     defer allocator.destroy(next);
-    next.* = core.*; // Retain only caller-owned image references across the decode.
+    next.* = core.*; // Start from the live machine so borrowed image pointers survive.
     var reader: Reader = .{ .rest = data[header..end] };
     switch (next.*) {
         inline else => |*m| try fields(&reader, m),
@@ -91,6 +105,8 @@ pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void
     core.* = next.*;
 }
 
+// Wire helpers. `fields` below accepts either one, which keeps encoding and
+// decoding in a single definition.
 const Writer = struct {
     out: *std.ArrayList(u8),
     allocator: std.mem.Allocator,
@@ -119,14 +135,16 @@ const Reader = struct {
     }
 };
 
-// Narrow integers are extended to whole bytes, usize always occupies eight.
+// Narrow integers widen to whole bytes and `usize` always occupies eight, so
+// snapshots do not depend on the host word size.
 fn wireType(comptime T: type) type {
     if (T == usize) return u64;
     const i = @typeInfo(T).int;
     return @Int(i.signedness, (i.bits + 7) / 8 * 8);
 }
 
-// v4 wire order is independent of hot/cold field placement in the bus.
+// The wire order is frozen independently of struct layout, so hot and cold bus
+// fields can be regrouped without changing the snapshot format or version.
 const gba_fields = [_][]const u8{
     "reader",
     "keypad",

@@ -26,7 +26,7 @@ python tools/cinema.py .zig-cache/mgba/cinema/gba --bgr555
 
 本地 Mooneye acceptance：66 通过、9 不支持。独立 mGBA Suite r94：6,660/6,998，排除手动视频项。即时存档 v7 与旧版不兼容，电池存档不变。
 
-`bench` 预热 10 帧，取 5 组各 60 帧的单帧耗时中位数。合成负载不代表游戏性能。`regress` 需要外部 dmg-acid2 和 cgb-acid2 ROM，核对 ROM 的 SHA-256，并用 mGBA Cinema 参考图校验第 30 帧 RGB24 摘要。
+`bench` 预热 10 帧，取 5 组各 60 帧的单帧耗时中位数；GB HALT 对比只预热 1 帧。合成负载不代表游戏性能。`regress` 需要外部 dmg-acid2 和 cgb-acid2 ROM，核对 ROM 的 SHA-256，并用 mGBA Cinema 参考图校验第 30 帧 RGB24 摘要。
 
 仿射参考点逐行更新，精灵按扫描线预算绘制，不模拟行内变化。`2d-wrap` 和 `keyirq` 严格匹配；混色用例在 5 位精度下通过，RGB24 有 1 级色差。
 

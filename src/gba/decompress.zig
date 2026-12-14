@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
-// Synchronous HLE: cap decoded data at the size of EWRAM.
+//! GBA BIOS decompression services (SWI 0x10..0x18): BitUnPack, LZ77,
+//! run-length, Huffman and the differential filters, writing through the bus.
+//! Decoding is synchronous and capped at 256 KiB, and the cycle counts are
+//! approximate.
+// Synchronous decoders stop before the output would exceed EWRAM.
 const limit = 256 * 1024;
 
 fn next(bus: anytype, src: *u32) u8 {
@@ -7,9 +11,13 @@ fn next(bus: anytype, src: *u32) u8 {
     return bus.read8(src.*);
 }
 
+// Destination cursor for the byte and halfword BIOS variants; halfword output
+// buffers an odd low byte so a back-reference can read it back in place.
 const Output = struct {
     addr: u32,
+    // Writes go out as halfwords rather than bytes.
     half: bool,
+    // Low byte waiting for its partner in halfword mode.
     low: u8 = 0,
 
     fn put(self: *Output, bus: anytype, byte: u8) void {
@@ -24,6 +32,11 @@ const Output = struct {
     }
 };
 
+/// Runs the BIOS block-decompression services: LZ77 (0x11/0x12), Huffman
+/// (0x13), run-length (0x14/0x15) and the differential filters (0x16..0x18). `regs`
+/// holds the ARM register file; the 32-bit header at `regs[0]` supplies the
+/// output size in its top 24 bits and `regs[1]` is the destination address.
+/// Both are advanced past the data and `cycles` gains approximate T-cycles.
 pub fn decode(bus: anytype, id: u8, regs: *[4]u32, cycles: *u32) void {
     const base = regs[0] & 0xfffffffc;
     const header = bus.read32(base);
@@ -34,6 +47,7 @@ pub fn decode(bus: anytype, id: u8, regs: *[4]u32, cycles: *u32) void {
     if (id >= 0x16) return unfilter(bus, regs, base +% 4, len, id, cycles);
     var src = base +% 4;
     var out: Output = .{ .addr = regs[1], .half = id == 0x12 or id == 0x15 };
+    // The *Vram variants (0x12, 0x15) write halfwords.
     if (out.half) out.addr &= 0xfffffffe;
     var remaining = len;
     if (id <= 0x12) {
@@ -49,6 +63,8 @@ pub fn decode(bus: anytype, id: u8, regs: *[4]u32, cycles: *u32) void {
                 } else {
                     const hi: u32 = next(bus, &src);
                     const distance = ((hi & 15) << 8) + next(bus, &src) + 1;
+                    // A back-reference may not reach before the start of this
+                    // call's output.
                     if (distance > len - remaining) return;
                     const count = @min(remaining, (hi >> 4) + 3);
                     cycles.* += count * @as(u32, if (out.half) 14 else 10);
@@ -68,6 +84,7 @@ pub fn decode(bus: anytype, id: u8, regs: *[4]u32, cycles: *u32) void {
                 flags <<= 1;
             }
         }
+        // Flush a buffered low byte so a Vram output ends on a whole halfword.
         if (out.half and out.addr & 1 != 0) bus.write16(out.addr - 1, out.low);
         regs[3] = 0;
     } else {
@@ -86,6 +103,9 @@ pub fn decode(bus: anytype, id: u8, regs: *[4]u32, cycles: *u32) void {
     regs[1] = out.addr;
 }
 
+// Differential filters 0x16..0x18: the output is a running sum of the input.
+// 0x16 and 0x17 accumulate bytes and 0x18 halfwords, and the halfword variants
+// reject an odd byte count.
 fn unfilter(bus: anytype, regs: *[4]u32, start: u32, len: u32, id: u8, cycles: *u32) void {
     var src = start;
     var out: Output = .{ .addr = regs[1], .half = id != 0x16 };
@@ -113,6 +133,10 @@ fn unfilter(bus: anytype, regs: *[4]u32, start: u32, len: u32, id: u8, cycles: *
     regs[1] = out.addr;
 }
 
+// Huffman decode. Each tree node is one byte: bits 0..5 offset its children,
+// bit 7 marks a left leaf and bit 6 a right leaf. Leaves hold 4- or 8-bit
+// symbols packed least significant first into 32-bit words. The bit budget
+// bounds a malformed tree to 8 Mbit of input so a bad stream cannot stall.
 fn huffman(bus: anytype, regs: *[4]u32, base: u32, len: u32, kind: u8, cycles: *u32) void {
     const width = kind & 15;
     if ((width != 4 and width != 8) or len & 3 != 0) return;
@@ -157,6 +181,11 @@ fn huffman(bus: anytype, regs: *[4]u32, base: u32, len: u32, kind: u8, cycles: *
     regs[1] = dst;
 }
 
+/// Runs BIOS SWI 0x10 (BitUnPack): expands `len` bytes of `from`-bit fields
+/// into `to`-bit fields, one 32-bit output word at a time. `regs[2]` points at
+/// the 8-byte parameter block: source length, source and destination widths,
+/// then a bias added to nonzero fields, or to every field when its top bit is
+/// set. `cycles` gains approximate T-cycles and the registers are advanced.
 pub fn unpack(bus: anytype, regs: *[4]u32, cycles: *u32) void {
     const info = regs[2];
     const len: u32 = bus.read16(info);
@@ -164,14 +193,15 @@ pub fn unpack(bus: anytype, regs: *[4]u32, cycles: *u32) void {
     const to = bus.read8(info +% 3);
     if (from == 0 or from > 8 or from & (from - 1) != 0) return;
     if (to < from or to > 32 or to & (to - 1) != 0 or len * to / from > limit) return;
-    cycles.* += len * (8 / @as(u32, from) + 1);
+    const fields: u32 = 8 / @as(u32, from);
+    cycles.* += len * (fields + 1);
     const bias = bus.read32(info +% 4);
     const mask = (@as(u32, 1) << @intCast(from)) - 1;
     var shift: u8 = 0;
     var word: u32 = 0;
     for (0..len) |_| {
         var byte: u32 = next(bus, &regs[0]);
-        for (0..8 / from) |_| {
+        for (0..fields) |_| {
             var value = byte & mask;
             byte >>= @intCast(from);
             if (value != 0 or bias >> 31 != 0) value += bias & 0x7fffffff;

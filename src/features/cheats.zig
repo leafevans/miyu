@@ -1,11 +1,18 @@
 // SPDX-License-Identifier: MPL-2.0
-//! One platform per set. No execution hooks, GBA IO writes, PAR slowdown,
-//! disable commands, game ID checks or conditional ROM patches.
+//! GameShark, Game Genie, CodeBreaker and Action Replay cheat sets for GB/GBC
+//! and GBA. One platform per set: no code runs as an execution hook, and static
+//! patches reach a caller-owned ROM copy through patchRom before Core.init. GBA
+//! IO writes, PAR slowdown, disable commands, game ID checks and conditional
+//! ROM patches are unsupported.
 const cipher = @import("codes.zig");
 const std = @import("std");
 const Core = @import("../core.zig").Core;
 const Self = @This();
 
+/// Cheat text syntax, one format per line. `gb_gameshark`, `game_genie`,
+/// `gb_vba` and `gb_codebreaker` decode GB codes; the GBA formats are
+/// `codebreaker`, `gameshark` and `action_replay`. The `_raw` GameShark and
+/// Action Replay variants skip TEA decryption.
 pub const Format = enum { gb_gameshark, game_genie, codebreaker, gameshark, gameshark_raw, action_replay, action_replay_raw, gb_vba, gb_codebreaker };
 const Op = enum { write, add, bit_or, bit_and, eq, ne, gt, lt, le, ge, signed_lt, signed_gt, bits, keys, never, jump, pointer, patch, bank };
 const Code = struct {
@@ -29,21 +36,33 @@ const Pending = struct {
     first: bool = true,
 };
 
+/// Decoded operations in load order; only `codes[0..len]` are live.
 codes: [256]Code = undefined,
 len: usize = 0,
+/// Set once any line selected a GB format; mixing GB and GBA is rejected.
 gb: bool = false,
+/// Host activator state for button-activated codes; see setButton.
 button: bool = false,
+/// Current GBA GameShark key, replaced by a DEADFACE master code.
 gsa: cipher.Key = cipher.gsa,
+/// Current GBA Action Replay key, replaced by a DEADFACE master code.
 par: cipher.Key = cipher.par,
+/// CodeBreaker cipher state, installed by a type-9 master code.
 breaker: ?cipher.Breaker = null,
+/// A multi-line code waiting for its remaining lines.
 pending: ?Pending = null,
+/// Index of the open conditional block, or null outside one.
 block: ?usize = null,
 
+/// Gates button-activated codes; they run only while the host reports the
+/// activator held.
 pub fn setButton(self: *Self, pressed: bool) void {
     self.button = pressed;
 }
 
-/// Replace the set atomically. Blank lines and # comments are ignored.
+/// Replaces the set atomically. Blank lines and `#` comments are ignored; a
+/// malformed, unsupported or unfinished line returns its decode error
+/// (including `error.IncompleteCode`) and leaves the previous set live.
 pub fn load(self: *Self, format: Format, text: []const u8) !void {
     var next: Self = .{};
     var lines = std.mem.tokenizeAny(u8, text, "\r\n");
@@ -55,7 +74,10 @@ pub fn load(self: *Self, format: Format, text: []const u8) !void {
     self.* = next;
 }
 
-/// Append a physical line. Incomplete sets stay inactive until closed.
+/// Appends one physical line, keeping earlier accepted lines. A code split
+/// across lines stays pending and inactive until closed; mixing platforms or
+/// starting another format while pending returns `error.MixedPlatforms` or
+/// `error.IncompleteCode`, and other decode errors keep the earlier lines.
 pub fn add(self: *Self, format: Format, text: []const u8) !void {
     const line = std.mem.trim(u8, text, " \t\r\n");
     const gb = switch (format) {
@@ -86,6 +108,7 @@ pub fn add(self: *Self, format: Format, text: []const u8) !void {
     }
     if (self.pending) |p| return self.finish(p, a, b);
     if (format == .codebreaker) return self.cb(a, b);
+    // DEADFACE is the master-code hook: the low half of the value reseeds the key.
     if (a == 0xdeadface) {
         const key = cipher.reseed(is_par, @truncate(b));
         if (is_par) self.par = key else self.gsa = key;
@@ -117,6 +140,7 @@ pub fn add(self: *Self, format: Format, text: []const u8) !void {
 }
 
 fn check(addr: u32, width: u8) !void {
+    // Only GBA RAM and video memory are writable; ROM, IO and save registers are rejected.
     switch (addr >> 24) {
         2, 3, 5, 6, 7 => {},
         else => return error.UnsupportedAddress,
@@ -342,7 +366,11 @@ fn decodeGb(format: Format, line: []const u8) !Code {
     return .{ .address = address, .value = (a >> 16) & 255 };
 }
 
-/// Apply static patches to a writable ROM before Core.init.
+/// Applies static patch codes to a caller-owned writable ROM before Core.init.
+/// GBA patches write a little-endian halfword at the code's doubled address
+/// when it fits; GB patches write one byte per 16 KiB bank, below 0x4000 bank 0
+/// only, honoring the optional Game Genie compare byte. Does nothing while a
+/// set is incomplete.
 pub fn patchRom(self: *const Self, rom: []u8) void {
     if (self.pending != null or self.block != null) return;
     for (self.codes[0..self.len]) |code| {
@@ -364,6 +392,10 @@ fn signed(v: u32, width: u8) i32 {
     return @as(i32, @bitCast(v << shift)) >> shift;
 }
 
+/// Applies every active code to the machine through its bus. Does nothing while
+/// a set is incomplete or its platform differs from `core`. Patches are already
+/// in the ROM, and every other GBA address is checked against RAM and video
+/// memory, so GBA writes reach only EWRAM, IWRAM, palette, VRAM and OAM.
 pub fn apply(self: *const Self, core: *Core) void {
     if (self.pending != null or self.block != null or self.gb != (core.* == .gb)) return;
     var pc: usize = 0;
@@ -375,6 +407,7 @@ pub fn apply(self: *const Self, core: *Core) void {
         const v = code.value;
         if (self.gb) {
             if (code.op == .bank) {
+                // CGB bank codes select WRAM bank 1-7 directly; DMG has only bank 0.
                 if (core.gb.bus.video.cgb) core.gb.bus.wram[code.step * 4096 + (addr & 4095)] = @truncate(v);
             } else core.gb.bus.write(@intCast(addr), @truncate(v));
             continue;
@@ -415,6 +448,7 @@ pub fn apply(self: *const Self, core: *Core) void {
                     else => unreachable,
                 };
                 if (!pass) {
+                    // A failed condition skips the rest of its block or continuation chain.
                     if (code.block_span) {
                         pc += code.repeat;
                     } else {

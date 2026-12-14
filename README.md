@@ -38,9 +38,9 @@ Choose one package module: `miyu-core` for emulation and snapshots, or `miyu` fo
 
 | System | Implemented | Still missing |
 | --- | --- | --- |
-| GB / GBC | SM83, MBC1/2/3/5/30, HuC1, CGB double speed, pixel FIFO, OAM DMA and HDMA | Some bus contention and LCD timing edge cases |
+| GB / GBC | SM83, MBC1/2/3/5/30, MBC1M, MMM01, MBC6, M161, HuC1, HuC3, TAMA5, MBC7, Game Boy Camera, selected unlicensed boards, CGB double speed, pixel FIFO, OAM DMA and HDMA | Some bus contention and LCD timing edge cases |
 | GBA | ARM/Thumb subset, DMA, timers, IRQ, modes 0–5, regular and affine sprites, windows, mosaic, blending and brightness | Dot-level timing, exact IRQ timing and most BIOS calls |
 
 [Verification and format notes](docs/verification.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
 
-Miyu references [mGBA](https://github.com/mgba-emu/mgba) without linking it. No ROMs or firmware are bundled. [MPL-2.0](LICENSE) · [Notices](THIRD_PARTY_NOTICES.md)
+No ROMs or firmware are bundled. [MPL-2.0](LICENSE) · [Notices](THIRD_PARTY_NOTICES.md)

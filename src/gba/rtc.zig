@@ -1,35 +1,67 @@
 // SPDX-License-Identifier: MPL-2.0
+//! GBA SIIRTC_V real-time clock on the cartridge GPIO registers at
+//! 0x080000C4, 0x080000C6 and 0x080000C8: the bit-serial command protocol,
+//! seven date-time fields and the battery-backed save trailer. Detection
+//! relies on the "SIIRTC_V" library string, so cartridges without it never see
+//! a clock.
 const std = @import("std");
 const Self = @This();
 
+// GPIO data pins.
 const data_reg = 0x080000c4;
+// Pin direction: 1 selects an output.
 const dir_reg = 0x080000c6;
+// Bit 0 enables register readback.
 const ctrl_reg = 0x080000c8;
+// CPU cycles per second at 16.777216 MHz.
 const hz = 1 << 24;
+
+/// Bytes of the battery-save trailer: magic, status, seven date fields, the
+/// sub-second fraction and the Unix timestamp. The host owns the buffer.
 pub const save_size: usize = 24;
 
+/// Set when the ROM contains the SIIRTC_V marker.
 enabled: bool = false,
+/// Control register bit 0; register reads fail while clear.
 readable: bool = false,
+/// Pin direction latch; a set bit drives that pin.
 direction: u8 = 0,
+/// Driven levels: bit 0 SCK, bit 1 data, bit 2 CS.
 pins: u8 = 0,
+/// Clock data output on bit 1, high when nothing drives it.
 sio: u8 = 2,
+/// Protocol phase: `.input` while the GBA clocks data in, `.output` while the
+/// clock returns data.
 phase: enum { command, input, output, done } = .command,
+/// Command byte or latched reply.
 buffer: [7]u8 = @splat(0),
+/// Bit position within the current byte.
 bit: u3 = 0,
+/// Byte position within the current transfer.
 index: usize = 0,
+/// Expected data length for the active command.
 length: usize = 0,
 
+/// Status register; bit 6 set selects 24-hour mode.
 status: u8 = 0x40,
+/// CPU cycles toward the next second, below hz.
 fraction: u32 = 0,
-// Binary year, month, day, weekday, hour, minute, second (2000-01-01 Saturday).
+/// Binary year, month, day, weekday, hour, minute, second (2000-01-01 Saturday).
 clock: [7]u8 = .{ 0, 1, 1, 6, 0, 0, 0 },
 
+/// Returns a clock enabled only when `rom` contains the "SIIRTC_V" driver
+/// marker. The ROM slice is borrowed for this call only and not retained.
 pub fn init(rom: []const u8) Self {
     return .{ .enabled = std.mem.find(u8, rom, "SIIRTC_V") != null };
 }
 
+/// Returns the GPIO register value at `addr`, or null when the clock is
+/// disabled, register readback is still locked or `addr` is not one of the
+/// three GPIO registers or a mirror. The data register mixes driven pins with
+/// the clock's own output where the GBA is not driving.
 pub fn read(self: *Self, addr: u32) ?u16 {
     if (!self.enabled or !self.readable) return null;
+    // Mask bits 25..26 so the 0x0A000000 ROM mirror reaches the same registers.
     return switch (addr & ~@as(u32, 0x06000000)) {
         data_reg => self.pins | (self.sio & ~self.direction),
         dir_reg => self.direction,
@@ -38,6 +70,9 @@ pub fn read(self: *Self, addr: u32) ?u16 {
     };
 }
 
+/// Writes one GPIO register. Only the low four bits are used: direction bits
+/// mark outputs, the data register drives the selected pins and the control
+/// register's bit 0 unlocks readback. Ignored while the clock is disabled.
 pub fn write(self: *Self, addr: u32, v: u16) void {
     if (!self.enabled) return;
     const value: u8 = @truncate(v & 15);
@@ -56,6 +91,7 @@ fn drive(self: *Self, pins: u8) void {
     const old = self.pins;
     self.pins = pins;
     if (pins & 4 == 0) {
+        // Deasserting CS aborts the transfer and idles the data output high.
         self.phase = .command;
         self.bit = 0;
         self.index = 0;
@@ -85,10 +121,13 @@ fn drive(self: *Self, pins: u8) void {
 }
 
 fn begin(self: *Self, raw: u8) void {
+    // Drivers may clock the command byte out LSB first, so 0x62 arrives as
+    // 0x46; a low nibble of 6 identifies the reversed form.
     const cmd = if (raw & 15 == 6) @bitReverse(raw) else raw;
     self.phase = .done;
     self.length = switch (cmd) {
         0x60 => {
+            // 0x60 resets the status register to zero.
             self.status = 0;
             return;
         },
@@ -106,6 +145,7 @@ fn begin(self: *Self, raw: u8) void {
     // Latch the entire response so a rollover cannot tear a read.
     for (self.clock[7 - self.length ..], 0..) |n, i| self.buffer[i] = bcd(n);
     if (self.status & 0x40 == 0) {
+        // 12-hour mode: the hour is 0..11 with bit 7 as the PM flag.
         const hour = self.clock[4];
         self.buffer[self.length - 3] = bcd(hour % 12) | (if (hour >= 12) @as(u8, 0x80) else 0);
     }
@@ -122,11 +162,14 @@ fn commit(self: *Self) void {
     }
     var next = self.clock;
     for (next[7 - self.length ..], self.buffer[0..self.length]) |*dst, raw| {
+        // The hour's top bit is the PM flag in 12-hour mode.
         const n = if (dst == &next[4]) raw & 0x7f else raw;
+        // One invalid BCD digit rejects the whole write, leaving the clock as is.
         if (n & 15 > 9 or n >> 4 > 9) return;
         dst.* = (n >> 4) * 10 + (n & 15);
     }
     if (self.status & 0x40 == 0) {
+        // Convert the 12-hour field to 24 hours before validating the date.
         if (next[4] > 12) return;
         next[4] %= 12;
         if (self.buffer[self.length - 3] & 0x80 != 0) next[4] += 12;
@@ -142,6 +185,7 @@ fn valid(c: [7]u8) bool {
 }
 
 fn monthDays(year: u8, month: u8) u8 {
+    // The two-digit year stops at 2099, so the simple mod-4 leap rule is exact.
     return switch (month) {
         2 => if (year % 4 == 0) 29 else 28,
         4, 6, 9, 11 => 30,
@@ -149,6 +193,8 @@ fn monthDays(year: u8, month: u8) u8 {
     };
 }
 
+/// Advances the clock by `cycles` CPU cycles. The clock runs at the CPU rate,
+/// so 1<<24 cycles make one second and `fraction` carries the remainder.
 pub fn tick(self: *Self, cycles: u8) void {
     if (!self.enabled) return;
     self.fraction += cycles;
@@ -179,7 +225,10 @@ fn advance(self: *Self, seconds: u64) void {
     c[2] = @intCast(day);
 }
 
-// Battery-backed registers only; now is in seconds, not CPU cycles.
+/// Writes the battery-backed state into the caller-owned `out` buffer of
+/// `save_size` bytes: magic, status, the seven binary date-time fields, the
+/// sub-second fraction and `now` in Unix seconds (not CPU cycles). Protocol
+/// state is not saved.
 pub fn save(self: *const Self, out: []u8, now: i64) void {
     @memcpy(out[0..4], "RTC1");
     out[4] = self.status;
@@ -188,6 +237,10 @@ pub fn save(self: *const Self, out: []u8, now: i64) void {
     std.mem.writeInt(i64, out[16..24], now, .little);
 }
 
+/// Restores state written by `save` and fast-forwards the clock to `now` Unix
+/// seconds, ignoring a timestamp that would move it backwards. Returns
+/// `error.InvalidRtc` for a bad length, magic, fraction or out-of-range date
+/// field, leaving the clock untouched.
 pub fn load(self: *Self, data: []const u8, now: i64) !void {
     if (data.len != save_size or !std.mem.eql(u8, data[0..4], "RTC1")) return error.InvalidRtc;
     const fraction = std.mem.readInt(u32, data[12..16], .little);
@@ -197,15 +250,18 @@ pub fn load(self: *Self, data: []const u8, now: i64) !void {
     if (now > saved) self.advance(@intCast(@as(i128, now) - saved));
 }
 
+// Clocks one byte out LSB first with CS asserted; `drive` shifts it in on the
+// rising SCK edges.
 fn send(rtc: *Self, byte: u8) void {
     for (0..8) |i| {
         const pins = 4 | (((byte >> @intCast(i)) & 1) << 1);
-        rtc.write(data_reg, pins);
         rtc.write(data_reg, pins);
         rtc.write(data_reg, pins | 1);
     }
 }
 
+// Starts a transfer: unlocks readback, drives every pin and raises CS while SCK
+// idles high, then clocks the command byte.
 fn start(rtc: *Self, cmd: u8) void {
     rtc.write(ctrl_reg, 1);
     rtc.write(dir_reg, 7);
@@ -214,6 +270,7 @@ fn start(rtc: *Self, cmd: u8) void {
     send(rtc, cmd);
 }
 
+// Clocks one byte in from the data pin LSB first, sampling after each SCK pulse.
 fn receive(rtc: *Self) u8 {
     rtc.write(dir_reg, 5);
     var result: u8 = 0;

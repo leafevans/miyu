@@ -4,42 +4,16 @@ Changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
-- Expose `miyu-core` for embedding without session features. Keep the existing `miyu` API and CLI.
-
-- Add special GB mappers, e-Reader, local four-player transfers, UART, JoyBus, expanded cheats and SPS/XPS/GSV exchange. Snapshot v7 replaces v6.
-- Reduce stack pressure during initialization and rewind on Windows.
-
-- Add session controls, rewind, movies, slots, ROM patches, cheats, debugging, local link and cartridge devices. Snapshot v6 adds peripheral state.
-
-- Model protected GBA BIOS reads, SWI dispatch and DMA bus handoff. Snapshot v6 includes the BIOS prefetch latch.
-
-- Refine ARM prefetch, timer IRQs, BIOS transfers, audio triggers and GB rendering. Add standalone SIO and replay smoke tests. Snapshot v3 replaces v2.
-
-- Improve DMG boot, DMA, LCD, GBA interrupt timing, BIOS services and audio. Add HuC1, MBC30 and rumble state.
-- Snapshot version 2 replaces version 1. Battery files are unaffected.
-- Add Windows ROM workload comparisons with the mGBA libretro core.
-
-- Correct timer reload and interrupt stack timing, protect existing EEPROM sizes, and add hardware, replay and mGBA comparison probes.
-
-### Core compatibility and replay
-
-- Add Blargg, Mooneye and mGBA test runners, ARM edge cases and GBA BIOS affine and decompression services.
-- Model CGB double speed, staged LCD and DMA transfers, GBA event-driven HALT, IRQ delay and pipeline refill.
-- Add versioned save states with cartridge and firmware identity checks and deterministic replay tests.
-
-### Fixed
-
-- Re-arm keypad IRQs when KEYCNT adds held keys. Latch affine updates per scanline and budget object rendering.
-
-### Changed
-
-- GBA DMA now stalls CPU execution and advances one transfer unit at a time, with channel preemption, blanking repeats and completion interrupts.
-
 ### Added
 
+- Expose `miyu-core` for embedding without session features. Keep the existing `miyu` API and CLI.
+- Add special GB mappers, e-Reader, local four-player transfers, UART, JoyBus, expanded cheats and SPS/XPS/GSV exchange. Snapshot v7 replaces v6.
+- Add session controls, rewind, movies, slots, ROM patches, cheats, debugging, local link and cartridge devices. Snapshot v6 adds peripheral state.
+- Add Blargg, Mooneye and mGBA test runners, ARM edge cases and GBA BIOS affine and decompression services.
+- Add versioned save states with cartridge and firmware identity checks and deterministic replay tests.
+- Add Windows ROM workload comparisons with the mGBA libretro core.
 - GB/GBC battery RAM, GBA SRAM, Flash, EEPROM and cartridge clocks with opt-in atomic CLI saves.
 - 48 kHz stereo PCM from GB and GBA PSG channels and GBA timer-driven Direct Sound FIFOs.
-
 - GBA text and affine backgrounds, regular and transformed sprites, windows, mosaic, alpha blending and brightness effects.
 - Multi-frame HBlank scrolling tests and an optional Cinema PNG comparison tool with input replay.
 - Optional native GB, GBC and GBA boot with `--bios` and `Core.initWithBios`, including GBA SWI and IRQ vectors.
@@ -53,3 +27,21 @@ Changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 - GBA BIOS integer arithmetic: Div, DivArm and Sqrt.
 - Batched CpuSet and CpuFastSet copies and fills through the GBA bus.
 - Acid2 ROM and RGB checksums, shared RGB24 conversion and synthetic frame benchmarks.
+
+### Changed
+
+- Document module roles, ownership, error conditions and hardware notes across the Zig sources.
+- Reduce stack pressure during initialization and rewind on Windows.
+- Model protected GBA BIOS reads, SWI dispatch and DMA bus handoff. Snapshot v6 includes the BIOS prefetch latch.
+- Refine ARM prefetch, timer IRQs, BIOS transfers, audio triggers and GB rendering. Add standalone SIO and replay smoke tests. Snapshot v3 replaces v2.
+- Improve DMG boot, DMA, LCD, GBA interrupt timing, BIOS services and audio. Add HuC1, MBC30 and rumble state.
+- Snapshot version 2 replaces version 1. Battery files are unaffected.
+- Correct timer reload and interrupt stack timing, protect existing EEPROM sizes, and add hardware, replay and mGBA comparison probes.
+- Model CGB double speed, staged LCD and DMA transfers, GBA event-driven HALT, IRQ delay and pipeline refill.
+- GBA DMA now stalls CPU execution and advances one transfer unit at a time, with channel preemption, blanking repeats and completion interrupts.
+- Streamline hot paths: lazy SM83 interrupt checks, fewer ARM status writes, hoisted timer and pixel work, and smaller lookup tables.
+- Enable the CLI suite tests in `zig build test`.
+
+### Fixed
+
+- Re-arm keypad IRQs when KEYCNT adds held keys. Latch affine updates per scanline and budget object rendering.

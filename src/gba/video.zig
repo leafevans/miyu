@@ -1,24 +1,37 @@
 // SPDX-License-Identifier: MPL-2.0
+//! Composites one GBA scanline into the BGR555 framebuffer from the enabled
+//! backgrounds, objects, windows and color effects, or reuses a cached line
+//! when nothing it depends on changed. Registers are sampled as they stand at
+//! HBlank, so mid-line writes only affect the next scanline.
 const background = @import("video/background.zig");
 const object = @import("video/object.zig");
 const effects = @import("video/effects.zig");
 
+/// Per-line affine reference state for BG2 and BG3, re-exported for the bus.
 pub const Affine = background.Affine;
 
 const Plane = struct {
     id: u3,
     priority: u2,
 };
+// Background layers enabled per DISPCNT display mode.
+const layer_mask = [8]u8{ 15, 7, 12, 4, 4, 4, 0, 0 };
 
+/// Renders visible scanline `y` (0-159) into `bus.pixels` as 240 BGR555 pixels.
+///
+/// Honors forced blank, layer enables, windows, blending and the per-line
+/// cache. The caller invokes it once per visible line at HBlank; it advances
+/// the affine references before sampling the line.
 pub fn draw(bus: anytype, y: usize) void {
     const row = bus.pixels[y * 240 ..][0..240];
     const io = &bus.io;
     const mode = io[0] & 7;
-    const active = io[1] & ([_]u8{ 15, 7, 12, 4, 4, 4, 0, 0 })[mode];
+    const active = io[1] & layer_mask[mode];
     bus.affine.scanline(io, y, active);
     if (bus.video_cache.reuse(bus, y)) return;
     if (io[0] & 0x80 != 0) return @memset(row, 0x7fff);
     const backdrop: effects.Layer = .{ .id = 5, .color = bus.palette[0] | (@as(u16, bus.palette[1] & 127) << 8) };
+    // Fast path when no window is enabled and BLDCNT selects no color effect.
     const simple = io[1] & 0xe0 == 0 and io[0x50] & 0xc0 == 0;
     if (simple and io[1] & 0x10 == 0) {
         if (active == 0) return @memset(row, backdrop.color);
@@ -33,7 +46,8 @@ pub fn draw(bus: anytype, y: usize) void {
         }
     }
 
-    // Stable front-to-back order: lower BG number wins ties.
+    // Insertion sort by priority; equal priorities keep the lower BG number
+    // first, as hardware does.
     var planes: [4]Plane = undefined;
     var count: usize = 0;
     for (0..4) |id| {
@@ -48,7 +62,8 @@ pub fn draw(bus: anytype, y: usize) void {
     var sprites: [240]?object.Pixel = @splat(null);
     var window: [240]bool = @splat(false);
     if (io[1] & 0x10 != 0) object.draw(bus, y, &sprites, &window);
-    // Stop at the first opaque layer unless a semi-transparent OBJ needs a second target.
+    // With no second target selected no effect can combine two layers, so the
+    // first opaque layer is final.
     if (simple and io[0x51] & 0x3f == 0) {
         for (row, 0..) |*pixel, x| {
             const sprite = sprites[x];

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
+//! GB/GBC bus and cartridge mappers. The ROM image is borrowed for the lifetime
+//! of the value; work RAM, cartridge RAM and I/O state are owned. Timing runs in
+//! CPU T-cycles, while video and HDMA run in base-clock dots.
 const std = @import("std");
 const Self = @This();
 const expect = std.testing.expect;
@@ -6,51 +9,99 @@ const maps = @import("cartridge/mappers.zig");
 const unl = @import("cartridge/unlicensed.zig");
 const Mapper = enum { plain, mbc1, mbc2, mbc3, mbc5, huc1, mbc7, camera, mbc1m, mmm01, mbc6, m161, huc3, tama5, unlicensed };
 
+/// Sound state: PSG channels and the 48 kHz sample ring.
 audio: @import("audio.zig") = .{},
+/// Pixel processing unit state, including the owned 160x144 framebuffer.
 video: @import("gb/video.zig") = .{},
+/// Borrowed cartridge image; must outlive the bus.
 rom: []const u8,
+/// Borrowed firmware image, retained so a snapshot restore can remap boot.
 firmware: ?[]const u8 = null,
+/// Active boot mapping while firmware is still mapped; FF50 clears it.
 boot: ?[]const u8 = null,
+/// Cartridge mapper selected from the header, or forced by `initWithMapper`.
 mapper: Mapper,
+/// Latched mapper bank state for MMM01, MBC6 and M161.
 banks: maps.Banks = .{},
+/// HuC3 and TAMA5 clock and bank registers.
 clock_mapper: @import("cartridge/clock_mapper.zig").ClockMapper = .{},
+/// Selected unlicensed mapper state.
 unlicensed: unl.Mapper = unl.Mapper.init(.wisdom_tree),
+/// Pocket Camera registers and capture state.
 camera: @import("cartridge/camera.zig") = .{},
+/// MBC7 accelerometer and EEPROM state.
 mbc7: @import("cartridge/devices.zig").Mbc7 = .{},
+/// Game Boy Printer state used when serial is routed to it.
 printer: @import("cartridge/devices.zig").Printer = .{},
+/// Rumble motor state, updated by the MBC5 bank register or an unlicensed board.
 rumble: bool = false,
+/// HuC1 IR transmitter bit written through the cartridge RAM port.
 ir_output: bool = false,
+/// HuC1 IR receiver bit returned by the cartridge RAM port.
 ir_input: bool = false,
+/// Selected 16 KiB ROM bank for the 4000-7FFF window.
 rom_bank: u16 = 1,
+/// Selected cartridge RAM bank; MBC3 uses 8-12 for the RTC registers.
 ram_bank: u8 = 0,
+/// MBC1 banking mode: 0 keeps the low ROM window fixed and selects RAM bank 0,
+/// 1 applies the upper bank bits to both windows.
 ram_mode: bool = false,
+/// Cartridge RAM enable latch; plain cartridges leave it always enabled.
 ram_enabled: bool,
+/// Active cartridge RAM size in bytes; zero means the board has no RAM.
 ram_size: usize,
+/// Cartridge RAM; sized by `ram_size` and initialised to 0xff.
 sram: [0x20000]u8 = @splat(0xff),
+/// Optional caller-owned flash buffer for MBC6; null when none is attached.
 flash: ?*[maps.flash_size]u8 = null,
+/// 32 KiB work RAM in eight 4 KiB banks; SVBK selects the bank at D000-DFFF
+/// (0 maps bank 1).
 wram: [0x8000]u8 = @splat(0),
-io: [256]u8 = @splat(0), // Includes HRAM and IE.
+/// Low address byte indexes I/O, HRAM and IE, so this covers 0xff00-0xffff.
+io: [256]u8 = @splat(0),
+/// Active-high button mask: A, B, Select, Start in bits 0-3 and Right, Left,
+/// Up, Down in bits 4-7.
 keys: u8 = 0,
+/// 16-bit divider counter; FF04 exposes the high byte and a write resets it.
 divider: u16 = 0xabc8,
+/// TIMA reload countdown in T-cycles; `reloaded` marks the cycle that copied TMA.
 reload: u8 = 0,
+/// Remaining T-cycles of the active serial transfer; zero when idle.
 serial: u16 = 0,
+/// Remaining T-cycles of an active OAM DMA transfer.
 dma: u16 = 0,
+/// Base address of the active OAM DMA transfer, remapped for the E0-FF alias.
 dma_source: u16 = 0,
+/// T-cycles before a pending OAM DMA takes over the bus.
 dma_delay: u8 = 0,
+/// True while HBlank HDMA is armed to copy one 16-byte block per mode 0.
 hblank_dma: bool = false,
+/// Bytes left in the current HDMA block, from 16 down to 0.
 hdma_left: u8 = 0,
+/// Toggles each dot so one 16-byte HDMA block takes 32 dots.
 hdma_half: bool = false,
+/// CGB half-dot remainder carried between ticks at double speed.
 half_dot: u1 = 0,
+/// Remaining steps of the CGB speed-switch settling period entered through STOP.
 switch_wait: u16 = 0,
+/// STOP mode; cleared when a selected joypad line falls.
 stopped: bool = false,
+/// MBC3 RTC registers: seconds, minutes, hours, days low, day high/flags.
 rtc: [5]u8 = @splat(0),
+/// Latched copy of `rtc`, valid while `latched` is true.
 snapshot: [5]u8 = @splat(0),
+/// True while `snapshot` holds a value latched by the 0-to-1 latch write.
 latched: bool = false,
+/// Previous MBC3 latch-register value, used to detect the 0-to-1 edge.
 latch_cmd: u8 = 0xff,
+/// Base-clock cycles accumulated toward the next RTC second at 4194304 Hz.
 rtc_cycles: u32 = 0,
 
-const reloaded = 0xff; // Last T-cycle transferred TMA into TIMA.
+const reloaded = 0xff; // Marks the last T-cycle of a TIMA reload, once TMA has been copied.
+// TAC clock select masks: 4096, 262144, 65536 and 16384 Hz.
+const timer_masks = [4]u16{ 512, 8, 32, 128 };
 
+/// Switches to an unlicensed mapper and recomputes RAM size from the cartridge header.
 pub fn setMapper(self: *Self, kind: unl.Kind) void {
     self.mapper = .unlicensed;
     self.unlicensed = unl.Mapper.init(kind);
@@ -69,10 +120,15 @@ fn headerRamSize(code: u8) usize {
     };
 }
 
+/// Creates a bus for `rom` without firmware and borrows the ROM slice.
+/// Returns `error.InvalidRom` for images shorter than 0x150 bytes and
+/// `error.UnsupportedMapper` when the header names an unknown mapper.
 pub fn init(rom: []const u8, cgb: bool) !Self {
     return initWithMapper(rom, cgb, null);
 }
 
+/// Creates a bus for `rom`, forcing `override` as the unlicensed mapper when set.
+/// Borrows `rom` for the lifetime of the bus and returns the same errors as `init`.
 pub fn initWithMapper(rom: []const u8, cgb: bool, override: ?unl.Kind) !Self {
     if (rom.len < 0x150) return error.InvalidRom;
     const cart = maps.header(rom);
@@ -127,10 +183,13 @@ pub fn initWithMapper(rom: []const u8, cgb: bool, override: ?unl.Kind) !Self {
     return self;
 }
 
+/// Returns the MBC6 external flash size in bytes, or zero for other mappers.
 pub fn flashSize(self: *const Self) usize {
     return if (self.mapper == .mbc6) maps.flash_size else 0;
 }
 
+/// Serialises the cartridge clock into caller-owned `out`, which must hold
+/// `clockSize()` bytes. `now` is Unix seconds and is stored for the next load.
 pub fn writeClock(self: *const Self, out: []u8, now: i64) void {
     if (self.mapper == .huc3 or self.mapper == .tama5) return self.clock_mapper.save(out, now);
     @memcpy(out[0..3], "MB1");
@@ -139,6 +198,9 @@ pub fn writeClock(self: *const Self, out: []u8, now: i64) void {
     std.mem.writeInt(i64, out[12..20], now, .little);
 }
 
+/// Restores a clock image written by `writeClock`, advancing the MBC3 RTC by the
+/// seconds elapsed between the stored timestamp and `now`. Returns
+/// `error.InvalidClock` for a wrong length, signature or cycle count.
 pub fn loadClock(self: *Self, data: []const u8, now: i64) !void {
     if (data.len != self.clockSize()) return error.InvalidClock;
     if (self.mapper == .huc3 or self.mapper == .tama5) {
@@ -164,11 +226,13 @@ pub fn loadClock(self: *Self, data: []const u8, now: i64) !void {
     if (total / 86400 >= 512) self.rtc[4] |= 128;
 }
 
+/// Returns the byte count `writeClock` needs, or zero when the board has no clock.
 pub fn clockSize(self: *const Self) usize {
     if (self.mapper == .huc3 or self.mapper == .tama5) return self.clock_mapper.saveSize();
     return if (self.hasClock()) 20 else 0;
 }
 
+/// Returns whether the mapper exposes an RTC (MBC3 timer carts, HuC3 or TAMA5).
 pub fn hasClock(self: *const Self) bool {
     return self.mapper == .huc3 or self.mapper == .tama5 or
         (self.mapper == .mbc3 and (self.rom[0x147] == 0x0f or self.rom[0x147] == 0x10));
@@ -309,6 +373,7 @@ fn updateKeys(self: *Self, keys: u8, lines: u8) void {
     }
 }
 
+/// Sets the active-high button mask and raises the joypad interrupt on a new press.
 pub fn setKeys(self: *Self, keys: u8) void {
     self.updateKeys(keys, self.io[0]);
 }
@@ -317,11 +382,12 @@ fn blocked(self: *const Self, addr: u16) bool {
     if (self.dma == 0 or addr >= 0xff00) return false;
     if (addr >= 0xfe00) return true;
     const vram = addr >= 0x8000 and addr < 0xa000;
-    if (vram or (self.dma_source >= 0x8000 and self.dma_source < 0xa000))
-        return vram and self.dma_source >= 0x8000 and self.dma_source < 0xa000;
+    const source_vram = self.dma_source >= 0x8000 and self.dma_source < 0xa000;
+    if (vram or source_vram) return vram and source_vram;
     return !self.video.cgb or (addr >= 0xc000) == (self.dma_source >= 0xc000);
 }
 
+/// Reads `addr` as the CPU sees it, including OAM DMA blocking and boot-ROM mapping.
 pub fn read(self: *Self, addr: u16) u8 {
     if (self.blocked(addr)) return 0xff;
     return self.readMapped(addr);
@@ -334,7 +400,6 @@ fn readMapped(self: *Self, addr: u16) u8 {
     }
     if (addr >= 0xc000 and self.mapper == .unlicensed and self.unlicensed.kind == .sachen_mmc2)
         _ = self.unlicensed.read(self.rom, self.sram[0..self.ram_size], addr);
-    const v = self.io[addr & 255];
     return switch (addr) {
         0...0x7fff => blk: {
             var bank: usize = if (addr < 0x4000) 0 else self.rom_bank;
@@ -357,19 +422,20 @@ fn readMapped(self: *Self, addr: u16) u8 {
         0xa000...0xbfff => self.cartRam(addr, null),
         0xc000...0xfdff => self.workRam(addr).*,
         0xff00 => self.joypad(),
-        0xff02 => v | @as(u8, if (self.video.cgb) 0x7c else 0x7e),
+        0xff02 => self.io[2] | @as(u8, if (self.video.cgb) 0x7c else 0x7e),
         0xff04 => @truncate(self.divider >> 8),
-        0xff07 => v | 0xf8,
-        0xff0f => v | 0xe0,
-        0xff4d => if (self.video.cgb) v | 0x7e else 0xff,
-        0xff55 => if (self.video.cgb) v else 0xff,
-        0xff70 => if (self.video.cgb) v | 0xf8 else 0xff,
+        0xff07 => self.io[7] | 0xf8,
+        0xff0f => self.io[15] | 0xe0,
+        0xff4d => if (self.video.cgb) self.io[0x4d] | 0x7e else 0xff,
+        0xff55 => if (self.video.cgb) self.io[0x55] else 0xff,
+        0xff70 => if (self.video.cgb) self.io[0x70] | 0xf8 else 0xff,
         0xff10...0xff3f => self.audio.read(addr),
-        0xff01, 0xff05, 0xff06, 0xff46, 0xff80...0xffff => v,
+        0xff01, 0xff05, 0xff06, 0xff46, 0xff80...0xffff => self.io[addr & 255],
         else => 0xff,
     };
 }
 
+/// Writes `addr` through the CPU bus, applying mapper, boot-ROM and I/O side effects.
 pub fn write(self: *Self, addr: u16, v: u8) void {
     if (self.blocked(addr)) return;
     if (addr == 0xff50 and v != 0) self.boot = null;
@@ -389,7 +455,7 @@ pub fn write(self: *Self, addr: u16, v: u8) void {
             reg.* = v;
             // Internal SCLK runs continuously; SC does not reset its phase.
             const period: u16 = if (self.video.cgb and v & 2 != 0) 16 else 512;
-            // Account for the serial edge within the SC write cycle.
+            // Align the transfer with the internal clock edge the write cycle ends on.
             const phase = (self.divider +% 4) % period;
             self.serial = if (v & 0x81 == 0x81) 8 * period - phase else 0;
         },
@@ -447,16 +513,20 @@ const Timed = struct {
     irq_bus: *Self,
     elapsed: u8 = 0,
 
+    /// Spends one four-T-cycle machine cycle on the bus and records it.
     pub fn idle(t: *Timed) void {
         t.irq_bus.tick(4);
         t.elapsed += 4;
     }
 
+    /// Reads through the bus after an idle cycle, landing the access at M-cycle end.
     pub fn read(t: *Timed, addr: u16) u8 {
         t.idle();
         return t.irq_bus.read(addr);
     }
 
+    /// Writes through the bus after an idle cycle; TAC writes instead straddle the
+    /// divider edge because the register latches on the final T-cycle.
     pub fn write(t: *Timed, addr: u16, value: u8) void {
         // TAC gates the divider edge on the last T-cycle of the write.
         if (addr == 0xff07) {
@@ -470,11 +540,13 @@ const Timed = struct {
         t.irq_bus.write(addr, value);
     }
 
+    /// Forwards STOP to the bus so it can model the speed switch or halt.
     pub fn stop(t: *Timed) void {
         t.irq_bus.stop();
     }
 };
 
+/// Handles STOP: resets the divider, then either starts a CGB speed switch or halts.
 pub fn stop(self: *Self) void {
     self.write(0xff04, 0);
     if (self.video.cgb and self.io[0x4d] & 1 != 0) {
@@ -487,7 +559,9 @@ fn speed(self: *const Self) u1 {
     return @intCast(self.io[0x4d] >> 7);
 }
 
-/// Batch whole HALT machine cycles only when VBlank is the only possible wake event.
+/// Advances in one batch only when VBlank is the only possible wake event.
+/// Returns zero when another source could fire within `budget`, otherwise the
+/// base-clock dots skipped; the caller adds them to its own cycle count.
 pub fn idleFrame(self: *Self, budget: u64) u8 {
     if (self.stopped or self.switch_wait != 0 or self.serial != 0 or self.io[7] & 4 != 0 or
         self.reload != 0 or self.dma != 0 or self.dma_delay != 0 or self.hdma_left != 0 or
@@ -501,7 +575,8 @@ pub fn idleFrame(self: *Self, budget: u64) u8 {
     return cycles >> shift;
 }
 
-/// Return base-clock dots, not CPU T-cycles. All devices are already advanced.
+/// Advances one instruction or wait step and returns base-clock dots, not CPU
+/// T-cycles. The bus advances devices as each memory access consumes cycles.
 pub fn step(self: *Self, cpu: *Cpu) !u8 {
     const shift = self.speed();
     if (self.stopped) {
@@ -541,7 +616,7 @@ fn copyByte(self: *Self) void {
 
 fn timerHigh(self: *Self) bool {
     const tac = self.io[7];
-    return tac & 4 != 0 and self.divider & ([_]u16{ 512, 8, 32, 128 })[tac & 3] != 0;
+    return tac & 4 != 0 and self.divider & timer_masks[tac & 3] != 0;
 }
 
 fn increment(self: *Self) void {
@@ -562,6 +637,9 @@ fn second(self: *Self) void {
     }
 }
 
+/// Advances the timer, serial, OAM/HBlank DMA and PPU by `cycles` CPU T-cycles.
+/// At CGB double speed the internal dot count advances by half as much, with the
+/// remainder carried in `half_dot`.
 pub fn tick(self: *Self, cycles: u8) void {
     const total = @as(u16, cycles) + self.half_dot;
     const dots: u8 = @intCast(total >> self.speed());
@@ -576,37 +654,42 @@ pub fn tick(self: *Self, cycles: u8) void {
     }
     if (self.io[7] & 4 == 0 and self.reload == 0 and self.dma == 0 and self.dma_delay == 0) {
         self.divider +%= cycles;
-    } else for (0..cycles) |_| {
-        if (self.reload == reloaded) {
-            self.reload = 0;
-        } else if (self.reload != 0) {
-            self.reload -= 1;
-            if (self.reload == 0) {
-                self.reload = reloaded;
-                self.io[5] = self.io[6];
-                self.io[15] |= 4;
+    } else {
+        const tac = self.io[7];
+        const timer_on = tac & 4 != 0;
+        const mask = timer_masks[tac & 3];
+        for (0..cycles) |_| {
+            if (self.reload == reloaded) {
+                self.reload = 0;
+            } else if (self.reload != 0) {
+                self.reload -= 1;
+                if (self.reload == 0) {
+                    self.reload = reloaded;
+                    self.io[5] = self.io[6];
+                    self.io[15] |= 4;
+                }
             }
-        }
-        const high = self.timerHigh();
-        self.divider +%= 1;
-        if (high and !self.timerHigh()) self.increment();
-        // The old transfer runs until the new page takes over on M2.
-        self.dma -|= 1;
-        if (self.dma_delay != 0) {
-            self.dma_delay -= 1;
-            if (self.dma_delay == 0) {
-                const page = self.io[0x46];
-                self.dma_source = @as(u16, if (page >= 0xe0) page & 0xdf else page) << 8;
-                self.dma = 640;
+            const high = timer_on and self.divider & mask != 0;
+            self.divider +%= 1;
+            if (high and self.divider & mask == 0) self.increment();
+            // The old transfer runs until the new page takes over on M2.
+            self.dma -|= 1;
+            if (self.dma_delay != 0) {
+                self.dma_delay -= 1;
+                if (self.dma_delay == 0) {
+                    const page = self.io[0x46];
+                    self.dma_source = @as(u16, if (page >= 0xe0) page & 0xdf else page) << 8;
+                    self.dma = 640;
+                }
             }
-        }
-        if (self.dma != 0 and self.dma % 4 == 0) {
-            const i = 160 - self.dma / 4;
-            const src = self.dma_source | i;
-            self.video.oam[i] = if (src >= 0x8000 and src < 0xa000)
-                self.video.vram[self.video.bank][src & 0x1fff]
-            else
-                self.readMapped(src);
+            if (self.dma != 0 and self.dma % 4 == 0) {
+                const i = 160 - self.dma / 4;
+                const src = self.dma_source | i;
+                self.video.oam[i] = if (src >= 0x8000 and src < 0xa000)
+                    self.video.vram[self.video.bank][src & 0x1fff]
+                else
+                    self.readMapped(src);
+            }
         }
     }
     self.tickBase(dots);

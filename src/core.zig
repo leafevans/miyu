@@ -1,11 +1,20 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Machine lifecycle, execution and borrowed frame and cartridge interfaces.
+//! Machine lifecycle and the borrowed frame, audio and cartridge interfaces.
+//!
+//! A `Core` stores its machine inline and allocates nothing, so it is large and
+//! should not be copied repeatedly. ROM, firmware and battery buffers stay
+//! borrowed; `Frame.pixels` is only valid until the next step.
 const std = @import("std");
+/// Cartridge mapper override for boards with a missing or wrong header.
 pub const MapperKind = @import("cartridge/unlicensed.zig").Kind;
 
+/// Machine model selected at construction: `gb` boots in DMG mode and `gbc`
+/// enables CGB mode regardless of the cartridge header.
 pub const Model = enum { gb, gbc, gba };
 
-/// Accept custom images of the correct size. MD5 identifies known revisions only.
+/// Validate firmware for `model`. Returns true when the MD5 matches a known
+/// dump; custom images are accepted when the size is correct, and any other
+/// length returns `error.InvalidBiosSize`.
 pub fn knownFirmware(model: Model, bytes: []const u8) !bool {
     const size: usize = switch (model) {
         .gb => 256,
@@ -23,12 +32,16 @@ pub fn knownFirmware(model: Model, bytes: []const u8) !bool {
     return std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), expected);
 }
 
+/// One displayed frame. Pixel storage belongs to the machine.
 pub const Frame = struct {
+    /// Width in pixels: 160 for GB and GBC, 240 for GBA.
     width: u16,
+    /// Height in pixels: 144 for GB and GBC, 160 for GBA.
     height: u16,
     /// Borrowed until the next step. BGR555, red in bits 0..4.
     pixels: []const u16,
 
+    /// Expand into interleaved RGB24. `out` must be `pixels.len * 3` bytes.
     pub fn rgb24(self: Frame, out: []u8) void {
         std.debug.assert(out.len == self.pixels.len * 3);
         for (self.pixels, 0..) |pixel, i| {
@@ -40,15 +53,23 @@ pub const Frame = struct {
     }
 };
 
+/// Emulated Game Boy and Game Boy Color: SM83 CPU and GB bus, nominally
+/// 70224 dots per frame.
 pub const GameBoy = Machine(@import("cpu/sm83.zig"), @import("gb.zig"), 456 * 154);
+/// Emulated Game Boy Advance: ARM7TDMI CPU and GBA bus, nominally 280896 dots
+/// per frame.
 pub const Advance = Machine(@import("cpu/arm.zig"), @import("gba.zig"), 1232 * 228);
 
+/// Pair a CPU with the bus that drives it and run them in lockstep. `period`
+/// is the nominal number of dots in one frame.
 fn Machine(comptime Cpu: type, comptime Bus: type, comptime period: u32) type {
     return struct {
         cpu: Cpu,
         bus: Bus,
         cycles: u64 = 0,
 
+        /// Execute one instruction or wait step and return the elapsed cycles.
+        /// CPU and bus errors are propagated to the caller.
         pub fn step(self: *@This()) !u8 {
             const elapsed = try self.bus.step(&self.cpu);
             std.debug.assert(elapsed != 0);
@@ -74,15 +95,22 @@ fn Machine(comptime Cpu: type, comptime Bus: type, comptime period: u32) type {
     };
 }
 
+/// Either machine, selected at runtime. The active tag also fixes which
+/// cartridge features and save formats are available.
 pub const Core = union(enum) {
     gb: GameBoy,
     gba: Advance,
 
-    /// ROM storage belongs to the caller and must outlive the core.
+    /// Create a machine from a cartridge image, skipping firmware startup.
+    /// `rom` stays borrowed and must outlive the returned core; validation
+    /// errors such as `error.InvalidRom` and `error.UnsupportedMapper` are
+    /// returned untouched.
     pub inline fn init(model: Model, rom: []const u8) !Core {
         return initWithMapper(model, rom, null);
     }
 
+    /// Like `init`, but uses `mapper` instead of the cartridge header. Only GB
+    /// and GBC accept an override; GBA returns `error.InvalidMapper`.
     pub fn initWithMapper(model: Model, rom: []const u8, mapper: ?MapperKind) !Core {
         // Return directly: a local Core would duplicate the machine on small stacks.
         if (model == .gba and mapper != null) return error.InvalidMapper;
@@ -93,7 +121,9 @@ pub const Core = union(enum) {
         };
     }
 
-    /// Initialize caller-owned storage. The ROM remains borrowed.
+    /// Initialize caller-owned storage instead of returning a machine by value.
+    /// The previous contents of `self` are discarded; ROM, firmware and battery
+    /// buffers stay borrowed.
     pub noinline fn initInto(self: *Core, model: Model, rom: []const u8, mapper: ?MapperKind) !void {
         if (model == .gba and mapper != null) return error.InvalidMapper;
         switch (model) {
@@ -108,17 +138,22 @@ pub const Core = union(enum) {
         }
     }
 
-    /// Both images are borrowed. Reset into firmware instead of skipping startup.
+    /// Create a machine that resets into `firmware` instead of skipping startup.
+    /// Both images are borrowed and `firmware` must match the model's size.
     pub inline fn initWithBios(model: Model, rom: []const u8, firmware: []const u8) !Core {
         return boot(model, rom, firmware, null);
     }
 
+    /// Same as `initWithBios`, but chooses the mapper explicitly. Prefer this
+    /// form when the cartridge header is missing or wrong.
     pub fn boot(model: Model, rom: []const u8, firmware: []const u8, mapper: ?MapperKind) !Core {
         var core: Core = undefined;
         try core.bootInto(model, rom, firmware, mapper);
         return core;
     }
 
+    /// Same as `boot`, but initializes caller-owned storage. `core` must be
+    /// disposable because its previous contents are overwritten.
     pub fn bootInto(core: *Core, model: Model, rom: []const u8, firmware: []const u8, mapper: ?MapperKind) !void {
         _ = try knownFirmware(model, firmware);
         try core.initInto(model, rom, mapper);
@@ -151,6 +186,7 @@ pub const Core = union(enum) {
         try @import("state.zig").decode(allocator, self, data);
     }
 
+    /// Program counter of the next instruction or fetch address.
     pub fn pc(self: *const Core) u32 {
         return switch (self.*) {
             .gb => |*m| m.cpu.pc,
@@ -158,6 +194,7 @@ pub const Core = union(enum) {
         };
     }
 
+    /// Execute one instruction or wait step and return the elapsed cycles.
     pub fn step(self: *Core) !u8 {
         return switch (self.*) {
             inline else => |*machine| machine.step(),
@@ -172,6 +209,8 @@ pub const Core = union(enum) {
         return self.frame();
     }
 
+    /// Pixels of the most recently completed frame. The slice is borrowed and
+    /// its contents change on every step.
     pub fn frame(self: *const Core) Frame {
         return switch (self.*) {
             .gb => |*m| .{ .width = 160, .height = 144, .pixels = &m.bus.video.pixels },
@@ -179,21 +218,26 @@ pub const Core = union(enum) {
         };
     }
 
-    /// Read up to out.len stereo frames at 48 kHz.
+    /// Move up to `out.len` stereo frames at 48 kHz into `out` and return the
+    /// number of frames written.
     pub fn drainAudio(self: *Core, out: [][2]i16) usize {
         return switch (self.*) {
             inline else => |*m| m.bus.audio.drain(out),
         };
     }
 
+    /// Save types accepted by `setSaveKind`.
     pub const SaveKind = @import("gba/save.zig").Kind;
 
-    /// Override detection before loading a save or executing the cartridge.
+    /// Force the GBA save type before the first step. Any later call, or a call
+    /// on a GB core, returns `error.InvalidSaveOverride`.
     pub fn setSaveKind(self: *Core, kind: SaveKind) !void {
         if (self.* != .gba or self.gba.cycles != 0) return error.InvalidSaveOverride;
         self.gba.bus.save.kind = kind;
     }
 
+    /// Battery image size in bytes: cartridge RAM followed by an optional clock
+    /// trailer.
     pub fn saveSize(self: *Core) usize {
         return switch (self.*) {
             .gb => |*m| m.bus.ram_size + m.bus.clockSize() + m.bus.flashSize(),
@@ -201,7 +245,8 @@ pub const Core = union(enum) {
         };
     }
 
-    /// Battery RAM followed by an optional clock trailer. now is Unix seconds.
+    /// Serialize battery data into `out`, which must be exactly `saveSize()`
+    /// bytes. `now` is Unix seconds and only used by RTC cartridges.
     pub fn writeSave(self: *Core, out: []u8, now: i64) !void {
         if (out.len != self.saveSize()) return error.InvalidSaveSize;
         switch (self.*) {
@@ -219,7 +264,10 @@ pub const Core = union(enum) {
         }
     }
 
-    /// Reject truncated saves before touching cartridge RAM.
+    /// Apply a battery image. `data` must match `saveSize()`, except that a
+    /// 512-byte EEPROM image may carry the 7680-byte tail of an 8 KiB save, in
+    /// which case the save type is upgraded. `now` is Unix seconds; a length
+    /// mismatch returns `error.InvalidSaveSize` before RAM changes.
     pub fn loadSave(self: *Core, data: []const u8, now: i64) !void {
         if (self.* == .gba and self.gba.bus.save.kind == .eeprom512 and data.len == self.saveSize() + 7680) self.gba.bus.save.kind = .eeprom8k;
         if (data.len != self.saveSize()) return error.InvalidSaveSize;
@@ -238,7 +286,8 @@ pub const Core = union(enum) {
         }
     }
 
-    /// Active high: A B Select Start Right Left Up Down R L.
+    /// Press active-high keys in mask order A, B, Select, Start, Right, Left,
+    /// Up, Down, R, L. Bits above 9 are ignored, and R and L do nothing on GB.
     pub fn setKeys(self: *Core, keys: u16) void {
         switch (self.*) {
             .gb => |*m| m.bus.setKeys(@truncate(keys)),

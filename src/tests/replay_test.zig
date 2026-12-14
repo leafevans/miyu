@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-
+//! Deterministic replay checks: batched execution must match single stepping,
+//! and snapshots must restore video, audio and timing mid-frame.
 const std = @import("std");
 const miyu = @import("../root.zig");
 const allocator = std.testing.allocator;

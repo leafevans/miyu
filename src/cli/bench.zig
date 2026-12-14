@@ -1,4 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
+//! Synthetic frame workloads: report per-frame latency, core sizes and the
+//! cost of batch execution against scalar stepping.
+//!
+//! The ROMs are built in memory, so this bench needs no external images and
+//! measures scheduler overhead rather than game performance.
 const std = @import("std");
 const miyu = @import("miyu");
 

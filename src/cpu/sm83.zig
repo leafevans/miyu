@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
+//! SM83 CPU core shared by the GB and GBC. It owns register and interrupt state,
+//! fetches every byte through the caller's bus, and returns T-cycles from
+//! `step`. Opcode timing can be longer when the bus inserts idle cycles.
 const Cpu = @This();
 const Z: u8 = 0x80;
 const N: u8 = 0x40;
@@ -8,16 +11,24 @@ const C: u8 = 0x10;
 pc: u16 = 0x100,
 sp: u16 = 0xfffe,
 a: u8 = 1,
+/// Flags: Z, N, H and C in bits 7-4; POP AF discards the low nibble.
 f: u8 = 0xb0,
 bc: u16 = 0x13,
 de: u16 = 0xd8,
 hl: u16 = 0x14d,
+/// Interrupt master enable; EI sets it after one more instruction.
 ime: bool = false,
+/// Set by EI so IME becomes set after the next instruction, unless that is DI.
 enable_next: bool = false,
+/// HALT state; an enabled pending interrupt clears it, with or without IME.
 halted: bool = false,
+/// HALT bug: the next instruction fetch omits the usual PC increment.
 halt_bug: bool = false,
+/// Records that this core was initialised in CGB post-boot state.
 cgb_mode: bool = false,
 
+/// Returns a CPU in DMG or CGB post-boot register state. The caller supplies the
+/// bus on every `step`; the core borrows no memory.
 pub fn init(cgb: bool) Cpu {
     if (!cgb) return .{};
     return .{ .a = 0x11, .f = Z, .bc = 0, .de = 0xff56, .hl = 0xd, .cgb_mode = true };
@@ -71,7 +82,7 @@ fn immediate(self: *Cpu, bus: anytype) u16 {
 }
 
 fn push(self: *Cpu, bus: anytype, v: u16) void {
-    if (@hasDecl(@TypeOf(bus.*), "idle")) bus.idle();
+    idle(bus);
     self.sp -%= 1;
     bus.write(self.sp, @truncate(v >> 8));
     self.sp -%= 1;
@@ -91,6 +102,11 @@ fn flag(ok: bool, mask: u8) u8 {
 fn cond(self: Cpu, cc: u2) bool {
     const mask = if (cc < 2) Z else C;
     return (self.f & mask != 0) == (cc & 1 != 0);
+}
+
+// Buses that charge internal cycles expose `idle`; test buses may omit it.
+fn idle(bus: anytype) void {
+    if (@hasDecl(@TypeOf(bus.*), "idle")) bus.idle();
 }
 
 fn alu(self: *Cpu, op: u3, v: u8) void {
@@ -160,20 +176,22 @@ fn prefix(self: *Cpu, bus: anytype) u8 {
     return if (r == 6) 16 else 8;
 }
 
+/// Executes one instruction, HALT wait or interrupt dispatch and returns T-cycles.
+/// Returns `error.IllegalOpcode` for undefined opcodes. The bus must expose
+/// `read` and `write`; `irq_bus`, `idle` and `stop` are optional.
 pub fn step(self: *Cpu, bus: anytype) !u8 {
     const irq_bus = if (@hasField(@TypeOf(bus.*), "irq_bus")) bus.irq_bus else bus;
     const requests = irq_bus.read(0xff0f);
-    const pending = requests & irq_bus.read(0xffff) & 31;
+    // IF reads set unused high bits, so only the low five select pending sources.
+    const pending = if (requests & 31 == 0) 0 else requests & irq_bus.read(0xffff) & 31;
     if (pending != 0) {
         self.halted = false;
         if (self.ime) {
             self.ime = false;
             self.enable_next = false;
             self.halt_bug = false;
-            if (@hasDecl(@TypeOf(bus.*), "idle")) {
-                bus.idle();
-                bus.idle();
-            }
+            idle(bus);
+            idle(bus);
             self.sp -%= 1;
             bus.write(self.sp, @truncate(self.pc >> 8));
             // IE can change through the high-byte push, cancelling or
@@ -296,7 +314,7 @@ fn execute(self: *Cpu, bus: anytype, op: u8, pending: u8) !u8 {
         },
         0xc0, 0xc8, 0xd0, 0xd8 => {
             if (!self.cond(cc)) return 8;
-            if (@hasDecl(@TypeOf(bus.*), "idle")) bus.idle();
+            idle(bus);
             self.pc = self.pop(bus);
             return 20;
         },

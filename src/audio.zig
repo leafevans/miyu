@@ -1,17 +1,38 @@
 // SPDX-License-Identifier: MPL-2.0
-//! GB PSG clocked at 4194304 Hz, with optional external stereo PCM.
+//! GB PSG clocked at 4194304 Hz, with optional GBA Direct Sound mixing and
+//! stereo PCM sampled at 48 kHz. `drain` returns caller-owned i16 stereo frames
+//! from a fixed ring buffer that drops the oldest frames when it overflows.
 const std = @import("std");
 const Self = @This();
 const clock = 4194304;
+/// Output sample rate in Hz; `drain` returns stereo frames at this rate.
 pub const sample_rate = 48000;
 const capacity = 4096;
+// Read masks for 0xff10-0xff25 in address order.
+const read_masks = [_]u8{
+    0x80, 0x3f, 0,    0xff, 0xbf,
+    0xff, 0x3f, 0,    0xff, 0xbf,
+    0x7f, 0xff, 0x9f, 0xff, 0xbf,
+    0xff, 0xff, 0,    0,    0xbf,
+    0,    0,
+};
+// Square-wave duty patterns, selected by NRx1 bits 6-7.
+const duties = [_]u8{ 0x80, 0x81, 0xe1, 0x7e };
 
+/// GBA Direct Sound view of the shared PSG: wave-bank swap and SOUNDBIAS DAC.
 pub const Gba = struct {
+    /// Wave RAM bank visible to the GBA CPU, 16 bytes.
     cpu_wave: [16]u8 = @splat(0),
+    /// SOUND3CNT_H control bits; bit 6 swaps wave banks and bit 5 re-requests
+    /// the swap at the next wave-RAM wrap.
     control: u8 = 0,
+    /// SOUND3CNT_L bits 5-7; bit 7 selects the fixed GBA wave volume.
     volume: u8 = 0,
+    /// SOUNDBIAS: resolution in bits 14-15 and signed bias in bits 1-9.
     bias: u16 = 0x200,
 
+    /// Applies SOUND3CNT_H, swapping wave banks when bit 6 changes. `psg` is
+    /// borrowed and must outlive the Gba.
     pub fn select(self: *Gba, psg: *Self, control: u8) void {
         if ((control ^ self.control) & 0x40 != 0) std.mem.swap([16]u8, &self.cpu_wave, &psg.wave);
         self.control = control & 0xe0;
@@ -33,42 +54,56 @@ const Voice = struct {
     }
 };
 
-// Five registers per channel, then NR50 and NR51. Start powered but silent.
+/// Five registers per channel, then NR50 and NR51; starts powered but silent.
 regs: [22]u8 = init: {
     var regs: [22]u8 = @splat(0);
     regs[20] = 0x77;
     regs[21] = 0xf3;
     break :init regs;
 },
+/// Wave RAM: 32 four-bit samples, two per byte, fetched as channel 3 plays.
 wave: [16]u8 = @splat(0),
+/// Selects CGB behaviour for wave-RAM access and power-down register writes.
 cgb: bool = false,
+/// Dots left in the DMG wave-RAM access window after channel 3 fetches a sample.
 wave_window: u2 = 0,
+/// High-pass filter state per stereo side, in 16.16 fixed point.
 capacitor: [2]i32 = @splat(0),
+/// Right shift applied to PSG output for the GBA SOUNDCNT_H PSG volume.
 psg_shift: u2 = 0,
+/// NR52 bit 7; clearing it resets the register file and silences all voices.
 powered: bool = true,
+/// The four channels in NR1x order: two pulses, wave and noise.
 voices: [4]Voice = @splat(.{}),
+/// 15-bit noise LFSR, reset to 0x7fff on trigger.
 lfsr: u16 = 0x7fff,
+/// Sweep shadow frequency for channel 1.
 shadow: u16 = 0,
+/// Sweep steps remaining before the next frequency update.
 sweep_timer: u8 = 0,
+/// Sweep is armed on trigger when NR10's pace, direction or shift bits are set.
 sweep_enabled: bool = false,
+/// Set once sweep negates; clearing the direction bit then stops channel 1.
 negated: bool = false,
+/// Frame sequencer step, 0-7, advanced every 8192 T-cycles.
 frame: u3 = 0,
+/// T-cycles accumulated toward the next frame-sequencer step.
 frame_cycles: u32 = 0,
+/// Fractional 4194304 Hz phase carried toward the next 48 kHz sample.
 sample_phase: u32 = 0,
+/// Stereo sample ring buffer; the oldest frame is evicted when full.
 samples: [capacity][2]i16 = undefined,
+/// Index of the oldest queued sample.
 head: usize = 0,
+/// Queued sample frames, at most `capacity`.
 count: usize = 0,
 
+/// Reads an audio register at `addr` (FF10-FF3F), applying the unreadable-bit
+/// masks; wave RAM reads return the byte visible to the CPU. Unused addresses
+/// read 0xff.
 pub fn read(self: *Self, addr: u16) u8 {
-    const masks = [_]u8{
-        0x80, 0x3f, 0,    0xff, 0xbf,
-        0xff, 0x3f, 0,    0xff, 0xbf,
-        0x7f, 0xff, 0x9f, 0xff, 0xbf,
-        0xff, 0xff, 0,    0,    0xbf,
-        0,    0,
-    };
     switch (addr) {
-        0xff10...0xff25 => return self.regs[addr - 0xff10] | masks[addr - 0xff10],
+        0xff10...0xff25 => return self.regs[addr - 0xff10] | read_masks[addr - 0xff10],
         0xff26 => {
             var status: u8 = if (self.powered) 0xf0 else 0x70;
             inline for (self.voices, 0..) |voice, i| {
@@ -88,6 +123,8 @@ fn waveIndex(self: *const Self, addr: u16) ?usize {
     return voice.phase >> 1;
 }
 
+/// Writes an audio register or wave RAM byte, applying power-down masking,
+/// length reloads and channel triggers.
 pub fn write(self: *Self, addr: u16, v: u8) void {
     switch (addr) {
         0xff30...0xff3f => self.wave[self.waveIndex(addr) orelse return] = v,
@@ -121,8 +158,8 @@ pub fn write(self: *Self, addr: u16, v: u8) void {
                     voice.active = false;
                 },
                 4 => {
-                    // frame names the next sequencer step. On odd steps the
-                    // enable edge clocks length before a simultaneous trigger.
+                    // `frame` names the next sequencer step. On odd steps the
+                    // length-enable edge clocks length before a simultaneous trigger.
                     const extra = self.frame & 1 != 0 and v & 0x40 != 0;
                     if (extra and old & 0x40 == 0) voice.clockLength();
                     if (v & 0x80 != 0) self.trigger(i, extra);
@@ -264,13 +301,12 @@ fn level(self: *const Self, i: usize, gba: ?*const Gba) i32 {
         if (volume == 0) return 0;
         return (2 * nibble - 15) >> @intCast(volume - 1);
     }
-    const duties = [_]u8{ 0x80, 0x81, 0xe1, 0x7e };
     const high = if (i == 3) self.lfsr & 1 == 0 else duties[self.regs[i * 5 + 1] >> 6] & (@as(u8, 1) << @truncate(voice.phase)) != 0;
     return if (high) voice.volume else -@as(i32, voice.volume);
 }
 
 fn highPass(self: *Self, side: usize, input: i32) i32 {
-    // Match the DMG reference decay over equal time, not equal sample counts.
+    // Matches the DMG reference decay over equal time, not equal sample counts.
     const ratio = 131072.0 / @as(f64, sample_rate);
     const dmg_charge = comptime std.math.round(65536.0 * (1.0 - std.math.pow(f64, 65368.0 / 65536.0, ratio)));
     const output = input - (self.capacitor[side] >> 16);
@@ -322,15 +358,20 @@ fn mix(self: *Self, left: i32, right: i32, gba: ?*const Gba) void {
     } else self.count += 1;
 }
 
+/// Returns true when `cycles` T-cycles would cross the next 48 kHz sample boundary.
 pub fn sampleDue(self: *const Self, cycles: u16) bool {
     return self.sample_phase + @as(u32, cycles) * sample_rate >= clock;
 }
 
-/// Split at both sequencer and sample boundaries, carrying fractional time.
+/// Advances by `cycles` T-cycles, splitting at sequencer and sample boundaries
+/// and carrying fractional time. `left` and `right` are external stereo PCM
+/// added after the PSG mix (zero for GB).
 pub fn tick(self: *Self, cycles: u16, left: i32, right: i32) void {
     self.tickWithGba(cycles, left, right, null);
 }
 
+/// Same as `tick`, but also exchanges wave RAM with the GBA DAC bank selected by
+/// `gba` and routes the output through its SOUNDBIAS stage.
 pub fn tickWithGba(self: *Self, cycles: u16, left: i32, right: i32, gba: ?*Gba) void {
     var remaining: u32 = cycles;
     while (remaining != 0) {
@@ -346,6 +387,8 @@ pub fn tickWithGba(self: *Self, cycles: u16, left: i32, right: i32, gba: ?*Gba) 
     }
 }
 
+/// Copies up to `out.len` queued stereo frames to caller-owned `out` and returns
+/// the count copied; unconsumed frames stay queued.
 pub fn drain(self: *Self, out: [][2]i16) usize {
     const n = @min(self.count, out.len);
     const first = @min(n, capacity - self.head);
@@ -484,7 +527,7 @@ test "pulse stereo routing, envelope and sweep overflow" {
     apu.psg_shift = 2;
     apu.tick(88, 10, -13);
     try std.testing.expectEqual(1, apu.drain(&out));
-    // First sample charges the capacitor by floor(7680 * 458 / 65536) = 53.
+    // The first sample charges the capacitor by floor(7680 * 458 / 65536) = 53.
     try std.testing.expectEqual([2]i16{ 1920 - 53 + 10, -13 }, out[0]);
     apu.tick(65536 - 176, 0, 0);
     try std.testing.expectEqual(14, apu.voices[1].volume);

@@ -26,7 +26,7 @@ python tools/cinema.py .zig-cache/mgba/cinema/gba --bgr555
 
 Local Mooneye acceptance: 66 passed, 9 unsupported. Standalone mGBA Suite r94: 6,660/6,998 excluding manual video tests. State v7 cannot load older snapshots; battery saves are unchanged.
 
-`bench` reports median time per frame over five 60-frame batches after ten warm-up frames. These synthetic workloads do not measure game performance. `regress` checks SHA-256 digests of the external dmg-acid2 and cgb-acid2 ROMs and their frame 30 RGB24 output against mGBA Cinema references.
+`bench` reports median time per frame over five 60-frame batches after ten warm-up frames; the GB HALT comparison warms up one frame. These synthetic workloads do not measure game performance. `regress` checks SHA-256 digests of the external dmg-acid2 and cgb-acid2 ROMs and their frame 30 RGB24 output against mGBA Cinema references.
 
 Affine references and object budgets are updated per scanline, not mid-line. `2d-wrap` and `keyirq` match exactly; the blend test matches at five bits per channel but differs by one RGB24 level.
 

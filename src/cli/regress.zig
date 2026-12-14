@@ -1,4 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
+//! Verify the pinned Acid2 ROMs and their frame 30 RGB24 output by SHA-256.
+//!
+//! Point the binary at a directory containing `dmg-acid2` and `cgb-acid2`; any
+//! digest mismatch returns `error.DigestMismatch`.
 const std = @import("std");
 const miyu = @import("miyu");
 

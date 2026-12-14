@@ -1,12 +1,20 @@
 // SPDX-License-Identifier: MPL-2.0
+//! GBA window masking and color effects. `mask` resolves the per-pixel window
+//! enable bits and `mix` alpha-blends or brightens and darkens the top two
+//! layers into BGR555. EVA, EVB and EVY are clamped to 16 as on hardware.
 const std = @import("std");
 
+/// One layer competing for a pixel.
+///
+/// `color` is BGR555, `semi` marks a semi-transparent OBJ and `id` selects the
+/// layer for BLDCNT and window tests (BG0-3 are 0-3, OBJ is 4, backdrop 5).
 pub const Layer = struct {
     color: u16,
     id: u3, // BG0..3, OBJ, backdrop
     semi: bool = false,
 };
 
+// Window bounds are half-open [start, end); a start above the end wraps.
 fn contains(io: []const u8, reg: usize, position: usize) bool {
     const start = io[reg + 1];
     const end = io[reg];
@@ -14,7 +22,12 @@ fn contains(io: []const u8, reg: usize, position: usize) bool {
     return position >= start and position < end;
 }
 
-/// WIN0 takes precedence over WIN1, then OBJ window, then outside.
+/// Returns the 6-bit layer enable mask for a pixel: bits 0-3 for BG0-3, bit 4
+/// for OBJ and bit 5 for color effects.
+///
+/// WIN0 takes precedence over WIN1, then the OBJ window, then WINOUT. When
+/// DISPCNT enables no windows the result is `0x3f`. `obj_window` is true when
+/// the OBJ layer marked this pixel as part of the OBJ window.
 pub fn mask(io: []const u8, x: usize, y: usize, obj_window: bool) u8 {
     const windows = io[1] >> 5;
     if (windows == 0) return 0x3f;
@@ -27,11 +40,13 @@ pub fn mask(io: []const u8, x: usize, y: usize, obj_window: bool) u8 {
     return io[0x4a] & 0x3f;
 }
 
+// EVA, EVB and EVY are 5-bit registers, but values above 16 act as 16.
 fn coefficient(value: u8) u16 {
     return @min(value & 31, 16);
 }
 
 fn alpha(a: u16, b: u16, eva: u16, evb: u16) u16 {
+    // Each 5-bit channel is weighted separately and saturates at 31.
     var result: u16 = 0;
     inline for (.{ 0, 5, 10 }) |shift| {
         const sum = ((a >> shift) & 31) * eva + ((b >> shift) & 31) * evb;
@@ -41,6 +56,7 @@ fn alpha(a: u16, b: u16, eva: u16, evb: u16) u16 {
 }
 
 fn brightness(color: u16, evy: u16, brighten: bool) u16 {
+    // EVY scales the distance to 31 (brighten) or 0 (darken), rounding down.
     var result: u16 = 0;
     inline for (.{ 0, 5, 10 }) |shift| {
         const channel = (color >> shift) & 31;
@@ -50,13 +66,20 @@ fn brightness(color: u16, evy: u16, brighten: bool) u16 {
     return result;
 }
 
+/// Composes `top` over `below` and returns the BGR555 pixel to display.
+///
+/// `enabled` is the color-effect bit `mask` produced for this pixel, and `top`
+/// must still be a BLDCNT first target. A semi-transparent OBJ forces alpha
+/// even where a window disables effects; two OBJ layers never alpha-blend with
+/// each other. BLDCNT modes 2 and 3 brighten and darken `top` with EVY.
 pub fn mix(io: []const u8, top: Layer, below: ?Layer, enabled: bool) u16 {
     const color = top.color & 0x7fff;
     const first = enabled and io[0x50] & (@as(u8, 1) << top.id) != 0;
     const mode = io[0x50] >> 6;
-    // Semi-transparent OBJ forces alpha even when the window disables normal effects.
+    // A semi-transparent OBJ forces alpha even when the window disables effects.
     if ((top.id == 4 and top.semi) or (first and mode == 1)) {
         if (below) |back| {
+            // Two OBJ layers do not alpha-blend with each other.
             if (!(top.id == 4 and back.id == 4) and io[0x51] & (@as(u8, 1) << back.id) != 0) {
                 return alpha(color, back.color, coefficient(io[0x52]), coefficient(io[0x53]));
             }

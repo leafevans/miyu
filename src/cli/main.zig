@@ -1,4 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
+//! Headless CLI: parse options, prepare cartridge images and run a fixed number
+//! of frames before writing snapshots, battery data or a PPM frame.
+//!
+//! Every path is borrowed from the argument arena. The core lives on the heap
+//! because a machine contains several hundred kilobytes of embedded RAM.
 const std = @import("std");
 const miyu = @import("miyu");
 const persistence = @import("persistence.zig");
@@ -59,10 +64,10 @@ pub fn main(init: std.process.Init) !void {
     for (outputs, 0..) |maybe, i| {
         const dest = maybe orelse continue;
         for ([_]?[]const u8{ args[2], bios_path, patch_path, imported, card }) |source_path| {
-            if (source_path != null and std.mem.eql(u8, dest, source_path.?)) return error.ConflictingPaths;
+            if (source_path) |source| if (std.mem.eql(u8, dest, source)) return error.ConflictingPaths;
         }
         for (outputs[0..i]) |other| {
-            if (other != null and std.mem.eql(u8, dest, other.?)) return error.ConflictingPaths;
+            if (other) |previous| if (std.mem.eql(u8, dest, previous)) return error.ConflictingPaths;
         }
     }
     if (state_in != null and save_path != null) return error.ConflictingSaveSources;
@@ -76,6 +81,7 @@ pub fn main(init: std.process.Init) !void {
         try core.bootInto(model, rom, image, mapper);
     } else try core.initInto(model, rom, mapper);
     if (core.* == .gb and core.gb.bus.flashSize() != 0) {
+        // MBC6 keeps its 1 MiB flash off the machine; the CLI owns the buffer.
         const flash = try arena.create([0x100000]u8);
         @memset(flash, 0xff);
         core.gb.bus.flash = flash;
@@ -99,6 +105,7 @@ pub fn main(init: std.process.Init) !void {
         try core.loadState(arena, data);
     } else if (bios_path != null) {
         var elapsed: u64 = 0;
+        // Cap boot at roughly ten seconds of emulated time (about 597 frames).
         const entry: u32 = if (model == .gba) 0x08000000 else 0x100;
         const budget: u64 = if (model == .gba) 167772160 else 41943040;
         errdefer std.debug.print("Boot failed: pc=0x{x} cycles={d}\n", .{ core.pc(), elapsed });
@@ -146,11 +153,11 @@ pub fn main(init: std.process.Init) !void {
     }
     const frame = core.frame();
     std.debug.print("{s} {d}x{d} frames={d}\n", .{ args[1], frame.width, frame.height, count });
-    if (args.len == 5) {
+    if (output) |path| {
         const data = try arena.alloc(u8, 32 + frame.pixels.len * 3);
         const header = try std.fmt.bufPrint(data, "P6\n{d} {d}\n255\n", .{ frame.width, frame.height });
         const end = header.len + frame.pixels.len * 3;
         frame.rgb24(data[header.len..end]);
-        try cwd.writeFile(init.io, .{ .sub_path = args[4], .data = data[0..end] });
+        try cwd.writeFile(init.io, .{ .sub_path = path, .data = data[0..end] });
     }
 }

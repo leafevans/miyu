@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Instruction-interleaved GBA multiplayer cable. Port zero supplies the clock.
+//! Instruction-interleaved GBA multiplayer cable for two to four machines. Port
+//! zero supplies the clock, and every port borrows its core until disconnect.
+//! Received slots are published only after all machines pass the deadline.
 const std = @import("std");
 const root = @import("../core.zig");
 const Core = root.Core;
@@ -8,13 +10,23 @@ const Self = @This();
 ports: [4]*Core,
 state: State,
 
+/// Scheduler state for a cable, saved and restored with the Core snapshots.
 pub const State = struct {
+    /// Number of connected ports, from 2 to 4.
     count: usize,
+    /// True for GBA. A cable mixing this state with GB cores is rejected.
     gba: bool = true,
+    /// Per-port elapsed clock units (GBA T-cycles or GB dots), indexed by player.
     elapsed: [4]u64 = @splat(0),
+    /// Elapsed-cycle deadline set by runCycles.
     target: u64 = 0,
+    /// In-flight transfer, when one has started and not yet completed.
     transfer: Transfer = .{},
 
+    /// Checks that the state fits `count` ports for the platform selected by
+    /// `gba` and that its clocks differ by at most 255 units. Returns
+    /// `error.InvalidLinkState` when the port count, platform or timeline does
+    /// not match.
     pub fn validate(self: State, count: usize, gba: bool) !void {
         if (self.count != count or self.gba != gba) return error.InvalidLinkState;
         const now = std.mem.min(u64, self.elapsed[0..count]);
@@ -28,10 +40,8 @@ pub const State = struct {
     }
 };
 
-// Copyright (c) 2013-2015 Jeffrey Pfau.
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at http://mozilla.org/MPL/2.0/.
+// Transfer periods in GBA T-cycles, indexed by SIOCNT baud rate and player
+// count minus two.
 const periods = [4][3]u32{
     .{ 63427, 94884, 125829 },
     .{ 16241, 24104, 31457 },
@@ -39,10 +49,15 @@ const periods = [4][3]u32{
     .{ 5755, 8376, 10486 },
 };
 
+/// Completed transfer slots and the deadline that gates their publication.
 pub const Transfer = struct {
+    /// Elapsed cycles at which the in-flight transfer completes.
     end: ?u64 = null,
+    /// Two bytes per port in player order; unused slots stay 0xFF.
     data: [8]u8 = @splat(0xff),
 
+    /// Recomputes link pins and control bits, starts a multiplayer transfer once
+    /// every port is ready, and publishes receive slots after all deadlines pass.
     pub fn sync(self: *Transfer, ports: []const *Core, elapsed: []const u64) void {
         const host = &ports[0].gba.bus.sio;
         const ready = for (ports) |port| {
@@ -82,7 +97,9 @@ pub const Transfer = struct {
     }
 };
 
-/// Borrow distinct machines in player order until disconnect.
+/// Borrows two to four distinct GBA cores in player order until disconnect.
+/// Returns `error.InvalidLinkPorts` for a count outside 2..4, a non-GBA core or a
+/// duplicate port.
 pub fn init(ports: []const *Core) !Self {
     if (ports.len < 2 or ports.len > 4) return error.InvalidLinkPorts;
     var self: Self = .{ .ports = @splat(ports[0]), .state = .{ .count = ports.len } };
@@ -95,6 +112,8 @@ pub fn init(ports: []const *Core) !Self {
     return self;
 }
 
+/// Detaches the borrowed ports and invalidates this object. SIO registers fall
+/// back to standalone behavior.
 pub fn disconnect(self: *Self) void {
     for (self.ports[0..self.state.count]) |port| {
         const s = &port.gba.bus.sio;
@@ -104,11 +123,14 @@ pub fn disconnect(self: *Self) void {
     self.* = undefined;
 }
 
-/// Pair with Core snapshots in the same port order.
+/// Returns the scheduler state only; save each Core separately and restore them
+/// in the same port order.
 pub fn saveState(self: *const Self) State {
     return self.state;
 }
 
+/// Restores a schedule captured by saveState. Returns `error.InvalidLinkState`
+/// when the state was taken for a different port count or an impossible timeline.
 pub fn loadState(self: *Self, state: State) !void {
     try state.validate(self.state.count, true);
     self.state = state;
@@ -128,12 +150,16 @@ fn advance(self: *Self, i: usize) !void {
     self.sync();
 }
 
+/// Runs the least advanced port by one step, breaking ties in port order, then
+/// sets the target to the new minimum.
 pub fn step(self: *Self) !void {
     self.sync();
     try self.advance(self.next());
     self.state.target = self.state.elapsed[self.next()];
 }
 
+/// Advances ports in least-elapsed order until the least advanced one reaches
+/// target cycles. Cycle counts are GBA T-cycles returned by Core.step.
 pub fn runCycles(self: *Self, cycles: u64) !void {
     self.sync();
     self.state.target += cycles;
@@ -144,6 +170,8 @@ pub fn runCycles(self: *Self, cycles: u64) !void {
     }
 }
 
+/// Runs to the next frame boundary and returns one frame per connected port.
+/// Unused entries are null; pixels are borrowed until the port steps again.
 pub fn runFrame(self: *Self) ![4]?root.Frame {
     try self.runCycles(280896 - self.state.target % 280896);
     var frames: [4]?root.Frame = @splat(null);

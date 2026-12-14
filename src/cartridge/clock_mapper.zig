@@ -1,17 +1,43 @@
 // SPDX-License-Identifier: MPL-2.0
+//! HuC3 and TAMA5/TAMA6 cartridge clock and battery-RAM controllers. Both
+//! chips keep a battery-backed calendar beside the save data but expose it
+//! differently: the HuC3 through a nibble command port inside SRAM space and
+//! the TAMA5 through a bank of 4-bit I/O ports. The bus owns the ROM and RAM
+//! latches, which the mapper borrows for each call.
 const std = @import("std");
 const hz = 4194304;
 
+/// State of one cartridge clock chip. The same struct models both chips:
+/// `tama` selects the TAMA5 port interface and `pages`; otherwise the HuC3
+/// command port and `huc` nibbles are used.
 pub const ClockMapper = struct {
+    /// Selects the TAMA5 interface; `false` models the HuC3.
     tama: bool = false,
+    /// T-cycles left over from the last `tick`, so spans need not be whole
+    /// clock units.
     cycles: u32 = 0,
+    /// HuC3 register latch: 0 exposes read-only SRAM, 0x0a read-write SRAM,
+    /// 0x0b and 0x0c the write and read sides of the command port and 0x0d the
+    /// command execute strobe.
     mode: u8 = 0,
+    /// Nibble index into `huc`, stepped by every 0x1x and 0x3x command.
     index: u8 = 0,
+    /// HuC3 command latch; reads always return bit 7 set.
     command: u8 = 0,
+    /// 256 HuC3 nibbles: 0x00-0x05 mirror the clock for the transfer command,
+    /// 0x10-0x12 count minutes and 0x13-0x15 count days.
     huc: [256]u8 = @splat(0),
+    /// TAMA5 ports 0-6, selected by the nibble written to the odd address;
+    /// port 7 strobes an operation.
     ports: [8]u8 = @splat(0),
+    /// TAMA5 pages: four 16-nibble banks. Bank 0 holds seconds, minutes, hours,
+    /// weekday, day, month and year as decimal digits, and nibble 13 of every
+    /// bank mirrors the shared flags, including the clock-run bit. Bank 1
+    /// nibble 10 selects 24-hour mode and nibble 11 counts leap years.
     pages: [64]u8 = initialPages(),
 
+    // Starts at day 1 of month 1 with the clock running, and flags each bank
+    // with its own index.
     fn initialPages() [64]u8 {
         var pages: [64]u8 = @splat(0);
         pages[7] = 1;
@@ -20,6 +46,9 @@ pub const ClockMapper = struct {
         return pages;
     }
 
+    /// Handles the mapper registers in 0x0000-0x5fff. HuC3 only: 0x0000 sets
+    /// `mode`, 0x2000 the low seven ROM bank bits and 0x4000 the RAM bank,
+    /// writing the new bank back through `rom` and `bank`.
     pub fn control(self: *ClockMapper, addr: u16, v: u8, rom: *u16, bank: *u8) void {
         if (self.tama) return;
         switch (addr >> 13) {
@@ -30,6 +59,11 @@ pub const ClockMapper = struct {
         }
     }
 
+    /// Reads or writes the 0xa000-0xbfff window; `value` is null for a read.
+    /// HuC3 mode 0 reads SRAM, 0x0a reads and writes it, 0x0b and 0x0c write
+    /// and read the command port and 0x0d executes the latched command.
+    /// Returns 0xff in modes that do not respond. Borrows the battery slice
+    /// `ram`; the TAMA5 port protocol shares this entry point.
     pub fn access(self: *ClockMapper, addr: u16, value: ?u8, ram: []u8, rom: *u16, bank: u8) u8 {
         if (self.tama) return self.tamaAccess(addr, value, ram, rom);
         switch (self.mode) {
@@ -53,6 +87,9 @@ pub const ClockMapper = struct {
         return 0xff;
     }
 
+    // Executes the latched command: 0x1x reads the nibble at `index` and steps
+    // it, 0x3x writes a nibble there, 0x4x and 0x5x set the low and high index
+    // nibble, and 0x6x exchanges the clock nibbles with the copies at 0x00.
     fn commit(self: *ClockMapper) void {
         const data = self.command & 15;
         switch (self.command & 0x70) {
@@ -134,18 +171,29 @@ pub const ClockMapper = struct {
         return 0xf0 | (if (self.mode == 0xd) result >> 4 else result);
     }
 
+    // Mirrors the two shared flag bits into all four banks, keeping each
+    // bank's own index in the low two bits.
     fn pageFlags(self: *ClockMapper, flags: u8) void {
         for (0..4) |i| self.pages[16 * i + 13] = (flags & 12) | @as(u8, @intCast(i));
     }
 
+    /// Advances the clock by `cycles` T-cycles at 4194304 Hz, carrying the
+    /// remainder into the next call. One unit is a minute for the HuC3 and a
+    /// second for the TAMA5. The TAMA5 clock stands still while its run bit
+    /// (`pages[13]` bit 3) is clear.
     pub fn tick(self: *ClockMapper, cycles: u32) void {
         if (self.tama and self.pages[13] & 8 == 0) return;
         const unit: u32 = if (self.tama) hz else 60 * hz;
         const total = @as(u64, self.cycles) + cycles;
-        self.cycles = @intCast(total % unit);
-        if (total >= unit) self.advance(total / unit);
+        if (total >= unit) {
+            self.cycles = @intCast(total % unit);
+            self.advance(total / unit);
+        } else self.cycles = @intCast(total);
     }
 
+    // Replays `units` clock units. The HuC3 keeps minutes and days as 12-bit
+    // triplets; the TAMA5 uses decimal digits and walks the calendar month by
+    // month, including the leap year taken from `pages[27]`.
     fn advance(self: *ClockMapper, units: u64) void {
         if (units == 0) return;
         if (!self.tama) {
@@ -190,10 +238,17 @@ pub const ClockMapper = struct {
         putDecimal(p[11..13], year % 100);
     }
 
+    /// Returns the size of a `save` image in bytes: 136 for the HuC3 and 40
+    /// for the TAMA5.
     pub fn saveSize(self: *const ClockMapper) usize {
         return if (self.tama) 40 else 136;
     }
 
+    /// Writes `saveSize()` bytes to `out`: the registers packed two nibbles per
+    /// byte, then the Unix second the packed state corresponds to, so `load`
+    /// can replay the time the battery was out. `out` must hold at least
+    /// `saveSize()` bytes. The TAMA5 stamps `now` while the HuC3 subtracts the
+    /// whole seconds it has already accumulated this minute.
     pub fn save(self: *const ClockMapper, out: []u8, now: i64) void {
         const regs: []const u8 = if (self.tama) &self.pages else &self.huc;
         const n = regs.len / 2;
@@ -202,6 +257,10 @@ pub const ClockMapper = struct {
         std.mem.writeInt(i64, out[n..][0..8], now -| age, .little);
     }
 
+    /// Restores a `save()` image and replays the real time that passed since
+    /// its stamp, clamping stamps in the future to zero. Returns false and
+    /// leaves the mapper untouched unless `data` is exactly `saveSize()`
+    /// bytes.
     pub fn load(self: *ClockMapper, data: []const u8, now: i64) bool {
         if (data.len != self.saveSize()) return false;
         const regs: []u8 = if (self.tama) &self.pages else &self.huc;
@@ -219,6 +278,7 @@ pub const ClockMapper = struct {
     }
 };
 
+// Three nibbles as a 12-bit value, low nibble first.
 fn triple(p: *const [3]u8) u64 {
     return p[0] + @as(u64, p[1]) * 16 + @as(u64, p[2]) * 256;
 }
@@ -227,6 +287,7 @@ fn putTriple(p: *[3]u8, value: u64) void {
     p.* = .{ @intCast(value & 15), @intCast((value >> 4) & 15), @intCast((value >> 8) & 15) };
 }
 
+// Two nibbles as a two-digit decimal value, low digit first.
 fn decimal(p: *const [2]u8) u64 {
     return p[0] + @as(u64, p[1]) * 10;
 }

@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Deterministic, instruction-interleaved local cable. Both cores are borrowed;
-//! advance them only through this object until disconnecting.
+//! Deterministic, instruction-interleaved local cable for the GB/GBC serial
+//! port and the GBA SIO. Both cores are borrowed and must be advanced only
+//! through this object until disconnecting; transfers complete at instruction
+//! granularity, not bit level.
 const std = @import("std");
 const root = @import("../core.zig");
 const Core = root.Core;
 const Sio = @import("../gba/sio.zig");
 const Self = @This();
 const Multiplayer = @import("multiplayer.zig");
+/// Cable schedule shared with Multiplayer; the Core snapshots are saved
+/// separately in port order.
 pub const State = Multiplayer.State;
 
 ports: [2]*Core,
@@ -14,7 +18,8 @@ elapsed: [2]u64 = .{ 0, 0 },
 target: u64 = 0,
 transfer: Multiplayer.Transfer = .{},
 
-/// Restore the corresponding Core states separately, in port order.
+/// Captures the cable schedule only; save each Core separately and restore them
+/// in port order.
 pub fn saveState(self: *const Self) State {
     return .{
         .count = 2,
@@ -25,6 +30,9 @@ pub fn saveState(self: *const Self) State {
     };
 }
 
+/// Restores a schedule captured by saveState. Returns `error.InvalidLinkState`
+/// when the state was taken for a different port count or platform, or when its
+/// clocks fall outside the tolerated window.
 pub fn loadState(self: *Self, state: State) !void {
     try state.validate(2, self.ports[0].* == .gba);
     self.elapsed = state.elapsed[0..2].*;
@@ -32,7 +40,9 @@ pub fn loadState(self: *Self, state: State) !void {
     self.transfer = state.transfer;
 }
 
-/// The first machine is player zero in GBA multiplayer mode.
+/// Borrows two distinct cores of the same platform. The first machine is player
+/// zero in GBA multiplayer mode. Returns `error.InvalidLinkPair` when the ports
+/// alias or mix GB/GBC with GBA.
 pub fn init(a: *Core, b: *Core) !Self {
     if (a == b or (a.* == .gb) != (b.* == .gb)) return error.InvalidLinkPair;
     var self: Self = .{ .ports = .{ a, b } };
@@ -40,7 +50,9 @@ pub fn init(a: *Core, b: *Core) !Self {
     return self;
 }
 
-/// Restore standalone register reads. Internal clocks can finish unconnected.
+/// Stops driving the borrowed cores and invalidates this object. Standalone
+/// serial register reads resume; an internal-clock transfer may finish
+/// unconnected.
 pub fn disconnect(self: *Self) void {
     if (self.ports[0].* == .gba) {
         for (self.ports) |port| {
@@ -120,6 +132,9 @@ pub fn runCycles(self: *Self, cycles: u64) !void {
     while (self.now() < self.target) try self.advance();
 }
 
+/// Runs both machines to the next frame boundary and returns their frames in
+/// port order. A frame is 70224 GB dots or 280896 GBA cycles; the pixels are
+/// borrowed until either core steps again.
 pub fn runFrame(self: *Self) ![2]root.Frame {
     const period: u64 = if (self.ports[0].* == .gb) 70224 else 280896;
     try self.runCycles(period - self.target % period);
@@ -194,6 +209,7 @@ test "local cable: GB and GBC exchange bytes in both clock directions" {
 }
 
 fn setupGba(core: *Core) !void {
+    // The four-byte ROM is `b .`, an endless branch that keeps the CPU in place.
     core.* = try .init(.gba, &.{ 0xfe, 0xff, 0xff, 0xea }); // b .
     core.gba.bus.write16(0x04000134, 0);
 }

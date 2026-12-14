@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: MPL-2.0
+//! Ten in-memory save slots, each owning a Core snapshot, a frame number and a
+//! quarter-scale preview. Slot zero is reserved for autosaves; the host persists
+//! exportSlot bytes, which carry a BLAKE3 checksum but not the slot number.
 const std = @import("std");
 const Core = @import("../core.zig").Core;
 const Frame = @import("../core.zig").Frame;
 const Self = @This();
 
+/// Number of slots, including the autosave slot.
 pub const count = 10;
+/// Slot index reserved for automatic saves.
 pub const auto_slot = 0;
 
 const Entry = struct {
@@ -16,14 +21,18 @@ const Entry = struct {
 allocator: std.mem.Allocator,
 entries: [count]?Entry = @splat(null),
 
+/// Creates an empty store. No memory is allocated until a slot is saved.
 pub fn init(allocator: std.mem.Allocator) Self {
     return .{ .allocator = allocator };
 }
 
+/// Frees every stored snapshot and preview.
 pub fn deinit(self: *Self) void {
     for (0..count) |slot| self.clear(slot) catch unreachable;
 }
 
+/// Frees one slot. Returns `error.InvalidSlot` when slot >= count; clearing an
+/// empty slot succeeds.
 pub fn clear(self: *Self, slot: usize) !void {
     if (slot >= count) return error.InvalidSlot;
     if (self.entries[slot]) |old| {
@@ -38,11 +47,15 @@ fn get(self: *const Self, slot: usize) !Entry {
     return self.entries[slot] orelse error.EmptySlot;
 }
 
-/// Borrowed until this slot changes or the store is destroyed.
+/// Returns the borrowed quarter-scale preview; valid until that slot is
+/// replaced or cleared, or the store is destroyed. Returns `error.EmptySlot` or
+/// `error.InvalidSlot` when unavailable.
 pub fn thumbnail(self: *const Self, slot: usize) !Frame {
     return (try self.get(slot)).preview;
 }
 
+/// Returns the emulated frame at which a slot was saved. Returns `error.EmptySlot`
+/// or `error.InvalidSlot` when unavailable.
 pub fn frameNumber(self: *const Self, slot: usize) !u64 {
     return (try self.get(slot)).frame;
 }
@@ -62,6 +75,9 @@ fn replace(self: *Self, slot: usize, state: []u8, frame: u64, source: Frame) !vo
     };
 }
 
+/// Snapshots the core into a slot, which owns the copy afterwards. Returns
+/// `error.InvalidSlot` when slot >= count; allocation and serialization errors
+/// pass through.
 pub fn save(self: *Self, core: *const Core, slot: usize, frame: u64) !void {
     if (slot >= count) return error.InvalidSlot;
     const state = try core.saveState(self.allocator);
@@ -69,7 +85,9 @@ pub fn save(self: *Self, core: *const Core, slot: usize, frame: u64) !void {
     try self.replace(slot, state, frame, core.frame());
 }
 
-/// Call after each frame. Zero disables autosaving. Rewinding starts a new interval.
+/// Saves to the autosave slot when at least interval frames have passed since
+/// the stored frame, and returns whether a save occurred. Call after each frame;
+/// zero disables autosaving. Rewinding starts a new interval.
 pub fn autosave(self: *Self, core: *const Core, frame: u64, interval: u64) !bool {
     if (interval == 0) return false;
     const last = if (self.entries[auto_slot]) |entry| entry.frame else 0;
@@ -78,21 +96,26 @@ pub fn autosave(self: *Self, core: *const Core, frame: u64, interval: u64) !bool
     return true;
 }
 
+/// Restores a slot into the borrowed core and returns its frame number.
+/// Returns `error.EmptySlot` or `error.InvalidSlot` when unavailable.
 pub fn load(self: *const Self, core: *Core, slot: usize) !u64 {
     const entry = try self.get(slot);
     try core.loadState(self.allocator, entry.state);
     return entry.frame;
 }
 
-// MSL1 | frame (LE64) | Core snapshot | BLAKE3 of preceding bytes.
-// Regenerate the preview from the validated snapshot instead of storing it twice.
+// Layout: "MSL1", the frame as a little-endian u64, a Core snapshot, then the
+// BLAKE3 digest of all preceding bytes. The preview is rebuilt from the
+// validated snapshot instead of being stored twice.
 fn digest(data: []const u8) [32]u8 {
     var hash: [32]u8 = undefined;
     std.crypto.hash.Blake3.hash(data, &hash, .{});
     return hash;
 }
 
-/// Caller owns the returned bytes. The slot number is not part of the file.
+/// Serializes a slot as MSL1 for the host to persist. Caller owns the returned
+/// bytes; the slot number is not part of the file. Returns `error.EmptySlot` or
+/// `error.InvalidSlot` when unavailable.
 pub fn exportSlot(self: *const Self, allocator: std.mem.Allocator, slot: usize) ![]u8 {
     const entry = try self.get(slot);
     const end = 12 + entry.state.len;
@@ -104,7 +127,11 @@ pub fn exportSlot(self: *const Self, allocator: std.mem.Allocator, slot: usize) 
     return out;
 }
 
-/// Validate against the running cartridge without changing its live state.
+/// Imports MSL1 bytes into a slot. The snapshot is validated against the running
+/// cartridge on a temporary core without changing live state, and the slot is
+/// replaced only after validation succeeds. Returns `error.InvalidSlotData` when
+/// the header or checksum is invalid, `error.InvalidSlot` for a bad slot number,
+/// and the core's state errors when the snapshot does not match the cartridge.
 pub fn importSlot(self: *Self, core: *const Core, slot: usize, data: []const u8) !void {
     if (slot >= count) return error.InvalidSlot;
     if (data.len <= 44 or !std.mem.eql(u8, data[0..4], "MSL1")) return error.InvalidSlotData;

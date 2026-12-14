@@ -1,7 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
+//! The Nintendo e-Reader cartridge for the GBA: a card scanner whose registers
+//! mirror at 0x0df80000, a bit-banged serial port for its 0x5a bytes of settings
+//! and a flash save chip. Cards are queued as dot strips and exposed one
+//! 320-pixel scanline at a time; the struct owns its queue and scan state, and
+//! every byte it hands out is a copy.
 const std = @import("std");
 const dot = @import("dotcode.zig");
 
+// Two-wire serial port for the 0x5a settings bytes: bit 1 is the clock, bit 0
+// the data line and bit 2 the direction. A start condition resets the port,
+// 0x22 then selects an address, following bytes write data and 0x23 reads the
+// addressed bytes back.
 const Serial = struct {
     phase: enum { idle, start, transfer } = .idle,
     command: u8 = 0,
@@ -45,6 +54,8 @@ const Serial = struct {
     }
 };
 
+// Register window contents: the unknown and reset words, the serial control and
+// status bytes, the LED value, the serial port and the last sampled scanline.
 const Registers = struct {
     unknown: u16 = 0,
     reset: u16 = 4,
@@ -56,17 +67,32 @@ const Registers = struct {
     irq: ?u32 = null,
 };
 
+/// Scanner state of one e-Reader: its register window, the serial settings the
+/// game streams in, the card queue and the position of the current scan.
 pub const EReader = struct {
+    /// Register window (unknown, reset and scanline) and the serial port state.
     reg: Registers = .{},
+    /// 0x5a bytes of settings the game reads and writes over the serial port.
     settings: [0x5a]u8 = @splat(0),
+    /// Sensor column of the scan window in pixels; one dot spans three sensor
+    /// pixels. Restarting a scan sets it to 0 and a newly queued card to -24.
     x: i32 = 0,
+    /// Sensor row of the next sample, 0-129 within a card.
     y: u32 = 0,
+    /// True while a card is on the glass.
     loaded: bool = false,
+    /// Dots of the card currently being scanned.
     strip: dot.Strip = .{ .rows = @splat(@splat(0)) },
+    /// Up to 16 decoded cards waiting to be scanned.
     cards: [16]dot.Strip = @splat(.{ .rows = @splat(@splat(0)) }),
+    /// FIFO head into `cards`.
     head: u4 = 0,
+    /// Number of cards in the queue.
     queued: u8 = 0,
 
+    /// Fills the factory calibration pages into a blank flash image. Borrows
+    /// `save` and overwrites only the 4 KiB pages at 0xd000 and 0xe000 that are
+    /// still entirely erased (0xff), so an existing save keeps its data.
     pub fn calibrate(save: []u8) void {
         const template = [_]u8{
             0x43, 0x61, 0x72, 0x64, 0x2d, 0x45, 0x20, 0x52, 0x65, 0x61, 0x64, 0x65, 0x72, 0x20, 0x32, 0x30,
@@ -85,6 +111,9 @@ pub const EReader = struct {
         }
     }
 
+    /// Queues a card image for scanning. Returns false when `data` is not a
+    /// valid card size or all 16 slots are full. The image is decoded now, so
+    /// `data` is borrowed only for the duration of the call.
     pub fn queueCard(self: *EReader, data: []const u8) bool {
         if (!dot.valid(data.len) or self.queued == self.cards.len) return false;
         const tail: u4 = @truncate(self.queued + self.head);
@@ -93,6 +122,7 @@ pub const EReader = struct {
         return true;
     }
 
+    // Moves to the next queued card, if any, and rewinds the scan window.
     fn advance(self: *EReader) void {
         self.loaded = self.queued != 0;
         if (!self.loaded) return;
@@ -102,6 +132,9 @@ pub const EReader = struct {
         self.x = -24;
     }
 
+    /// Reads one of the three register groups mirrored every 0x20000 bytes: the
+    /// unknown register, the reset register, or one of the 20 halfwords of the
+    /// last scanline (0x0dfc0000-0x0dfc0026). Offsets outside them read 0.
     pub fn read(self: *const EReader, address: u32) u16 {
         const offset = address & 0x700fe;
         const i = offset & 0xfe;
@@ -113,6 +146,9 @@ pub const EReader = struct {
         };
     }
 
+    /// Writes the unknown or reset register. Bit 1 of a reset-register write
+    /// clears all register and serial state; any other value keeps bits 7 and 3
+    /// and forces bit 2, the reader's idle value.
     pub fn write(self: *EReader, address: u32, value: u16) void {
         switch ((address >> 17) & 3) {
             0 => self.reg.unknown = value & 15,
@@ -125,6 +161,10 @@ pub const EReader = struct {
         }
     }
 
+    /// Returns a byte of the flash ports the game bit-bangs at 0x0e00ff80:
+    /// 0xffb0 is the control register whose bit 0 is serial data out and 0xffb1
+    /// the status byte whose bit 7 always reads 1. Other addresses read 0 and
+    /// the bank bits are ignored, so 0x0e and 0x0f mirrors agree.
     pub fn readFlash(self: *const EReader, address: u32) u8 {
         return switch (address & 0xffff) {
             0xffb0 => self.reg.control,
@@ -133,6 +173,11 @@ pub const EReader = struct {
         };
     }
 
+    /// Writes a flash port. 0xffb0 is the serial control register (bit 1 data
+    /// in, bit 2 clock, bit 3 interrupt enable, bit 4 scan enable), 0xffb1 the
+    /// scan status and 0xffb2/0xffb3 the 16-bit LED value. A rising edge on bit
+    /// 4 restarts the scan at its origin and moves to the next queued card when a
+    /// scan was already in progress.
     pub fn writeFlash(self: *EReader, address: u32, value: u8) void {
         const r = &self.reg;
         switch (address & 0xffff) {
@@ -161,17 +206,21 @@ pub const EReader = struct {
         }
     }
 
+    // Samples one 320-pixel scanline into the 40-byte register buffer and arms
+    // the LED interrupt.
     fn sample(self: *EReader) void {
         const r = &self.reg;
         if (!self.loaded) self.advance();
         @memset(&r.line, 0);
         if (self.loaded and self.y >= 10 and self.y < 130) {
-            // Each dot spans three sensor pixels. Bytes arrive in reverse order.
+            // Each dot spans three sensor pixels; pixel 0 goes to the last byte,
+            // bit 0, so a scanline is packed in reverse byte order.
             const row = (self.y - 10) / 3;
-            for (0..320) |pixel| {
-                const x = self.x + @as(i32, @intCast(pixel)) - 552;
-                if (x < 0) continue;
-                const bit = self.strip.get(@as(u32, @intCast(x)) / 3, row);
+            const origin = self.x - 552;
+            const first: usize = @intCast(@min(320, @max(0, -origin)));
+            for (first..320) |pixel| {
+                const x: u32 = @intCast(origin + @as(i32, @intCast(pixel)));
+                const bit = self.strip.get(x / 3, row);
                 r.line[39 - pixel / 8] |= bit << @intCast(pixel % 8);
             }
         }
@@ -182,6 +231,9 @@ pub const EReader = struct {
         }
     }
 
+    /// Advances the LED interrupt timer by `cycles` GBA cycles and returns true
+    /// when it fires. `sample` sets the delay to twice the LED value, capped at
+    /// 0x4000 cycles, and the earliest pending deadline wins.
     pub fn tick(self: *EReader, cycles: u32) bool {
         const delay = self.reg.irq orelse return false;
         if (delay > cycles) {

@@ -1,9 +1,17 @@
 // SPDX-License-Identifier: MPL-2.0
+//! IPS, UPS and BPS ROM patch files. `apply` returns a new image and the caller
+//! owns it; UPS also reverses when the input already matches the patch target.
 const std = @import("std");
 const crc = std.hash.Crc32.hash;
 const max_size = 32 * 1024 * 1024; // GBA cartridge window
 
-/// Caller owns the returned image. UPS is reversible; BPS is forward-only.
+/// Returns the patched image, which the caller owns; `rom` and `patch` are
+/// borrowed. Accepts IPS, UPS and BPS, verifies the UPS/BPS checksums, and
+/// reverses UPS when `rom` matches the stored target. BPS is forward-only.
+/// Errors: `error.RomTooLarge` above 32 MiB, `error.SourceMismatch` when `rom`
+/// matches neither UPS side or is not the BPS source, and
+/// `error.UnsupportedPatch`, `error.InvalidPatch`,
+/// `error.PatchChecksumMismatch` or `error.TargetChecksumMismatch` for bad input.
 pub fn apply(allocator: std.mem.Allocator, rom: []const u8, patch: []const u8) ![]u8 {
     if (rom.len > max_size) return error.RomTooLarge;
     if (std.mem.startsWith(u8, patch, "PATCH")) {
@@ -64,7 +72,8 @@ const Reader = struct {
         return std.mem.readInt(T, (try self.take(n))[0..n], .big);
     }
 
-    // UPS/BPS add the next place value for each continuation byte.
+    // The high bit ends the number. Each continuation adds the next place value,
+    // so each value has exactly one encoding.
     fn number(self: *Reader) !usize {
         var value: usize = 0;
         var scale: usize = 1;
@@ -87,7 +96,8 @@ const Reader = struct {
     }
 };
 
-// First pass determines the final size. A post-EOF truncation can clip records.
+// With no output buffer this pass only measures the image, so the size is known
+// before the buffer is allocated. The three bytes after EOF can still truncate it.
 fn ips(data: []const u8, initial: usize, out: ?[]u8) !usize {
     var r: Reader = .{ .data = data };
     var size = initial;
@@ -121,7 +131,8 @@ fn ups(r: *Reader, out: []u8, limit: usize) !void {
             const mask = (try r.take(1))[0];
             if (mask == 0) break;
             if (pos >= limit) return error.InvalidPatch;
-            // When shrinking, consume the XOR data for the discarded tail.
+            // A reverse patch can shrink the image, but the XOR stream still
+            // covers the discarded tail, so consume it without writing.
             if (pos < out.len) out[pos] ^= mask;
             pos += 1;
         }
@@ -154,7 +165,8 @@ fn bps(r: *Reader, rom: []const u8, out: []u8) !void {
             3 => {
                 target = try r.relative(target);
                 if (target >= written) return error.InvalidPatch;
-                // Forward byte copies allow an overlapping run to repeat itself.
+                // The copy may overlap bytes already written, repeating the run;
+                // it must stay a byte loop rather than a bulk copy.
                 for (dst, 0..) |*byte, i| byte.* = out[target + i];
                 target += n;
             },

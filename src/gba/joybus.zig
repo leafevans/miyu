@@ -1,22 +1,39 @@
 // SPDX-License-Identifier: MPL-2.0
+//! GBA JoyBus link port: JOYCNT, JOY_RECV, JOY_TRANS and JOYSTAT at
+//! 0x04000140 and 0x04000150..0x04000158, with a single-player adapter that
+//! answers one Dolphin command packet at a time. No clock line or transport is
+//! modelled, so callers hand over whole packets and receive whole replies.
 const std = @import("std");
 const Self = @This();
 
+/// JOYCNT: status flags in bits 0..2, IRQ enable in bit 6.
 control: u8 = 0,
+/// JOYSTAT: receive and send flags in bits 1 and 3.
 status: u8 = 0,
+/// JOY_RECV word, latched by command 0x15.
 rx: [4]u8 = @splat(0),
+/// JOY_TRANS word, returned by command 0x14.
 tx: [4]u8 = @splat(0),
 
+/// One JoyBus reply: `len` valid bytes of `data` (the rest are zero) and
+/// whether the adapter raises its interrupt line for this reply.
 pub const Reply = struct {
+    /// Response bytes; only the first `len` are meaningful.
     data: [5]u8 = @splat(0),
+    /// Number of valid bytes in `data`, from 1 to 5.
     len: u8,
+    /// Whether the serial interrupt should be raised for this reply.
     irq: bool,
 };
 
+/// Returns the JoyBus register byte at `offset`, an IO offset in
+/// 0x0140..0x0158. Reading JOY_RECV clears its pending flag in JOYSTAT, and
+/// unknown offsets read as zero.
 pub fn read(self: *Self, offset: u16) u8 {
     return switch (offset) {
         0x140 => self.control,
         0x150...0x153 => blk: {
+            // Reading JOY_RECV acknowledges the received word.
             self.status &= ~@as(u8, 2);
             break :blk self.rx[offset - 0x150];
         },
@@ -25,6 +42,9 @@ pub fn read(self: *Self, offset: u16) u8 {
     };
 }
 
+/// Writes the JoyBus register byte at `offset`. JOYCNT bits 0..2 are
+/// write-one-to-clear flags and bit 6 keeps the interrupt enable; writing
+/// JOY_TRANS raises the send flag in JOYSTAT.
 pub fn write(self: *Self, offset: u16, v: u8) void {
     switch (offset) {
         0x140 => self.control = (v & 0x40) | (self.control & ~v & 7),
@@ -37,7 +57,11 @@ pub fn write(self: *Self, offset: u16, v: u8) void {
     }
 }
 
-/// One complete Dolphin data packet, without the separate clock stream.
+/// Handles one complete Dolphin packet, without the separate clock stream, and
+/// returns the adapter reply or null for a malformed or unsupported command.
+/// Only 0x00/0xff (status/reset), 0x14 (read) and 0x15 (write) are recognised;
+/// 0x15 must carry four payload bytes and the others only an opcode. `irq`
+/// follows JOYCNT bit 6 except for command 0x00, which never raises it.
 pub fn command(self: *Self, packet: []const u8) ?Reply {
     if (packet.len == 0) return null;
     const cmd = packet[0];

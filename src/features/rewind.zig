@@ -1,4 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
+//! Byte-budgeted rewind history of Core snapshots. Only the newest snapshot is
+//! stored whole; earlier checkpoints are reverse patches, so a failed restore
+//! leaves both the core and the history untouched. Buffers belong to the
+//! history's allocator.
 const std = @import("std");
 const Core = @import("../core.zig").Core;
 const Self = @This();
@@ -9,17 +13,20 @@ latest: []u8 = &.{},
 patches: std.DoublyLinkedList = .{},
 patch_bytes: usize = 0,
 
-/// The budget covers retained snapshots, reverse patches and list nodes.
-/// Temporary serialization and restore buffers are separate.
+/// The budget in bytes covers retained snapshots, reverse patches and list
+/// nodes. Temporary serialization and restore buffers are separate.
 pub fn init(allocator: std.mem.Allocator, budget: usize) !Self {
     return .{ .allocator = allocator, .budget = budget };
 }
 
+/// Frees every retained snapshot and patch.
 pub fn deinit(self: *Self) void {
     self.clear();
     self.* = undefined;
 }
 
+/// Drops all retained snapshots and patches, leaving the budget unchanged.
+/// Later pops return `error.RewindEmpty` until push is called again.
 pub fn clear(self: *Self) void {
     while (self.patches.popFirst()) |node| self.release(node);
     self.allocator.free(self.latest);
@@ -33,7 +40,9 @@ fn release(self: *Self, node: *std.DoublyLinkedList.Node) void {
     self.allocator.destroy(patch);
 }
 
-/// Capture before running a frame. Clear history when changing cartridges.
+/// Captures the current state before running a frame. The caller must clear the
+/// history when changing cartridges. Returns `error.RewindBudgetTooSmall` when a
+/// snapshot or patch cannot fit the budget.
 pub fn push(self: *Self, core: *const Core) !void {
     const next = try core.saveState(self.allocator);
     errdefer self.allocator.free(next);
@@ -56,12 +65,15 @@ pub fn push(self: *Self, core: *const Core) !void {
         }
         self.allocator.free(bytes);
     }
-    // Without the newest link, no earlier patch is usable.
+    // Without the newest snapshot no earlier patch can be applied, so drop the
+    // chain and keep this snapshot as the new base.
     self.clear();
     self.latest = next;
 }
 
-/// Consume a checkpoint only after the core has accepted it.
+/// Restores the previous checkpoint, then frees the consumed snapshot. A failed
+/// core.loadState leaves the history unchanged. Returns `error.RewindEmpty` when
+/// no checkpoint is retained.
 pub fn pop(self: *Self, core: *Core) !void {
     if (self.latest.len == 0) return error.RewindEmpty;
     const previous: []u8 = if (self.patches.last) |node| blk: {
@@ -75,9 +87,9 @@ pub fn pop(self: *Self, core: *Core) !void {
     self.latest = previous;
 }
 
-// Runs of changed blocks: u32 offset, u32 size, then the old bytes. A
-// shorter new snapshot always records the missing tail, so reversing a
-// patch cannot increase total retained bytes.
+// Each run holds a u32 offset, a u32 size and the old bytes of changed 32-byte
+// blocks. A shorter new snapshot records the missing tail as changed, so
+// reversing a patch cannot increase total retained bytes.
 const block = 32;
 const Patch = struct {
     node: std.DoublyLinkedList.Node = .{},

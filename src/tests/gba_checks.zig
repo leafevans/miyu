@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-
+//! Focused GBA hardware probes: protected BIOS reads, unmapped loads, keypad IRQ
+//! latency, DMA priority, WAITCNT, BIOS math, prefetch, STOP and IRQ deadlines.
 const std = @import("std");
 const Core = @import("../root.zig").Core;
 const testing = std.testing;

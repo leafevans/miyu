@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
+//! Host-facing session state: one borrowed Core plus rewind history, save slots,
+//! movie input, cheats and presentation speed. The core must outlive the session
+//! and is never owned; speed changes pacing only, never hardware clocks.
 const std = @import("std");
 const Core = @import("../core.zig").Core;
 const Input = @import("input.zig");
@@ -7,31 +10,46 @@ const Slots = @import("slots.zig");
 const Cheats = @import("cheats.zig");
 const Self = @This();
 
+/// Borrowed machine; the session never frees it.
 core: *Core,
+/// Rewind history; null when the rewind budget is zero.
 history: ?Rewind,
+/// In-memory save slots; slot zero holds the autosave.
 slots: Slots,
+/// Recorded input, used when mode is record or playback.
 movie: Input.Movie,
+/// Host bindings, chords and turbo applied to live input.
 input: Input = .{},
+/// Cheat set applied to the core before each frame.
 cheats: Cheats = .{},
+/// While true, `tick` returns zero without running frames; `step` still runs one.
 paused: bool = false,
+/// Index of the next frame to run.
 frame: u64 = 0,
+/// Minimum frames between autosaves; zero disables autosaving.
 autosave_interval: u64 = 0,
+/// Whether input is live, being recorded or replayed.
 mode: enum { live, record, playback } = .live,
+/// Emulated frames per host refresh, from a quarter to quadruple.
 speed: enum { quarter, half, normal, double, quadruple } = .normal,
+/// Accumulated quarter-frame remainder used by speed scaling.
 phase: u8 = 0,
 
-/// Borrows one initialized core. A zero budget disables rewind.
+/// Borrows one initialized core, which must outlive the session. A zero rewind
+/// budget in bytes disables rewind.
 pub fn init(allocator: std.mem.Allocator, core: *Core, budget: usize) !Self {
     return .{ .core = core, .history = if (budget == 0) null else try .init(allocator, budget), .slots = .init(allocator), .movie = .init(allocator) };
 }
 
+/// Releases rewind, slot and movie storage. The borrowed core is left untouched.
 pub fn deinit(self: *Self) void {
     if (self.history) |*h| h.deinit();
     self.slots.deinit();
     self.movie.deinit();
 }
 
-/// Advance one emulated frame, even when paused.
+/// Advances one emulated frame even when paused, recording or replaying input
+/// and pushing rewind first. Applies cheats and checks the autosave interval.
 pub fn step(self: *Self, keys: u16) !void {
     const resolved = if (self.mode == .playback) self.movie.keysAt(self.frame) else self.input.resolve(self.frame, keys);
     if (self.history) |*h| try h.push(self.core);
@@ -43,7 +61,8 @@ pub fn step(self: *Self, keys: u16) !void {
     _ = try self.slots.autosave(self.core, self.frame, self.autosave_interval);
 }
 
-/// One host refresh. Change presentation speed, never hardware clocks.
+/// Advances one host refresh and returns how many emulated frames ran; zero when
+/// paused. Speed scales presentation pacing, never hardware clocks.
 pub fn tick(self: *Self, keys: u16) !u8 {
     if (self.paused) return 0;
     self.phase += switch (self.speed) {
@@ -65,15 +84,22 @@ fn seek(self: *Self, frame: u64) void {
     if (self.mode == .record) self.movie.truncateFrom(frame);
 }
 
+/// Rewinds one frame. Returns `error.RewindDisabled` when no history exists and
+/// `error.RewindEmpty` when the history has no checkpoint.
 pub fn back(self: *Self) !void {
     if (self.history) |*h| try h.pop(self.core) else return error.RewindDisabled;
     self.seek(self.frame - 1);
 }
 
+/// Saves the current core state to a slot and records its frame number.
+/// Returns `error.InvalidSlot` when slot >= Slots.count.
 pub fn save(self: *Self, slot: usize) !void {
     try self.slots.save(self.core, slot, self.frame);
 }
 
+/// Restores a slot, clears the rewind history and seeks to the saved frame, so
+/// a later back() cannot mix states across the restore. Returns errors from
+/// Slots.load.
 pub fn restore(self: *Self, slot: usize) !void {
     const frame = try self.slots.load(self.core, slot);
     if (self.history) |*h| h.clear();

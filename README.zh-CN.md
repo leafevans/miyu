@@ -38,9 +38,9 @@ zig build run -Doptimize=ReleaseFast -- gbc game.gbc 30 frame.ppm
 
 | 机型 | 已实现 | 尚未实现 |
 | --- | --- | --- |
-| GB / GBC | SM83、MBC1/2/3/5/30、HuC1、CGB 倍速、像素 FIFO、OAM DMA 和 HDMA | 部分总线争用和 LCD 时序边界 |
+| GB / GBC | SM83、MBC1/2/3/5/30、MBC1M、MMM01、MBC6、M161、HuC1、HuC3、TAMA5、MBC7、Game Boy Camera、部分非官方映射、CGB 倍速、像素 FIFO、OAM DMA 和 HDMA | 部分总线争用和 LCD 时序边界 |
 | GBA | ARM/Thumb 子集、DMA、定时器、IRQ、模式 0–5、普通和仿射精灵、窗口、马赛克、混色与亮度 | 逐点时序、精确 IRQ 时序和多数 BIOS 调用 |
 
 [验证与格式说明](docs/verification.zh-CN.md) · [更新日志](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md)
 
-Miyu 参考 [mGBA](https://github.com/mgba-emu/mgba)，不链接其代码，不分发 ROM 或固件。[MPL-2.0](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md)
+不分发 ROM 或固件。[MPL-2.0](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md)

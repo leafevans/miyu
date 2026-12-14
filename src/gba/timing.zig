@@ -1,16 +1,26 @@
 // SPDX-License-Identifier: MPL-2.0
+//! GBA bus wait states and CPU pipeline timing. WAITCNT sets the Game Pak and
+//! SRAM costs; `View` charges fetch and data waits to the CPU, and `Batch`
+//! serves repeated fetches from live backing memory. All costs are CPU cycles.
 const std = @import("std");
 const Timing = @This();
 
 next: ?u32 = null,
 pipeline: bool = false,
+/// Game Pak prefetch credit in cycles, bounded to eight halfword fetches.
 credit: u8 = 0,
+/// Cycles above 255 that the next `pollInterrupt` call must still charge.
 debt: u32 = 0,
+/// First-access wait per Game Pak bank WS0, WS1 and WS2, in CPU cycles.
 first: [3]u8 = @splat(5),
+/// Sequential wait per Game Pak bank, in CPU cycles.
 seq: [3]u8 = .{ 3, 5, 9 },
+/// SRAM wait selected by WAITCNT bits 0-1.
 sram: u8 = 5,
 prefetch: bool = false,
 
+/// Applies a write to WAITCNT: the SRAM and Game Pak 0-2 first and sequential
+/// waits plus the prefetch enable, then flushes the pipeline.
 pub fn configure(t: *Timing, control: u16) void {
     const cycles = [_]u8{ 5, 4, 3, 9 };
     t.sram = cycles[control & 3];
@@ -28,13 +38,16 @@ fn interruptFetch(t: *Timing) void {
     t.credit = 0;
 }
 
+/// Drops fetch continuity and the pipeline marker; the next fetch is charged
+/// as a non-sequential access.
 pub fn flush(t: *Timing) void {
     t.interruptFetch();
     t.pipeline = false;
 }
 
-// The core already counts the two refill accesses as single cycles.
-// Subsequent fetches are two slots ahead of the executing instruction.
+/// Restarts the fetch pipeline at `pc` and returns the cycles for its first
+/// two fetches beyond the two single-cycle slots the core already counts.
+/// `width` is 2 for Thumb or 4 for ARM; later fetches run two slots ahead.
 pub fn refill(t: *Timing, pc: u32, width: u32) u8 {
     t.flush();
     const first = t.fetch(pc, width);
@@ -43,6 +56,10 @@ pub fn refill(t: *Timing, pc: u32, width: u32) u8 {
     return first + second - 2;
 }
 
+/// Returns the CPU cycles a `width`-byte access at `addr` costs. Game Pak
+/// banks use the configured first or sequential wait, and a 32-bit access
+/// pays both; save accesses pay one SRAM wait because the bus selects a
+/// single byte lane.
 pub fn cost(t: *const Timing, addr: u32, width: u32, sequential: bool) u8 {
     const region = addr >> 24;
     const wide = width == 4;
@@ -63,10 +80,11 @@ fn fetch(t: *Timing, pc: u32, width: u32) u8 {
     const sequential = t.next == pc and pc & 0x1ffff != 0;
     if (!sequential) t.credit = 0;
     const cycles = t.cost(pc, width, sequential);
-    t.next = pc +% width;
+    const next = pc +% width;
+    t.next = next;
     const spent = @min(t.credit, cycles);
     t.credit -= spent;
-    if (t.next.? >> 25 != pc >> 25) t.credit = 0;
+    if (next >> 25 != pc >> 25) t.credit = 0;
     if (spent == cycles) t.idle(1);
     return @max(1, cycles - spent);
 }
@@ -79,11 +97,16 @@ fn idle(t: *Timing, cycles: u16) void {
     t.credit = @intCast(@min(limit, t.credit + cycles));
 }
 
-// A frame-local mapping references live memory, never cached instruction bytes.
+/// A live slice of one backing store that serves instruction fetches without
+/// the byte bus. Any IO, save or cartridge access must call `sync` first.
 pub const Batch = struct {
+    /// First address covered by `bytes`; remapped when an access leaves it.
     base: u32 = 0,
+    /// Borrowed EWRAM, IWRAM or ROM bytes; empty when no mapping is active.
     bytes: []const u8 = &.{},
+    /// Cycles charged by earlier bus work and not yet ticked.
     pending: u8 = 0,
+    /// Set by `sync`; the enclosing run must return to the regular bus.
     barrier: bool = false,
 
     fn map(self: *Batch, bus: anytype, addr: u32) void {
@@ -116,6 +139,8 @@ pub const Batch = struct {
         return std.mem.readInt(T, self.bytes[offset..][0..size], .little);
     }
 
+    /// Charges pending cycles through the bus and marks a barrier so the
+    /// caller returns to the byte bus for the next access.
     pub fn sync(self: *Batch, bus: anytype) void {
         if (self.pending != 0) bus.tick(self.pending);
         self.pending = 0;
@@ -123,7 +148,9 @@ pub const Batch = struct {
     }
 };
 
-// Only the CPU uses this view. Bus internals and debugger reads are untimed.
+/// Timed bus view used only by the CPU. It charges wait states and pipeline
+/// refills, serves IO and open-bus reads, and carries cycles above 255 as
+/// timing debt. Bus internals, DMA and debugger reads use `*bus` untimed.
 pub fn View(comptime Bus: type) type {
     return struct {
         const Self = @This();
@@ -137,13 +164,17 @@ pub fn View(comptime Bus: type) type {
         next_data: ?u32 = null,
         extra: u32 = 0,
 
+        /// Fetches an instruction of type `T` from `addr` and charges its bus
+        /// cost. A `Batch` mapping serves most fetches; IO returns the internal
+        /// register value even for write-only lanes because DMA needs it.
         pub fn fetch(self: *Self, comptime T: type, addr: u32) T {
             self.beginFetch(addr, @sizeOf(T));
+            const io = addr >> 24 == 4;
             if (self.batch) |batch| {
                 if (batch.load(self.bus, T, addr)) |value| return value;
-                if (addr >> 24 == 4) batch.sync(self.bus);
+                if (io) batch.sync(self.bus);
             }
-            if (addr >> 24 == 4) {
+            if (io) {
                 if (T == u16) return self.ioHalf(addr);
                 return self.ioHalf(addr) | (@as(u32, self.ioHalf(addr + 2)) << 16);
             }
@@ -162,8 +193,9 @@ pub fn View(comptime Bus: type) type {
         fn access(self: *Self, addr: u32, width: u32, reading: bool) void {
             const t = &self.bus.timing;
             self.data_count += 1;
-            if (addr >> 24 == 4 or addr >> 24 == 8 or addr >> 24 == 13) {
-                if (self.batch) |batch| batch.sync(self.bus);
+            switch (addr >> 24) {
+                4, 8, 13 => if (self.batch) |batch| batch.sync(self.bus),
+                else => {},
             }
             const cycles = t.cost(addr, width, self.next_data == addr);
             self.next_data = addr +% width;
@@ -189,10 +221,14 @@ pub fn View(comptime Bus: type) type {
             } else t.interruptFetch();
         }
 
+        /// Executes one instruction using the CPU's current instruction set.
         pub fn execute(self: *Self, cpu: anytype) !u8 {
             return self.executeMode(cpu, null);
         }
 
+        /// Executes one instruction with the specialized `mode` decoder when
+        /// `mode` is non-null, and returns the charged cycles capped at 255.
+        /// Refills the pipeline when the instruction branched or changed ISA.
         pub fn executeMode(self: *Self, cpu: anytype, comptime mode: ?bool) !u8 {
             const t = &self.bus.timing;
             errdefer t.flush();
@@ -214,10 +250,16 @@ pub fn View(comptime Bus: type) type {
             return @intCast(@min(total, 255));
         }
 
+        /// Returns true when firmware is installed; the ARM core then vectors
+        /// into the real BIOS instead of calling the HLE `swi` path.
         pub fn nativeBios(self: *Self) bool {
             return self.bus.firmware != null;
         }
 
+        /// Charges and performs an HLE software interrupt: the BIOS service
+        /// byte read, the `bios.service` body and the refill at the return
+        /// address. `regs` holds r0-r3 and receives the results. Returns the
+        /// capped cycle count.
         pub fn swi(self: *Self, id: u8, regs: *[4]u32) !u8 {
             if (self.batch) |batch| batch.sync(self.bus);
             const t = &self.bus.timing;
@@ -272,6 +314,8 @@ pub fn View(comptime Bus: type) type {
             return @truncate(word >> @as(u5, @intCast(lane * 8)));
         }
 
+        /// Reads one byte through the timed bus and charges the access. A BIOS
+        /// read below 0x4000 returns the protected fetch value, not firmware.
         pub fn read8(self: *Self, addr: u32) u8 {
             self.access(addr, 1, true);
             if (addr < 0x02000000 or addr >= 0x10000000) {
@@ -281,11 +325,13 @@ pub fn View(comptime Bus: type) type {
             return self.bus.read8(addr);
         }
 
+        /// Writes one byte through the timed bus and charges the access.
         pub fn write8(self: *Self, addr: u32, value: u8) void {
             self.access(addr, 1, false);
             self.bus.write8(addr, value);
         }
 
+        /// Reads one halfword through the timed bus and charges the access.
         pub fn read16(self: *Self, addr: u32) u16 {
             self.access(addr, 2, true);
             if (addr < 0x02000000 or addr >= 0x10000000) {
@@ -295,11 +341,13 @@ pub fn View(comptime Bus: type) type {
             return self.bus.read16(addr);
         }
 
+        /// Writes one halfword through the timed bus and charges the access.
         pub fn write16(self: *Self, addr: u32, value: u16) void {
             self.access(addr, 2, false);
             self.bus.write16(addr, value);
         }
 
+        /// Reads one word through the timed bus and charges the access.
         pub fn read32(self: *Self, addr: u32) u32 {
             self.access(addr, 4, true);
             if (addr < 0x02000000 or addr >= 0x10000000) {
@@ -312,6 +360,7 @@ pub fn View(comptime Bus: type) type {
             return self.bus.read32(addr);
         }
 
+        /// Writes one word through the timed bus and charges the access.
         pub fn write32(self: *Self, addr: u32, value: u32) void {
             self.access(addr, 4, false);
             self.bus.write32(addr, value);

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-
+//! Cartridge device tests: MBC7 motion registers, GB Printer transfers and the
+//! solar sensor input lanes.
 const std = @import("std");
 const Core = @import("../core.zig").Core;
 

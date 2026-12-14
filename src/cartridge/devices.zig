@@ -1,18 +1,39 @@
 // SPDX-License-Identifier: MPL-2.0
+//! Cartridge peripherals that share the GB/GBA bus with the mapper: the GBA
+//! solar and gyro GPIO pair, the MBC7 accelerometer with its serial EEPROM and
+//! the Game Boy Printer. Every device is plain state: callers pass the driven
+//! pin levels, the EEPROM slice or the serial byte per transfer, and nothing
+//! is allocated.
 const std = @import("std");
 
 /// The bus supplies driven pins and masks the returned input bits by direction.
+/// Models the solar sensor and gyro cartridges, which both sit on GPIO port
+/// 0x080000c4; only bits 2 and 3 of a read carry sensor output.
 pub const Gpio = struct {
+    /// Enables the solar sensor model.
     solar: bool = false,
+    /// Enables the gyro model.
     gyro: bool = false,
     light: u8 = 255, // Clock threshold; smaller means brighter.
+    /// Angular velocity in raw sensor counts, shifted out one bit per clock.
     rotation: u16 = 0x6c0,
+    /// Pin levels from the previous write, used for edge detection.
     previous: u8 = 0,
+    /// Copy of `light` taken when the sensor is latched.
     threshold: u8 = 255,
+    /// Rising edges counted since the last latch.
     pulses: u8 = 0,
+    /// Gyro value captured while bit 0 of the written pins is high, shifted out
+    /// MSB first.
     sample: u16 = 0,
+    /// Current gyro data bit, presented on bit 2 of a read.
     output: u8 = 0,
 
+    /// Latches the pins driven by the bus. With the solar sensor selected (bit
+    /// 2 low), a high bit 1 latches the current brightness and clears the pulse
+    /// count, and every rising edge on bit 0 counts one pulse. The gyro captures
+    /// `rotation` while bit 0 is high and shifts a new data bit out on each
+    /// falling edge of bit 1.
     pub fn write(self: *Gpio, pins: u8) void {
         if (self.solar and pins & 4 == 0) {
             if (pins & 2 != 0) {
@@ -31,6 +52,9 @@ pub const Gpio = struct {
         self.previous = pins;
     }
 
+    /// Returns the input pins: bit 3 reports the solar comparator and bit 2 the
+    /// current gyro data bit. Every other bit reads 0 so the bus can mask in
+    /// the direction register.
     pub fn read(self: *const Gpio) u8 {
         var result: u8 = if (self.gyro) self.output else 0;
         if (self.solar and self.previous & 4 == 0 and self.pulses >= self.threshold) result |= 8;
@@ -38,20 +62,36 @@ pub const Gpio = struct {
     }
 };
 
-/// ROM banking and both register enables are handled by the mapper.
+/// The MBC7 accelerometer and its 256-byte serial EEPROM. ROM banking and both
+/// register enables are handled by the mapper, so this only decodes the
+/// 0xa000-0xa0ff window: the tilt registers, the accelerometer latch and the
+/// EEPROM bit stream.
 pub const Mbc7 = struct {
+    /// Host-supplied acceleration in raw 16-bit sensor counts; 0x8000 is mid-scale.
     tilt_x: u16 = 0x81d0,
     tilt_y: u16 = 0x81d0,
+    /// Latched values the game reads back at 0xa020-0xa05f.
     x: u16 = 0x8000,
     y: u16 = 0x8000,
+    /// Set by writing 0x55 to 0xa000 and consumed by the 0xaa latch at 0xa010.
     armed: bool = false,
+    /// EEPROM port bits as last written: bit 7 chip select, bit 6 clock, bit 1
+    /// data in and bit 0 data out.
     pins: u8 = 1,
+    /// EEPROM write enable, set by EWEN and cleared by EWDS.
     writable: bool = false,
+    /// EEPROM command sequencer.
     phase: enum { idle, command, data, fill, output } = .idle,
+    /// Serial shift register: ten command bits in, sixteen data bits out.
     shift: u16 = 0,
+    /// Bits still to shift for the current phase.
     bits: u8 = 0,
+    /// Word address into the 128 words (256 bytes) of EEPROM.
     address: u7 = 0,
 
+    /// Returns the register byte at `addr` in 0xa000-0xa0ff: the tilt values at
+    /// 0x20-0x5f, zero at 0x60 and the EEPROM port at 0x80. Any other address
+    /// reads 0xff.
     pub fn read(self: *const Mbc7, addr: u16) u8 {
         return switch (addr & 0xf0) {
             0x20 => @truncate(self.x),
@@ -64,6 +104,11 @@ pub const Mbc7 = struct {
         };
     }
 
+    /// Decodes a write in 0xa000-0xa0ff. Writing 0x55 to 0xa000 arms the tilt
+    /// latch and resets the readable values to mid-scale; writing 0xaa to 0xa010
+    /// then copies `tilt_x` and `tilt_y` across and always clears the arming.
+    /// 0xa080 drives the EEPROM bit stream and borrows the battery slice
+    /// `sram`, which must be at least 256 bytes long.
     pub fn write(self: *Mbc7, addr: u16, value: u8, sram: []u8) void {
         switch (addr & 0xf0) {
             0 => {
@@ -85,6 +130,9 @@ pub const Mbc7 = struct {
         }
     }
 
+    // 2 Kbit EEPROM port: bit 7 is chip select, bit 6 the clock that samples
+    // data in on its rising edge, bit 1 data in and bit 0 data out. Clearing
+    // chip select aborts the current phase.
     fn serial(self: *Mbc7, value: u8, ram: *[256]u8) void {
         const old = self.pins;
         self.pins = (value & 0xc2) | (old & 1);
@@ -129,6 +177,7 @@ pub const Mbc7 = struct {
         }
     }
 
+    // Fills the shift register with the addressed word, high byte first.
     fn load(self: *Mbc7, ram: *const [256]u8) void {
         const i = @as(usize, self.address) * 2;
         self.shift = (@as(u16, ram[i]) << 8) | ram[i + 1];
@@ -139,7 +188,9 @@ pub const Mbc7 = struct {
         self.address = @truncate(self.shift);
         self.phase = .idle;
         self.bits = 16;
-        // Two opcode bits followed by eight address bits (A7 ignored).
+        // The top two bits are the opcode and the rest an eight-bit address;
+        // the ranges below only test the opcode, and A7 is dropped when the word
+        // address is truncated to seven bits.
         switch (self.shift >> 6) {
             0 => self.writable = false,
             1 => self.phase = .fill,
@@ -162,24 +213,41 @@ pub const Mbc7 = struct {
     }
 };
 
+/// The Game Boy Printer: a serial device on the 0xff01 shift register that
+/// parses the 0x88/0x33 framed packets, decompresses their tile data and
+/// renders 160-pixel pages that host code reads back through `pixel`. All
+/// buffers are fixed size, so nothing is allocated.
 pub const Printer = struct {
+    /// Set by the host when a printer is attached to the link port.
     enabled: bool = false,
+    /// Status byte of the last reply: bit 0 flags a checksum error and bit 4 a
+    /// packet that could not run. The value reads 6 then 4 while a page prints,
+    /// and 8 while a full image waits.
     status: u8 = 0,
+    /// Number of pages printed since power-on.
     pages: u32 = 0,
+    /// Height in pixels of the last printed page: one tile row per 320 bytes.
     height: u8 = 0,
     settings: [4]u8 = .{ 1, 0, 0xe4, 0x40 }, // Copies, margins, palette, exposure.
+    /// Protocol state machine; see `transfer`.
     phase: enum { sync, magic, command, compression, low, high, data, sum_low, sum_high, ack, reply } = .sync,
     command: u8 = 0,
     compression: u8 = 0,
     length: u16 = 0,
     index: u16 = 0,
     checksum: u16 = 0,
+    /// Packet body, at most two tile rows of 20 tiles.
     packet: [640]u8 = @splat(0),
+    /// Bytes of tile data staged in `tiles` since the last print.
     used: usize = 0,
+    /// Staged page: 20 by 18 tiles of 16 bytes each, 2 bits per pixel.
     tiles: [20 * 18 * 16]u8 = @splat(0),
+    /// Last completed page, copied from `tiles` by a print command.
     page: [20 * 18 * 16]u8 = @splat(0),
 
-    /// Call once per serial byte when the printer is connected.
+    /// Feeds one serial byte received from the Game Boy and returns the byte to
+    /// shift back: 0x81 once a packet is acknowledged and the status on the
+    /// following transfer. Call once per completed transfer while connected.
     pub fn transfer(self: *Printer, out: u8) u8 {
         switch (self.phase) {
             .sync => if (out == 0x88) {
@@ -241,6 +309,8 @@ pub const Printer = struct {
         return 0;
     }
 
+    // Runs a validated packet: 1 initialises, 2 prints the staged page, 4
+    // appends tile data and 0x0f is a status poll.
     fn execute(self: *Printer) bool {
         if (self.length > self.packet.len or self.compression > 1) return false;
         if (self.command != 4 and self.compression != 0) return false;
@@ -296,7 +366,9 @@ pub const Printer = struct {
         return true;
     }
 
-    /// Last completed page, 160 pixels wide. Shade 0 is white, 3 is black.
+    /// Returns the shade of the last completed page at (`x`, `y`), which is 160
+    /// pixels wide. Shade 0 is white and 3 is black; positions outside the page
+    /// read 0.
     pub fn pixel(self: *const Printer, x: usize, y: usize) u2 {
         if (x >= 160 or y >= self.height) return 0;
         const i = (y / 8 * 20 + x / 8) * 16 + y % 8 * 2;

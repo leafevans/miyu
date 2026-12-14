@@ -1,6 +1,15 @@
 // SPDX-License-Identifier: MPL-2.0
+//! Renders GBA objects for one scanline: OAM search, affine transforms, 2D and
+//! 1D tile maps, flips, mosaic, semi-transparency and the OBJ window. OAM
+//! entries are charged against the per-line OBJ budget, so a crowded line stops
+//! before later entries are examined.
 const std = @import("std");
+const cache = @import("cache.zig");
 
+/// Winning object pixel for one screen column.
+///
+/// `color` is BGR555 from palette banks 16-31, `priority` is 0 (highest) to 3
+/// (lowest), and `semi` marks a mode-1 semi-transparent object.
 pub const Pixel = struct { color: u16, priority: u2, semi: bool };
 
 const sizes = [3][4][2]i32{
@@ -24,7 +33,9 @@ const Tiles = struct {
     wide: bool,
 
     fn sample(self: Tiles, vram: []const u8, x: usize, y: usize) usize {
-        // 2D rows wrap horizontally within 32 tile units.
+        // A 2D map wraps within a 32-tile row: a sprite based near the row end
+        // continues at its start, while a 1D map keeps the full 1024-tile
+        // index.
         const mask: usize = if (self.stride == 32) 31 else 1023;
         const col = (x / 8) * @as(usize, if (self.wide) 2 else 1);
         const tile = ((self.base & ~mask) + ((self.base + col) & mask) + y / 8 * self.stride) & 1023;
@@ -32,17 +43,26 @@ const Tiles = struct {
         const offset = (tile * 32 + (if (self.wide) pos else pos / 2)) & 0x7fff;
         const packed_pair = vram[0x10000 + offset];
         if (self.wide) return packed_pair;
-        const index = @import("cache.zig").nibble(packed_pair, pos);
+        const index = cache.nibble(packed_pair, pos);
         return if (index == 0) 0 else self.bank + index;
     }
 };
 
+/// Renders the objects visible on scanline `y` into `pixels` and `window`.
+///
+/// Only the highest-priority object per column is kept: the lower priority
+/// number wins and equal priorities keep the earlier OAM entry. `pixels` and
+/// `window` are caller-owned arrays of 240 entries that this function writes
+/// but does not clear; initialize them to null/false before the call. The
+/// caller also enables the OBJ layer in DISPCNT. OBJ-window entries are skipped
+/// unless DISPCNT bit 15 is set, and entries are dropped once the per-line
+/// cycle budget is spent.
 pub fn draw(bus: anytype, y: usize, pixels: *[240]?Pixel, window: *[240]bool) void {
     const control = half(&bus.io, 0);
     const linear = control & 0x40 != 0;
     const mosaic = bus.io[0x4d];
-    // OAM search costs two clocks per
-    // entry, including skipped ones. Finish a started OBJ before stopping.
+    // OAM search charges two clocks per entry, including skipped ones; the
+    // budget is checked before each entry, but a started OBJ always finishes.
     var clocks: i32 = if (control & 0x20 != 0) 954 else 1210;
     for (0..128) |i| {
         if (i != 0) clocks -= 2;
@@ -66,8 +86,10 @@ pub fn draw(bus: anytype, y: usize, pixels: *[240]?Pixel, window: *[240]bool) vo
         if (right == 0 or mode == 3 or (mode == 2 and control & 0x8000 == 0)) continue;
 
         const c = half(&bus.oam, i * 8 + 4);
+        // In modes 3-5, tile numbers below 512 do not exist in OBJ VRAM.
         if (control & 7 >= 3 and c & 1023 < 512) continue;
         const wide = a & 0x2000 != 0;
+        // A 2D 8bpp object ignores the tile number's low bit; 1D keeps it.
         const tiles: Tiles = .{
             .base = c & @as(u16, if (wide and !linear) 1022 else 1023),
             .stride = if (linear) @intCast(@divExact(width, @as(i32, if (wide) 4 else 8))) else 32,
@@ -87,7 +109,8 @@ pub fn draw(bus: anytype, y: usize, pixels: *[240]?Pixel, window: *[240]bool) vo
         var x: i32 = @max(left, 0);
         while (x < right) : (x += 1) {
             const out: usize = @intCast(x);
-            // Earlier OAM entries win priority ties. OBJ windows are independent.
+            // Earlier OAM entries win equal-priority ties, and OBJ-window
+            // entries are tracked separately from visible pixels.
             if (mode != 2) {
                 if (pixels[out]) |old| {
                     if (old.priority <= priority) continue;

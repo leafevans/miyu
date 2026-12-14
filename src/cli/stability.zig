@@ -1,4 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
+//! Long-run determinism check: hash video and audio in 600-frame blocks and
+//! compare runs that start from a snapshot with runs that start from reset.
+//!
+//! The final machine state is written atomically to the path given last.
 const std = @import("std");
 const miyu = @import("miyu");
 const persistence = @import("persistence.zig");

@@ -1,4 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
+//! GBA audio: the GB PSG reached through sound registers 0x04000060..0x040000A7,
+//! plus the two 32-byte Direct Sound FIFOs mixed through a 10-bit SOUNDBIAS
+//! PWM DAC. `tick` takes GBA CPU cycles (16.777216 MHz) and divides them down
+//! to the 4.194304 MHz PSG clock, carrying sub-dot time in `phase`.
 const std = @import("std");
 const Self = @This();
 
@@ -6,8 +10,10 @@ const Fifo = struct {
     data: [32]i8 = @splat(0),
     head: u5 = 0,
     len: u8 = 0,
+    // Last sample handed to the mixer; it is held while the FIFO runs dry.
     sample: i8 = 0,
 
+    // A full FIFO drops the write; the sound DMA refills it at half capacity.
     fn push(self: *Fifo, value: u8) void {
         if (self.len == self.data.len) return;
         self.data[self.head +% @as(u5, @truncate(self.len))] = @bitCast(value);
@@ -15,7 +21,8 @@ const Fifo = struct {
     }
 
     fn consume(self: *Fifo, count: u32) void {
-        // Only the last sample is audible after a batch. Hold it on underrun.
+        // Only the last sample of a batch reaches the mixer, and that sample is
+        // held while the FIFO is empty.
         const n: u8 = @intCast(@min(count, self.len));
         if (n == 0) return;
         self.head +%= @truncate(n);
@@ -26,14 +33,26 @@ const Fifo = struct {
 
 const Psg = @import("../audio.zig");
 
+/// GB PSG state, silent until SOUNDCNT_X enables it.
 psg: Psg = .{ .powered = false, .regs = @splat(0) },
+/// One 32-byte FIFO per Direct Sound channel.
 fifo: [2]Fifo = @splat(.{}),
+/// True while the SOUNDCNT_X master enable (bit 7) is set.
 enabled: bool = false,
+/// SOUNDCNT_H low byte: bits 0-1 scale the PSG and bits 2-3 pick 50% or 100%
+/// for FIFO A and B.
 volume: u8 = 0,
+/// SOUNDCNT_H high byte, one nibble per FIFO: bit 1 enables the left output,
+/// bit 0 the right, bit 2 selects timer 0 or 1 and bit 3 resets the FIFO.
 routing: u8 = 0,
+/// GBA-only DAC state: SOUNDBIAS, the channel 3 forced volume and the wave bank
+/// the CPU sees.
 dac: Psg.Gba = .{},
+/// CPU cycles carried below one 4-cycle PSG dot.
 phase: u2 = 0,
 
+// Maps a GBA sound-register offset onto its GB PSG address; registers without a
+// PSG counterpart (SOUNDBIAS, wave RAM, FIFOs) map to zero.
 fn address(offset: u16) u16 {
     return switch (offset) {
         0x60 => 0xff10,
@@ -49,6 +68,9 @@ fn address(offset: u16) u16 {
     };
 }
 
+/// Returns the value a game reads from sound register `offset`, an IO offset
+/// in 0x0060..0x00A7. Reserved bits come back masked as the GBA exposes them,
+/// and write-only registers such as the FIFOs read back as zero.
 pub fn read(self: *Self, offset: u16) u8 {
     const mask: u8 = switch (offset) {
         0x60 => 0x7f,
@@ -69,6 +91,9 @@ pub fn read(self: *Self, offset: u16) u8 {
     return self.psg.read(address(offset)) & mask;
 }
 
+/// Writes sound register `offset` (an IO offset in 0x0060..0x00A7). While the
+/// SOUNDCNT_X master enable is clear only SOUNDCNT_H, SOUNDCNT_X, SOUNDBIAS,
+/// wave RAM and the FIFOs accept data; the PSG-backed registers ignore writes.
 pub fn write(self: *Self, offset: u16, v: u8) void {
     switch (offset) {
         0x82 => self.volume = v & 0x0f,
@@ -99,6 +124,8 @@ pub fn write(self: *Self, offset: u16, v: u8) void {
                 self.dac.select(&self.psg, v);
                 self.psg.write(addr, v & 0x80);
             } else if (offset == 0x73) {
+                // SOUND3CNT_H: bits 5-6 also program the PSG volume, while bit
+                // 7 forces channel 3 to a fixed output level.
                 self.dac.volume = v & 0xe0;
                 self.psg.write(addr, v & 0x60);
             } else {
@@ -108,6 +135,9 @@ pub fn write(self: *Self, offset: u16, v: u8) void {
     }
 }
 
+/// Applies `count` overflows of timer 0 or 1: each FIFO routed to that timer
+/// consumes one sample per overflow, and the returned two-bit mask (bit 0 FIFO
+/// A, bit 1 FIFO B) marks each FIFO at or below half capacity for DMA refill.
 pub fn overflow(self: *Self, timer: usize, count: u32) u2 {
     if (!self.enabled or timer > 1 or count == 0) return 0;
     var requests: u2 = 0;
@@ -120,6 +150,8 @@ pub fn overflow(self: *Self, timer: usize, count: u32) u2 {
     return requests;
 }
 
+// Sums both FIFOs into signed stereo at the 48 kHz sample rate; the volume bits
+// select 50% or 100% per channel and the routing nibble enables the outputs.
 fn mix(self: *const Self) [2]i32 {
     var stereo: [2]i32 = .{ 0, 0 };
     if (!self.enabled) return stereo;
@@ -133,6 +165,9 @@ fn mix(self: *const Self) [2]i32 {
     return stereo;
 }
 
+/// Advances the audio clock by `cycles` GBA CPU cycles and emits one 48 kHz
+/// stereo frame per sample boundary. Four CPU cycles form one PSG dot, and the
+/// remainder below four is carried in `phase` for the next call.
 pub fn tick(self: *Self, cycles: u8) void {
     const total = @as(u16, cycles) + self.phase;
     self.phase = @truncate(total);
@@ -147,6 +182,8 @@ pub fn tick(self: *Self, cycles: u8) void {
     self.psg.tickWithGba(dots, pcm[0], pcm[1], &self.dac);
 }
 
+/// Copies queued 48 kHz stereo frames into the caller-owned `out` slice and
+/// returns the number written, oldest first.
 pub fn drain(self: *Self, out: [][2]i16) usize {
     return self.psg.drain(out);
 }

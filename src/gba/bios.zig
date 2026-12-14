@@ -1,21 +1,30 @@
 // SPDX-License-Identifier: MPL-2.0
+//! HLE implementations of the GBA BIOS SWIs: integer math, affine transforms,
+//! decompression, memory copy and fill, and the reset service. Clock counts
+//! model the BIOS loops approximately; calls without an HLE return
+//! `error.UnsupportedInstruction`.
 const std = @import("std");
 const decompress = @import("decompress.zig");
 
 const io = 0x04000000;
 
-// GBASwi16 charges 45 clocks in addition to the instruction fetch. The
-// service already includes the fetch and two single-cycle refill slots;
-// the timing view adds wait states for the SWI number and return fetches.
+/// Returns the fixed clocks a SWI adds beyond the instruction fetch. The
+/// hardware GBASwi16 call charges 45 clocks for Div, DivArm, Sqrt, ArcTan and
+/// ArcTan2, two of which are already counted as refill slots. The transfer
+/// calls add 48 clocks for setup, the failed final condition and register
+/// restore.
 pub fn dispatchCycles(id: u8) u32 {
     return switch (id) {
         0x06...0x0a => 45 - 2,
-        // Transfer setup, failed final condition and register restore.
         0x0b, 0x0c => 45 - 2 + 48,
         else => 0,
     };
 }
 
+/// Runs the HLE BIOS call `id` with r0-r3 from `regs` and returns the clocks it
+/// consumes, including the base dispatch cost. Results are written back through
+/// `regs`; bus accesses go through the borrowed `bus`. Returns
+/// `error.UnsupportedInstruction` when the call has no HLE implementation.
 pub fn service(bus: anytype, id: u8, regs: *[4]u32) !u32 {
     var cycles: u32 = 3;
     switch (id) {
@@ -187,13 +196,14 @@ fn sqrt(value: u32, cycles: *u32) u32 {
         bound <<= 1;
         cycles.* += 6;
     }
+    const limit = value >> 1;
     while (true) {
         // Count the BIOS shift/subtract loops but use native division.
         var lower = bound;
         cycles.* += 6 + 5 + 8;
-        while (lower <= value >> 1) : (lower <<= 1) {
+        while (lower <= limit) : (lower <<= 1) {
             cycles.* += 8;
-            if (lower < value >> 1) cycles.* += 5;
+            if (lower < limit) cycles.* += 5;
         }
         const next = (bound + value / bound) >> 1;
         if (next >= bound) return bound;
@@ -201,14 +211,26 @@ fn sqrt(value: u32, cycles: *u32) u32 {
     }
 }
 
+/// A queued CpuSet or CpuFastSet transfer. `advance` moves at most eight units
+/// per call so the CPU can interleave with the transfer; `init` returns null
+/// when the count is zero or the source is below EWRAM.
 pub const Transfer = struct {
+    /// Source address, advanced after each copied unit.
     src: u32,
+    /// Destination address, advanced after each written unit.
     dst: u32,
+    /// Units left: the CpuSet count, rounded up to a group of 8 for CpuFastSet.
     remaining: u32,
+    /// Transfer width in bytes, 2 or 4.
     width: u32,
+    /// True for CpuFastSet, which always moves words in groups of eight.
     fast: bool,
+    /// Preloaded value for a fixed source, or null when every unit is read.
     fill: ?u32,
 
+    /// Parses the source, destination and control words in `regs` and latches
+    /// a fixed-source fill value. `fast` selects CpuFastSet. Returns null when
+    /// the count is zero or the source lies below EWRAM, which DMA cannot read.
     pub fn init(bus: anytype, regs: *const [4]u32, fast: bool) ?Transfer {
         const control = regs[2];
         const count = control & 0x1fffff;
@@ -227,7 +249,9 @@ pub const Transfer = struct {
         };
     }
 
-    // Fast copies load an entire register group before the first store.
+    /// Performs one batch of at most eight units and returns the clocks it
+    /// costs, capped at 255; the rest is added to the timing debt. Fast copies
+    /// load the whole register group before the first store.
     pub fn advance(self: *Transfer, bus: anytype) u8 {
         const count: u8 = @min(self.remaining, 8);
         // hle-bios.s: CMP, LDM (+2), STM (+1), taken branch. CpuFastSet

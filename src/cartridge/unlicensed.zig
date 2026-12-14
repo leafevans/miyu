@@ -1,21 +1,39 @@
 // SPDX-License-Identifier: MPL-2.0
+//! Unlicensed and bootleg GB cartridge mappers. Detection is heuristic, based on
+//! header checksums and logo bytes, so an image with a damaged or missing header
+//! needs an explicit override; ROM and RAM stay owned by the caller.
 const std = @import("std");
 
+/// Board families emulated by `Mapper`.
 pub const Kind = enum {
+    /// Wisdom Tree: writes to 0x0000-0x3FFF select the bank pair by six address bits.
     wisdom_tree,
+    /// Sachen MMC1: 0x0100-0x01FF overlay that drops after 49 accesses.
     sachen_mmc1,
+    /// Sachen MMC2: as MMC1, but the overlay only applies in the CGB lock state.
     sachen_mmc2,
+    /// Sintax: bank permutation latched at 0x5x10, XOR keys at 0x7020-0x705F.
     sintax,
+    /// BBD: data bit permutation, plus bank permutation in some modes.
     bbd,
+    /// Hitek: data and bank permutations chosen by writes to 0x2001 and 0x2080.
     hitek,
+    /// GGB81: data bit permutation only, with banks passing through.
     ggb81,
+    /// Li Cheng: writes from 0x2101-0x2FFF are ignored.
     li_cheng,
+    /// PKJD: RAM banks 8 and up address a two-register arithmetic coprocessor.
     pkjd,
+    /// NT old1: 5-bit bank numbers, with optional bank bit swapping.
     nt_old1,
+    /// NT old2: 8-bit bank numbers, with optional bank bit swapping and rumble.
     nt_old2,
+    /// NT new: a write to 0x1400 splits 0x4000-0x7FFF into independent halves.
     nt_new,
 };
 
+/// Returns the cartridge RAM size in bytes for `kind`. Returns zero for boards
+/// with no save RAM and never less than 0x2000 for the NT old multicarts.
 pub fn ramSize(kind: Kind, header_size: usize) usize {
     return switch (kind) {
         .wisdom_tree, .sachen_mmc1, .sachen_mmc2 => 0,
@@ -25,13 +43,16 @@ pub fn ramSize(kind: Kind, header_size: usize) usize {
     };
 }
 
+/// Returns the board family of `rom`, or null when no known unlicensed board
+/// matches. Images shorter than 32 KiB are not examined. Detection is heuristic:
+/// the Wisdom Tree string, then known header CRCs, then the Sachen logo bytes.
 pub fn detect(rom: []const u8) ?Kind {
     if (rom.len < 0x8000) return null;
     if (rom[0x14d] == 0xe7 and std.mem.allEqual(u8, rom[0xf0..0x100], 0) and
         std.mem.allEqual(u8, rom[0x134..0x14c], 0))
     {
         for (0x300..rom.len - 10) |i| {
-            if (rom[i] == 'W' and std.mem.eql(u8, rom[i..][0..6], "WISDOM") and
+            if (std.mem.eql(u8, rom[i..][0..6], "WISDOM") and
                 std.mem.eql(u8, rom[i + 7 ..][0..4], "TREE")) return .wisdom_tree;
         }
     }
@@ -50,8 +71,11 @@ pub fn detect(rom: []const u8) ?Kind {
     return null;
 }
 
-// Each output bit selects one input line. Unknown modes pass through.
+// Each output bit i comes from input bit order[i]. Unused mode numbers map to an
+// identity row, so they pass the value through unchanged.
 const Order = [8]u3;
+// Pass-through permutation for modes without bit scrambling.
+const identity: Order = .{ 0, 1, 2, 3, 4, 5, 6, 7 };
 
 fn reorder(value: u8, order: Order) u8 {
     var result: u8 = 0;
@@ -59,27 +83,49 @@ fn reorder(value: u8, order: Order) u8 {
     return result;
 }
 
+/// Latch state for one unlicensed board. Reads and writes borrow ROM and RAM for
+/// the duration of the call; the struct owns no memory.
 pub const Mapper = struct {
     kind: Kind,
+    /// Bank mapped at 0x0000-0x3FFF; 0 when the board has no low-half register.
     fixed: u8 = 0,
+    /// 16 KiB bank mapped at 0x4000-0x7FFF; bit 8 extends Sintax bank numbers.
     bank: u16 = 1,
+    /// Cartridge RAM bank selected at 0xA000-0xBFFF, or a PKJD coprocessor bank.
     ram_bank: u8 = 0,
+    /// RAM enable latch, normally set by writing 0x0A to 0x0000-0x1FFF.
     ram_enabled: bool = false,
+    /// Index into the board's bank permutation table.
     bank_mode: u4 = 0,
+    /// Index into the board's data permutation table.
     data_mode: u3 = 0,
+    /// Last value written to the bank register, before permutation.
     raw_bank: u8 = 0,
+    /// Sintax XOR keys, latched from 0x7020-0x705F.
     keys: [4]u8 = @splat(0),
+    /// First bank of the current window, set by the Sachen and NT bank registers.
     base: u8 = 0,
+    /// Bank mask applied to the low bits of `fixed` and `bank`.
     mask: u8 = 0,
+    /// Sachen overlay state; MMC1 overlays in `dmg` and `cgb`, MMC2 only in `cgb`.
     lock: enum { dmg, cgb, unlocked } = .dmg,
+    /// Accesses to 0x0100-0x01FF since the lock last changed.
     transitions: u8 = 0,
+    /// PKJD coprocessor registers, selected by RAM banks 13 and 14.
     regs: [2]u8 = .{ 0, 0 },
+    /// True once the NT new board has split 0x4000-0x7FFF into two halves.
     split: bool = false,
+    /// 8 KiB banks mapped into the lower and upper half after the split.
     halves: [2]u16 = .{ 2, 3 },
+    /// True when the NT board permutes bank-number bits.
     swapped: bool = false,
+    /// True once a 0x5001 write sets bit 7, enabling the rumble motor.
     rumble_enabled: bool = false,
+    /// Current rumble motor state, mirrored to the bus after each write.
     rumble: bool = false,
 
+    /// Returns fresh latch state for `kind`. Hitek starts with data and bank mode
+    /// 7, Sintax with bank mode 15 (its pass-through row), everything else with 0.
     pub fn init(kind: Kind) Mapper {
         return .{
             .kind = kind,
@@ -100,6 +146,8 @@ pub const Mapper = struct {
         }
         const mask: u16 = if (mmc2) 0x8700 else 0xff00;
         if (self.lock != .unlocked and addr & mask == 0x100) {
+            // The lock advances after 49 accesses through the 0x0100-0x01FF
+            // window: MMC2 first moves DMG to CGB, then any board unlocks.
             self.transitions += 1;
             if (self.transitions == 49) {
                 self.lock = if (mmc2 and self.lock == .dmg) .cgb else .unlocked;
@@ -116,6 +164,10 @@ pub const Mapper = struct {
         return (@as(usize, self.ram_bank) * 0x2000 + (addr & 0x1fff)) % len;
     }
 
+    /// Returns the byte visible at `address`, after any address scrambling and
+    /// data permutation. Reads may advance the Sachen overlay lock, so a read is
+    /// not side-effect free. `rom` and `ram` are borrowed; `ram` may be empty,
+    /// and unmapped addresses read as 0xFF.
     pub fn read(self: *Mapper, rom: []const u8, ram: []const u8, address: u16) u8 {
         const addr = switch (self.kind) {
             .sachen_mmc1, .sachen_mmc2 => self.sachenAddress(address),
@@ -173,6 +225,8 @@ pub const Mapper = struct {
 
     fn writeOld(self: *Mapper, addr: u16, value: u8) void {
         const old1 = self.kind == .nt_old1;
+        // Each NT board applies a different fixed permutation to the bank number,
+        // and it takes effect only while `swapped` is set.
         const order: Order = if (old1) .{ 0, 2, 1, 4, 3, 5, 6, 7 } else .{ 1, 2, 0, 3, 4, 5, 6, 7 };
         switch (addr >> 12) {
             0, 1 => self.ram_enabled = value & 15 == 10,
@@ -212,6 +266,8 @@ pub const Mapper = struct {
     }
 
     fn writePkjd(self: *Mapper, value: u8) void {
+        // Banks 13 and 14 are the data registers; bank 15 commands adjust or
+        // combine them.
         switch (self.ram_bank) {
             13, 14 => self.regs[self.ram_bank - 13] = value,
             15 => switch (value) {
@@ -226,6 +282,9 @@ pub const Mapper = struct {
         }
     }
 
+    /// Applies a write to the control window (0x0000-0x7FFF) or the RAM window
+    /// (0xA000-0xBFFF), updating the latches. `ram` is borrowed and may be empty.
+    /// The board's own registers are decoded before the shared MBC5 decoder runs.
     pub fn write(self: *Mapper, ram: []u8, address: u16, value: u8) void {
         if (address >= 0xa000 and address < 0xc000) {
             if (!self.ram_enabled) return;
@@ -308,29 +367,29 @@ pub const Mapper = struct {
 };
 
 const bbdData = [_]Order{
-    .{ 0, 1, 2, 3, 4, 5, 6, 7 },
-    .{ 0, 1, 2, 3, 4, 5, 6, 7 },
-    .{ 0, 1, 2, 3, 4, 5, 6, 7 },
-    .{ 0, 1, 2, 3, 4, 5, 6, 7 },
+    identity,
+    identity,
+    identity,
+    identity,
     .{ 0, 5, 1, 3, 4, 2, 6, 7 },
     .{ 0, 4, 2, 3, 1, 5, 6, 7 },
-    .{ 0, 1, 2, 3, 4, 5, 6, 7 },
+    identity,
     .{ 0, 1, 5, 3, 4, 2, 6, 7 },
 };
 
 const bbdBank = [_]Order{
-    .{ 0, 1, 2, 3, 4, 5, 6, 7 },
-    .{ 0, 1, 2, 3, 4, 5, 6, 7 },
-    .{ 0, 1, 2, 3, 4, 5, 6, 7 },
+    identity,
+    identity,
+    identity,
     .{ 3, 4, 2, 0, 1, 5, 6, 7 },
-    .{ 0, 1, 2, 3, 4, 5, 6, 7 },
+    identity,
     .{ 1, 2, 3, 4, 0, 5, 6, 7 },
-    .{ 0, 1, 2, 3, 4, 5, 6, 7 },
-    .{ 0, 1, 2, 3, 4, 5, 6, 7 },
+    identity,
+    identity,
 };
 
 const hitekData = [_]Order{
-    .{ 0, 1, 2, 3, 4, 5, 6, 7 },
+    identity,
     .{ 0, 6, 5, 3, 4, 1, 2, 7 },
     .{ 0, 5, 6, 3, 4, 2, 1, 7 },
     .{ 0, 6, 2, 3, 4, 5, 1, 7 },
@@ -341,7 +400,7 @@ const hitekData = [_]Order{
 };
 
 const hitekBank = [_]Order{
-    .{ 0, 1, 2, 3, 4, 5, 6, 7 },
+    identity,
     .{ 3, 2, 1, 0, 4, 5, 6, 7 },
     .{ 2, 1, 0, 3, 4, 5, 6, 7 },
     .{ 1, 0, 3, 2, 4, 5, 6, 7 },
@@ -352,7 +411,7 @@ const hitekBank = [_]Order{
 };
 
 const ggb81Data = [_]Order{
-    .{ 0, 1, 2, 3, 4, 5, 6, 7 },
+    identity,
     .{ 0, 2, 1, 3, 4, 6, 5, 7 },
     .{ 0, 6, 5, 3, 4, 2, 1, 7 },
     .{ 0, 5, 1, 3, 4, 2, 6, 7 },
@@ -365,20 +424,20 @@ const ggb81Data = [_]Order{
 const sintax = [_]Order{
     .{ 2, 1, 4, 3, 6, 5, 0, 7 },
     .{ 3, 2, 5, 4, 7, 6, 1, 0 },
-    .{ 0, 1, 2, 3, 4, 5, 6, 7 },
-    .{ 0, 1, 2, 3, 4, 5, 6, 7 },
-    .{ 0, 1, 2, 3, 4, 5, 6, 7 },
+    identity,
+    identity,
+    identity,
     .{ 4, 5, 2, 3, 0, 1, 6, 7 },
-    .{ 0, 1, 2, 3, 4, 5, 6, 7 },
+    identity,
     .{ 6, 7, 4, 5, 1, 3, 0, 2 },
-    .{ 0, 1, 2, 3, 4, 5, 6, 7 },
+    identity,
     .{ 7, 6, 1, 0, 3, 2, 5, 4 },
-    .{ 0, 1, 2, 3, 4, 5, 6, 7 },
+    identity,
     .{ 5, 4, 7, 6, 1, 0, 3, 2 },
-    .{ 0, 1, 2, 3, 4, 5, 6, 7 },
+    identity,
     .{ 2, 3, 4, 5, 6, 7, 0, 1 },
-    .{ 0, 1, 2, 3, 4, 5, 6, 7 },
-    .{ 0, 1, 2, 3, 4, 5, 6, 7 },
+    identity,
+    identity,
 };
 
 const eq = std.testing.expectEqual;

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-
+//! GBA rendering tests for Mode 0 scrolling, background priority and palette
+//! index transparency.
 const std = @import("std");
 const Core = @import("../root.zig").Core;
 

@@ -1,21 +1,34 @@
 // SPDX-License-Identifier: MPL-2.0
+//! Controller bindings, frame-based turbo and input movie recording. Chords
+//! resolve from the original host mask in one pass, and movies store only the
+//! resolved keys, so playback needs the same starting state. Movies borrow
+//! their allocator and own their change list.
 const std = @import("std");
 const Self = @This();
 const Allocator = std.mem.Allocator;
 
-/// Borrowed bindings. Each chord matches the original input, never other outputs.
+/// Borrowed bindings that must outlive this value. Each chord matches the
+/// original input, never other outputs.
 combos: []const Combo = &.{},
+/// Active-high keys forced off during the off phase of turbo.
 turbo_mask: u16 = 0,
 /// Frames per on/off phase. Zero disables turbo.
 turbo_frames: u16 = 1,
 
+/// One chord binding. `trigger` and `output` use the same active-high layout as
+/// Core.setKeys: A, B, Select, Start, Right, Left, Up, Down, R, L in bits 0..9.
 pub const Combo = struct {
+    /// Keys that must all be held for the chord; zero never matches.
     trigger: u16,
+    /// Keys added to the resolved mask while the chord matches.
     output: u16,
+    /// Whether the trigger keys are removed from the resolved mask.
     consume: bool = true,
 };
 
-/// Frame zero starts the on phase, so seeks need no controller state.
+/// Resolves one frame's active-high mask for Core.setKeys. Chords match only the
+/// original input, never each other's outputs, and frame zero starts the on
+/// turbo phase, so seeks need no controller state.
 pub fn resolve(self: *const Self, frame: u64, keys: u16) u16 {
     var consumed: u16 = 0;
     var added: u16 = 0;
@@ -29,24 +42,33 @@ pub fn resolve(self: *const Self, frame: u64, keys: u16) u16 {
     return result;
 }
 
-/// Record resolved masks and replay them directly, without applying bindings twice.
+/// A recorded key timeline. Playback feeds the stored masks to Core.setKeys
+/// directly, without applying bindings twice; only keys are stored, so replay
+/// needs the same starting state. It borrows the allocator and owns the list.
 pub const Movie = struct {
     const Change = struct { frame: u64, keys: u16 };
 
+    /// Borrowed for the life of the movie; must outlive it.
     allocator: Allocator,
+    /// Changes in ascending frame order, each a full resolved mask.
     changes: std.ArrayList(Change) = .empty,
+    /// Inclusive last frame recorded, or null while the movie is empty.
     last_frame: ?u64 = null,
 
+    /// Creates an empty movie that borrows `allocator`; call deinit when done.
     pub fn init(allocator: Allocator) Movie {
         return .{ .allocator = allocator };
     }
 
+    /// Frees the change list and invalidates the movie.
     pub fn deinit(self: *Movie) void {
         self.changes.deinit(self.allocator);
         self.* = undefined;
     }
 
-    /// Writing an earlier frame replaces the entire future branch.
+    /// Records one frame's mask and replaces the entire future branch when
+    /// `frame` is earlier. A repeated mask adds no change, and
+    /// `error.OutOfMemory` leaves the existing timeline intact.
     pub fn record(self: *Movie, frame: u64, keys: u16) !void {
         const end = if (self.last_frame != null and frame <= self.last_frame.?) self.before(frame) else self.changes.items.len;
         const previous = if (end == 0) 0 else self.changes.items[end - 1].keys;
@@ -71,24 +93,28 @@ pub const Movie = struct {
         return lo;
     }
 
-    /// Gaps hold the preceding mask. Outside the recording all keys are up.
+    /// Returns the active-high mask for `frame`. Gaps hold the preceding mask;
+    /// frames before the first change and after the recording are all keys up.
     pub fn keysAt(self: *const Movie, frame: u64) u16 {
         if (frame > (self.last_frame orelse return 0)) return 0;
         const end = self.upperBound(frame);
         return if (end == 0) 0 else self.changes.items[end - 1].keys;
     }
 
+    /// Drops every change at or after `frame`. A frame past the recording is a
+    /// no-op, and truncating at frame zero clears the movie.
     pub fn truncateFrom(self: *Movie, frame: u64) void {
         if (frame > (self.last_frame orelse return)) return;
         self.last_frame = if (frame == 0) null else frame - 1;
         self.changes.shrinkRetainingCapacity(self.before(frame));
     }
 
-    // Little-endian MYM1: magic, u64 change count, then for nonempty movies
-    // a u64 inclusive last frame and (u64 frame, u16 mask) changes.
+    // Movies serialize little-endian as MYM1: magic, u64 change count, then for
+    // nonempty movies a u64 inclusive last frame and (u64 frame, u16 mask) changes.
     const magic = "MYM1";
 
-    /// Caller owns the returned bytes.
+    /// Returns a caller-owned MYM1 encoding; `error.OutOfMemory` when allocation
+    /// fails.
     pub fn serialize(self: *const Movie, allocator: Allocator) ![]u8 {
         const count = self.changes.items.len;
         const bytes = try allocator.alloc(u8, if (self.last_frame == null) 12 else 20 + 10 * count);
@@ -104,6 +130,10 @@ pub const Movie = struct {
         return bytes;
     }
 
+    /// Rebuilds a movie from MYM1 bytes; `bytes` is borrowed only for the call
+    /// and the result owns its change list. Returns `error.InvalidMovie` for bad
+    /// magic, truncated records, out-of-range or out-of-order frames or a count
+    /// mismatch, and `error.OutOfMemory` when allocation fails.
     pub fn deserialize(allocator: Allocator, bytes: []const u8) !Movie {
         if (bytes.len < 12 or !std.mem.eql(u8, bytes[0..4], magic)) return error.InvalidMovie;
         const count = std.mem.readInt(u64, bytes[4..12], .little);

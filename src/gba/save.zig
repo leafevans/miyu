@@ -1,25 +1,46 @@
 // SPDX-License-Identifier: MPL-2.0
+//! GBA Game Pak save types: 32 KiB SRAM, 64/128 KiB flash with its unlock and
+//! erase state machine, and bit-serial 512 B/8 KiB EEPROM. The type is detected
+//! from library marker strings in the ROM; flash and EEPROM program delays are
+//! not modelled.
 const std = @import("std");
 const Self = @This();
 
+/// Detected save type. `eeprom512` is provisional until `dmaCount` sees a
+/// transfer length selecting the 8 KiB part.
 pub const Kind = enum { none, sram, flash64, flash128, eeprom512, eeprom8k };
 
 kind: Kind = .none,
+/// Backing store sized for the largest part (128 KiB flash); `bytes` exposes
+/// only the active region.
 data: [0x20000]u8 = @splat(0xff),
+/// ROMs over 16 MiB decode only the last 256 bytes of the EEPROM window.
 large_rom: bool = false,
 
+/// Flash 128 KiB bank offset, switched with command 0xB0.
 bank: usize = 0,
+/// Flash command state machine.
 flash: enum { idle, unlock, command, program, select } = .idle,
+/// 0x80 seen; the next command selects chip or sector erase.
 erase: bool = false,
+/// ID mode: reads return the two manufacturer bytes.
 identify: bool = false,
 
-// EEPROM transmits a two-bit opcode, a block number, optional data and a stop bit.
+/// EEPROM transmits a two-bit opcode, a block number, optional data and a stop
+/// bit; this counts the bits of the current command received so far.
 input_bits: u8 = 0,
+/// Command direction: 1 reads the part, 0 writes it.
 reading: bool = false,
+/// Block address, masked to 6 or 14 bits.
 block: usize = 0,
+/// 64-bit data word being shifted in or out.
 payload: u64 = 0,
+/// Bits left in the reply: four dummy bits then the 64 data bits.
 output_bits: u8 = 0,
 
+/// Detects the save type from the ROM's library markers and records whether the
+/// ROM is larger than 16 MiB, which narrows EEPROM address decoding. The ROM is
+/// borrowed and not retained.
 pub fn init(rom: []const u8) Self {
     return .{ .kind = detect(rom), .large_rom = rom.len > 0x1000000 };
 }
@@ -28,10 +49,13 @@ fn detect(rom: []const u8) Kind {
     if (std.mem.find(u8, rom, "FLASH1M_V") != null) return .flash128;
     if (std.mem.find(u8, rom, "FLASH512_V") != null or std.mem.find(u8, rom, "FLASH_V") != null) return .flash64;
     if (std.mem.find(u8, rom, "EEPROM_V") != null) return .eeprom512;
-    // SRAM_V, SRAM_F_V and unmarked cartridges.
+    // Anything else, including SRAM_V, SRAM_F_V and unmarked cartridges, is SRAM.
     return .sram;
 }
 
+/// Returns this object's save region as a mutable slice: 32 KiB SRAM, 64 or
+/// 128 KiB flash, or 512 B/8 KiB EEPROM, and an empty slice for `none`. The
+/// slice is borrowed and lives as long as the save object.
 pub fn bytes(self: *Self) []u8 {
     const len: usize = switch (self.kind) {
         .none => 0,
@@ -44,9 +68,13 @@ pub fn bytes(self: *Self) []u8 {
     return self.data[0..len];
 }
 
+/// Reads one byte from the save port at `addr` (0x0E000000 or a mirror), using
+/// the low 16 address bits. SRAM mirrors every 32 KiB, flash adds the selected
+/// bank and unsupported types read as 0xFF.
 pub fn read(self: *Self, addr: u32) u8 {
     const offset = addr & 0xffff;
     switch (self.kind) {
+        // SRAM is 32 KiB and mirrors through its 64 KiB window.
         .sram => return self.data[offset & 0x7fff],
         .flash64, .flash128 => {
             if (self.identify) {
@@ -60,6 +88,9 @@ pub fn read(self: *Self, addr: u32) u8 {
     }
 }
 
+/// Writes one byte through the save port at `addr`. SRAM stores it directly and
+/// flash runs its command state machine; EEPROM is bit-serial and uses
+/// `writeBit` instead.
 pub fn write(self: *Self, addr: u32, v: u8) void {
     const offset = addr & 0xffff;
     switch (self.kind) {
@@ -69,14 +100,18 @@ pub fn write(self: *Self, addr: u32, v: u8) void {
     }
 }
 
+// Flash commands arrive as two unlock writes followed by the command byte; any
+// other write consumes the state and returns to idle.
 fn writeFlash(self: *Self, offset: usize, v: u8) void {
     const state = self.flash;
     self.flash = .idle;
     if (state == .program) {
+        // Programming can only clear bits; only an erase restores 0xFF.
         self.data[self.bank + offset] &= v;
         return;
     }
     if (v == 0xf0) {
+        // 0xF0 resets the part out of ID or erase-pending mode.
         self.identify = false;
         self.erase = false;
         return;
@@ -96,6 +131,7 @@ fn writeFlash(self: *Self, offset: usize, v: u8) void {
             if (self.identify) return;
             if (self.erase) {
                 self.erase = false;
+                // 0x10 erases the whole part, 0x30 one 4 KiB sector.
                 if (v == 0x10 and offset == 0x5555) {
                     @memset(self.bytes(), 0xff);
                 } else if (v == 0x30) {
@@ -114,6 +150,8 @@ fn writeFlash(self: *Self, offset: usize, v: u8) void {
             }
         },
         .select => {
+            // 0xB0 selects a 64 KiB bank on the 128 KiB part; only cell 0 with
+            // value 0 or 1 is decoded.
             if (self.kind == .flash128 and offset == 0 and v <= 1) self.bank = @as(usize, v) << 16;
         },
         .program => unreachable,
@@ -124,11 +162,15 @@ fn serial(self: *const Self) bool {
     return self.kind == .eeprom512 or self.kind == .eeprom8k;
 }
 
+/// Returns whether `addr` hits the serial EEPROM window at 0x0D000000. ROMs
+/// above 16 MiB decode only the last 256 bytes of that window.
 pub fn isEeprom(self: *const Self, addr: u32) bool {
     return self.serial() and addr >> 24 == 0x0d and (!self.large_rom or addr >= 0x0dffff00);
 }
 
-/// Called once before a DMA transfer to EEPROM, not once per halfword.
+/// Called once before a DMA transfer to EEPROM, not once per halfword: the
+/// transfer length selects the 512-byte or 8 KiB part and starts a new command.
+/// Other lengths are left alone so a pending 68-bit read reply survives.
 pub fn dmaCount(self: *Self, count: u32) void {
     if (!self.serial()) return;
     switch (count) {
@@ -140,6 +182,9 @@ pub fn dmaCount(self: *Self, count: u32) void {
     self.output_bits = 0;
 }
 
+/// Shifts one bit into the EEPROM command: a two-bit opcode, a 6- or 14-bit
+/// block address, then 64 data bits on a write, terminated by a 0 stop bit. A
+/// read reply is latched when the stop bit arrives.
 pub fn writeBit(self: *Self, v: u16) void {
     if (!self.serial()) return;
     const bit = v & 1;
@@ -172,6 +217,9 @@ pub fn writeBit(self: *Self, v: u16) void {
     self.input_bits += 1;
 }
 
+/// Shifts one bit out of the EEPROM read reply. Returns 1 while no reply is
+/// queued; a queued reply is four dummy zero bits followed by the 64 data bits,
+/// most significant first.
 pub fn readBit(self: *Self) u16 {
     if (self.output_bits == 0) return 1;
     self.output_bits -= 1;

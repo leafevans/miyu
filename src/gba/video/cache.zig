@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
+//! Per-scanline render cache for the GBA. A line is reusable while DISPCNT,
+//! the BG and effect registers and the affine origins are unchanged, and while
+//! no VRAM page it read and no palette byte it used was written.
 const std = @import("std");
 const Self = @This();
 
@@ -8,21 +11,33 @@ const Line = struct {
     origin: [2][2]i28,
 };
 
+/// One bit per visible scanline, in 32-line groups: a set bit forces a redraw.
 dirty: [5]u32 = @splat(0xffffffff),
+/// Scanlines whose result depends on general state such as OAM, palette or
+/// affine sampling; a VRAM write invalidates them all.
 general: [5]u32 = @splat(0xffffffff),
+/// Per-1 KiB VRAM page and 32-line group: a set bit marks a group holding a
+/// direct bitmap row that reads the page.
 pages: [96][5]u32 = @splat(@splat(0)),
+/// Saved display, register and affine-origin state for each visible line.
 lines: [160]Line = undefined,
+/// BGR555 palette mirror read by background and object sampling.
 colors: [512]u16 = undefined,
+/// Set when palette memory changed and `colors` must be reloaded.
 palette_dirty: bool = true,
 
-// Direct bitmap rows depend only on the pages they read. Other rows keep
-// conservative dependencies, including OBJ and affine sampling.
+/// Records that line `y` is a direct bitmap row reading [start, start + len).
+///
+/// The row stops depending on general state and instead depends on every 1 KiB
+/// VRAM page its span touches, so unrelated page writes keep it reusable.
 pub fn bitmap(self: *Self, y: usize, start: usize, len: usize) void {
     const bit = @as(u32, 1) << @intCast(y % 32);
     self.general[y / 32] &= ~bit;
     for (start / 1024..(start + len - 1) / 1024 + 1) |page| self.pages[page][y / 32] |= bit;
 }
 
+/// Writes one VRAM byte at `offset` and invalidates every line that could read
+/// its 1 KiB page. A same-value write leaves the cache untouched.
 pub fn vramWrite(self: *Self, vram: *[0x18000]u8, offset: usize, value: u8) void {
     if (vram[offset] == value) return;
     vram[offset] = value;
@@ -31,18 +46,33 @@ pub fn vramWrite(self: *Self, vram: *[0x18000]u8, offset: usize, value: u8) void
     page.* = @splat(0);
 }
 
+/// Writes one byte through `dest` and invalidates all cached lines.
+///
+/// Used for OAM and palette bytes, whose per-line read sets are not tracked.
+/// A same-value write leaves the cache untouched.
 pub fn store(self: *Self, dest: *u8, value: u8) void {
     if (dest.* == value) return;
     dest.* = value;
     self.dirty = @splat(0xffffffff);
 }
 
+/// Writes one palette byte at `offset` and refreshes the cached BGR555 color.
+///
+/// The color at the touched index is rebuilt from the two palette bytes; a
+/// same-value write leaves both the cache and the color untouched.
 pub fn paletteWrite(self: *Self, palette: *[1024]u8, offset: usize, value: u8) void {
     if (palette[offset] == value) return;
     self.store(&palette[offset], value);
     self.colors[offset / 2] = std.mem.readInt(u16, palette[offset & ~@as(usize, 1) ..][0..2], .little) & 0x7fff;
 }
 
+/// Reports whether line `y` can reuse its cached pixels.
+///
+/// Reloads `colors` first when palette memory changed. A hit also requires the
+/// stored DISPCNT, BG/effect registers and affine origins to match; DISPSTAT
+/// and VCOUNT are excluded because they change even when the output does not.
+/// On a miss the current state is stored and the line is marked as depending on
+/// general state.
 pub fn reuse(self: *Self, bus: anytype, y: usize) bool {
     if (self.palette_dirty) {
         for (&self.colors, 0..) |*color, i| color.* = std.mem.readInt(u16, bus.palette[2 * i ..][0..2], .little) & 0x7fff;
@@ -51,7 +81,8 @@ pub fn reuse(self: *Self, bus: anytype, y: usize) bool {
     const bits = &self.dirty[y / 32];
     const flag = @as(u32, 1) << @intCast(y % 32);
     const line = &self.lines[y];
-    // Exclude DISPSTAT and VCOUNT: they change even on identical frames.
+    // DISPSTAT and VCOUNT change even when the line does not, so including
+    // them would defeat reuse.
     if (bits.* & flag == 0 and line.display[0] == bus.io[0] and line.display[1] == bus.io[1] and
         std.mem.eql(u8, &line.registers, bus.io[8..0x56]) and std.meta.eql(line.origin, bus.affine.origin)) return true;
     bits.* &= ~flag;
@@ -60,15 +91,11 @@ pub fn reuse(self: *Self, bus: anytype, y: usize) bool {
     return false;
 }
 
-// Each byte of a 4bpp tile encodes two adjacent palette indices.
-const pairs = init: {
-    var table: [256][2]u8 = undefined;
-    for (&table, 0..) |*pair, i| pair.* = .{ @intCast(i & 15), @intCast(i >> 4) };
-    break :init table;
-};
-
+/// Returns the palette index of pixel column `x` in a 4bpp tile byte.
+///
+/// The low nibble holds the left pixel, so an even `x` selects it.
 pub fn nibble(byte: u8, x: usize) u8 {
-    return pairs[byte][x & 1];
+    return (byte >> @as(u3, @intCast((x & 1) * 4))) & 15;
 }
 
 test "bitmap changes invalidate only dependent pages and general rows" {

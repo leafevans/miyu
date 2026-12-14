@@ -1,4 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
+//! Measure one ROM: emit JSON with per-frame timing, audio levels and an RGB555
+//! digest for comparison against another core.
+//!
+//! Input events use `FRAME:KEYS` pairs with a hexadecimal key mask and must be
+//! strictly increasing. Analysis stays outside the timed section.
 const std = @import("std");
 const miyu = @import("miyu");
 

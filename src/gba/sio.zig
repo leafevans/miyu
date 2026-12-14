@@ -1,25 +1,52 @@
 // SPDX-License-Identifier: MPL-2.0
+//! GBA serial port: normal 8/32-bit, multi-player and UART modes in SIOCNT at
+//! 0x04000120..0x0400012B, the GPIO/RCNT pins and dispatch to the JoyBus port.
+//! No cable is attached, so normal transfers shift in ones; the host injects
+//! UART frames and drains the completed ones.
 const std = @import("std");
 const Self = @This();
+// UART baud rates selected by SIOCNT bits 0-1.
+const uart_baud = [4]u32{ 9600, 38400, 57600, 115200 };
 
+/// True while a local multiplayer cable owns this port; multi-mode reads and
+/// writes then go through the cable scheduler.
 linked: bool = false,
+/// One received byte per player slot in multi mode.
 multi: [8]u8 = @splat(0xff),
+/// SIODATA32, the 32-bit normal-mode shift register.
 data: [4]u8 = @splat(0),
+/// SIODATA8 send word; multi mode sends both bytes.
 send: [2]u8 = @splat(0),
+/// SIOCNT low byte.
 control: u8 = 0,
+/// SIOCNT high byte: baud, mode and control bits.
 config: u8 = 0,
+/// GPIO latch and direction, low and high nibbles.
 gpio: u8 = 0,
+/// RCNT high byte; bit 7 enables general-purpose/JoyBus mode and bit 6 selects
+/// JoyBus.
 rcnt: u8 = 0x80,
+/// JoyBus port; commands arrive through `joyCommand`.
 joy: JoyBus = .{},
+/// Received UART frames not read yet.
 rx: Queue = .{},
+/// UART frames waiting to be shifted out.
 tx: Queue = .{},
+/// Frames completed by `tick`, for the host to drain.
 output: Queue = .{},
+/// Set when a received frame arrived with the receive FIFO full (SIOCNT bit 6).
 overrun: bool = false,
+/// CPU cycles left in the active transfer, zero when idle.
 remaining: u16 = 0,
 
+// SIOCNT bits 12..13 select 8-bit, 32-bit, multi-player or UART mode.
 const Mode = enum(u2) { normal8, normal32, multi, uart };
+
+/// JoyBus port reached through the same register window at
+/// 0x04000140..0x04000158.
 pub const JoyBus = @import("joybus.zig");
 
+// One- or four-byte UART FIFO; pushes assume the caller checked capacity.
 const Queue = struct {
     bytes: [4]u8 = @splat(0),
     len: u8 = 0,
@@ -38,6 +65,8 @@ const Queue = struct {
     }
 };
 
+/// Forwards one complete Dolphin packet to the JoyBus port when RCNT selects
+/// JoyBus mode. Returns null otherwise or when the packet is invalid.
 pub fn joyCommand(self: *Self, packet: []const u8) ?JoyBus.Reply {
     if (self.rcnt & 0xc0 != 0xc0) return null;
     return self.joy.command(packet);
@@ -48,14 +77,19 @@ fn uartActive(self: *const Self) bool {
 }
 
 fn capacity(self: *const Self) u8 {
+    // SIOCNT bit 8 enables the four-byte FIFO.
     return if (self.config & 1 != 0) 4 else 1;
 }
 
 fn uartByte(self: *const Self, byte: u8) u8 {
+    // The top data bit is dropped unless SIOCNT bit 7 selects 8-bit data.
     return if (self.control & 0x80 != 0) byte else byte & 0x7f;
 }
 
-/// Inject one completed frame. The caller raises IRQ7 on true.
+/// Injects one received UART frame and returns true when the caller should
+/// raise the serial interrupt (IF bit 7), that is when the receive FIFO is full
+/// and IRQs are enabled. A frame arriving with the FIFO full sets the overrun
+/// flag; the call is ignored unless UART mode is active with reception enabled.
 pub fn uartReceive(self: *Self, byte: u8) bool {
     if (!self.uartActive() or self.config & 8 == 0) return false;
     if (self.rx.len == self.capacity()) {
@@ -66,16 +100,19 @@ pub fn uartReceive(self: *Self, byte: u8) bool {
     return self.rx.len == self.capacity() and self.config & 0x40 != 0;
 }
 
-/// The host can drain up to four completed frames between calls.
+/// Removes and returns one UART frame that has finished shifting out, or null
+/// when none is waiting. The host can drain up to four frames between calls.
 pub fn uartTake(self: *Self) ?u8 {
     return self.output.pop();
 }
 
 fn startFrame(self: *Self) void {
     if (self.tx.len == 0 or self.config & 4 == 0) return;
-    const baud = [_]u32{ 9600, 38400, 57600, 115200 };
+    // One frame is a start bit, 7 or 8 data bits, an optional parity bit and a
+    // stop bit.
     const bits: u32 = 9 + @as(u32, self.control >> 7) + ((self.config >> 1) & 1);
-    self.remaining = @intCast((16777216 * bits + baud[self.control & 3] - 1) / baud[self.control & 3]);
+    const rate = uart_baud[self.control & 3];
+    self.remaining = @intCast((16777216 * bits + rate - 1) / rate);
 }
 
 fn mode(self: *const Self) Mode {
@@ -95,6 +132,9 @@ fn pins(self: *const Self) u8 {
     };
 }
 
+/// Returns the serial register byte at `offset`, an IO offset in
+/// 0x0120..0x0158. UART reads pull queued frames from SIODATA8 and clear the
+/// overrun flag; normal transfers with no cable attached report SI high.
 pub fn read(self: *Self, offset: u16) u8 {
     if (self.linked) {
         if (self.mode() == .multi and offset >= 0x120 and offset <= 0x127) return self.multi[offset - 0x120];
@@ -105,6 +145,7 @@ pub fn read(self: *Self, offset: u16) u8 {
         0x128 => self.control | switch (self.mode()) {
             .normal8, .normal32 => @as(u8, 0x04), // SI pulled high
             .multi => @as(u8, 0x0c), // No linked master
+            // UART status: send FIFO full, receive FIFO empty and the error flag.
             .uart => @as(u8, if (self.tx.len == self.capacity()) 0x10 else 0) |
                 @as(u8, if (self.rx.len == 0) 0x20 else 0) |
                 @as(u8, if (self.overrun) 0x40 else 0),
@@ -122,6 +163,8 @@ pub fn read(self: *Self, offset: u16) u8 {
     };
 }
 
+/// Writes the serial register byte at `offset`. Starting a transfer arms the
+/// clock counter; in UART mode a SIODATA8 write queues a frame for transmit.
 pub fn write(self: *Self, offset: u16, v: u8) void {
     switch (offset) {
         0x120...0x123 => if (self.mode() == .normal32) {
@@ -129,6 +172,7 @@ pub fn write(self: *Self, offset: u16, v: u8) void {
         },
         0x128 => {
             if (self.linked and self.mode() == .multi) {
+                // A linked slave keeps its ID and ready/busy bits.
                 const mask: u8 = if (self.control & 4 == 0) 0x83 else 3;
                 self.control = (self.control & ~mask) | (v & mask);
                 return;
@@ -177,6 +221,7 @@ pub fn write(self: *Self, offset: u16, v: u8) void {
 }
 
 fn updateClock(self: *Self) void {
+    // Normal mode needs the internal clock and the start bit before it counts.
     self.remaining = 0;
     if (self.rcnt & 0x80 != 0 or self.control & 0x81 != 0x81) return;
     const bits: u16 = switch (self.mode()) {
@@ -188,6 +233,9 @@ fn updateClock(self: *Self) void {
     self.remaining = bits * clocks_per_bit;
 }
 
+/// Advances the serial clock by `cycles` and returns whether the completion
+/// interrupt should be raised. Normal transfers finish exactly once and shift
+/// in ones because no cable is attached.
 pub fn tick(self: *Self, cycles: u8) bool {
     if (self.remaining == 0) return false;
     const elapsed = self.remaining;

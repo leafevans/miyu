@@ -20,7 +20,9 @@ zig build test -Doptimize=ReleaseFast
 
 - Follow `zig fmt`. Separate functions with a blank line.
 - Use `PascalCase` for types, `camelCase` for functions and `snake_case` for fields and variables.
-- Document ownership and errors on public APIs. Keep comments in English and explain hardware quirks.
+- Start every module with `//!` after its SPDX line: what it models, its key invariant and any known approximation.
+- Give public declarations `///` comments in complete sentences. State ownership, error conditions, units and register names.
+- Use inline `//` comments to explain why or which hardware quirk applies, not to restate the code. Keep comments in English.
 
 ## Pull requests
 
