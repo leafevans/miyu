@@ -46,22 +46,37 @@ fn nz(s: *Cpu, x: u32) u32 {
     return x;
 }
 
+// Each entry is a bitmask of the 16 NZCV states where condition `k` holds.
+// The state index is CPSR bits 31-28 (N, Z, C, V) shifted down by 28.
+const cond_masks = blk: {
+    @setEvalBranchQuota(2000);
+    var masks: [16]u16 = undefined;
+    for (0..16) |k| {
+        var mask: u16 = 0;
+        for (0..16) |state| {
+            const n = state & 8 != 0;
+            const z = state & 4 != 0;
+            const c = state & 2 != 0;
+            const v = state & 1 != 0;
+            const yes = switch (k >> 1) {
+                0 => z,
+                1 => c,
+                2 => n,
+                3 => v,
+                4 => c and !z,
+                5 => n == v,
+                6 => n == v and !z,
+                else => true,
+            };
+            if (yes != (k & 1 != 0)) mask |= @as(u16, 1) << @intCast(state);
+        }
+        masks[k] = mask;
+    }
+    break :blk masks;
+};
+
 fn cond(s: *const Cpu, k: u4) bool {
-    const n = s.cpsr & N != 0;
-    const z = s.cpsr & Z != 0;
-    const c = s.cpsr & C != 0;
-    const v = s.cpsr & V != 0;
-    const yes = switch (k >> 1) {
-        0 => z,
-        1 => c,
-        2 => n,
-        3 => v,
-        4 => c and !z,
-        5 => n == v,
-        6 => n == v and !z,
-        else => true,
-    };
-    return yes != (k & 1 != 0);
+    return (cond_masks[k] >> @truncate(s.cpsr >> 28)) & 1 != 0;
 }
 
 // Addition with complemented operands also implements subtraction without borrow.

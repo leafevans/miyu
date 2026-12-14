@@ -75,6 +75,55 @@ fn indexed(bus: anytype, index: usize) ?u16 {
     return color(bus, index);
 }
 
+/// Renders one scanline of a text background into `out`, tagging opaque pixels
+/// with 0x8000. Returns false for non-text layers and mosaic layers, leaving
+/// `out` untouched; the caller then falls back to `sample`.
+pub fn textRow(bus: anytype, mode: u8, bg: usize, y: usize, out: *[240]u16) bool {
+    if (!(mode == 0 or (mode == 1 and bg < 2))) return false;
+    const cnt: usize = half(&bus.io, 8 + bg * 2);
+    if (cnt & 0x40 != 0) return false;
+    const v = y + half(&bus.io, 0x12 + bg * 4);
+    const wide = (cnt >> 14) & 1;
+    const tall = cnt >> 15;
+    const row_base = ((v >> 3) & 31) * 32;
+    const y_base = v & 7;
+    const v_block = ((v >> 8) & tall) * (1 + wide);
+    const char_base = ((cnt >> 2) & 3) * 0x4000;
+    const screen_base = (cnt >> 8) & 31;
+    const eight = cnt & 0x80 != 0;
+    var x: usize = 0;
+    var u: usize = half(&bus.io, 0x10 + bg * 4);
+    while (x < 240) {
+        const block = ((u >> 8) & wide) + v_block;
+        const screen = (screen_base + block) & 31;
+        const entry: usize = half(&bus.vram, screen * 2048 + (row_base + ((u >> 3) & 31)) * 2);
+        const flip: usize = if (entry & 0x400 != 0) 7 else 0;
+        const py = y_base ^ (if (entry & 0x800 != 0) @as(usize, 7) else 0);
+        const tile = entry & 0x3ff;
+        const px0 = u & 7;
+        const n = @min(240 - x, 8 - px0);
+        if (eight) {
+            const start = char_base + tile * 64 + py * 8;
+            for (0..n) |i| {
+                const px = (px0 + i) ^ flip;
+                const index = bus.vram[(start + px) & 0xffff];
+                out[x + i] = if (index == 0) 0 else 0x8000 | color(bus, index);
+            }
+        } else {
+            const start = char_base + tile * 32 + py * 4;
+            const palette = (entry >> 12) * 16;
+            for (0..n) |i| {
+                const px = (px0 + i) ^ flip;
+                const index = cache.nibble(bus.vram[(start + (px >> 1)) & 0xffff], px);
+                out[x + i] = if (index == 0) 0 else 0x8000 | color(bus, palette + index);
+            }
+        }
+        x += n;
+        u += n;
+    }
+    return true;
+}
+
 fn text(bus: anytype, bg: usize, cnt: usize, x: usize, y: usize) ?u16 {
     const u = x + half(&bus.io, 0x10 + bg * 4);
     const v = y + half(&bus.io, 0x12 + bg * 4);
@@ -301,4 +350,58 @@ test "BG2 affine and bitmap share matrix, mosaic and clipping" {
     b.vram[0xa000 + 640] = 23;
     try expect(23, sample(&b, 5, 2, 3, 1));
     try expect(null, sample(&b, 5, 2, 128, 0));
+}
+
+test "textRow matches per-pixel text sampling" {
+    var b: Bus = .{};
+    for (&b.vram, 0..) |*v, i| v.* = @truncate(i *% 73 +% (i >> 7) *% 19 +% 1);
+    for (&b.palette, 0..) |*v, i| v.* = @truncate(i *% 31 +% 7);
+    const scrolls_x = [_]u16{ 0, 13, 255, 513 };
+    const scrolls_y = [_]u16{ 0, 7, 255, 300 };
+    const ys = [_]usize{ 0, 7, 143, 159 };
+    for (0..4) |bg| {
+        for (0..4) |size| {
+            for (0..2) |eight| {
+                for (0..2) |char| {
+                    for (0..2) |screen_sel| {
+                        const screen_base: u16 = if (screen_sel == 0) 0 else 31;
+                        const cnt: u16 = (@as(u16, @intCast(size)) << 14) |
+                            (screen_base << 8) |
+                            (@as(u16, @intCast(eight)) << 7) |
+                            (@as(u16, @intCast(char * 3)) << 2);
+                        b.io[8 + bg * 2] = @truncate(cnt);
+                        b.io[9 + bg * 2] = @truncate(cnt >> 8);
+                        const sx = scrolls_x[(bg + size + eight) % scrolls_x.len];
+                        const sy = scrolls_y[(bg + char + size) % scrolls_y.len];
+                        b.io[0x10 + bg * 4] = @truncate(sx);
+                        b.io[0x11 + bg * 4] = @truncate(sx >> 8);
+                        b.io[0x12 + bg * 4] = @truncate(sy);
+                        b.io[0x13 + bg * 4] = @truncate(sy >> 8);
+                        const y = ys[(bg + eight) % ys.len];
+                        var row: [240]u16 = undefined;
+                        try std.testing.expect(textRow(&b, 0, bg, y, &row));
+                        for (0..240) |x| {
+                            const expected = sample(&b, 0, bg, x, y);
+                            const actual: ?u16 = if (row[x] & 0x8000 != 0) row[x] & 0x7fff else null;
+                            try std.testing.expectEqual(expected, actual);
+                        }
+                        if (bg < 2) {
+                            try std.testing.expect(textRow(&b, 1, bg, y, &row));
+                            for (0..240) |x| {
+                                const expected = sample(&b, 1, bg, x, y);
+                                const actual: ?u16 = if (row[x] & 0x8000 != 0) row[x] & 0x7fff else null;
+                                try std.testing.expectEqual(expected, actual);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    var row: [240]u16 = undefined;
+    try std.testing.expect(!textRow(&b, 1, 2, 0, &row));
+    try std.testing.expect(!textRow(&b, 2, 0, 0, &row));
+    try std.testing.expect(!textRow(&b, 4, 2, 0, &row));
+    b.io[10] = 0x40;
+    try std.testing.expect(!textRow(&b, 0, 1, 0, &row));
 }

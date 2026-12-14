@@ -22,6 +22,31 @@ fn contains(io: []const u8, reg: usize, position: usize) bool {
     return position >= start and position < end;
 }
 
+// True when the horizontal window covers every visible pixel 0-239.
+fn coversWidth(io: []const u8, reg: usize) bool {
+    const start = io[reg + 1];
+    const end = io[reg];
+    if (start <= end) return start == 0 and end >= 240;
+    return end >= 240;
+}
+
+/// Returns the layer mask shared by every visible pixel of scanline `y` when
+/// the windows cannot vary across the line, or null when `mask` must be
+/// evaluated per pixel.
+pub fn uniformMask(io: []const u8, y: usize) ?u8 {
+    const windows = io[1] >> 5;
+    if (windows == 0) return 0x3f;
+    if (windows & 1 != 0 and contains(io, 0x44, y)) {
+        return if (coversWidth(io, 0x40)) io[0x48] & 0x3f else null;
+    }
+    if (windows & 2 != 0 and contains(io, 0x46, y)) {
+        return if (coversWidth(io, 0x42)) io[0x49] & 0x3f else null;
+    }
+    // An OBJ window can still change the mask per pixel.
+    if (windows & 4 != 0) return null;
+    return io[0x4a] & 0x3f;
+}
+
 /// Returns the 6-bit layer enable mask for a pixel: bits 0-3 for BG0-3, bit 4
 /// for OBJ and bit 5 for color effects.
 ///
@@ -157,4 +182,30 @@ test "backdrop brightness rounds the delta down and clamps EVY" {
     try expectEqual(16, mix(&io, bg, null, true));
     io[0x54] = 31;
     try expectEqual(0, mix(&io, bg, null, true));
+}
+
+test "uniformMask detects full-line windows and defers partial ones" {
+    var io: [0x56]u8 = @splat(0);
+    try expectEqual(@as(?u8, 0x3f), uniformMask(&io, 0));
+    io[1] = 0x40; // WIN1 only
+    io[0x42] = 240;
+    io[0x43] = 0;
+    io[0x46] = 160;
+    io[0x47] = 0;
+    io[0x49] = 0x15;
+    io[0x4a] = 0x0a;
+    try expectEqual(@as(?u8, 0x15), uniformMask(&io, 159));
+    try expectEqual(@as(?u8, 0x0a), uniformMask(&io, 160));
+    io[1] = 0xc0; // OBJ window may still vary outside WIN1
+    try expectEqual(null, uniformMask(&io, 160));
+    io[1] = 0xe0; // WIN0, WIN1 and the OBJ window
+    io[0x40] = 200;
+    io[0x41] = 10;
+    io[0x44] = 160;
+    io[0x45] = 0;
+    io[0x48] = 0x2a;
+    try expectEqual(null, uniformMask(&io, 20));
+    io[0x40] = 240;
+    io[0x41] = 0;
+    try expectEqual(@as(?u8, 0x2a), uniformMask(&io, 20));
 }

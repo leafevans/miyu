@@ -387,6 +387,19 @@ pub fn tickWithGba(self: *Self, cycles: u16, left: i32, right: i32, gba: ?*Gba) 
     }
 }
 
+/// Advances PSG state when `sampleDue` already proved no output sample falls in
+/// `cycles`. Skips the sample-boundary division and mix, matching `tickWithGba`
+/// minus the sample that would not be produced.
+pub fn tickNoSample(self: *Self, cycles: u16, gba: ?*Gba) void {
+    var remaining: u32 = cycles;
+    while (remaining != 0) {
+        const step = @min(remaining, 8192 - self.frame_cycles);
+        if (self.powered) self.advance(step, gba);
+        remaining -= step;
+        self.sample_phase += step * sample_rate;
+    }
+}
+
 /// Copies up to `out.len` queued stereo frames to caller-owned `out` and returns
 /// the count copied; unconsumed frames stay queued.
 pub fn drain(self: *Self, out: [][2]i16) usize {

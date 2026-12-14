@@ -370,7 +370,10 @@ fn nextEvent(self: *const Self, limit: u8) u8 {
     var left: u32 = @min(limit, edge - self.dot);
     if (self.sio.remaining != 0) left = @min(left, self.sio.remaining);
     if (self.timers_enabled != 0) {
-        for (0..4) |ch| {
+        var enabled = self.timers_enabled;
+        while (enabled != 0) {
+            const ch: usize = @ctz(enabled);
+            enabled &= enabled - 1;
             const i = 0x100 + 4 * ch;
             const control = self.io[i + 2];
             // Cascades can only fire at an upstream overflow.
@@ -559,12 +562,16 @@ fn tickTimers(self: *Self, cycles: u8) void {
     self.timer_reloaded = 0;
 
     var overflows: u32 = 0;
-    for (0..4) |ch| {
+    var last_channel: usize = 255;
+    var enabled = self.timers_enabled;
+    while (enabled != 0) {
+        const ch: usize = @ctz(enabled);
+        enabled &= enabled - 1;
         const i = 0x100 + 4 * ch;
         const control = self.io[i + 2];
-        const carried = overflows;
+        const carried = if (last_channel + 1 == ch) overflows else 0;
+        last_channel = ch;
         overflows = 0;
-        if (control & 0x80 == 0) continue;
         const shift = shifts[control & 3];
         const ticks = if (control & 4 != 0) carried else (end >> shift) - (start >> shift);
         if (ticks == 0) continue;

@@ -174,7 +174,7 @@ pub fn tick(self: *Self, cycles: u8) void {
     if (total < 4) return;
     const dots = total >> 2;
     if (!self.psg.sampleDue(dots)) {
-        self.psg.tickWithGba(dots, 0, 0, &self.dac);
+        self.psg.tickNoSample(dots, &self.dac);
         return;
     }
     const pcm = self.mix();

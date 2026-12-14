@@ -13,6 +13,7 @@ pub const Affine = background.Affine;
 const Plane = struct {
     id: u3,
     priority: u2,
+    row: ?*const [240]u16 = null,
 };
 // Background layers enabled per DISPCNT display mode.
 const layer_mask = [8]u8{ 15, 7, 12, 4, 4, 4, 0, 0 };
@@ -46,6 +47,16 @@ pub fn draw(bus: anytype, y: usize) void {
         }
     }
 
+    // Text layers are rasterised once per scanline as tagged rows.
+    var rows: [4][240]u16 = undefined;
+    var have_row: [4]bool = @splat(false);
+    if (mode <= 1) {
+        for (0..4) |id| {
+            if (active & (@as(u8, 1) << @intCast(id)) == 0) continue;
+            if (background.textRow(bus, mode, id, y, &rows[id])) have_row[id] = true;
+        }
+    }
+
     // Insertion sort by priority; equal priorities keep the lower BG number
     // first, as hardware does.
     var planes: [4]Plane = undefined;
@@ -55,29 +66,61 @@ pub fn draw(bus: anytype, y: usize) void {
         const priority: u2 = @truncate(io[8 + 2 * id]);
         var pos = count;
         while (pos > 0 and planes[pos - 1].priority > priority) : (pos -= 1) planes[pos] = planes[pos - 1];
-        planes[pos] = .{ .id = @intCast(id), .priority = priority };
+        planes[pos] = .{ .id = @intCast(id), .priority = priority, .row = if (have_row[id]) &rows[id] else null };
         count += 1;
     }
 
     var sprites: [240]?object.Pixel = @splat(null);
     var window: [240]bool = @splat(false);
     if (io[1] & 0x10 != 0) object.draw(bus, y, &sprites, &window);
-    // With no second target selected no effect can combine two layers, so the
-    // first opaque layer is final.
-    if (simple and io[0x51] & 0x3f == 0) {
-        for (row, 0..) |*pixel, x| {
-            const sprite = sprites[x];
-            pixel.* = for (planes[0..count]) |plane| {
-                if (sprite) |s| {
-                    if (s.priority <= plane.priority) break s.color;
+    const uniform = effects.uniformMask(io, y);
+    var masks: [240]u8 = undefined;
+    if (uniform == null) {
+        if (io[1] & 0xe0 != 0) {
+            for (0..240) |x| masks[x] = effects.mask(io, x, y, window[x]);
+        } else @memset(&masks, 0x3f);
+    }
+    // With no color effect and no second target, the first opaque layer wins.
+    if (io[0x50] & 0xc0 == 0 and io[0x51] & 0x3f == 0) {
+        if (uniform) |mask| {
+            if (mask & 0x1f == 0x1f) {
+                for (row, 0..) |*pixel, x| {
+                    const sprite = sprites[x];
+                    pixel.* = blk: {
+                        for (planes[0..count]) |plane| {
+                            if (sprite) |s| {
+                                if (s.priority <= plane.priority) break :blk s.color;
+                            }
+                            const color = planeColor(bus, mode, plane, x, y) orelse continue;
+                            break :blk color;
+                        }
+                        if (sprite) |s| break :blk s.color;
+                        break :blk backdrop.color;
+                    };
                 }
-                if (background.sample(bus, mode, plane.id, x, y)) |color| break color;
-            } else if (sprite) |s| s.color else backdrop.color;
+                return;
+            }
+        }
+        for (row, 0..) |*pixel, x| {
+            const mask = uniform orelse masks[x];
+            const sprite = if (mask & 0x10 != 0) sprites[x] else null;
+            pixel.* = blk: {
+                for (planes[0..count]) |plane| {
+                    if (sprite) |s| {
+                        if (s.priority <= plane.priority) break :blk s.color;
+                    }
+                    if (mask & (@as(u8, 1) << plane.id) == 0) continue;
+                    const color = planeColor(bus, mode, plane, x, y) orelse continue;
+                    break :blk color;
+                }
+                if (sprite) |s| break :blk s.color;
+                break :blk backdrop.color;
+            };
         }
         return;
     }
     for (row, 0..) |*pixel, x| {
-        const mask = effects.mask(io, x, y, window[x]);
+        const mask = uniform orelse masks[x];
         var sprite = if (mask & 0x10 != 0) sprites[x] else null;
         var pair = [2]effects.Layer{ backdrop, backdrop };
         var used: usize = 0;
@@ -91,7 +134,7 @@ pub fn draw(bus: anytype, y: usize) void {
                 }
             }
             if (mask & (@as(u8, 1) << plane.id) == 0) continue;
-            const color = background.sample(bus, mode, plane.id, x, y) orelse continue;
+            const color = planeColor(bus, mode, plane, x, y) orelse continue;
             pair[used] = .{ .id = plane.id, .color = color };
             used += 1;
             if (used == 2) break;
@@ -104,6 +147,14 @@ pub fn draw(bus: anytype, y: usize) void {
         }
         pixel.* = effects.mix(io, pair[0], if (used == 0) null else pair[1], mask & 0x20 != 0);
     }
+}
+
+inline fn planeColor(bus: anytype, mode: u8, plane: Plane, x: usize, y: usize) ?u16 {
+    if (plane.row) |row| {
+        const value = row[x];
+        return if (value & 0x8000 != 0) value & 0x7fff else null;
+    }
+    return background.sample(bus, mode, plane.id, x, y);
 }
 
 test "HBlank PD and same-value reference writes affect subsequent scanlines" {
