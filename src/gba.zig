@@ -360,13 +360,13 @@ pub fn pollInterrupt(self: *Self, cpu: anytype) !?u8 {
     return @as(u8, if (!waking and timer_irq) 5 else 3) + self.timing.refill(cpu.r[15], 4);
 }
 
-fn irqPending(self: *const Self) bool {
+inline fn irqPending(self: *const Self) bool {
     return half(&self.io, 0x200) & half(&self.io, 0x202) != 0;
 }
 
 const shifts = [_]u5{ 0, 6, 8, 10 };
 
-fn nextEvent(self: *const Self, limit: u8) u8 {
+inline fn nextEvent(self: *const Self, limit: u8) u8 {
     const edge: u16 = if (self.dot < 1008) 1008 else 1232;
     var left: u32 = @min(limit, edge - self.dot);
     if (self.sio.remaining != 0) left = @min(left, self.sio.remaining);
@@ -554,7 +554,7 @@ fn compareLine(self: *Self) void {
     } else self.io[4] &= ~@as(u8, 4);
 }
 
-fn tickTimers(self: *Self, cycles: u8) void {
+inline fn tickTimers(self: *Self, cycles: u8) void {
     // The prescalers share a free-running clock, even while disabled.
     const start: u32 = self.timer_phase;
     const end = start + cycles;
@@ -622,7 +622,7 @@ pub fn tick(self: *Self, cycles: u8) void {
     }
 }
 
-fn advance(self: *Self, cycles: u8) void {
+inline fn advance(self: *Self, cycles: u8) void {
     if (self.reader) |*reader| {
         if (reader.tick(cycles)) self.io[0x203] |= 0x20;
     }

@@ -85,7 +85,10 @@ fn request(self: *Dma, bus: anytype, ch: u2, event: Trigger) void {
 /// Ages every pending channel's startup delay by `cycles`. Startup overlaps
 /// other bus traffic, including another channel's startup.
 pub fn tick(self: *Dma, cycles: u8) void {
-    for (&self.channels) |*c| c.delay -|= cycles;
+    var ready = self.ready;
+    while (ready != 0) : (ready &= ready - 1) {
+        self.channels[@ctz(ready)].delay -|= cycles;
+    }
 }
 
 /// Advances one startup delay or one bus beat and returns the CPU cycles it

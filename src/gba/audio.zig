@@ -152,7 +152,7 @@ pub fn overflow(self: *Self, timer: usize, count: u32) u2 {
 
 // Sums both FIFOs into signed stereo at the 48 kHz sample rate; the volume bits
 // select 50% or 100% per channel and the routing nibble enables the outputs.
-fn mix(self: *const Self) [2]i32 {
+inline fn mix(self: *const Self) [2]i32 {
     var stereo: [2]i32 = .{ 0, 0 };
     if (!self.enabled) return stereo;
     for (self.fifo, 0..) |channel, i| {
@@ -168,7 +168,7 @@ fn mix(self: *const Self) [2]i32 {
 /// Advances the audio clock by `cycles` GBA CPU cycles and emits one 48 kHz
 /// stereo frame per sample boundary. Four CPU cycles form one PSG dot, and the
 /// remainder below four is carried in `phase` for the next call.
-pub fn tick(self: *Self, cycles: u8) void {
+pub inline fn tick(self: *Self, cycles: u8) void {
     const total = @as(u16, cycles) + self.phase;
     self.phase = @truncate(total);
     if (total < 4) return;

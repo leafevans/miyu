@@ -43,6 +43,7 @@ Changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 - Speed up GBA rendering with text-layer scanline rows, uniform window masks and a full-screen no-effect compositor. Add an ARM condition table, active-timer loops and a no-sample audio fast path.
 - Streamline GBA CPU and bus timing: group dispatch, deferred register loads, reused per-instruction state, and specialized wait/access fast paths.
 - Speed up GBA PPU scanlines with tagged palette tables, packed tile-row reads, fused text-layer compositing and cached full-line composition.
+- Optimize GBA audio, timer and DMA hot paths: unrolled PSG voices, inlined sampling and scheduling helpers, a no-sample tick fast path, and DMA startup aging over ready channels only.
 - Enable the CLI suite tests in `zig build test`.
 
 ### Fixed

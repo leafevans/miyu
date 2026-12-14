@@ -171,11 +171,11 @@ pub fn write(self: *Self, addr: u16, v: u8) void {
     }
 }
 
-fn frequency(self: *const Self, i: usize) u16 {
+inline fn frequency(self: *const Self, i: usize) u16 {
     return self.regs[i * 5 + 3] | (@as(u16, self.regs[i * 5 + 4] & 7) << 8);
 }
 
-fn period(self: *const Self, i: usize) u32 {
+inline fn period(self: *const Self, i: usize) u32 {
     if (i == 3) {
         const poly = self.regs[18];
         const divisor: u32 = @max(8, @as(u32, poly & 7) * 16);
@@ -259,28 +259,30 @@ fn sequence(self: *Self) void {
     self.frame +%= 1;
 }
 
-fn advance(self: *Self, cycles: u32, gba: ?*Gba) void {
+inline fn advance(self: *Self, cycles: u32, gba: ?*Gba) void {
     self.wave_window = @intCast(@as(u32, self.wave_window) -| cycles);
-    for (&self.voices, 0..) |*voice, i| {
-        if (!voice.active) continue;
-        var remaining = cycles;
-        while (remaining >= voice.timer) {
-            remaining -= voice.timer;
-            voice.timer = self.period(i);
-            if (i == 3) {
-                const bit = (self.lfsr ^ (self.lfsr >> 1)) & 1;
-                self.lfsr = (self.lfsr >> 1) | (bit << 14);
-                if (self.regs[18] & 8 != 0) self.lfsr = (self.lfsr & 0xffbf) | (bit << 6);
-            } else {
-                voice.phase +%= 1;
-                if (i == 2) {
-                    if (gba) |g| {
-                        if (voice.phase == 0 and g.control & 0x20 != 0) g.select(self, g.control ^ 0x40);
-                    } else self.wave_window = @intCast(2 -| remaining);
+    inline for (0..4) |i| {
+        const voice = &self.voices[i];
+        if (voice.active) {
+            var remaining = cycles;
+            while (remaining >= voice.timer) {
+                remaining -= voice.timer;
+                voice.timer = self.period(i);
+                if (i == 3) {
+                    const bit = (self.lfsr ^ (self.lfsr >> 1)) & 1;
+                    self.lfsr = (self.lfsr >> 1) | (bit << 14);
+                    if (self.regs[18] & 8 != 0) self.lfsr = (self.lfsr & 0xffbf) | (bit << 6);
+                } else {
+                    voice.phase +%= 1;
+                    if (i == 2) {
+                        if (gba) |g| {
+                            if (voice.phase == 0 and g.control & 0x20 != 0) g.select(self, g.control ^ 0x40);
+                        } else self.wave_window = @intCast(2 -| remaining);
+                    }
                 }
             }
+            voice.timer -= remaining;
         }
-        voice.timer -= remaining;
     }
     self.frame_cycles += cycles;
     if (self.frame_cycles == 8192) {
@@ -289,7 +291,7 @@ fn advance(self: *Self, cycles: u32, gba: ?*Gba) void {
     }
 }
 
-fn level(self: *const Self, i: usize, gba: ?*const Gba) i32 {
+inline fn level(self: *const Self, i: usize, gba: ?*const Gba) i32 {
     const voice = self.voices[i];
     if (i == 2) {
         const volume = (self.regs[12] >> 5) & 3;
@@ -323,7 +325,7 @@ fn pwm(sample: i32, bias: u16) i32 {
     return ((dac & -step) - (shift & -step)) * 64;
 }
 
-fn mix(self: *Self, left: i32, right: i32, gba: ?*const Gba) void {
+inline fn mix(self: *Self, left: i32, right: i32, gba: ?*const Gba) void {
     var l: i32 = 0;
     var r: i32 = 0;
     inline for (self.voices, 0..) |voice, i| {
@@ -359,7 +361,7 @@ fn mix(self: *Self, left: i32, right: i32, gba: ?*const Gba) void {
 }
 
 /// Returns true when `cycles` T-cycles would cross the next 48 kHz sample boundary.
-pub fn sampleDue(self: *const Self, cycles: u16) bool {
+pub inline fn sampleDue(self: *const Self, cycles: u16) bool {
     return self.sample_phase + @as(u32, cycles) * sample_rate >= clock;
 }
 
@@ -372,7 +374,7 @@ pub fn tick(self: *Self, cycles: u16, left: i32, right: i32) void {
 
 /// Same as `tick`, but also exchanges wave RAM with the GBA DAC bank selected by
 /// `gba` and routes the output through its SOUNDBIAS stage.
-pub fn tickWithGba(self: *Self, cycles: u16, left: i32, right: i32, gba: ?*Gba) void {
+pub inline fn tickWithGba(self: *Self, cycles: u16, left: i32, right: i32, gba: ?*Gba) void {
     var remaining: u32 = cycles;
     while (remaining != 0) {
         const to_sample = (clock - self.sample_phase + sample_rate - 1) / sample_rate;
@@ -390,7 +392,13 @@ pub fn tickWithGba(self: *Self, cycles: u16, left: i32, right: i32, gba: ?*Gba) 
 /// Advances PSG state when `sampleDue` already proved no output sample falls in
 /// `cycles`. Skips the sample-boundary division and mix, matching `tickWithGba`
 /// minus the sample that would not be produced.
-pub fn tickNoSample(self: *Self, cycles: u16, gba: ?*Gba) void {
+pub inline fn tickNoSample(self: *Self, cycles: u16, gba: ?*Gba) void {
+    const to_frame = 8192 - self.frame_cycles;
+    if (cycles < to_frame) {
+        if (self.powered) self.advance(cycles, gba);
+        self.sample_phase += @as(u32, cycles) * sample_rate;
+        return;
+    }
     var remaining: u32 = cycles;
     while (remaining != 0) {
         const step = @min(remaining, 8192 - self.frame_cycles);
