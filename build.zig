@@ -6,6 +6,14 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const llvm = b.option(bool, "llvm", "Override the default Zig code generation backend");
+    const machine = b.addModule("miyu-core", .{
+        .root_source_file = b.path("src/core.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const machine_tests = b.addTest(.{ .root_module = machine, .use_llvm = llvm });
+    b.step("test-core", "Test hardware without session features").dependOn(&b.addRunArtifact(machine_tests).step);
+
     const core = b.addModule("miyu", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,

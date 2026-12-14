@@ -7,6 +7,7 @@
 在仓库根目录运行。外部回归需要本地 ROM，图像对比另需 Pillow。
 
 ```sh
+zig build test-core
 zig build -Doptimize=ReleaseFast
 zig build test -Doptimize=ReleaseFast
 zig build bench -Doptimize=ReleaseFast
@@ -33,6 +34,8 @@ python tools/cinema.py .zig-cache/mgba/cinema/gba --bgr555
 
 `Core.initWithBios(model, rom, firmware)` 借用两份镜像，从复位状态返回。GB/GBC 经 FF50 退出启动映射，GBA 使用固件的 SWI 和 IRQ 向量。`Core.init` 仍跳过启动。
 
+固件大小：GB 256 B、GBC 2304 B、GBA 16 KiB。大对象建议在堆上分配，调用 `initInto` 或 `bootInto`。
+
 `--save` 在运行前读入存档，正常结束时原子替换。每个游戏使用独立路径，导入旧档前请备份。不传该选项不访问存档文件。GBA 自动检测 Flash 和 EEPROM，未知卡带默认 SRAM；可用 `--save-kind` 覆盖为 `none`、`sram`、`flash64`、`flash128`、`eeprom512` 或 `eeprom8k`。
 
 普通存档为原始 RAM。MBC3 时钟和带 SIIRTC 标记的卡带分别追加 20 和 24 字节的 Miyu 时钟数据，不是即时存档。`saveSize`、`loadSave` 和 `writeSave` 由调用方提供缓冲与 Unix 秒数。Flash 和 EEPROM 暂不模拟写入忙周期。
@@ -41,13 +44,15 @@ python tools/cinema.py .zig-cache/mgba/cinema/gba --bgr555
 
 ## 会话与外设
 
+`Session.init(allocator, core, budget)` 借用核心，回退预算以字节计，0 表示关闭。`tick(keys)` 按 0.25、0.5、1、2 或 4 倍速推进；`paused` 暂停，`step(keys)` 单帧，`back()` 回退。
+
 - `Session` 需调用 `deinit()`。`mode` 可选 `live`、`record`、`playback`。`Input.Movie` 只记录输入，请从相同初始状态回放。`input.combos` 和 `turbo_mask` 配置组合键与连发。
 - `save(1..9)` 和 `restore(slot)` 管理手动槽。`autosave_interval` 按帧写入槽 0。`Slots` 提供缩略图与导入导出；持久化由宿主负责。回退预算不含序列化临时缓冲。
 - `Cheats` 支持部分 GameShark、Game Genie、CodeBreaker 和 Action Replay 指令。Game Genie 需在初始化前对可写 ROM 副本调用 `patchRom`。
 - `Debugger` 提供寄存器、查看内存、单步、断点、追踪与部分反汇编。`Link` 用于本地双机，`Multiplayer` 支持 2 至 4 台 GBA。
 - `bus.mbc7` 支持倾斜和 EEPROM，`bus.printer.enabled` 启用打印机。GBA 可设置 `bus.gpio.solar` 或 `gyro`。Pocket Camera 通过 `bus.camera.image` 接受 128×112 灰度帧，即时转换，不访问系统摄像头。尚不支持无线适配器。
 
-## Phase 19–22 功能矩阵
+## 兼容性与限制
 
 | 模块 | 已验证范围 | 限制 |
 | --- | --- | --- |

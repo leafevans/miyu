@@ -7,7 +7,7 @@
 //! disable commands, game ID checks or conditional ROM patches.
 const cipher = @import("codes.zig");
 const std = @import("std");
-const Core = @import("../root.zig").Core;
+const Core = @import("../core.zig").Core;
 const Self = @This();
 
 pub const Format = enum { gb_gameshark, game_genie, codebreaker, gameshark, gameshark_raw, action_replay, action_replay_raw, gb_vba, gb_codebreaker };
@@ -443,7 +443,7 @@ pub fn apply(self: *const Self, core: *Core) void {
     }
 }
 
-test "miyu-cheats GB byte order and conditional bank patches" {
+test "GB byte order and conditional bank patches" {
     var rom: [0xc000]u8 = @splat(0);
     rom[0x4001] = 0xba;
     var set: Self = .{};
@@ -456,7 +456,7 @@ test "miyu-cheats GB byte order and conditional bank patches" {
     try std.testing.expect(core.gb.bus.read(0xc134) == 0x5a);
 }
 
-test "miyu-cheats encrypted GSA and PAR writes, CB condition and rollback" {
+test "encrypted GSA and PAR writes, CB condition and rollback" {
     var core = try Core.init(.gba, "test");
     var set: Self = .{};
     try set.load(.gameshark, "19e3e574 0c5d7b68");
@@ -474,7 +474,7 @@ test "miyu-cheats encrypted GSA and PAR writes, CB condition and rollback" {
     try std.testing.expect(bus.read16(0x02000008) == 0xffff);
 }
 
-test "miyu-cheats CB encryption, key combo, list and slide" {
+test "CB encryption, key combo, list and slide" {
     var core = try Core.init(.gba, "test");
     var set: Self = .{};
     const bus = &core.gba.bus;
@@ -494,7 +494,7 @@ test "miyu-cheats CB encryption, key combo, list and slide" {
     try std.testing.expectError(error.InvalidRange, set.load(.codebreaker, "42fffffe 0001\n00000002 0002"));
 }
 
-test "miyu-cheats PAR signed blocks, slides, pointer and button" {
+test "PAR signed blocks, slides, pointer and button" {
     var core = try Core.init(.gba, "test");
     const bus = &core.gba.bus;
     var set: Self = .{};
@@ -515,7 +515,7 @@ test "miyu-cheats PAR signed blocks, slides, pointer and button" {
     try std.testing.expectEqual(old, bus.read16(0x04000000));
 }
 
-test "miyu-cheats lists, static patch bounds and GB formats" {
+test "lists, static patch bounds and GB formats" {
     var set: Self = .{};
     var core = try Core.init(.gba, "test");
     try set.load(.gameshark_raw, "30000003 aabbccdd\n02000000 02000004\n02000008 00000000\n60000001 0000cafe\n60000002 0000aaaa");
@@ -529,7 +529,7 @@ test "miyu-cheats lists, static patch bounds and GB formats" {
     try std.testing.expectEqual(0xc124, set.codes[1].address);
 }
 
-test "miyu-cheats DEADFACE wraps both tables and keeps device keys independent" {
+test "DEADFACE wraps both tables and keeps device keys independent" {
     var set: Self = .{};
     try set.add(.gameshark_raw, "deadface 0000ffff");
     try set.add(.action_replay_raw, "deadface 0000ffff");

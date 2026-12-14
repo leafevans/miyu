@@ -4,7 +4,7 @@
 //! idle cycle can take the place of the displayed instruction.
 
 const std = @import("std");
-const Core = @import("../root.zig").Core;
+const Core = @import("../core.zig").Core;
 const Self = @This();
 
 core: *Core,
@@ -242,7 +242,7 @@ fn decodeArm(ins: *Instruction, op: u32) void {
     ins.print(".word 0x{x:0>8}", .{op});
 }
 
-test "dbg51 GB breakpoint priority, trace ownership and bounded loop" {
+test "GB breakpoint priority, trace ownership and bounded loop" {
     var rom: [0x150]u8 = @splat(0);
     @memcpy(rom[0x100..0x106], &[_]u8{ 0x3e, 42, 0x18, 0xfe, 0xcb, 0x7c });
     var core = try Core.init(.gb, &rom);
@@ -264,7 +264,7 @@ test "dbg51 GB breakpoint priority, trace ownership and bounded loop" {
     try std.testing.expectEqualStrings("bit 7, h", dbg.disassemble(0x104).text());
 }
 
-test "dbg51 GBA byte view preserves EEPROM and decodes both modes" {
+test "GBA byte view preserves EEPROM and decodes both modes" {
     const rom = [_]u8{ 42, 0, 0xa0, 0xe3, 0xfe, 0xff, 0xff, 0xea, 0xfe, 0xe7, 0, 0 };
     var core = try Core.init(.gba, &rom);
     try core.setSaveKind(.eeprom512);

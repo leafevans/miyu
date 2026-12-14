@@ -4,6 +4,8 @@ Changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+- Expose `miyu-core` for embedding without session features. Keep the existing `miyu` API and CLI.
+
 - Add special GB mappers, e-Reader, local four-player transfers, UART, JoyBus, expanded cheats and SPS/XPS/GSV exchange. Snapshot v7 replaces v6.
 - Reduce stack pressure during initialization and rewind on Windows.
 

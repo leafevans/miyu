@@ -129,7 +129,7 @@ pub const Movie = struct {
     }
 };
 
-test "miyu-input: failed branch retains the original duration" {
+test "failed branch retains the original duration" {
     var movie = Movie.init(std.testing.failing_allocator);
     defer movie.deinit();
     try movie.record(9, 0);
@@ -137,7 +137,7 @@ test "miyu-input: failed branch retains the original duration" {
     try std.testing.expectEqual(9, movie.last_frame.?);
 }
 
-test "miyu-input: chord expansion precedes frame-based turbo" {
+test "chord expansion precedes frame-based turbo" {
     var input: Self = .{
         .combos = &.{
             .{ .trigger = 0xc00, .output = 3 },
@@ -154,7 +154,7 @@ test "miyu-input: chord expansion precedes frame-based turbo" {
     try std.testing.expectEqual(3, input.resolve(3, 0xc00));
 }
 
-test "miyu-input: sparse replay, branching and malformed movies" {
+test "sparse replay, branching and malformed movies" {
     const a = std.testing.allocator;
     var movie = Movie.init(a);
     defer movie.deinit();

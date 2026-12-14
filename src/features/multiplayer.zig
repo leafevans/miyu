@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Instruction-interleaved GBA multiplayer cable. Port zero supplies the clock.
 const std = @import("std");
-const root = @import("../root.zig");
+const root = @import("../core.zig");
 const Core = root.Core;
 const Self = @This();
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 const std = @import("std");
-const Core = @import("root.zig").Core;
+const Core = @import("core.zig").Core;
 const Audio = @import("audio.zig");
 const GB = @import("gb.zig");
 const GBA = @import("gba.zig");
@@ -191,9 +191,13 @@ fn fields(io: anytype, ptr: anytype) !void {
             if (ptr.*) |*value| try fields(io, value);
         },
         .array => |a| {
-            if (a.child == u8) {
-                if (writing) return io.out.appendSlice(io.allocator, ptr);
-                @memcpy(ptr, try io.take(a.len));
+            // Frame pixels and PCM samples already have the v7 wire representation on LE.
+            if (a.child == u8 or (@import("builtin").cpu.arch.endian() == .little and
+                (a.child == u16 or a.child == i16)))
+            {
+                const bytes = std.mem.asBytes(ptr);
+                if (writing) return io.out.appendSlice(io.allocator, bytes);
+                @memcpy(bytes, try io.take(bytes.len));
             } else for (ptr) |*item| try fields(io, item);
         },
         .@"struct" => |s| {
@@ -231,7 +235,7 @@ test "snapshot round trips all models and wrapped audio" {
     const rom: [512]u8 = @splat(0);
     const core = try a.create(Core);
     defer a.destroy(core);
-    for ([_]@import("root.zig").Model{ .gb, .gbc, .gba }) |kind| {
+    for ([_]@import("core.zig").Model{ .gb, .gbc, .gba }) |kind| {
         core.* = try Core.init(kind, &rom);
         _ = try core.step();
         const audio = switch (core.*) {

@@ -67,11 +67,6 @@ pub fn main(init: std.process.Init) !void {
         }
     }
     if (state_in != null and save_path != null) return error.ConflictingSaveSources;
-    if (state_out) |dest| {
-        for ([_]?[]const u8{ args[2], bios_path, save_path, if (args.len == 5) args[4] else null }) |path| {
-            if (path != null and std.mem.eql(u8, dest, path.?)) return error.ConflictingPaths;
-        }
-    }
     const source = try cwd.readFileAlloc(init.io, args[2], arena, .limited(32 * 1024 * 1024 + 1));
     const rom = if (patch_path) |path| try miyu.Patch.apply(arena, source, try cwd.readFileAlloc(init.io, path, arena, .limited(64 * 1024 * 1024))) else source;
     const core = try arena.create(miyu.Core);
@@ -89,7 +84,6 @@ pub fn main(init: std.process.Init) !void {
     if (kind) |k| try core.setSaveKind(k);
     var loaded_size: ?usize = null;
     if (save_path) |path| {
-        if (std.mem.eql(u8, path, args[2]) or (args.len == 5 and std.mem.eql(u8, path, args[4]))) return error.ConflictingPaths;
         loaded_size = try persistence.load(init.io, arena, core, path);
     }
     if (imported) |path| {

@@ -2,7 +2,7 @@
 //! Deterministic, instruction-interleaved local cable. Both cores are borrowed;
 //! advance them only through this object until disconnecting.
 const std = @import("std");
-const root = @import("../root.zig");
+const root = @import("../core.zig");
 const Core = root.Core;
 const Sio = @import("../gba/sio.zig");
 const Self = @This();

@@ -135,7 +135,7 @@ test "WIN0 masks OBJ before blending with the bitmap below" {
 
 test "cached lines track palette, tiles, sprites, scroll and state restoration" {
     const std = @import("std");
-    const Core = @import("../root.zig").Core;
+    const Core = @import("../core.zig").Core;
     const alloc = std.testing.allocator;
     const core = try alloc.create(Core);
     defer alloc.destroy(core);

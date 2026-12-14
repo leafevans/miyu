@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 const std = @import("std");
-const Core = @import("../root.zig").Core;
+const Core = @import("../core.zig").Core;
 const Self = @This();
 
 allocator: std.mem.Allocator,
@@ -123,7 +123,7 @@ fn diff(allocator: std.mem.Allocator, old: []const u8, current: []const u8) ![]u
     return out.toOwnedSlice(allocator);
 }
 
-test "rewind46 branch, variable audio size and failed restore" {
+test "branch, variable audio size and failed restore" {
     const a = std.testing.allocator;
     var history = try init(a, 1024 * 1024);
     defer history.deinit();
@@ -156,7 +156,7 @@ test "rewind46 branch, variable audio size and failed restore" {
     try std.testing.expectError(error.RewindEmpty, history.pop(core));
 }
 
-test "rewind46 byte budget evicts oldest and clear permits reuse" {
+test "byte budget evicts oldest and clear permits reuse" {
     const a = std.testing.allocator;
     const rom: [512]u8 = @splat(0);
     const core = try a.create(Core);

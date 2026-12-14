@@ -5,9 +5,16 @@ Use Zig 0.17.1. Run these checks from the repository root:
 ```sh
 zig fmt --check build.zig build.zig.zon src
 zig build
+zig build test-core
 zig build test
 zig build test -Doptimize=ReleaseFast
 ```
+
+## Module boundaries
+
+- `src/core.zig` owns the machine API. Hardware, CPU and state code must not import `features/` or the CLI.
+- `src/features/` builds on the machine API. Import siblings directly, not through `src/root.zig`.
+- `src/root.zig` exports the full package. Keep host I/O in `src/cli/` and cross-module tests in `src/tests/`.
 
 ## Zig style
 

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
 const std = @import("std");
-const Core = @import("../root.zig").Core;
-const Frame = @import("../root.zig").Frame;
+const Core = @import("../core.zig").Core;
+const Frame = @import("../core.zig").Frame;
 const Self = @This();
 
 pub const count = 10;
@@ -120,7 +120,7 @@ pub fn importSlot(self: *Self, core: *const Core, slot: usize, data: []const u8)
     try self.replace(slot, state, std.mem.readInt(u64, data[4..12], .little), temp.frame());
 }
 
-test "miyu slots: manual saves survive automatic replacement and rewind" {
+test "manual saves survive automatic replacement and rewind" {
     const a = std.testing.allocator;
     const core = try a.create(Core);
     defer a.destroy(core);
@@ -144,7 +144,7 @@ test "miyu slots: manual saves survive automatic replacement and rewind" {
     try std.testing.expectEqual(1, try slots.frameNumber(9));
 }
 
-test "miyu slots: portable preview and transactional import" {
+test "portable preview and transactional import" {
     const a = std.testing.allocator;
     const core = try a.create(Core);
     defer a.destroy(core);

@@ -7,6 +7,7 @@
 Run from the repository root. External checks require local ROMs; image comparison also needs Pillow.
 
 ```sh
+zig build test-core
 zig build -Doptimize=ReleaseFast
 zig build test -Doptimize=ReleaseFast
 zig build bench -Doptimize=ReleaseFast
@@ -33,6 +34,8 @@ Affine references and object budgets are updated per scanline, not mid-line. `2d
 
 `Core.initWithBios(model, rom, firmware)` borrows both images and returns at reset. GB/GBC unmap firmware via FF50; GBA uses firmware SWI and IRQ vectors. `Core.init` still skips boot.
 
+Firmware sizes: GB 256 B, GBC 2304 B, GBA 16 KiB. Allocate the core on the heap and use `initInto` or `bootInto` on constrained stacks.
+
 `--save` loads at startup and atomically replaces the save on normal exit. Use a separate path per game and back up imports. Omitting it disables file access for saves. GBA detects Flash and EEPROM and defaults to SRAM. Override with `--save-kind` (`none`, `sram`, `flash64`, `flash128`, `eeprom512`, `eeprom8k`).
 
 Plain saves contain raw RAM. MBC3 RTC and SIIRTC cartridges append a Miyu-specific 20- or 24-byte clock trailer respectively. These are not save states. Use `saveSize`, `loadSave` and `writeSave` with caller-owned buffers and Unix seconds. Flash and EEPROM writes omit busy delays.
@@ -41,13 +44,15 @@ Plain saves contain raw RAM. MBC3 RTC and SIIRTC cartridges append a Miyu-specif
 
 ## Sessions and devices
 
+`Session.init(allocator, core, budget)` borrows a core and sets the rewind budget in bytes (zero disables it). `tick(keys)` runs at 0.25× to 4× speed. Set `paused`, call `step(keys)` for one frame or `back()` to rewind.
+
 - Call `Session.deinit()`. Set `mode` to `live`, `record` or `playback`. `Input.Movie` stores inputs only; replay from the same starting state. Use `input.combos` and `turbo_mask` for bindings.
 - Use slots 1–9 for manual saves. `autosave_interval` writes slot 0 in memory. `Slots` provides previews and export/import; the host persists files. Rewind budgets exclude temporary serialization buffers.
 - `Cheats` supports subsets of GameShark, Game Genie, CodeBreaker and Action Replay. Apply Game Genie with `patchRom` on a writable copy before initialization.
 - `Debugger` provides registers, memory inspection, stepping, breakpoints, tracing and partial disassembly. `Link` connects two local systems. `Multiplayer` supports 2–4 local GBA systems.
 - `bus.mbc7` handles tilt and EEPROM. Enable `bus.printer.enabled` for GB printing or `bus.gpio.solar` / `gyro` for GBA sensors. Pocket Camera accepts a 128×112 grayscale frame via `bus.camera.image`; capture is immediate. No webcam access or wireless adapter.
 
-## Phase 19–22 coverage
+## Compatibility limits
 
 | Area | Tested scope | Limits |
 | --- | --- | --- |

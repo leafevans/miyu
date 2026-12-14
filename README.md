@@ -2,49 +2,37 @@
 
 English · [简体中文](README.zh-CN.md)
 
-A headless GB, GBC and GBA emulator core for Zig 0.17.1. Run a ROM from the command line or embed `miyu` in a Zig application.
+A headless Game Boy, Game Boy Color and Game Boy Advance emulator written in Zig 0.17.1.
 
 ## Quick start
-
-Tests need no ROMs. The second command exports frame 30 of your cartridge.
 
 ```sh
 zig build test
 zig build run -Doptimize=ReleaseFast -- gbc game.gbc 30 frame.ppm
 ```
 
+Tests need no external ROM. The second command exports frame 30. By default Miyu runs one frame and skips BIOS startup.
+
 `miyu [options] gb|gbc|gba ROM [frames] [output.ppm]`
 
-Defaults to one frame and skips boot. Use `--bios FILE` for native boot (GB: 256 B, GBC: 2304 B, GBA: 16 KiB). Frames count from cartridge entry.
+| Option | Purpose |
+| --- | --- |
+| `--bios FILE` | Boot local firmware before counting frames. |
+| `--patch FILE` | Apply IPS, UPS or BPS in memory. |
+| `--save FILE` | Load battery data and replace it atomically on normal exit. |
+| `--state-out FILE` / `--state-in FILE` | Save or resume a trusted v7 machine snapshot. |
 
-## Saves
+Use a separate save per cartridge. A snapshot requires the same ROM, firmware and model. Do not combine `--state-in` with `--save`.
 
-Use `--save` for in-game progress. Miyu loads the file on startup and replaces it atomically on normal exit. Back up imported saves and use a separate path for each game.
+## Embedding
 
-```sh
-zig build run -Doptimize=ReleaseFast -- --save game.sav gba game.gba 600
-```
-
-Use `--state-out` and `--state-in` to resume the entire machine. Use trusted v7 snapshots with the same model, ROM and firmware. Do not combine `--state-in` with `--save`.
-
-```sh
-zig build run -Doptimize=ReleaseFast -- --state-out demo.state gba game.gba 10
-zig build run -Doptimize=ReleaseFast -- --state-in demo.state gba game.gba 20 replay.ppm
-```
-
-## Core API
+Choose one package module: `miyu-core` for emulation and snapshots, or `miyu` for the same API plus sessions, rewind, debugging and link play.
 
 - `Core.init(model, rom)` borrows the ROM for the lifetime of the core. Prefer heap allocation for `Core`.
 - `step()` advances one instruction or wait step. `runFrame()` advances to the next nominal frame boundary.
 - `Frame.pixels` borrows BGR555 pixels (red in bits 0–4) until the next step. `rgb24(out)` writes three bytes per pixel.
 - `setKeys(mask)` uses active-high bits from low to high: A, B, Select, Start, Right, Left, Up, Down, R, L.
 - `drainAudio(out)` returns 48 kHz stereo `i16` frames. Drain every frame. The CLI does not play audio.
-
-## Runtime controls
-
-`Session.init(allocator, core, budget)` borrows the core. Set a rewind budget in bytes or zero to disable. Use `tick(keys)`, `paused`, `step(keys)` and `back()` to play, pause, step or rewind. Speed ranges from 0.25x to 4x.
-
-`--patch FILE` applies IPS, UPS or BPS in memory. The original ROM is unchanged. See [feature notes](docs/verification.md).
 
 ## Compatibility
 
