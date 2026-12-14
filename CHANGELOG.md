@@ -4,7 +4,9 @@ Changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
-- Model protected GBA BIOS reads, SWI dispatch and DMA bus handoff. Snapshot v4 includes the BIOS prefetch latch.
+- Add session controls, rewind, movies, slots, ROM patches, cheats, debugging, local link and cartridge devices. Snapshot v5 adds peripheral state.
+
+- Model protected GBA BIOS reads, SWI dispatch and DMA bus handoff. Snapshot v5 includes the BIOS prefetch latch.
 
 - Refine ARM prefetch, timer IRQs, BIOS transfers, audio triggers and GB rendering. Add standalone SIO and replay smoke tests. Snapshot v3 replaces v2.
 

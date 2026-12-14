@@ -25,7 +25,7 @@ zig build run -Doptimize=ReleaseFast -- gbc game.gbc 30 frame.ppm
 zig build run -Doptimize=ReleaseFast -- --save game.sav gba game.gba 600
 ```
 
-用 `--state-out` 和 `--state-in` 保存或恢复整机状态。仅加载可信的 v4 即时存档，机型、ROM 和固件必须一致。`--state-in` 不能与 `--save` 同用。
+用 `--state-out` 和 `--state-in` 保存或恢复整机状态。仅加载可信的 v5 即时存档，机型、ROM 和固件必须一致。`--state-in` 不能与 `--save` 同用。
 
 ```sh
 zig build run -Doptimize=ReleaseFast -- --state-out demo.state gba game.gba 10
@@ -39,6 +39,12 @@ zig build run -Doptimize=ReleaseFast -- --state-in demo.state gba game.gba 20 re
 - `Frame.pixels` 借用 BGR555 画面（红色在低 5 位），下一步可能改写。`rgb24(out)` 每像素输出 3 字节。
 - `setKeys(mask)` 置 1 表示按下，从低位起为 A、B、Select、Start、右、左、上、下、R、L。
 - `drainAudio(out)` 输出 48 kHz 双声道 `i16` 样本，建议每帧读取。命令行不播放声音。
+
+## 运行控制
+
+`Session.init(allocator, core, budget)` 借用核心。回退预算以字节计，0 表示关闭。用 `tick(keys)` 驱动，`paused` 暂停，`step(keys)` 单帧，`back()` 回退。`speed` 支持 0.25、0.5、1、2 和 4 倍。
+
+`--patch FILE` 在内存中应用 IPS、UPS 或 BPS。原始卡带不变。详见[功能说明](docs/verification.zh-CN.md)。
 
 ## 兼容性
 

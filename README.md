@@ -25,7 +25,7 @@ Use `--save` for in-game progress. Miyu loads the file on startup and replaces i
 zig build run -Doptimize=ReleaseFast -- --save game.sav gba game.gba 600
 ```
 
-Use `--state-out` and `--state-in` to resume the entire machine. Use trusted v4 snapshots with the same model, ROM and firmware. Do not combine `--state-in` with `--save`.
+Use `--state-out` and `--state-in` to resume the entire machine. Use trusted v5 snapshots with the same model, ROM and firmware. Do not combine `--state-in` with `--save`.
 
 ```sh
 zig build run -Doptimize=ReleaseFast -- --state-out demo.state gba game.gba 10
@@ -39,6 +39,12 @@ zig build run -Doptimize=ReleaseFast -- --state-in demo.state gba game.gba 20 re
 - `Frame.pixels` borrows BGR555 pixels (red in bits 0–4) until the next step. `rgb24(out)` writes three bytes per pixel.
 - `setKeys(mask)` uses active-high bits from low to high: A, B, Select, Start, Right, Left, Up, Down, R, L.
 - `drainAudio(out)` returns 48 kHz stereo `i16` frames. Drain every frame. The CLI does not play audio.
+
+## Runtime controls
+
+`Session.init(allocator, core, budget)` borrows the core. Set a rewind budget in bytes or zero to disable. Use `tick(keys)`, `paused`, `step(keys)` and `back()` to play, pause, step or rewind. Speed ranges from 0.25x to 4x.
+
+`--patch FILE` applies IPS, UPS or BPS in memory. The original ROM is unchanged. See [feature notes](docs/verification.md).
 
 ## Compatibility
 

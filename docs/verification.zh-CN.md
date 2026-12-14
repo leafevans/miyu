@@ -22,7 +22,7 @@ python tools/cinema.py .zig-cache/mgba/cinema/gba --bgr555
 
 `stability.py` 对比连续 3600 帧与第 1800 帧重启恢复的音视频摘要及最终状态。`test_battery.py` 检查原档保护。`mgba_compare.py` 需要 Pillow 和外部 libretro mGBA 核心，对照指定帧每通道 5 位颜色，不代表完整兼容率。
 
-本地 Mooneye acceptance：66 通过、9 不支持。独立 mGBA Suite r94：6,660/6,998，排除手动视频项。即时存档 v4 与旧版不兼容，电池存档不变。
+本地 Mooneye acceptance：66 通过、9 不支持。独立 mGBA Suite r94：6,660/6,998，排除手动视频项。即时存档 v5 与旧版不兼容，电池存档不变。
 
 `bench` 预热 10 帧，取 5 组各 60 帧的单帧耗时中位数。合成负载不代表游戏性能。`regress` 需要外部 dmg-acid2 和 cgb-acid2 ROM，核对 ROM 的 SHA-256，并用 mGBA Cinema 参考图校验第 30 帧 RGB24 摘要。
 
@@ -36,7 +36,15 @@ python tools/cinema.py .zig-cache/mgba/cinema/gba --bgr555
 
 普通存档为原始 RAM。MBC3 时钟和带 SIIRTC 标记的卡带分别追加 20 和 24 字节的 Miyu 时钟数据，不是即时存档。`saveSize`、`loadSave` 和 `writeSave` 由调用方提供缓冲与 Unix 秒数。Flash 和 EEPROM 暂不模拟写入忙周期。
 
-`Core.saveState` 返回调用者拥有的缓冲，`Core.loadState` 在临时机器中校验后恢复。版本 4 按小端逐字段保存，包含有效音频队列，不嵌入 ROM 或固件。恢复需匹配机型、ROM、固件及格式版本。仅加载可信文件；BLAKE3 校验不等于来源认证。`--state-in` 不能和 `--save` 同用。
+`Core.saveState` 返回调用者拥有的缓冲，`Core.loadState` 在临时机器中校验后恢复。版本 5 按小端逐字段保存，包含有效音频队列，不嵌入 ROM 或固件。恢复需匹配机型、ROM、固件及格式版本。仅加载可信文件；BLAKE3 校验不等于来源认证。`--state-in` 不能和 `--save` 同用。
+
+## 会话与外设
+
+- `Session` 需调用 `deinit()`。`mode` 可选 `live`、`record`、`playback`。`Input.Movie` 只记录输入，请从相同初始状态回放。`input.combos` 和 `turbo_mask` 配置组合键与连发。
+- `save(1..9)` 和 `restore(slot)` 管理手动槽。`autosave_interval` 按帧写入槽 0。`Slots` 提供缩略图与导入导出；持久化由宿主负责。回退预算不含序列化临时缓冲。
+- `Cheats` 支持部分 GameShark、Game Genie、CodeBreaker 和 Action Replay 指令。Game Genie 需在初始化前对可写 ROM 副本调用 `patchRom`。
+- `Debugger` 提供寄存器、查看内存、单步、断点、追踪与部分反汇编。`Link` 仅限本地双机 GB 串口和 GBA 普通或多人模式，不包含网络和无线适配器。
+- `bus.mbc7` 支持倾斜和 EEPROM，`bus.printer.enabled` 启用打印机。GBA 可设置 `bus.gpio.solar` 或 `gyro`。摄像头、e-Reader 和完整外设时序尚不支持。
 
 ## 硬件说明
 
