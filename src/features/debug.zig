@@ -2,7 +2,6 @@
 //! Non-invasive debugger. Breakpoints match logical PC, not bank or ISA.
 //! Trace entries describe the next fetch, not retirement: an interrupt or
 //! idle cycle can take the place of the displayed instruction.
-
 const std = @import("std");
 const Core = @import("../core.zig").Core;
 const Self = @This();

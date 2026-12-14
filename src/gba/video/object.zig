@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-
 const std = @import("std");
 
 pub const Pixel = struct { color: u16, priority: u2, semi: bool };
