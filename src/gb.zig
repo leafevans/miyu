@@ -3,7 +3,7 @@
 const std = @import("std");
 const Self = @This();
 const expect = std.testing.expect;
-const Mapper = enum { plain, mbc1, mbc2, mbc3, mbc5, huc1 };
+const Mapper = enum { plain, mbc1, mbc2, mbc3, mbc5, huc1, mbc7 };
 
 audio: @import("audio.zig") = .{},
 video: @import("gb/video.zig") = .{},
@@ -11,6 +11,8 @@ rom: []const u8,
 firmware: ?[]const u8 = null,
 boot: ?[]const u8 = null,
 mapper: Mapper,
+mbc7: @import("cartridge/devices.zig").Mbc7 = .{},
+printer: @import("cartridge/devices.zig").Printer = .{},
 rumble: bool = false,
 ir_output: bool = false,
 ir_input: bool = false,
@@ -51,6 +53,7 @@ pub fn init(rom: []const u8, cgb: bool) !Self {
         5, 6 => .mbc2,
         0x0f...0x13 => .mbc3,
         0x19...0x1e => .mbc5,
+        0x22 => .mbc7,
         0xff => .huc1,
         else => return error.UnsupportedMapper,
     };
@@ -58,7 +61,7 @@ pub fn init(rom: []const u8, cgb: bool) !Self {
         .rom = rom,
         .mapper = mapper,
         .ram_enabled = mapper == .plain,
-        .ram_size = if (mapper == .mbc2) 512 else switch (rom[0x149]) {
+        .ram_size = if (mapper == .mbc2) 512 else if (mapper == .mbc7) 256 else switch (rom[0x149]) {
             1 => 0x800,
             2 => 0x2000,
             3 => 0x8000,
@@ -118,6 +121,15 @@ fn extended(self: *const Self) bool {
 }
 
 fn select(self: *Self, addr: u16, v: u8) void {
+    if (self.mapper == .mbc7) {
+        switch (addr) {
+            0...0x1fff => self.ram_enabled = v & 15 == 10,
+            0x2000...0x3fff => self.rom_bank = v & 127,
+            0x4000...0x5fff => self.ram_bank = v & 0x40,
+            else => {},
+        }
+        return;
+    }
     if (self.mapper == .plain) return;
     if (self.mapper == .mbc2) {
         if (addr < 0x4000) {
@@ -157,6 +169,11 @@ fn cartRam(self: *Self, addr: u16, value: ?u8) u8 {
         return 0xc0 | @as(u8, @intFromBool(self.ir_input));
     }
     if (!self.ram_enabled) return 0xff;
+    if (self.mapper == .mbc7) {
+        if (self.ram_bank == 0 or addr >= 0xb000) return 0xff;
+        if (value) |v| self.mbc7.write(addr, v, self.sram[0..256]);
+        return self.mbc7.read(addr);
+    }
     const bank: usize = if (self.mapper == .mbc1 and !self.ram_mode) 0 else self.ram_bank;
     if (self.mapper == .mbc3 and bank >= (if (self.extended()) @as(usize, 8) else 4)) {
         if (!self.hasClock() or bank < 8 or bank > 12) return 0xff;
@@ -437,7 +454,7 @@ pub fn tick(self: *Self, cycles: u8) void {
     if (self.serial != 0) {
         self.serial -|= cycles;
         if (self.serial == 0) {
-            self.io[1] = 255;
+            self.io[1] = if (self.printer.enabled) self.printer.transfer(self.io[1]) else 255;
             self.io[2] &= 0x7f;
             self.io[15] |= 8;
         }

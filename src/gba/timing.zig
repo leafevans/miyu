@@ -102,7 +102,7 @@ pub const Batch = struct {
                 // GPIO and EEPROM reads can have side effects.
                 const limit: usize = if (self.base == 0x0c000000) 0x1000000 else 0x2000000;
                 self.bytes = bus.rom[0..@min(limit, bus.rom.len)];
-                if (self.base == 0x08000000 and bus.rtc.enabled) self.bytes = &.{};
+                if (self.base == 0x08000000 and bus.hasGpio()) self.bytes = &.{};
             },
             else => self.bytes = &.{},
         }

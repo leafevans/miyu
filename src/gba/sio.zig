@@ -3,6 +3,8 @@
 const std = @import("std");
 const Self = @This();
 
+linked: bool = false,
+multi: [8]u8 = @splat(0xff),
 data: [4]u8 = @splat(0),
 send: [2]u8 = @splat(0),
 control: u8 = 0,
@@ -33,6 +35,10 @@ fn pins(self: *const Self) u8 {
 }
 
 pub fn read(self: *Self, offset: u16) u8 {
+    if (self.linked) {
+        if (self.mode() == .multi and offset >= 0x120 and offset <= 0x127) return self.multi[offset - 0x120];
+        if (offset == 0x128 and self.mode() != .uart) return self.control;
+    }
     return switch (offset) {
         0x120...0x123 => if (self.mode() == .normal32) self.data[offset - 0x120] else 0,
         0x128 => self.control | switch (self.mode()) {

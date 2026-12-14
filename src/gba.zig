@@ -28,6 +28,7 @@ dma: @import("gba/dma.zig") = .{},
 ewram: [0x40000]u8 = @splat(0),
 iwram: [0x8000]u8 = @splat(0),
 save: @import("gba/save.zig"),
+gpio: @import("cartridge/devices.zig").Gpio = .{},
 rtc: @import("gba/rtc.zig"),
 audio: @import("gba/audio.zig") = .{},
 vram: [0x18000]u8 = @splat(0),
@@ -88,6 +89,10 @@ pub fn read8(self: *Self, addr: u32) u8 {
 
 // Decode aligned linear accesses once. Cartridge peripherals and partial
 // reads at the end of a ROM still use the byte/halfword bus below.
+pub fn hasGpio(self: *const Self) bool {
+    return self.rtc.enabled or self.gpio.solar or self.gpio.gyro;
+}
+
 inline fn linear(self: *const Self, comptime T: type, addr: u32) ?T {
     const width = @sizeOf(T);
     const a = addr & ~@as(u32, width - 1);
@@ -95,7 +100,7 @@ inline fn linear(self: *const Self, comptime T: type, addr: u32) ?T {
         2 => self.ewram[a & 0x3ffff ..][0..width],
         3 => self.iwram[a & 0x7fff ..][0..width],
         8...13 => blk: {
-            if (self.rtc.enabled and a >= 0x080000c4 and a <= 0x080000c8) return null;
+            if (self.hasGpio() and a >= 0x080000c4 and a <= 0x080000c8) return null;
             if (a >> 24 == 13 and self.save.isEeprom(a)) return null;
             const offset = a & 0x1ffffff;
             if (offset + width > self.rom.len) return null;
@@ -110,7 +115,13 @@ inline fn linear(self: *const Self, comptime T: type, addr: u32) ?T {
 pub fn read16(self: *Self, addr: u32) u16 {
     if (self.linear(u16, addr)) |value| return value;
     if (addr >> 24 == 13 and self.save.isEeprom(addr)) return self.save.readBit();
-    if (self.rtc.enabled and addr >= 0x080000c4 and addr <= 0x080000c9) {
+    if (self.hasGpio() and addr >= 0x080000c4 and addr <= 0x080000c9) {
+        if (self.rtc.readable) switch (addr & 0xfe) {
+            0xc4 => return self.rtc.pins | ((self.gpio.read() | (if (self.rtc.enabled) self.rtc.sio else 0)) & ~self.rtc.direction),
+            0xc6 => return self.rtc.direction,
+            0xc8 => return 1,
+            else => {},
+        };
         if (self.rtc.read(addr & ~@as(u32, 1))) |v| return v;
     }
     if (addr >> 25 == 7) return @as(u16, self.read8(addr)) * 0x101;
@@ -415,7 +426,16 @@ pub fn write8(self: *Self, addr: u32, v: u8) void {
 
 pub fn write16(self: *Self, addr: u32, v: u16) void {
     if (addr >> 24 == 13 and self.save.isEeprom(addr)) return self.save.writeBit(v);
-    if (self.rtc.enabled and addr >= 0x080000c4 and addr <= 0x080000c9) return self.rtc.write(addr & ~@as(u32, 1), v);
+    if (self.hasGpio() and addr >= 0x080000c4 and addr <= 0x080000c9) {
+        if (self.rtc.enabled) self.rtc.write(addr & ~@as(u32, 1), v) else switch (addr & 0xfe) {
+            0xc4 => self.rtc.pins = @as(u8, @truncate(v)) & self.rtc.direction,
+            0xc6 => self.rtc.direction = @truncate(v & 15),
+            0xc8 => self.rtc.readable = v & 1 != 0,
+            else => {},
+        }
+        if (addr & 0xfe == 0xc4) self.gpio.write(self.rtc.pins);
+        return;
+    }
     if (addr >> 25 == 7) return self.store(addr, @truncate(v >> @as(u4, if (addr & 1 == 0) 0 else 8)));
     const a = addr & ~@as(u32, 1);
     self.store(a, @truncate(v));

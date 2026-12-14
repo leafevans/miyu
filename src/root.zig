@@ -1,6 +1,15 @@
 // SPDX-License-Identifier: MPL-2.0
 
 const std = @import("std");
+pub const Session = @import("core/session.zig");
+pub const Rewind = @import("core/rewind.zig");
+pub const Input = @import("core/input.zig");
+pub const Slots = @import("core/slots.zig");
+pub const Patch = @import("cartridge/patch.zig");
+pub const Debugger = @import("core/debug.zig");
+pub const Link = @import("core/link.zig");
+pub const Cheats = @import("core/cheats.zig");
+pub const Devices = @import("cartridge/devices.zig");
 
 pub const Model = enum { gb, gbc, gba };
 
@@ -222,6 +231,15 @@ test "RGB24 preserves channel order and expands five-bit components" {
 }
 
 test {
+    _ = Session;
+    _ = Rewind;
+    _ = Input;
+    _ = Slots;
+    _ = Patch;
+    _ = Debugger;
+    _ = Link;
+    _ = Cheats;
+    _ = Devices;
     _ = @import("tests/integration.zig");
     _ = @import("tests/gba_checks.zig");
     _ = @import("tests/video_test.zig");

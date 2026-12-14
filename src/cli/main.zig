@@ -9,6 +9,7 @@ pub fn main(init: std.process.Init) !void {
     const raw = try init.minimal.args.toSlice(arena);
     var args = raw;
     var bios_path: ?[]const u8 = null;
+    var patch_path: ?[]const u8 = null;
     var input: ?[]const u8 = null;
     var save_path: ?[]const u8 = null;
     var state_in: ?[]const u8 = null;
@@ -18,6 +19,8 @@ pub fn main(init: std.process.Init) !void {
         const option = args[1];
         if (std.mem.eql(u8, option, "--bios")) {
             bios_path = args[2];
+        } else if (std.mem.eql(u8, option, "--patch")) {
+            patch_path = args[2];
         } else if (std.mem.eql(u8, option, "--input")) {
             input = args[2];
         } else if (std.mem.eql(u8, option, "--save")) {
@@ -32,7 +35,7 @@ pub fn main(init: std.process.Init) !void {
     }
     const replay = input != null;
     if (args.len < 3 or args.len > 5) {
-        std.debug.print("usage: miyu [--bios FILE] [--input FRAME:KEYS,...] [--save FILE] [--state-in FILE] [--state-out FILE] [--save-kind TYPE] gb|gbc|gba ROM [frames] [output.ppm]\n", .{});
+        std.debug.print("usage: miyu [--bios FILE] [--patch FILE] [--input FRAME:KEYS,...] [--save FILE] [--state-in FILE] [--state-out FILE] [--save-kind TYPE] gb|gbc|gba ROM [frames] [output.ppm]\n", .{});
         return error.InvalidArguments;
     }
     const model = std.meta.stringToEnum(miyu.Model, args[1]) orelse return error.InvalidModel;
@@ -44,7 +47,8 @@ pub fn main(init: std.process.Init) !void {
             if (path != null and std.mem.eql(u8, dest, path.?)) return error.ConflictingPaths;
         }
     }
-    const rom = try cwd.readFileAlloc(init.io, args[2], arena, .limited(32 * 1024 * 1024 + 1));
+    const source = try cwd.readFileAlloc(init.io, args[2], arena, .limited(32 * 1024 * 1024 + 1));
+    const rom = if (patch_path) |path| try miyu.Patch.apply(arena, source, try cwd.readFileAlloc(init.io, path, arena, .limited(64 * 1024 * 1024))) else source;
     const core = try arena.create(miyu.Core);
     if (bios_path) |path| {
         const image = try cwd.readFileAlloc(init.io, path, arena, .limited(16385));
