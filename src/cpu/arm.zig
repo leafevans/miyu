@@ -472,9 +472,13 @@ fn thumb(s: *Cpu, bus: anytype, o: u32) !u8 {
 }
 
 pub fn step(s: *Cpu, bus: anytype) !u8 {
+    return if (s.cpsr & T != 0) s.stepMode(bus, true) else s.stepMode(bus, false);
+}
+
+pub fn stepMode(s: *Cpu, bus: anytype, comptime is_thumb: bool) !u8 {
     const pc = s.r[15];
     errdefer s.r[15] = pc;
-    if (s.cpsr & T != 0) {
+    if (is_thumb) {
         s.r[15] +%= 2;
         return s.thumb(bus, if (@hasDecl(@TypeOf(bus.*), "fetch")) bus.fetch(u16, pc) else bus.read16(pc));
     }

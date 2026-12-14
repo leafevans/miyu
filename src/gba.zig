@@ -156,28 +156,42 @@ pub fn runUntil(self: *Self, cpu: anytype, cycles: *u64, budget: u64) !void {
         const remaining = budget - (cycles.* -% start);
         const deadline = self.nextEvent(@intCast(@min(remaining, 255)));
         const single = self.irq_delay != 7 or self.irqPending() or self.wait_mask != null;
-        batch.barrier = false;
-        while (true) {
-            var view: Timing.View(Self) = .{ .bus = self, .batch = &batch };
-            const elapsed = self.executeCpu(cpu, &view) catch |err| {
-                batch.sync(self);
-                return err;
-            };
-            cycles.* +%= elapsed;
-            const due = elapsed - view.synced;
-            if (batch.barrier or single or self.timing.debt != 0 or @as(u16, batch.pending) + due >= deadline) {
-                const span = @as(u16, batch.pending) + due;
-                if (span <= 255) {
-                    if (span != 0) self.tick(@intCast(span));
-                    batch.pending = 0;
-                } else {
-                    batch.sync(self);
-                    self.tick(due);
-                }
-                break;
-            }
-            batch.pending += due;
+        if (cpu.cpsr & 0x20 != 0) {
+            try self.runBatch(cpu, cycles, &batch, deadline, single, true);
+        } else {
+            try self.runBatch(cpu, cycles, &batch, deadline, single, false);
         }
+    }
+}
+
+// A mode switch ends the specialized loop before the next instruction fetch.
+fn runBatch(self: *Self, cpu: anytype, cycles: *u64, batch: *Timing.Batch, deadline: u8, single: bool, comptime thumb: bool) !void {
+    batch.barrier = false;
+    while (true) {
+        var view: Timing.View(Self) = .{ .bus = self, .batch = batch };
+        const elapsed = self.executeCpu(cpu, &view, thumb) catch |err| {
+            batch.sync(self);
+            return err;
+        };
+        cycles.* +%= elapsed;
+        const due = elapsed - view.synced;
+        if (batch.barrier or single or self.timing.debt != 0 or (cpu.cpsr & 0x20 != 0) != thumb or @as(u16, batch.pending) + due >= deadline) {
+            const span = @as(u16, batch.pending) + due;
+            // No MMIO or pending IRQ: the deadline already accounts for every
+            // peripheral edge. Only an instruction overrun needs another lookup.
+            if (!single and !batch.barrier and span >= deadline) {
+                self.advance(deadline);
+                if (span > deadline) self.tick(@intCast(span - deadline));
+            } else if (span <= 255) {
+                if (span != 0) self.tick(@intCast(span));
+            } else {
+                batch.sync(self);
+                self.tick(due);
+            }
+            batch.pending = 0;
+            break;
+        }
+        batch.pending += due;
     }
 }
 
@@ -194,14 +208,14 @@ const swi_prefetch = 0xe3a02004;
 
 pub fn stepCpu(self: *Self, cpu: anytype) !u8 {
     var view: Timing.View(Self) = .{ .bus = self };
-    const elapsed = try self.executeCpu(cpu, &view);
+    const elapsed = try self.executeCpu(cpu, &view, null);
     if (elapsed > view.synced) self.tick(elapsed - view.synced);
     return elapsed;
 }
 
-fn executeCpu(self: *Self, cpu: anytype, view: *Timing.View(Self)) !u8 {
+fn executeCpu(self: *Self, cpu: anytype, view: *Timing.View(Self), comptime mode: ?bool) !u8 {
     const pc = cpu.r[15];
-    const elapsed = try view.execute(cpu);
+    const elapsed = try view.executeMode(cpu, mode);
     if (pc < 0x4000 and cpu.r[15] >= 0x4000) {
         // Preserve the fetch stage on BIOS exit. Our synthetic IRQ stub
         // dispatches to the handler and returns without the real epilogue.

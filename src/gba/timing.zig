@@ -191,9 +191,13 @@ pub fn View(comptime Bus: type) type {
         }
 
         pub fn execute(self: *Self, cpu: anytype) !u8 {
+            return self.executeMode(cpu, null);
+        }
+
+        pub fn executeMode(self: *Self, cpu: anytype, comptime mode: ?bool) !u8 {
             const t = &self.bus.timing;
             errdefer t.flush();
-            const base = try cpu.step(self);
+            const base = if (mode) |thumb_mode| try cpu.stepMode(self, thumb_mode) else try cpu.step(self);
             const thumb = cpu.cpsr & 0x20 != 0;
             if (self.fallthrough != cpu.r[15] or self.thumb != thumb) {
                 self.extra += t.refill(cpu.r[15], if (thumb) 2 else 4);

@@ -13,7 +13,7 @@ pub fn main(init: std.process.Init) !void {
         try out.print("{s}\n", .{args[0]});
         return out.flush();
     }
-    if (args.len != 5) return error.ExpectedModelRomWarmupFrames;
+    if (args.len < 5 or args.len > 6) return error.ExpectedModelRomWarmupFrames;
     const model = std.meta.stringToEnum(miyu.Model, args[1]) orelse return error.InvalidModel;
     const rom = try std.Io.Dir.cwd().readFileAlloc(init.io, args[2], arena, .limited(32 * 1024 * 1024 + 1));
     const warmup = try std.fmt.parseInt(u32, args[3], 10);
@@ -22,7 +22,24 @@ pub fn main(init: std.process.Init) !void {
     const core = try arena.create(miyu.Core);
     core.* = try .init(model, rom);
     var pcm: [4096][2]i16 = undefined;
-    for (0..warmup) |_| {
+    // Input changes are applied before the indexed frame, including warm-up.
+    const Event = struct { frame: u64, keys: u16 };
+    var events: std.ArrayList(Event) = .empty;
+    if (args.len == 6) {
+        var it = std.mem.tokenizeScalar(u8, args[5], ',');
+        while (it.next()) |entry| {
+            const sep = std.mem.indexOfScalar(u8, entry, ':') orelse return error.InvalidInput;
+            const frame = try std.fmt.parseInt(u64, entry[0..sep], 10);
+            if (events.items.len != 0 and events.items[events.items.len - 1].frame >= frame) return error.InvalidInput;
+            try events.append(arena, .{ .frame = frame, .keys = try std.fmt.parseInt(u16, entry[sep + 1 ..], 16) });
+        }
+    }
+    var remaining: []const Event = events.items;
+    for (0..warmup) |i| {
+        if (remaining.len != 0 and remaining[0].frame == i) {
+            core.setKeys(remaining[0].keys);
+            remaining = remaining[1..];
+        }
         _ = try core.runFrame();
         _ = core.drainAudio(&pcm);
     }
@@ -30,7 +47,11 @@ pub fn main(init: std.process.Init) !void {
     var samples: u64 = 0;
     var power: f64 = 0;
     var peak: u16 = 0;
-    for (0..frames) |_| {
+    for (0..frames) |i| {
+        if (remaining.len != 0 and remaining[0].frame == @as(u64, warmup) + i) {
+            core.setKeys(remaining[0].keys);
+            remaining = remaining[1..];
+        }
         const start = std.Io.Timestamp.now(init.io, .awake);
         _ = try core.runFrame();
         const n = core.drainAudio(&pcm);

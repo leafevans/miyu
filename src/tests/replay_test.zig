@@ -14,6 +14,27 @@ fn replay(core: *miyu.Core, samples: [][2]i16) !usize {
     return n;
 }
 
+test "ARM and Thumb exchange inside a frame matches single stepping" {
+    const core = try allocator.create(miyu.Core);
+    defer allocator.destroy(core);
+    // ARM: add r2, #1; bx r0. Thumb: add r3, #1; bx r1.
+    const rom = [_]u8{ 1, 0x20, 0x82, 0xe2, 0x10, 0xff, 0x2f, 0xe1, 1, 0x33, 8, 0x47 };
+    core.* = try .init(.gba, &rom);
+    core.gba.cpu.r[0] = 0x08000009;
+    core.gba.cpu.r[1] = 0x08000000;
+    const start = try core.saveState(allocator);
+    defer allocator.free(start);
+    _ = try core.runFrame();
+    try std.testing.expect(core.gba.cpu.r[2] > 0 and core.gba.cpu.r[3] > 0);
+    const batched = try core.saveState(allocator);
+    defer allocator.free(batched);
+    try core.loadState(allocator, start);
+    while (core.gba.cycles < 280896) _ = try core.step();
+    const scalar = try core.saveState(allocator);
+    defer allocator.free(scalar);
+    try std.testing.expectEqualSlices(u8, scalar, batched);
+}
+
 test "GBA batches match scalar execution across writable code, timers and DMA" {
     const core = try allocator.create(miyu.Core);
     defer allocator.destroy(core);
