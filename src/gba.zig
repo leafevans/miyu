@@ -4,23 +4,14 @@ const std = @import("std");
 const bios = @import("gba/bios.zig");
 const Timing = @import("gba/timing.zig");
 const Self = @This();
-
+// Frequently accessed execution state precedes the large backing stores.
 rom: []const u8,
 keypad: @import("gba/keypad.zig") = .{},
 firmware: ?[]const u8 = null,
 bios_prefetch: u32 = 0xe129f000, // Last BIOS fetch after boot.
 timing: Timing = .{},
-ewram: [0x40000]u8 = @splat(0),
-iwram: [0x8000]u8 = @splat(0),
-save: @import("gba/save.zig"),
-rtc: @import("gba/rtc.zig"),
-audio: @import("gba/audio.zig") = .{},
 affine: @import("gba/video.zig").Affine = .{},
-vram: [0x18000]u8 = @splat(0),
-palette: [0x400]u8 = @splat(0),
-oam: [0x400]u8 = @splat(0),
 io: [0x400]u8 = @splat(0),
-pixels: [240 * 160]u16 = @splat(0),
 dot: u16 = 0,
 halted: bool = false,
 stopped: bool = false,
@@ -33,6 +24,17 @@ timers_enabled: u8 = 0,
 timer_reloaded: u8 = 0,
 sio: @import("gba/sio.zig") = .{},
 dma: @import("gba/dma.zig") = .{},
+
+ewram: [0x40000]u8 = @splat(0),
+iwram: [0x8000]u8 = @splat(0),
+save: @import("gba/save.zig"),
+rtc: @import("gba/rtc.zig"),
+audio: @import("gba/audio.zig") = .{},
+vram: [0x18000]u8 = @splat(0),
+palette: [0x400]u8 = @splat(0),
+oam: [0x400]u8 = @splat(0),
+video_cache: @import("gba/video/cache.zig") = .{},
+pixels: [240 * 160]u16 = @splat(0),
 
 // ROM is borrowed. Start with the post-BIOS identity BG2/BG3 transforms.
 pub fn init(rom: []const u8) !Self {
@@ -141,6 +143,44 @@ pub fn swi(self: *Self, id: u8, regs: *[4]u32) !u32 {
     return 3;
 }
 
+/// Run to the next observable event, never past an instruction boundary.
+pub fn runUntil(self: *Self, cpu: anytype, cycles: *u64, budget: u64) !void {
+    var batch: Timing.Batch = .{};
+    const start = cycles.*;
+    while (cycles.* -% start < budget) {
+        if (try self.pollInterrupt(cpu)) |elapsed| {
+            self.tick(elapsed);
+            cycles.* +%= elapsed;
+            continue;
+        }
+        const remaining = budget - (cycles.* -% start);
+        const deadline = self.nextEvent(@intCast(@min(remaining, 255)));
+        const single = self.irq_delay != 7 or self.irqPending() or self.wait_mask != null;
+        batch.barrier = false;
+        while (true) {
+            var view: Timing.View(Self) = .{ .bus = self, .batch = &batch };
+            const elapsed = self.executeCpu(cpu, &view) catch |err| {
+                batch.sync(self);
+                return err;
+            };
+            cycles.* +%= elapsed;
+            const due = elapsed - view.synced;
+            if (batch.barrier or single or self.timing.debt != 0 or @as(u16, batch.pending) + due >= deadline) {
+                const span = @as(u16, batch.pending) + due;
+                if (span <= 255) {
+                    if (span != 0) self.tick(@intCast(span));
+                    batch.pending = 0;
+                } else {
+                    batch.sync(self);
+                    self.tick(due);
+                }
+                break;
+            }
+            batch.pending += due;
+        }
+    }
+}
+
 pub fn step(self: *Self, cpu: anytype) !u8 {
     if (try self.pollInterrupt(cpu)) |elapsed| {
         self.tick(elapsed);
@@ -154,6 +194,12 @@ const swi_prefetch = 0xe3a02004;
 
 pub fn stepCpu(self: *Self, cpu: anytype) !u8 {
     var view: Timing.View(Self) = .{ .bus = self };
+    const elapsed = try self.executeCpu(cpu, &view);
+    if (elapsed > view.synced) self.tick(elapsed - view.synced);
+    return elapsed;
+}
+
+fn executeCpu(self: *Self, cpu: anytype, view: *Timing.View(Self)) !u8 {
     const pc = cpu.r[15];
     const elapsed = try view.execute(cpu);
     if (pc < 0x4000 and cpu.r[15] >= 0x4000) {
@@ -166,7 +212,6 @@ pub fn stepCpu(self: *Self, cpu: anytype) !u8 {
         else
             0xe55ec002; // IRQ return
     }
-    if (elapsed > view.synced) self.tick(elapsed - view.synced);
     return elapsed;
 }
 
@@ -334,9 +379,9 @@ fn store(self: *Self, addr: u32, v: u8) void {
             }
             if (i >= 0x200 and i <= 0x203 and self.irq_delay == 0 and !self.irqPending()) self.irq_delay = 7;
         },
-        5 => self.palette[addr & 0x3ff] = v,
-        6 => self.vram[self.videoOffset(addr) orelse return] = v,
-        7 => self.oam[addr & 0x3ff] = v,
+        5 => self.video_cache.paletteWrite(&self.palette, addr & 0x3ff, v),
+        6 => self.video_cache.vramWrite(&self.vram, self.videoOffset(addr) orelse return, v),
+        7 => self.video_cache.store(&self.oam[addr & 0x3ff], v),
         14, 15 => self.save.write(addr, v),
         else => {},
     }

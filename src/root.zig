@@ -57,6 +57,7 @@ fn Machine(comptime Cpu: type, comptime Bus: type, comptime period: u32) type {
 
         fn runFrame(self: *@This()) !void {
             const left = period - self.cycles % period;
+            if (@hasDecl(Bus, "runUntil")) return self.bus.runUntil(&self.cpu, &self.cycles, left);
             const start = self.cycles;
             while (self.cycles -% start < left) {
                 if (@hasDecl(Bus, "idleFrame") and self.cpu.halted) {

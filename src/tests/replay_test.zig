@@ -14,6 +14,42 @@ fn replay(core: *miyu.Core, samples: [][2]i16) !usize {
     return n;
 }
 
+test "GBA batches match scalar execution across writable code, timers and DMA" {
+    const core = try allocator.create(miyu.Core);
+    defer allocator.destroy(core);
+    const rom = [_]u8{ 0x10, 0xff, 0x2f, 0xe1 }; // bx r0
+    for ([_]bool{ false, true }) |thumb| {
+        core.* = try .init(.gba, &rom);
+        const b = &core.gba.bus;
+        core.gba.cpu.r[0] = 0x03000000 | @as(u32, @intFromBool(thumb));
+        core.gba.cpu.r[1] = 0x04000100;
+        core.gba.cpu.r[3] = 0x02000000;
+        // Read timer, store result, branch back to the load.
+        if (thumb) {
+            b.write32(0x03000000, 0x601a680a);
+            b.write16(0x03000004, 0xe7fc);
+        } else {
+            b.write32(0x03000000, 0xe5912000);
+            b.write32(0x03000004, 0xe5832000);
+            b.write32(0x03000008, 0xeafffffc);
+        }
+        b.write32(0x04000100, 0x0080ff01);
+        b.write32(0x040000b0, 0x02000000);
+        b.write32(0x040000b4, 0x06000000);
+        b.write32(0x040000b8, 0xa3000001);
+        const start = try core.saveState(allocator);
+        defer allocator.free(start);
+        _ = try core.runFrame();
+        const end = try core.saveState(allocator);
+        defer allocator.free(end);
+        try core.loadState(allocator, start);
+        while (core.gba.cycles < 280896) _ = try core.step();
+        const scalar = try core.saveState(allocator);
+        defer allocator.free(scalar);
+        try std.testing.expectEqualSlices(u8, scalar, end);
+    }
+}
+
 test "HALT batches match scalar steps at VBlank and frame boundaries" {
     const core = try allocator.create(miyu.Core);
     defer allocator.destroy(core);

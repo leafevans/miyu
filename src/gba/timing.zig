@@ -80,11 +80,56 @@ fn idle(t: *Timing, cycles: u16) void {
     t.credit = @intCast(@min(limit, t.credit + cycles));
 }
 
+// A frame-local mapping references live memory, never cached instruction bytes.
+pub const Batch = struct {
+    base: u32 = 0,
+    bytes: []const u8 = &.{},
+    pending: u8 = 0,
+    barrier: bool = false,
+
+    fn map(self: *Batch, bus: anytype, addr: u32) void {
+        switch (addr >> 24) {
+            2 => {
+                self.base = addr & 0xfffc0000;
+                self.bytes = &bus.ewram;
+            },
+            3 => {
+                self.base = addr & 0xffff8000;
+                self.bytes = &bus.iwram;
+            },
+            8...13 => {
+                self.base = addr & 0xfe000000;
+                // GPIO and EEPROM reads can have side effects.
+                const limit: usize = if (self.base == 0x0c000000) 0x1000000 else 0x2000000;
+                self.bytes = bus.rom[0..@min(limit, bus.rom.len)];
+                if (self.base == 0x08000000 and bus.rtc.enabled) self.bytes = &.{};
+            },
+            else => self.bytes = &.{},
+        }
+    }
+
+    fn load(self: *Batch, bus: anytype, comptime T: type, addr: u32) ?T {
+        const size = @sizeOf(T);
+        const a = addr & ~@as(u32, size - 1);
+        if (a -% self.base >= self.bytes.len) self.map(bus, a);
+        const offset = a -% self.base;
+        if (offset >= self.bytes.len or self.bytes.len - offset < size) return null;
+        return std.mem.readInt(T, self.bytes[offset..][0..size], .little);
+    }
+
+    pub fn sync(self: *Batch, bus: anytype) void {
+        if (self.pending != 0) bus.tick(self.pending);
+        self.pending = 0;
+        self.barrier = true;
+    }
+};
+
 // Only the CPU uses this view. Bus internals and debugger reads are untimed.
 pub fn View(comptime Bus: type) type {
     return struct {
         const Self = @This();
         bus: *Bus,
+        batch: ?*Batch = null,
         fallthrough: ?u32 = null,
         thumb: bool = false,
         swi_return: bool = false,
@@ -93,17 +138,34 @@ pub fn View(comptime Bus: type) type {
         next_data: ?u32 = null,
         extra: u32 = 0,
 
+        pub fn fetch(self: *Self, comptime T: type, addr: u32) T {
+            self.beginFetch(addr, @sizeOf(T));
+            if (self.batch) |batch| {
+                if (batch.load(self.bus, T, addr)) |value| return value;
+                if (addr >> 24 == 4) batch.sync(self.bus);
+            }
+            if (addr >> 24 == 4) {
+                if (T == u16) return self.ioHalf(addr);
+                return self.ioHalf(addr) | (@as(u32, self.ioHalf(addr + 2)) << 16);
+            }
+            return if (T == u16) self.bus.read16(addr) else self.bus.read32(addr);
+        }
+
+        fn beginFetch(self: *Self, addr: u32, width: u32) void {
+            const t = &self.bus.timing;
+            self.fallthrough = addr +% width;
+            self.thumb = width == 2;
+            const ahead = addr +% (2 * width);
+            if (t.pipeline and t.next != null and t.next != ahead) t.flush();
+            self.extra = t.fetch(if (t.pipeline) ahead else addr, width) - 1;
+        }
+
         fn access(self: *Self, addr: u32, width: u32, reading: bool) void {
             const t = &self.bus.timing;
-            if (self.fallthrough == null) {
-                self.fallthrough = addr +% width;
-                self.thumb = width == 2;
-                const ahead = addr +% (2 * width);
-                if (t.pipeline and t.next != null and t.next != ahead) t.flush();
-                self.extra = t.fetch(if (t.pipeline) ahead else addr, width) - 1;
-                return;
-            }
             self.data_count += 1;
+            if (addr >> 24 == 4 or addr >> 24 == 8 or addr >> 24 == 13) {
+                if (self.batch) |batch| batch.sync(self.bus);
+            }
             const cycles = t.cost(addr, width, self.next_data == addr);
             self.next_data = addr +% width;
             self.extra += cycles - 1;
@@ -154,6 +216,7 @@ pub fn View(comptime Bus: type) type {
         }
 
         pub fn swi(self: *Self, id: u8, regs: *[4]u32) !u8 {
+            if (self.batch) |batch| batch.sync(self.bus);
             const t = &self.bus.timing;
             const resume_pc = self.fallthrough.?;
             const width: u32 = if (self.thumb) 2 else 4;
@@ -268,7 +331,7 @@ test "HLE SWI reads the service byte and resumes with a refilled ROM pipeline" {
         var bus: TestBus = .{};
         var view: View(TestBus) = .{ .bus = &bus };
         const pc = 0x08000000;
-        view.access(pc, width, true);
+        view.beginFetch(pc, width);
         const before = view.extra;
         var regs: [4]u32 = @splat(0);
         _ = try view.swi(6, &regs);
@@ -285,7 +348,7 @@ test "internal cycles break ROM continuity only without prefetch" {
         cpsr: u32 = 0,
 
         fn step(cpu: *@This(), view: *View(TestBus)) !u8 {
-            view.access(cpu.r[15], 4, true);
+            view.beginFetch(cpu.r[15], 4);
             cpu.r[15] += 4;
             return 3;
         }
@@ -307,7 +370,7 @@ test "ROM data waits only for the final prefetch clock during a block transfer" 
         var bus: TestBus = .{};
         bus.timing.configure(0x4000);
         var view: View(TestBus) = .{ .bus = &bus };
-        view.access(0x08001000, 2, true);
+        view.beginFetch(0x08001000, 2);
         for (0..beats) |i| view.access(0x08000000 - @as(u32, @intCast((beats - i) * 4)), 4, true);
         const before = view.extra;
         view.access(0x08000000, 4, true);

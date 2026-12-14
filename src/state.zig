@@ -84,6 +84,7 @@ pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void
             }
         },
     }
+    if (next.* == .gba) next.gba.bus.video_cache = .{};
     core.* = next.*;
 }
 
@@ -121,6 +122,36 @@ fn wireType(comptime T: type) type {
     const i = @typeInfo(T).int;
     return @Int(i.signedness, (i.bits + 7) / 8 * 8);
 }
+
+// v4 wire order is independent of hot/cold field placement in the bus.
+const gba_fields = [_][]const u8{
+    "keypad",
+    "bios_prefetch",
+    "timing",
+    "ewram",
+    "iwram",
+    "save",
+    "rtc",
+    "audio",
+    "affine",
+    "vram",
+    "palette",
+    "oam",
+    "io",
+    "pixels",
+    "dot",
+    "halted",
+    "stopped",
+    "irq_delay",
+    "wait_mask",
+    "pending",
+    "timer_phase",
+    "timer_reload",
+    "timers_enabled",
+    "timer_reloaded",
+    "sio",
+    "dma",
+};
 
 fn fields(io: anytype, ptr: anytype) !void {
     const T = @TypeOf(ptr.*);
@@ -160,8 +191,13 @@ fn fields(io: anytype, ptr: anytype) !void {
             } else for (ptr) |*item| try fields(io, item);
         },
         .@"struct" => |s| {
+            if (T == GBA) {
+                if (s.field_names.len != gba_fields.len + 3) @compileError("Review GBA snapshot fields");
+                inline for (gba_fields) |name| try fields(io, &@field(ptr.*, name));
+                return;
+            }
             inline for (s.field_names) |name| {
-                if (comptime (T == GB or T == GBA) and (std.mem.eql(u8, name, "rom") or std.mem.eql(u8, name, "firmware"))) continue;
+                if (comptime T == GB and (std.mem.eql(u8, name, "rom") or std.mem.eql(u8, name, "firmware"))) continue;
                 if (comptime T == Audio and std.mem.eql(u8, name, "samples")) continue;
                 if (comptime T == GB and std.mem.eql(u8, name, "boot")) {
                     var mapped = if (writing) ptr.boot != null else false;

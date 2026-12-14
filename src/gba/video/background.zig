@@ -47,6 +47,7 @@ pub const Affine = struct {
 
 fn indexed(bus: anytype, index: usize) ?u16 {
     if (index == 0) return null;
+    if (@hasField(@TypeOf(bus.*), "video_cache")) return bus.video_cache.colors[index];
     return half(&bus.palette, index * 2) & 0x7fff;
 }
 
@@ -66,7 +67,7 @@ fn text(bus: anytype, bg: usize, cnt: usize, x: usize, y: usize) ?u16 {
     const pixel = (entry & 0x3ff) * 64 + py * 8 + px;
     if (cnt & 0x80 != 0) return indexed(bus, bus.vram[(base + pixel) & 0xffff]);
     const pair = bus.vram[(base + pixel / 2) & 0xffff];
-    const nibble = if (px & 1 == 0) pair & 15 else pair >> 4;
+    const nibble = @import("cache.zig").nibble(pair, px);
     if (nibble == 0) return null;
     return indexed(bus, (entry >> 12) * 16 + nibble);
 }
@@ -92,6 +93,27 @@ fn bitmap(bus: anytype, mode: u8, x: usize, y: usize) ?u16 {
     return half(&bus.vram, page + p * 2) & 0x7fff;
 }
 
+// Unaligned loads are intentional: VRAM is byte-addressed.
+fn copyPixels(dst: []u16, bytes: []const u8) void {
+    const Lanes = @Vector(8, u16);
+    var i: usize = 0;
+    if (@import("builtin").cpu.arch.endian() == .little) {
+        while (i + 8 <= dst.len) : (i += 8) {
+            const pixels: Lanes = @bitCast(bytes[2 * i ..][0..16].*);
+            dst[i..][0..8].* = pixels & @as(Lanes, @splat(0x7fff));
+        }
+    }
+    while (i < dst.len) : (i += 1) dst[i] = half(bytes, 2 * i) & 0x7fff;
+}
+
+test "unaligned bitmap spans preserve little endian colors and scalar tails" {
+    var bytes: [35]u8 = undefined;
+    for (&bytes, 0..) |*v, i| v.* = @truncate(i * 97);
+    var out: [17]u16 = undefined;
+    copyPixels(&out, bytes[1..]);
+    for (out, 0..) |pixel, i| try std.testing.expectEqual(half(&bytes, 1 + i * 2) & 0x7fff, pixel);
+}
+
 /// Unscaled horizontal scanout. PB/PD and the page may still change each line.
 pub fn bitmapRow(bus: anytype, mode: u8, row: *[240]u16, backdrop: u16) bool {
     const origin = bus.affine.origin[0];
@@ -107,7 +129,7 @@ pub fn bitmapRow(bus: anytype, mode: u8, row: *[240]u16, backdrop: u16) bool {
         for (row, bus.vram[page + y * width ..][0..240]) |*out, index| out.* = half(&bus.palette, 2 * @as(usize, index)) & 0x7fff;
     } else {
         const start = page + y * width * 2;
-        for (row[0..width], 0..) |*out, x| out.* = half(&bus.vram, start + 2 * x) & 0x7fff;
+        copyPixels(row[0..width], bus.vram[start..]);
         @memset(row[width..], backdrop);
     }
     return true;

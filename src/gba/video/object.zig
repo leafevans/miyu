@@ -34,7 +34,7 @@ const Tiles = struct {
         const offset = (tile * 32 + (if (self.wide) pos else pos / 2)) & 0x7fff;
         const packed_pair = vram[0x10000 + offset];
         if (self.wide) return packed_pair;
-        const index = if (pos & 1 == 0) packed_pair & 15 else packed_pair >> 4;
+        const index = @import("cache.zig").nibble(packed_pair, pos);
         return if (index == 0) 0 else self.bank + index;
     }
 };
@@ -113,7 +113,7 @@ pub fn draw(bus: anytype, y: usize, pixels: *[240]?Pixel, window: *[240]bool) vo
                 window[out] = true;
             } else {
                 pixels[out] = .{
-                    .color = half(&bus.palette, 0x200 + index * 2) & 0x7fff,
+                    .color = if (@hasField(@TypeOf(bus.*), "video_cache")) bus.video_cache.colors[256 + index] else half(&bus.palette, 0x200 + index * 2) & 0x7fff,
                     .priority = priority,
                     .semi = mode == 1,
                 };

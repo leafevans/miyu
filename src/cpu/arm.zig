@@ -476,10 +476,10 @@ pub fn step(s: *Cpu, bus: anytype) !u8 {
     errdefer s.r[15] = pc;
     if (s.cpsr & T != 0) {
         s.r[15] +%= 2;
-        return s.thumb(bus, bus.read16(pc));
+        return s.thumb(bus, if (@hasDecl(@TypeOf(bus.*), "fetch")) bus.fetch(u16, pc) else bus.read16(pc));
     }
     s.r[15] +%= 4;
-    return s.arm(bus, bus.read32(pc));
+    return s.arm(bus, if (@hasDecl(@TypeOf(bus.*), "fetch")) bus.fetch(u32, pc) else bus.read32(pc));
 }
 
 const TestBus = struct {

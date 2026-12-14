@@ -5,6 +5,7 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const llvm = b.option(bool, "llvm", "Override the default Zig code generation backend");
     const core = b.addModule("miyu", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
@@ -22,6 +23,7 @@ pub fn build(b: *std.Build) void {
         const name, const source, const description = command;
         const install = comptime std.mem.eql(u8, name, "run");
         const exe = b.addExecutable(.{
+            .use_llvm = llvm,
             .name = if (install) "miyu" else name,
             .root_module = b.createModule(.{
                 .root_source_file = b.path("src/cli/" ++ source ++ ".zig"),
@@ -36,6 +38,6 @@ pub fn build(b: *std.Build) void {
         b.step(name, description).dependOn(&run.step);
     }
 
-    const tests = b.addTest(.{ .root_module = core });
+    const tests = b.addTest(.{ .root_module = core, .use_llvm = llvm });
     b.step("test", "Test the core").dependOn(&b.addRunArtifact(tests).step);
 }

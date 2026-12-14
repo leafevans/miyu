@@ -17,12 +17,21 @@ pub fn draw(bus: anytype, y: usize) void {
     const mode = io[0] & 7;
     const active = io[1] & ([_]u8{ 15, 7, 12, 4, 4, 4, 0, 0 })[mode];
     bus.affine.scanline(io, y, active);
+    if (bus.video_cache.reuse(bus, y)) return;
     if (io[0] & 0x80 != 0) return @memset(row, 0x7fff);
     const backdrop: effects.Layer = .{ .id = 5, .color = bus.palette[0] | (@as(u16, bus.palette[1] & 127) << 8) };
     const simple = io[1] & 0xe0 == 0 and io[0x50] & 0xc0 == 0;
     if (simple and io[1] & 0x10 == 0) {
         if (active == 0) return @memset(row, backdrop.color);
-        if (mode >= 3 and background.bitmapRow(bus, mode, row, backdrop.color)) return;
+        if (mode >= 3 and background.bitmapRow(bus, mode, row, backdrop.color)) {
+            const source_y = @as(u32, @bitCast(@as(i32, bus.affine.origin[0][1]))) >> 8;
+            if (source_y < (if (mode == 5) @as(u32, 128) else 160)) {
+                const stride: usize = if (mode == 3) 480 else if (mode == 4) 240 else 320;
+                const page: usize = if (mode != 3 and io[0] & 16 != 0) 0xa000 else 0;
+                bus.video_cache.bitmap(y, page + source_y * stride, stride);
+            }
+            return;
+        }
     }
 
     // Stable front-to-back order: lower BG number wins ties.
@@ -122,4 +131,39 @@ test "WIN0 masks OBJ before blending with the bitmap below" {
     b.write16(0x06014000, 0x1111);
     draw(b, 0);
     try std.testing.expectEqualSlices(u16, &.{ 0x001f, 0x3c0f }, b.pixels[0..2]);
+}
+
+test "cached lines track palette, tiles, sprites, scroll and state restoration" {
+    const std = @import("std");
+    const Core = @import("../root.zig").Core;
+    const alloc = std.testing.allocator;
+    const core = try alloc.create(Core);
+    defer alloc.destroy(core);
+    core.* = try .init(.gba, &.{ 0, 0, 0, 0 });
+    const b = &core.gba.bus;
+    b.write16(0x04000000, 0x0100);
+    b.write16(0x04000008, 0x0800);
+    b.write16(0x05000002, 31);
+    b.write16(0x06000000, 1);
+    draw(b, 0);
+    try std.testing.expectEqual(31, b.pixels[0]);
+    const saved = try core.saveState(alloc);
+    defer alloc.free(saved);
+    b.write16(0x06000000, 1);
+    try std.testing.expect(b.video_cache.reuse(b, 0));
+    b.write16(0x05000002, 42);
+    draw(b, 0);
+    try std.testing.expectEqual(42, b.pixels[0]);
+    b.write16(0x04000010, 1);
+    draw(b, 0);
+    try std.testing.expectEqual(0, b.pixels[0]);
+    b.write16(0x06000000, 0x10);
+    draw(b, 0);
+    try std.testing.expectEqual(42, b.pixels[0]);
+    b.write16(0x07000000, 0x200);
+    try std.testing.expect(b.video_cache.dirty[0] & 1 != 0);
+    try core.loadState(alloc, saved);
+    try std.testing.expect(b.video_cache.palette_dirty);
+    draw(b, 0);
+    try std.testing.expectEqual(31, b.pixels[0]);
 }
