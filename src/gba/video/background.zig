@@ -75,10 +75,70 @@ fn indexed(bus: anytype, index: usize) ?u16 {
     return color(bus, index);
 }
 
-/// Renders one scanline of a text background into `out`, tagging opaque pixels
-/// with 0x8000. Returns false for non-text layers and mosaic layers, leaving
-/// `out` untouched; the caller then falls back to `sample`.
-pub fn textRow(bus: anytype, mode: u8, bg: usize, y: usize, out: *[240]u16) bool {
+inline fn tagged(bus: anytype, comptime eight: bool, index: usize) u16 {
+    if (@hasField(@TypeOf(bus.*), "video_cache")) {
+        return if (eight) bus.video_cache.text8[index] else bus.video_cache.text4[index];
+    }
+    if (index == 0 or (!eight and index & 15 == 0)) return 0;
+    return 0x8000 | color(bus, index);
+}
+
+inline fn emitTile(
+    comptime over: bool,
+    comptime eight: bool,
+    comptime direct: bool,
+    bus: anytype,
+    out: *[240]u16,
+    prio: ?*[240]u8,
+    priority: u2,
+    x: usize,
+    n: usize,
+    px0: usize,
+    comptime flip: bool,
+    start: usize,
+    palette: usize,
+) void {
+    for (0..n) |i| {
+        const at = x + i;
+        if (over and out[at] & 0x8000 != 0) continue;
+        const px = if (flip) 7 - (px0 + i) else px0 + i;
+        const index = if (eight)
+            (if (direct) bus.vram[start + px] else bus.vram[(start + px) & 0xffff])
+        else
+            palette + cache.nibble(if (direct) bus.vram[start + (px >> 1)] else bus.vram[(start + (px >> 1)) & 0xffff], px);
+        const value = tagged(bus, eight, index);
+        if (over) {
+            if (value & 0x8000 != 0) {
+                out[at] = value;
+                prio.?[at] = priority;
+            }
+        } else out[at] = value;
+    }
+}
+
+inline fn emitRow(
+    comptime over: bool,
+    comptime eight: bool,
+    comptime direct: bool,
+    bus: anytype,
+    out: *[240]u16,
+    prio: ?*[240]u8,
+    priority: u2,
+    x: usize,
+    n: usize,
+    px0: usize,
+    flip: bool,
+    start: usize,
+    palette: usize,
+) void {
+    if (flip) {
+        emitTile(over, eight, direct, bus, out, prio, priority, x, n, px0, true, start, palette);
+    } else {
+        emitTile(over, eight, direct, bus, out, prio, priority, x, n, px0, false, start, palette);
+    }
+}
+
+fn rasterTextRow(comptime over: bool, bus: anytype, mode: u8, bg: usize, y: usize, out: *[240]u16, prio: ?*[240]u8, priority: u2) bool {
     if (!(mode == 0 or (mode == 1 and bg < 2))) return false;
     const cnt: usize = half(&bus.io, 8 + bg * 2);
     if (cnt & 0x40 != 0) return false;
@@ -97,31 +157,45 @@ pub fn textRow(bus: anytype, mode: u8, bg: usize, y: usize, out: *[240]u16) bool
         const block = ((u >> 8) & wide) + v_block;
         const screen = (screen_base + block) & 31;
         const entry: usize = half(&bus.vram, screen * 2048 + (row_base + ((u >> 3) & 31)) * 2);
-        const flip: usize = if (entry & 0x400 != 0) 7 else 0;
+        const flip = entry & 0x400 != 0;
         const py = y_base ^ (if (entry & 0x800 != 0) @as(usize, 7) else 0);
         const tile = entry & 0x3ff;
         const px0 = u & 7;
         const n = @min(240 - x, 8 - px0);
         if (eight) {
             const start = char_base + tile * 64 + py * 8;
-            for (0..n) |i| {
-                const px = (px0 + i) ^ flip;
-                const index = bus.vram[(start + px) & 0xffff];
-                out[x + i] = if (index == 0) 0 else 0x8000 | color(bus, index);
+            if (start + 8 <= 0x10000) {
+                emitRow(over, true, true, bus, out, prio, priority, x, n, px0, flip, start, 0);
+            } else {
+                emitRow(over, true, false, bus, out, prio, priority, x, n, px0, flip, start, 0);
             }
         } else {
             const start = char_base + tile * 32 + py * 4;
             const palette = (entry >> 12) * 16;
-            for (0..n) |i| {
-                const px = (px0 + i) ^ flip;
-                const index = cache.nibble(bus.vram[(start + (px >> 1)) & 0xffff], px);
-                out[x + i] = if (index == 0) 0 else 0x8000 | color(bus, palette + index);
+            if (start + 4 <= 0x10000) {
+                emitRow(over, false, true, bus, out, prio, priority, x, n, px0, flip, start, palette);
+            } else {
+                emitRow(over, false, false, bus, out, prio, priority, x, n, px0, flip, start, palette);
             }
         }
         x += n;
         u += n;
     }
     return true;
+}
+
+/// Renders one scanline of a text background into `out`, tagging opaque pixels
+/// with 0x8000. Returns false for non-text layers and mosaic layers, leaving
+/// `out` untouched; the caller then falls back to `sample`.
+pub fn textRow(bus: anytype, mode: u8, bg: usize, y: usize, out: *[240]u16) bool {
+    return rasterTextRow(false, bus, mode, bg, y, out, null, 0);
+}
+
+/// Renders a text layer over pixels that are still transparent in `out`.
+/// Opaque pixels receive their layer priority; covered pixels are skipped
+/// before the tile palette lookup.
+pub fn textRowOver(bus: anytype, mode: u8, bg: usize, y: usize, out: *[240]u16, prio: *[240]u8, priority: u2) bool {
+    return rasterTextRow(true, bus, mode, bg, y, out, prio, priority);
 }
 
 fn text(bus: anytype, bg: usize, cnt: usize, x: usize, y: usize) ?u16 {

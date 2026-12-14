@@ -15,6 +15,7 @@ const Plane = struct {
     priority: u2,
     row: ?*const [240]u16 = null,
 };
+const TextPlane = struct { id: usize, priority: u2 };
 // Background layers enabled per DISPCNT display mode.
 const layer_mask = [8]u8{ 15, 7, 12, 4, 4, 4, 0, 0 };
 
@@ -47,6 +48,57 @@ pub fn draw(bus: anytype, y: usize) void {
         }
     }
 
+    var sprites: [240]?object.Pixel = @splat(null);
+    const obj_window_enabled = io[1] & 0x80 != 0;
+    var window: [240]bool = undefined;
+    if (obj_window_enabled) @memset(&window, false);
+    if (io[1] & 0x10 != 0) object.draw(bus, y, &sprites, &window);
+    const uniform = effects.uniformMask(io, y);
+    const no_effects = io[0x50] & 0xc0 == 0 and io[0x51] & 0x3f == 0;
+    // Compose text layers directly from their tagged pixels. Higher-priority
+    // layers write first; lower layers skip covered pixels before looking them
+    // up, and sprites are merged once at the end.
+    if (no_effects and (mode == 0 or (mode == 1 and active & 0x0c == 0))) {
+        if (uniform) |mask| {
+            if (mask & 0x1f == 0x1f) {
+                var text_planes: [4]TextPlane = undefined;
+                var text_count: usize = 0;
+                var usable = true;
+                for (0..4) |id| {
+                    if (active & (@as(u8, 1) << @intCast(id)) == 0) continue;
+                    if (io[8 + 2 * id] & 0x40 != 0) {
+                        usable = false;
+                        break;
+                    }
+                    const priority: u2 = @truncate(io[8 + 2 * id]);
+                    var pos = text_count;
+                    while (pos > 0 and text_planes[pos - 1].priority > priority) : (pos -= 1) {
+                        text_planes[pos] = text_planes[pos - 1];
+                    }
+                    text_planes[pos] = .{ .id = id, .priority = priority };
+                    text_count += 1;
+                }
+                if (usable) {
+                    var bg: [240]u16 = @splat(0);
+                    var bg_priority: [240]u8 = undefined;
+                    for (text_planes[0..text_count]) |plane| {
+                        _ = background.textRowOver(bus, mode, plane.id, y, &bg, &bg_priority, plane.priority);
+                    }
+                    for (row, 0..) |*pixel, x| {
+                        const bg_color = bg[x];
+                        var color = if (bg_color & 0x8000 != 0) bg_color & 0x7fff else backdrop.color;
+                        const priority: u3 = if (bg_color & 0x8000 != 0) @intCast(bg_priority[x]) else 4;
+                        if (sprites[x]) |s| {
+                            if (@as(u3, s.priority) <= priority) color = s.color;
+                        }
+                        pixel.* = color;
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
     // Text layers are rasterised once per scanline as tagged rows.
     var rows: [4][240]u16 = undefined;
     var have_row: [4]bool = @splat(false);
@@ -70,18 +122,18 @@ pub fn draw(bus: anytype, y: usize) void {
         count += 1;
     }
 
-    var sprites: [240]?object.Pixel = @splat(null);
-    var window: [240]bool = @splat(false);
-    if (io[1] & 0x10 != 0) object.draw(bus, y, &sprites, &window);
-    const uniform = effects.uniformMask(io, y);
     var masks: [240]u8 = undefined;
     if (uniform == null) {
         if (io[1] & 0xe0 != 0) {
-            for (0..240) |x| masks[x] = effects.mask(io, x, y, window[x]);
+            if (obj_window_enabled) {
+                for (0..240) |x| masks[x] = effects.mask(io, x, y, window[x]);
+            } else {
+                for (0..240) |x| masks[x] = effects.mask(io, x, y, false);
+            }
         } else @memset(&masks, 0x3f);
     }
     // With no color effect and no second target, the first opaque layer wins.
-    if (io[0x50] & 0xc0 == 0 and io[0x51] & 0x3f == 0) {
+    if (no_effects) {
         if (uniform) |mask| {
             if (mask & 0x1f == 0x1f) {
                 for (row, 0..) |*pixel, x| {

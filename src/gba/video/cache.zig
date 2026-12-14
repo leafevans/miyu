@@ -23,6 +23,11 @@ pages: [96][5]u32 = @splat(@splat(0)),
 lines: [160]Line = undefined,
 /// BGR555 palette mirror read by background and object sampling.
 colors: [512]u16 = undefined,
+/// Tagged colors for 4bpp text lookups; palette indices whose low nibble is
+/// zero are transparent.
+text4: [512]u16 = undefined,
+/// Tagged colors for 8bpp text lookups; only palette index zero is transparent.
+text8: [512]u16 = undefined,
 /// Set when palette memory changed and `colors` must be reloaded.
 palette_dirty: bool = true,
 
@@ -63,7 +68,11 @@ pub fn store(self: *Self, dest: *u8, value: u8) void {
 pub fn paletteWrite(self: *Self, palette: *[1024]u8, offset: usize, value: u8) void {
     if (palette[offset] == value) return;
     self.store(&palette[offset], value);
-    self.colors[offset / 2] = std.mem.readInt(u16, palette[offset & ~@as(usize, 1) ..][0..2], .little) & 0x7fff;
+    const index = offset / 2;
+    const color = std.mem.readInt(u16, palette[offset & ~@as(usize, 1) ..][0..2], .little) & 0x7fff;
+    self.colors[index] = color;
+    self.text8[index] = if (index == 0) 0 else 0x8000 | color;
+    self.text4[index] = if (index & 15 == 0) 0 else 0x8000 | color;
 }
 
 /// Reports whether line `y` can reuse its cached pixels.
@@ -75,7 +84,12 @@ pub fn paletteWrite(self: *Self, palette: *[1024]u8, offset: usize, value: u8) v
 /// general state.
 pub fn reuse(self: *Self, bus: anytype, y: usize) bool {
     if (self.palette_dirty) {
-        for (&self.colors, 0..) |*color, i| color.* = std.mem.readInt(u16, bus.palette[2 * i ..][0..2], .little) & 0x7fff;
+        for (&self.colors, 0..) |*color, i| {
+            const value = std.mem.readInt(u16, bus.palette[2 * i ..][0..2], .little) & 0x7fff;
+            color.* = value;
+            self.text8[i] = if (i == 0) 0 else 0x8000 | value;
+            self.text4[i] = if (i & 15 == 0) 0 else 0x8000 | value;
+        }
         self.palette_dirty = false;
     }
     const bits = &self.dirty[y / 32];
@@ -94,7 +108,7 @@ pub fn reuse(self: *Self, bus: anytype, y: usize) bool {
 /// Returns the palette index of pixel column `x` in a 4bpp tile byte.
 ///
 /// The low nibble holds the left pixel, so an even `x` selects it.
-pub fn nibble(byte: u8, x: usize) u8 {
+pub inline fn nibble(byte: u8, x: usize) u8 {
     return (byte >> @as(u3, @intCast((x & 1) * 4))) & 15;
 }
 
