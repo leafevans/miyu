@@ -7,27 +7,51 @@ const std = @import("std");
 const Self = @This();
 
 const Fifo = struct {
-    data: [32]i8 = @splat(0),
-    head: u5 = 0,
-    len: u8 = 0,
-    // Last sample handed to the mixer; it is held while the FIFO runs dry.
+    /// Eight 32-bit words written by the CPU or DMA. The ring advances its
+    /// write index on every write, overwriting the oldest word when full.
+    data: [8]u32 = @splat(0),
+    write: u3 = 0,
+    read: u3 = 0,
+    /// Word currently being played and bytes left in it.
+    internal: u32 = 0,
+    remaining: u8 = 0,
+    // Last byte handed to the mixer; cleared to zero when the FIFO runs dry.
     sample: i8 = 0,
+    /// FIFO IO latch used to compose 8/16-bit writes into 32-bit words: every
+    /// FIFO access is funnelled through the 32-bit write path.
+    io_word: u32 = 0,
 
-    // A full FIFO drops the write; the sound DMA refills it at half capacity.
-    fn push(self: *Fifo, value: u8) void {
-        if (self.len == self.data.len) return;
-        self.data[self.head +% @as(u5, @truncate(self.len))] = @bitCast(value);
-        self.len += 1;
+    fn words(self: *const Fifo) u8 {
+        const w: u8 = self.write;
+        const r: u8 = self.read;
+        return if (w >= r) w - r else 8 - r + w;
     }
 
+    fn pushWord(self: *Fifo, word: u32) void {
+        self.data[self.write] = word;
+        self.write +%= 1;
+    }
+
+    // One timer overflow consumes one byte. A fresh word is popped only when
+    // the previous one is exhausted; an empty FIFO feeds silence.
     fn consume(self: *Fifo, count: u32) void {
-        // Only the last sample of a batch reaches the mixer, and that sample is
-        // held while the FIFO is empty.
-        const n: u8 = @intCast(@min(count, self.len));
-        if (n == 0) return;
-        self.head +%= @truncate(n);
-        self.sample = self.data[self.head -% 1];
-        self.len -= n;
+        var n = count;
+        while (n != 0) : (n -= 1) {
+            if (self.remaining == 0) {
+                if (self.words() == 0) {
+                    // The internal word is shifted to zero after its fourth byte;
+                    // a dry FIFO therefore feeds silence, not the last sample.
+                    self.sample = 0;
+                    return;
+                }
+                self.internal = self.data[self.read];
+                self.read +%= 1;
+                self.remaining = 4;
+            }
+            self.sample = @bitCast(@as(u8, @truncate(self.internal)));
+            self.internal >>= 8;
+            self.remaining -= 1;
+        }
     }
 };
 
@@ -35,7 +59,7 @@ const Psg = @import("../audio.zig");
 
 /// GB PSG state, silent until SOUNDCNT_X enables it.
 psg: Psg = .{ .powered = false, .regs = @splat(0), .gba_style = true },
-/// One 32-byte FIFO per Direct Sound channel.
+/// One eight-word (32-byte) FIFO per Direct Sound channel.
 fifo: [2]Fifo = @splat(.{}),
 /// True while the SOUNDCNT_X master enable (bit 7) is set.
 enabled: bool = false,
@@ -94,13 +118,47 @@ pub fn read(self: *Self, offset: u16) u8 {
 /// Writes sound register `offset` (an IO offset in 0x0060..0x00A7). While the
 /// SOUNDCNT_X master enable is clear only SOUNDCNT_H, SOUNDCNT_X, SOUNDBIAS,
 /// wave RAM and the FIFOs accept data; the PSG-backed registers ignore writes.
+/// Pushes one 32-bit word into FIFO `channel` (0 = A, 1 = B), always advancing
+/// the write index even when the ring is full.
+pub fn writeFifoWord(self: *Self, channel: usize, word: u32) void {
+    const c = &self.fifo[channel];
+    c.io_word = word;
+    c.pushWord(word);
+}
+
+/// Halfword FIFO write: the other half comes from the last written FIFO word.
+pub fn writeFifoHalf(self: *Self, channel: usize, high: bool, value: u16) void {
+    const c = &self.fifo[channel];
+    const word = if (high)
+        (c.io_word & 0xffff) | (@as(u32, value) << 16)
+    else
+        (c.io_word & 0xffff0000) | value;
+    c.io_word = word;
+    c.pushWord(word);
+}
+
+fn writeFifoByte(self: *Self, channel: usize, lane: u2, value: u8) void {
+    const c = &self.fifo[channel];
+    const shift: u5 = @as(u5, lane) * 8;
+    c.io_word = (c.io_word & ~(@as(u32, 0xff) << shift)) | (@as(u32, value) << shift);
+    c.pushWord(c.io_word);
+}
+
 pub fn write(self: *Self, offset: u16, v: u8) void {
     switch (offset) {
         0x82 => self.volume = v & 0x0f,
         0x83 => {
             self.routing = v & 0x77;
-            if (v & 0x08 != 0) self.fifo[0] = .{};
-            if (v & 0x80 != 0) self.fifo[1] = .{};
+            // Only the FIFO read/write indices are reset; the partial word
+            // and last samples stay in place.
+            if (v & 0x08 != 0) {
+                self.fifo[0].write = 0;
+                self.fifo[0].read = 0;
+            }
+            if (v & 0x80 != 0) {
+                self.fifo[1].write = 0;
+                self.fifo[1].read = 0;
+            }
         },
         0x84 => {
             self.enabled = v & 0x80 != 0;
@@ -114,7 +172,10 @@ pub fn write(self: *Self, offset: u16, v: u8) void {
         0x88 => self.dac.bias = (self.dac.bias & 0xff00) | (v & 0xfe),
         0x89 => self.dac.bias = (self.dac.bias & 0xff) | (@as(u16, v & 0xc3) << 8),
         0x90...0x9f => self.dac.cpu_wave[offset - 0x90] = v,
-        0xa0...0xa7 => self.fifo[(offset - 0xa0) / 4].push(v),
+        0xa0...0xa7 => {
+            const ch: usize = if (offset >= 0xa4) 1 else 0;
+            self.writeFifoByte(ch, @truncate(offset & 3), v);
+        },
         else => {
             if (!self.enabled) return;
             const addr = address(offset);
@@ -136,16 +197,21 @@ pub fn write(self: *Self, offset: u16, v: u8) void {
 }
 
 /// Applies `count` overflows of timer 0 or 1: each FIFO routed to that timer
-/// consumes one sample per overflow, and the returned two-bit mask (bit 0 FIFO
-/// A, bit 1 FIFO B) marks each FIFO at or below half capacity for DMA refill.
+/// consumes one byte per overflow, and the returned two-bit mask (bit 0 FIFO
+/// A, bit 1 FIFO B) marks each FIFO that requested a DMA refill. The DMA
+/// request fires when fewer than four unread words remain, checked before
+/// loading the word for the current overflow.
 pub fn overflow(self: *Self, timer: usize, count: u32) u2 {
     if (!self.enabled or timer > 1 or count == 0) return 0;
     var requests: u2 = 0;
     for (&self.fifo, 0..) |*channel, i| {
         const route = self.routing >> @intCast(i * 4);
         if (route & 3 == 0 or (route >> 2) & 1 != timer) continue;
-        channel.consume(count);
-        if (channel.len <= 16) requests |= @as(u2, 1) << @intCast(i);
+        var n = count;
+        while (n != 0) : (n -= 1) {
+            if (channel.words() < 4) requests |= @as(u2, 1) << @intCast(i);
+            channel.consume(1);
+        }
     }
     return requests;
 }
@@ -158,7 +224,8 @@ inline fn mix(self: *const Self) [2]i32 {
     for (self.fifo, 0..) |channel, i| {
         const route = self.routing >> @intCast(i * 4);
         const full = self.volume & (@as(u8, 4) << @intCast(i)) != 0;
-        const pcm = @as(i32, channel.sample) * @as(i32, if (full) 256 else 128);
+        // (sample << 2) >> !volumeChA, added before SOUNDBIAS.
+        const pcm = @as(i32, channel.sample) * @as(i32, if (full) 4 else 2);
         if (route & 2 != 0) stereo[0] += pcm;
         if (route & 1 != 0) stereo[1] += pcm;
     }
@@ -178,7 +245,8 @@ pub inline fn tick(self: *Self, cycles: u8) void {
         return;
     }
     const pcm = self.mix();
-    self.psg.psg_shift = 2 -| @as(u2, @truncate(self.volume));
+    // sampleLeft >>= (4 - audio->volume); volume = SOUNDCNT_H bits 0-1.
+    self.psg.psg_shift = 4 - @as(u3, @intCast(self.volume & 3));
     self.psg.tickWithGba(dots, pcm[0], pcm[1], &self.dac);
 }
 
@@ -223,7 +291,7 @@ test "64-sample wave swaps the CPU bank at wrap and honors forced volume" {
     try std.testing.expectEqual(0, a.read(0x90));
     a.write(0x90, 0x12);
     a.tick(96);
-    try std.testing.expectEqual([2]i16{ 5632, 5632 }, a.psg.samples[0]);
+    try std.testing.expectEqual([2]i16{ 8448, 8448 }, a.psg.samples[0]);
     a.tick(160);
     try std.testing.expectEqual(0xa0, a.read(0x70));
     try std.testing.expectEqual(0x12, a.psg.wave[0]);
@@ -233,42 +301,81 @@ test "64-sample wave swaps the CPU bank at wrap and honors forced volume" {
     try std.testing.expectEqual(0x80, a.read(0x70));
 }
 
-test "SOUNDBIAS quantizes signed stereo and clips before removing bias" {
+test "SOUNDBIAS applies bias clamp and 48x scaling" {
+    const psg = @import("../audio.zig");
+    try std.testing.expectEqual(@as(i16, 24528), psg.applyBias(600, 0x200));
+    try std.testing.expectEqual(@as(i16, -24576), psg.applyBias(-600, 0x200));
+    try std.testing.expectEqual(@as(i16, 28800), psg.applyBias(600, 0));
+    try std.testing.expectEqual(@as(i16, 0), psg.applyBias(-600, 0));
+    try std.testing.expectEqual(@as(i16, 1344), psg.applyBias(28, 0x80));
     var a: Self = .{};
     a.write(0x84, 0x80);
-    a.write(0x83, 0x12);
+    a.write(0x83, 0x12); // FIFO A feeds the left output, FIFO B the right.
+    a.write(0x82, 0x0c); // Both FIFOs at 100%, PSG at 25% but silent.
     a.fifo[0].sample = 7;
     a.fifo[1].sample = -7;
-    for ([_]i16{ 896, 768, 512, 0 }, 0..) |positive, i| {
-        a.write(0x89, 2 | (@as(u8, @intCast(i)) << 6));
-        a.tick(176);
-        a.tick(176);
-        try std.testing.expectEqual([2]i16{ positive, if (i == 0) -896 else -1024 }, a.psg.samples[i]);
-    }
+    a.write(0x88, 0x80); // SOUNDBIAS level 128, resolution 0.
     a.write(0x89, 0);
     a.tick(176);
     a.tick(176);
-    try std.testing.expectEqual([2]i16{ 896, 0 }, a.psg.samples[4]);
+    var out: [4][2]i16 = undefined;
+    const n = a.drain(&out);
+    try std.testing.expectEqual(@as(usize, 1), n);
+    try std.testing.expectEqual([2]i16{ 1344, -1344 }, out[0]);
+    // Resolution bits re-rate the hardware DAC; this 48 kHz model keeps the
+    // same per-sample value while they are set.
+    a.write(0x89, 0xc0);
+    a.tick(176);
+    a.tick(176);
+    const m = a.drain(&out);
+    try std.testing.expectEqual(@as(usize, 1), m);
+    try std.testing.expectEqual([2]i16{ 1344, -1344 }, out[0]);
 }
 
-test "GBA FIFO half-full DMA requests, wraparound and reset" {
+test "GBA FIFO word ring requests DMA and overwrites when full" {
     var a: Self = .{};
     a.write(0x84, 0x80);
+    a.write(0x83, 0x33); // Both FIFOs routed to both outputs on timer 0.
+    for (0..5) |i| a.writeFifoWord(0, 0x04030201 + @as(u32, @intCast(i)) * 0x04040404);
+    try std.testing.expectEqual(@as(u8, 5), a.fifo[0].words());
+    // FIFO B is empty and requests on every overflow (words < 4). FIFO A has
+    // five words, so it stays quiet until two words have been popped.
+    for (0..5) |_| try std.testing.expectEqual(@as(u2, 2), a.overflow(0, 1));
+    try std.testing.expectEqual(@as(u2, 3), a.overflow(0, 1));
+    try std.testing.expectEqual(@as(i8, 6), a.fifo[0].sample);
+    // A byte write to a FIFO register goes through the IO latch and pushes a
+    // whole 32-bit word, composing it into the 32-bit write path.
+    a.write(0xa4, 0x55);
+    try std.testing.expectEqual(@as(u32, 0x00000055), a.fifo[1].io_word);
+    a.write(0x83, 0x80); // Reset B's indices before the wrap test.
+    // Eight words wrap the write index onto the read index, leaving the ring
+    // empty; a ninth word overwrites the oldest and advances it.
+    for (0..8) |i| a.writeFifoWord(1, @intCast(i + 1));
+    try std.testing.expectEqual(@as(u8, 0), a.fifo[1].words());
+    a.writeFifoWord(1, 99);
+    try std.testing.expectEqual(@as(u8, 1), a.fifo[1].words());
+    try std.testing.expectEqual(@as(u32, 99), a.fifo[1].data[a.fifo[1].read]);
+    // Reset bits only clear the read/write indices; current state stays.
+    a.fifo[1].sample = 77;
+    a.write(0x83, 0x80);
+    try std.testing.expectEqual(@as(u3, 0), a.fifo[1].write);
+    try std.testing.expectEqual(@as(u3, 0), a.fifo[1].read);
+    try std.testing.expectEqual(@as(i8, 77), a.fifo[1].sample);
     a.write(0x83, 0x31);
-    for (0..32) |i| a.write(0xa0, @intCast(i));
-    a.write(0xa0, 99);
-    try std.testing.expectEqual(2, a.overflow(0, 15));
-    try std.testing.expectEqual(3, a.overflow(0, 1));
-    try std.testing.expectEqual(15, a.fifo[0].sample);
-    a.write(0xa3, 0xff);
-    try std.testing.expectEqual(3, a.overflow(0, 17));
-    try std.testing.expectEqual(-1, a.fifo[0].sample);
-    a.write(0x83, 0x39);
     try std.testing.expectEqual(0x31, a.read(0x83));
-    try std.testing.expectEqual(0, a.fifo[0].sample);
+    // A dry FIFO outputs silence: the internal word shifts to zero after the
+    // fourth byte instead of holding the last sample.
+    var dry: Self = .{};
+    dry.write(0x84, 0x80);
+    dry.write(0x83, 0x03);
+    dry.writeFifoWord(0, 0x04030201);
+    for (0..4) |_| _ = dry.overflow(0, 1);
+    try std.testing.expectEqual(@as(i8, 4), dry.fifo[0].sample);
+    _ = dry.overflow(0, 1);
+    try std.testing.expectEqual(@as(i8, 0), dry.fifo[0].sample);
 }
 
-test "GBA Direct Sound timers, signed stereo and fractional clock" {
+test "GBA Direct Sound timers, stereo levels and fractional clock" {
     var a: Self = .{};
     a.write(0x83, 0x52);
     a.write(0xa0, 0x80);
@@ -278,11 +385,77 @@ test "GBA Direct Sound timers, signed stereo and fractional clock" {
     a.write(0x82, 4);
     try std.testing.expectEqual(1, a.overflow(0, 1));
     try std.testing.expectEqual(2, a.overflow(1, 1));
-    try std.testing.expectEqual([2]i32{ -32768, 8192 }, a.mix());
+    // Direct Sound: full A is sample << 2, half B is (sample << 2) >> 1.
+    try std.testing.expectEqual([2]i32{ -512, 128 }, a.mix());
     a.tick(255);
     a.tick(1);
     try std.testing.expectEqual(0, a.phase);
     for (0..64) |_| a.tick(128);
     var frames: [64][2]i16 = undefined;
     try std.testing.expect(a.drain(&frames) > 0);
+}
+
+test "GBA PSG levels are unipolar and SOUNDCNT_H scales in eighths" {
+    var a: Self = .{};
+    a.write(0x84, 0x80);
+    a.write(0x80, 0x77); // NR50: both gains 7 (1+7 = x8)
+    a.write(0x81, 0x11); // NR51: channel 1 on both outputs
+    a.write(0x82, 2); // PSG volume 100% -> shift 2
+    a.write(0x62, 0x80); // duty 50%
+    a.write(0x63, 0xf0); // volume 15
+    a.write(0x64, 0x80);
+    a.write(0x65, 0x87); // trigger, frequency 0x780 (1024 Hz)
+    var out: [4][2]i16 = undefined;
+    a.tick(176);
+    a.tick(176);
+    try std.testing.expectEqual(@as(usize, 1), a.drain(&out));
+    // 15 * 8 << 3 >> 2 * 48 = 11520 for the high phase, 0 for the low phase:
+    // the GBA PSG is unipolar, unlike the GB mixer's bipolar channels.
+    try std.testing.expectEqual([2]i16{ 11520, 11520 }, out[0]);
+    a.write(0x82, 1); // 50%
+    a.tick(176);
+    a.tick(176);
+    try std.testing.expectEqual(@as(usize, 1), a.drain(&out));
+    try std.testing.expectEqual([2]i16{ 5760, 5760 }, out[0]);
+    a.write(0x82, 0); // 25%
+    a.tick(176);
+    a.tick(176);
+    try std.testing.expectEqual(@as(usize, 1), a.drain(&out));
+    try std.testing.expectEqual([2]i16{ 2880, 2880 }, out[0]);
+    a.write(0x82, 2);
+    a.write(0x80, 0x07); // left gain 0, right gain 7
+    a.tick(176);
+    a.tick(176);
+    try std.testing.expectEqual(@as(usize, 1), a.drain(&out));
+    try std.testing.expectEqual([2]i16{ 1440, 11520 }, out[0]);
+}
+
+test "SOUNDCNT_X power-off clears low byte and channel 3 state" {
+    var a: Self = .{};
+    a.write(0x84, 0x80);
+    a.write(0x80, 0x77);
+    a.write(0x81, 0x11);
+    a.write(0x82, 2);
+    a.write(0x83, 0x25); // routing 0x25, low nibble 5
+    a.write(0x70, 0xc0); // ch3 enable + bank 1
+    a.write(0x73, 0x80); // fixed 75%
+    a.write(0x88, 0x68);
+    a.write(0x89, 0x02); // SOUNDBIAS = 0x0268
+    a.write(0x90, 0x12); // CPU bank (bank 0 while enabled)
+    a.write(0x84, 0); // power off
+    try std.testing.expectEqual(0, a.read(0x82)); // low byte cleared
+    try std.testing.expectEqual(0x25, a.read(0x83)); // routing kept
+    try std.testing.expectEqual(0, a.read(0x70)); // size/bank/enable cleared
+    try std.testing.expectEqual(0, a.read(0x73)); // ch3 volume cleared
+    try std.testing.expectEqual(0, a.read(0x84));
+    try std.testing.expectEqual(0x68, a.read(0x88));
+    try std.testing.expectEqual(0x02, a.read(0x89));
+    // Disabled hardware maps the CPU to physical bank 1, not the bank the
+    // sound register selected. The byte written while enabled survives.
+    a.write(0x90, 0x34);
+    try std.testing.expectEqual(0x34, a.read(0x90));
+    a.write(0x84, 0x80);
+    try std.testing.expectEqual(0x34, a.read(0x90));
+    a.write(0x70, 0xc0); // select bank 1 for playback: CPU now sees bank 0
+    try std.testing.expectEqual(0x12, a.read(0x90));
 }

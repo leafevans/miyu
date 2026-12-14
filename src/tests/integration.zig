@@ -344,7 +344,7 @@ test "FIFO requests target only the matching sound channel and transfer four wor
     try expect(b.dma.ready == 0);
     b.dma.requestFifo(b, 0x040000a0);
     for (0..5) |_| _ = try core.step();
-    try expect(b.audio.fifo[0].len == 16 and b.dma.ready == 0);
+    try expect(b.audio.fifo[0].write == 4 and b.audio.fifo[0].read == 0 and b.dma.ready == 0);
     b.write8(0x04000084, 0x80);
     b.write8(0x04000083, 3);
     b.write32(0x04000100, 0x0080ffff);

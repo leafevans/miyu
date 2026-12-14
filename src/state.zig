@@ -11,13 +11,14 @@ const GB = @import("gb.zig");
 const GBA = @import("gba.zig");
 
 // Wire layout: MIYU | version (LE16) | model | ROM and firmware digests (zero
-// when absent) | machine fields | BLAKE3 of every preceding byte. Version 10
+// when absent) | machine fields | BLAKE3 of every preceding byte. Version 11
 // hashes only live audio slots and leaves borrowed images out. Bump `version`
 // whenever a field order, width, enum tag or meaning changes.
-// Version 10 nests the GB timer, serial, DMA and RTC peripheral state into
-// their `src/gb/` modules and keeps the v9 model tag (`cgb_hw` separates CGB
-// DMG compatibility mode from DMG hardware).
-const version = 10;
+// Version 11 stores the GB timer, serial, DMA and RTC peripheral state under
+// their `src/gb/` modules, the GBA Direct Sound FIFO as an 8x32-bit word ring
+// with prefetched internal sample/remaining state, and keeps the v9 model tag
+// (`cgb_hw` separates CGB DMG compatibility mode from DMG hardware).
+const version = 11;
 const header = 71;
 const Digest = [32]u8;
 
@@ -100,7 +101,7 @@ pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void
             }
             if (b.dot >= 1232 or b.save.block >= 1024 or (b.save.bank != 0 and b.save.bank != 65536) or
                 b.rtc.index > b.rtc.length or b.rtc.length > b.rtc.buffer.len) return error.InvalidState;
-            for (b.audio.fifo) |fifo| if (fifo.len > fifo.data.len) return error.InvalidState;
+            for (b.audio.fifo) |fifo| if (fifo.remaining > 4) return error.InvalidState;
             if (b.pending) |t| {
                 if (t.remaining == 0 or (t.width != 2 and t.width != 4) or
                     (t.fast and (t.width != 4 or t.remaining % 8 != 0))) return error.InvalidState;

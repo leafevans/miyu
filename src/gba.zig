@@ -613,6 +613,14 @@ pub inline fn write16(self: *Self, addr: u32, v: u16) void {
     if (addr >> 19 == 0x1bf) {
         if (self.reader) |*reader| return reader.write(addr, v);
     }
+    if (addr >= 0x040000a0 and addr < 0x040000a8) {
+        // Every FIFO access is funnelled through the 32-bit write path: a
+        // halfword write composes a full word with the other half of the
+        // FIFO IO latch.
+        const a = addr & ~@as(u32, 1);
+        self.audio.writeFifoHalf(if (a >= 0x040000a4) 1 else 0, a & 2 != 0, v);
+        return;
+    }
     if (addr >> 24 == 13 and self.save.isEeprom(addr)) return self.save.writeBit(v);
     if (addr >= 0x080000c4 and addr <= 0x080000c9 and self.hasGpio()) {
         if (self.rtc.enabled) self.rtc.write(addr & ~@as(u32, 1), v) else switch (addr & 0xfe) {
@@ -635,6 +643,10 @@ pub inline fn write16(self: *Self, addr: u32, v: u16) void {
 /// == 7`) use one byte store in the addressed lane instead.
 pub inline fn write32(self: *Self, addr: u32, v: u32) void {
     if (addr >> 25 == 7) return self.store(addr, @truncate(v >> @as(u5, @intCast((addr & 3) * 8))));
+    if (addr == 0x040000a0 or addr == 0x040000a4) {
+        self.audio.writeFifoWord(if (addr == 0x040000a4) 1 else 0, v);
+        return;
+    }
     const a = addr & ~@as(u32, 3);
     self.write16(a, @truncate(v));
     self.write16(a + 2, @truncate(v >> 16));

@@ -93,8 +93,9 @@ gba_style: bool = false,
 external_frame: bool = false,
 /// High-pass filter state per stereo side, in 16.16 fixed point.
 capacitor: [2]i32 = @splat(0),
-/// Right shift applied to PSG output for the GBA SOUNDCNT_H PSG volume.
-psg_shift: u2 = 0,
+/// Right shift applied to PSG output for the GBA SOUNDCNT_H PSG volume:
+/// `4 - volume`, i.e. 4, 3, 2 or 1 for bits 0-1 = 0..3.
+psg_shift: u3 = 0,
 /// NR52 bit 7; clearing it resets the register file and silences all channels.
 powered: bool = true,
 /// The four channels in NRx0 order: two pulses, wave and noise.
@@ -644,12 +645,22 @@ inline fn level(self: *const Self, i: usize, gba: ?*const Gba) i32 {
         const byte = self.wave[voice.phase >> 1];
         const nibble: i32 = if (voice.phase & 1 == 0) byte >> 4 else byte & 15;
         if (gba) |g| {
-            if (g.volume & 0x80 != 0) return 2 * ((nibble * 3) >> 2) - 11;
+            // GBA channel 3 is unipolar. Bit 7 of SOUND3CNT_H forces the 75%
+            // level (sample * 3 >> 2); otherwise the GS volume code shifts
+            // the nibble by 0..4.
+            if (g.volume & 0x80 != 0) return (nibble * 3) >> 2;
+            return switch (volume) {
+                0 => 0,
+                1 => nibble,
+                2 => nibble >> 1,
+                else => nibble >> 2,
+            };
         }
         if (volume == 0) return 0;
         return (2 * nibble - 15) >> @intCast(volume - 1);
     }
     const voice = self.voices[i];
+    if (gba != null) return if (voice.high) voice.volume else 0;
     return if (voice.high) voice.volume else -@as(i32, voice.volume);
 }
 
@@ -663,39 +674,58 @@ fn highPass(self: *Self, side: usize, input: i32) i32 {
     return output;
 }
 
-fn pwm(sample: i32, bias: u16) i32 {
-    // A ten-bit biased DAC drops one more low bit per resolution step.
-    const step = @as(i32, 2) << @intCast(bias >> 14);
-    const shift: i32 = bias & 0x3fe;
-    const dac = std.math.clamp((sample >> 6) + shift, 0, 1023);
-    return ((dac & -step) - (shift & -step)) * 64;
+/// `applyBias`: add the 10-bit SOUNDBIAS level, clamp to the 10-bit
+/// DAC range, remove the bias again and scale by masterVolume 256 * 3 / 16
+/// (= 48). The result is stored in an i16.
+pub fn applyBias(sample: i32, bias: u16) i16 {
+    const b: i32 = @intCast(bias & 0x3ff);
+    const dac: i32 = std.math.clamp(sample + b, 0, 0x3ff);
+    return @truncate((dac - b) * 48);
 }
 
 inline fn mix(self: *Self, left: i32, right: i32, gba: ?*const Gba) void {
     var l: i32 = 0;
     var r: i32 = 0;
-    inline for (self.voices, 0..) |voice, i| {
-        if (voice.active) {
-            const amplitude = self.level(i, gba);
-            if (self.regs[21] & (0x10 << i) != 0) l += amplitude;
-            if (self.regs[21] & (1 << i) != 0) r += amplitude;
-        }
-    }
     const gain = self.regs[20];
-    l = (l * (1 + ((gain >> 4) & 7)) * 64) >> self.psg_shift;
-    r = (r * (1 + (gain & 7)) * 64) >> self.psg_shift;
     if (gba) |g| {
-        l = pwm(left + l, g.bias);
-        r = pwm(right + r, g.bias);
-    } else if (self.regs[2] & 0xf8 != 0 or self.regs[7] & 0xf8 != 0 or self.regs[10] & 0x80 != 0 or self.regs[17] & 0xf8 != 0) {
-        // GB mixer bias follows NR50 gain; the coupling capacitor removes DC.
-        const bias: i32 = 8 * 8 * 12;
-        l = left +| self.highPass(0, l - bias * (1 + ((gain >> 4) & 7)));
-        r = right +| self.highPass(1, r - bias * (1 + (gain & 7)));
+        // GBA PSG is unipolar: sum channel outputs (0..15 each), shift left
+        // three, apply the NR50 gain, then right-shift by (4 - SOUNDCNT_H
+        // volume). The Direct Sound FIFO term is added in the same units
+        // before the SOUNDBIAS DAC.
+        var sl: i32 = 0;
+        var sr: i32 = 0;
+        inline for (self.voices, 0..) |voice, i| {
+            if (voice.active) {
+                const amplitude = self.level(i, gba);
+                if (self.regs[21] & (0x10 << i) != 0) sl += amplitude;
+                if (self.regs[21] & (1 << i) != 0) sr += amplitude;
+            }
+        }
+        const shift: u5 = @intCast(self.psg_shift);
+        const psg_l = ((sl << 3) * (1 + @as(i32, (gain >> 4) & 7))) >> shift;
+        const psg_r = ((sr << 3) * (1 + @as(i32, gain & 7))) >> shift;
+        l = applyBias(psg_l + left, g.bias);
+        r = applyBias(psg_r + right, g.bias);
     } else {
-        // Disconnecting every DAC isolates the high-pass capacitors.
-        l = left;
-        r = right;
+        inline for (self.voices, 0..) |voice, i| {
+            if (voice.active) {
+                const amplitude = self.level(i, null);
+                if (self.regs[21] & (0x10 << i) != 0) l += amplitude;
+                if (self.regs[21] & (1 << i) != 0) r += amplitude;
+            }
+        }
+        l = (l * (1 + ((gain >> 4) & 7)) * 64) >> self.psg_shift;
+        r = (r * (1 + (gain & 7)) * 64) >> self.psg_shift;
+        if (self.regs[2] & 0xf8 != 0 or self.regs[7] & 0xf8 != 0 or self.regs[10] & 0x80 != 0 or self.regs[17] & 0xf8 != 0) {
+            // GB mixer bias follows NR50 gain; the coupling capacitor removes DC.
+            const bias: i32 = 8 * 8 * 12;
+            l = left +| self.highPass(0, l - bias * (1 + ((gain >> 4) & 7)));
+            r = right +| self.highPass(1, r - bias * (1 + (gain & 7)));
+        } else {
+            // Disconnecting every DAC isolates the high-pass capacitors.
+            l = left;
+            r = right;
+        }
     }
     self.samples[(self.head + self.count) % capacity] = .{
         @intCast(std.math.clamp(l, -32768, 32767)),
