@@ -110,14 +110,14 @@ Controlled A/B on the same ROM workloads (ReleaseFast, x86_64-windows; five alte
 
 | Workload | Before ns/frame | After ns/frame | Change |
 | --- | ---: | ---: | ---: |
-| GBA `blend/disabled-bg-semitrans-blend` | 1,335,821 | 63,183 | ~21× faster |
+| GBA `blend/disabled-bg-semitrans-blend` | 1,354,347 | 63,269 | ~21× faster |
 | GB `dmg-acid2` | 447,194 | 150,039 | ~3.0× faster |
 | GBC `cgb-acid2` | 435,846 | 149,955 | ~2.9× faster |
-| GBA r94 startup (360 frames) | 676,294 | 722,732 | ~5–7% slower (follow-up) |
-| GBA `irq/keyirq` | 33,208 | 28,887 | ~13% faster |
-| GBA `obj/2d-wrap` | 31,313 | 26,575 | ~15% faster |
+| GBA r94 startup (360 frames) | 677,323 | 703,067 | ~4% slower (follow-up) |
+| GBA `irq/keyirq` | 33,445 | 28,537 | ~15% faster |
+| GBA `obj/2d-wrap` | 31,675 | 26,582 | ~16% faster |
 
-The GBA blend visual fixture is dominated by a VCOUNT polling wait after the initial draw; the win comes from recognizing the polling loops and waking them at scanline boundaries (or on keypad input), not from changing PPU output. The GB acid2 win comes from allowing VBlank-only HALT batching when IE bit1 (STAT) is set but no STAT source is enabled in STAT. r94 startup is the one measured regression: its hot code is ordinary clear/copy loops and test timing loops. Replacing the linear failed-target cache scan with an O(1) direct-mapped cache helped, and moving the idle state to the end of the GBA bus restored the hot field layout: `keyirq` is now ~13% faster and `2d-wrap` ~15% faster than the pre-pass tree. r94 still measures ~5–7% slower across A/B runs; further probe/CPU reduction remains the next target. Correctness in this tree: full core/aggregate tests, GBA suite 6,990/6,998, GBA cinema 3/3, GB suites unchanged and 3600-frame stability pass.
+The GBA blend visual fixture is dominated by a VCOUNT polling wait after the initial draw; the win comes from recognizing the polling loops and waking them at scanline boundaries (or on keypad input), not from changing PPU output. The GB acid2 win comes from allowing VBlank-only HALT batching when IE bit1 (STAT) is set but no STAT source is enabled in STAT. r94 startup is the one measured regression: its hot code is ordinary clear/copy loops and test timing loops. Replacing the linear failed-target cache scan with an O(1) direct-mapped cache helped, moving the idle state to the end of the GBA bus restored the hot field layout, and auto-probing now quiesces after 16 failed candidates before the first hit (reset/reconfigure restores it). `keyirq` is now ~15% faster and `2d-wrap` ~16% faster than the pre-pass tree; r94 is ~4% slower (down from ~5–7%), and further probe/CPU reduction remains the next target. Correctness in this tree: full core/aggregate tests, GBA suite 6,990/6,998, GBA cinema 3/3, GB suites unchanged and 3600-frame stability pass.
 ## Interpreting changes
 
 - Do not compare a single run under different background load; alternate base/optimized binaries and report medians and ranges.
