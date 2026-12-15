@@ -721,9 +721,9 @@ test "GB auto model and per-title override INI select the model and apply the pa
     try std.testing.expect(auto_core.* == .gb);
     try std.testing.expect(auto_core.gb.bus.video.sgb.enabled and !auto_core.gb.bus.sgb2);
 
-    // Per-title section: DMG model, custom palette, and an ignored MBC request.
+    // Per-title section: DMG model, custom palette, and an informational MBC request.
     var config_buf: [512]u8 = undefined;
-    const config_text = try std.fmt.bufPrint(&config_buf, "[gb.override.{x:0>8}]\nmodel = DMG\npal[0] = 0x1F1F1F\npal[4] = 0xFF0000\nmbc = 0x1B\n", .{gbHeaderCrc32(&rom)});
+    const config_text = try std.fmt.bufPrint(&config_buf, "[gb.override.{x:0>8}]\nmodel = DMG\npal[0] = 0x1F1F1F\npal[4] = 0xFF0000\nmbc = 5\n", .{gbHeaderCrc32(&rom)});
     var config = try root.Config.parse(a, config_text);
     defer config.deinit();
     const configured = config.gbModelOverride(&rom);
@@ -741,12 +741,14 @@ test "GB auto model and per-title override INI select the model and apply the pa
     try std.testing.expect(applied.matched);
     try std.testing.expectEqual(@as(?root.Model, root.Model.gb), applied.model);
     try std.testing.expect(applied.palette_applied);
-    try std.testing.expect(applied.mbc_ignored);
+    try std.testing.expectEqual(@as(?Core.GbMbc, .mbc5), applied.mbc);
+    try std.testing.expectEqual(@as(?Core.GbMbc, .mbc5), config.gbMbcOverride(&rom));
     // pal[0] = 0x1F1F1F -> 0x0C63 fills BG + OBJ0 + OBJ1; pal[4] = 0xFF0000
     // -> 0x001F fills OBJ0/1 only; unset slots keep the default DMG grays.
     const expected = [12]u16{ 0x0C63, 0x56B5, 0x294A, 0x0000, 0x001F, 0x56B5, 0x294A, 0x0000, 0x001F, 0x56B5, 0x294A, 0x0000 };
     try std.testing.expectEqualSlices(u16, &expected, &core.gb.bus.video.dmg_palette);
-    // `mbc` is recognized but never applied: the plain header mapper stays.
+    // `applyGb` never applies `mbc`: the caller resolves it before construction,
+    // so a core built without it keeps the plain header mapper.
     try std.testing.expect(core.gb.bus.mapper == .plain);
     // A later host palette (CLI --palette) wins over the config palette.
     const grayscale = root.dmgPaletteByName("Grayscale").?;
@@ -765,4 +767,271 @@ test "GB auto model and per-title override INI select the model and apply the pa
     try std.testing.expect(mismatch.matched and mismatch.palette_applied);
     try std.testing.expectEqual(@as(?root.Model, root.Model.gb), mismatch.model);
     try std.testing.expect(forced.gb.bus.cgb_hw and forced.gb.bus.video.cgb and forced.gb.cpu.cgb_mode);
+}
+
+test "GB forced MBC1 override uses standard MBC1, RAM enable and survives reset" {
+    const a = std.testing.allocator;
+    // 1 MiB image repeating the multicart logo: header detection picks MBC1M,
+    // but the forced override must build standard MBC1 (5-bit ROM bank reg,
+    // not the 4-bit multicart mask).
+    const rom = try a.alloc(u8, 0x100000);
+    defer a.free(rom);
+    @memset(rom, 0);
+    @memcpy(rom[0x134..][0..8], "MIYUMBC1");
+    rom[0x147] = 0x01; // MBC1 header
+    rom[0x149] = 0x03; // 32 KiB cart RAM
+    @memcpy(rom[0x40104..][0..4], "\xce\xed\x66\x66");
+    @memcpy(rom[0x80104..][0..4], "\xce\xed\x66\x66");
+    for (0..64) |bank| rom[bank * 0x4000] = @intCast(bank);
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    core.* = undefined;
+    // Baseline: no override → multicart heuristic wins; reset re-detects from header.
+    try core.initInto(.gb, rom, null);
+    try expect(core.gb.bus.mapper == .mbc1m);
+    try core.reset(a, 1_700_000_000);
+    try expect(core.gb.bus.mapper == .mbc1m);
+    // Forced standard MBC1, applied at construction.
+    try core.initIntoWithMbc(.gb, rom, null, .mbc1);
+    const b = &core.gb.bus;
+    try expect(b.mapper == .mbc1);
+    try expect(!b.ram_enabled);
+    try std.testing.expectEqual(@as(usize, 0x8000), b.ram_size);
+    try std.testing.expectEqual(@as(u8, 1), b.read(0x4000)); // default bank 1
+    b.write(0x2000, 0x10); // bank 16: 5-bit MBC1, masked to 0 by MBC1M
+    try std.testing.expectEqual(@as(u8, 16), b.read(0x4000));
+    // Cart RAM stays disabled until the 0x0A enable write.
+    try std.testing.expectEqual(@as(u8, 0xff), b.read(0xa000));
+    b.write(0xa000, 0x42);
+    try std.testing.expectEqual(@as(u8, 0xff), b.read(0xa000));
+    b.write(0x0000, 0x0a);
+    try expect(b.ram_enabled);
+    b.write(0xa000, 0x42);
+    try std.testing.expectEqual(@as(u8, 0x42), b.read(0xa000));
+    // Reset rebuilds forced MBC1 (no header re-detect) and keeps RAM.
+    try core.reset(a, 1_700_000_000);
+    try expect(core.gb.bus.mapper == .mbc1);
+    try expect(!core.gb.bus.ram_enabled);
+    core.gb.bus.write(0x0000, 0x0a);
+    try std.testing.expectEqual(@as(u8, 0x42), core.gb.bus.read(0xa000));
+}
+
+test "GB mbc entry points honor explicit mapper priority and reject GBA overrides" {
+    const a = std.testing.allocator;
+    var rom: [0x8000]u8 = @splat(0);
+    rom[0x149] = 0x03;
+    rom[0x4000] = 0x22;
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    core.* = undefined;
+    // Explicit unlicensed mapper (CLI `--mapper`) beats config `mbc`.
+    try core.initIntoWithMbc(.gb, &rom, .wisdom_tree, .mbc1);
+    try expect(core.gb.bus.mapper == .unlicensed);
+    try expect(core.gb.bus.unlicensed.kind == .wisdom_tree);
+    // Reset preserves it too.
+    try core.reset(a, 1_700_000_000);
+    try expect(core.gb.bus.mapper == .unlicensed);
+    try expect(core.gb.bus.unlicensed.kind == .wisdom_tree);
+    // No config `mbc` → behaves as before.
+    try core.initIntoWithMbc(.gb, &rom, .sintax, null);
+    try expect(core.gb.bus.mapper == .unlicensed);
+    try expect(core.gb.bus.unlicensed.kind == .sintax);
+    // `initWithMbc` returns a Core with the forced mapper.
+    core.* = try Core.initWithMbc(.gb, &rom, null, .mbc2);
+    try expect(core.gb.bus.mapper == .mbc2);
+    try std.testing.expectEqual(@as(usize, 512), core.gb.bus.ram_size);
+    // `bootIntoWithMbc` resolves firmware as before, keeps forced mapper; unlicensed still wins.
+    var fw: [256]u8 = @splat(0);
+    try Core.bootIntoWithMbc(core, .gb, &rom, &fw, null, .mbc5);
+    try expect(core.gb.bus.mapper == .mbc5);
+    try expect(core.gb.bus.boot != null);
+    try Core.bootIntoWithMbc(core, .gb, &rom, &fw, .wisdom_tree, .mbc1);
+    try expect(core.gb.bus.mapper == .unlicensed);
+    try expect(core.gb.bus.unlicensed.kind == .wisdom_tree);
+    // GBA keeps old path: overrides rejected.
+    var gba_rom: [0x200]u8 = @splat(0);
+    try core.initIntoWithMbc(.gba, &gba_rom, null, null);
+    try expect(core.* == .gba);
+    try std.testing.expectError(error.InvalidMapper, core.initIntoWithMbc(.gba, &gba_rom, null, .mbc1));
+    try std.testing.expectError(error.InvalidMapper, Core.initWithMbc(.gba, &gba_rom, null, .mbc1));
+    var gba_fw: [0x4000]u8 = @splat(0);
+    try std.testing.expectError(error.InvalidMapper, Core.bootIntoWithMbc(core, .gba, &gba_rom, &gba_fw, null, .mbc1));
+}
+
+test "GB forced MBC5 rumble override latches motor and selects 9-bit ROM banks" {
+    const a = std.testing.allocator;
+    var rom: [0x8000]u8 = @splat(0);
+    rom[0x149] = 0x03;
+    rom[0x0000] = 0x11;
+    rom[0x4000] = 0x22;
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    core.* = undefined;
+    // 0x105: MBC5 with a rumble motor even though the plain header advertises
+    // neither a mapper nor rumble.
+    try core.initIntoWithMbc(.gb, &rom, null, .mbc5_rumble);
+    const rb = &core.gb.bus;
+    try expect(rb.mapper == .mbc5_rumble);
+    try std.testing.expectEqual(@as(u8, 0x22), rb.read(0x4000));
+    rb.write(0x2000, 0x00);
+    try std.testing.expectEqual(@as(u8, 0x11), rb.read(0x4000));
+    rb.write(0x2000, 0x01);
+    try std.testing.expectEqual(@as(u8, 0x22), rb.read(0x4000));
+    try expect(!core.rumble());
+    rb.write(0x4000, 0x08);
+    try expect(core.rumble());
+    try std.testing.expectEqual(@as(u8, 0), rb.ram_bank); // rumble boards mask RAM bank to 3 bits
+    rb.write(0x4000, 0x00);
+    try expect(!core.rumble());
+    // Forced plain MBC5 does not add a motor to a non-rumble header.
+    try core.initIntoWithMbc(.gb, &rom, null, .mbc5);
+    try expect(core.gb.bus.mapper == .mbc5);
+    core.gb.bus.write(0x4000, 0x08);
+    try expect(!core.rumble());
+    // 9-bit ROM bank selection on a 4 MiB + 16 KiB image.
+    const big = try a.alloc(u8, 0x404000);
+    defer a.free(big);
+    @memset(big, 0);
+    big[0x149] = 0x03;
+    big[0x100 * 0x4000] = 0xab;
+    big[0x100 * 0x4000 + 1] = 0xcd;
+    try core.initIntoWithMbc(.gb, big, null, .mbc5);
+    const b = &core.gb.bus;
+    try expect(b.mapper == .mbc5);
+    try std.testing.expectEqual(@as(u8, 0), b.read(0x4000)); // default bank 1 has zeroes
+    b.write(0x2000, 0x00);
+    b.write(0x3000, 0x01); // bit 8 set -> bank 0x100
+    try std.testing.expectEqual(@as(u8, 0xab), b.read(0x4000));
+    try std.testing.expectEqual(@as(u8, 0xcd), b.read(0x4001));
+    b.write(0x3000, 0x00);
+    b.write(0x2000, 0x00);
+    try std.testing.expectEqual(@as(u8, 0), b.read(0x4000)); // bank 0, not 0x100
+}
+
+test "GB forced mbc override applies per-mapper RAM sizes, clocks and devices" {
+    const a = std.testing.allocator;
+    var rom: [0x8000]u8 = @splat(0);
+    @memcpy(rom[0x134..][0..12], "MIYUMBCSIZES");
+    rom[0x149] = 0x03; // 32 KiB RAM in the header
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    core.* = undefined;
+    const Mapper = @TypeOf(core.gb.bus.mapper);
+    const cases = [_]struct { mbc: Core.GbMbc, mapper: Mapper, ram: usize, clock: usize, flash: usize = 0 }{
+        .{ .mbc = .none, .mapper = .plain, .ram = 0x8000, .clock = 0 },
+        .{ .mbc = .mbc1, .mapper = .mbc1, .ram = 0x8000, .clock = 0 },
+        .{ .mbc = .mbc2, .mapper = .mbc2, .ram = 512, .clock = 0 },
+        .{ .mbc = .mbc3, .mapper = .mbc3, .ram = 0x8000, .clock = 0 },
+        .{ .mbc = .mbc5, .mapper = .mbc5, .ram = 0x8000, .clock = 0 },
+        .{ .mbc = .mbc6, .mapper = .mbc6, .ram = 0x8000, .clock = 0, .flash = 0x100000 },
+        .{ .mbc = .mbc7, .mapper = .mbc7, .ram = 256, .clock = 0 },
+        .{ .mbc = .mbc3_rtc, .mapper = .mbc3_rtc, .ram = 0x8000, .clock = 48 },
+        .{ .mbc = .mbc5_rumble, .mapper = .mbc5_rumble, .ram = 0x8000, .clock = 0 },
+        .{ .mbc = .camera, .mapper = .camera, .ram = 0x20000, .clock = 0 },
+        .{ .mbc = .tama5, .mapper = .tama5, .ram = 32, .clock = 40 },
+        .{ .mbc = .huc3, .mapper = .huc3, .ram = 0x8000, .clock = 136 },
+        .{ .mbc = .m161, .mapper = .m161, .ram = 0, .clock = 0 },
+        .{ .mbc = .mmm01, .mapper = .mmm01, .ram = 0x8000, .clock = 0 },
+    };
+    for (cases) |case| {
+        try core.initIntoWithMbc(.gb, &rom, null, case.mbc);
+        const b = &core.gb.bus;
+        try expect(b.mapper == case.mapper);
+        try std.testing.expectEqual(case.ram, b.ram_size);
+        try std.testing.expectEqual(case.clock, b.clockSize());
+        try std.testing.expectEqual(case.flash, b.flashSize());
+        try std.testing.expectEqual(case.ram + case.clock + case.flash, core.saveSize());
+        try std.testing.expectEqual(case.mapper == .plain, b.ram_enabled);
+    }
+    // MBC3 without RTC on a plain header has no clock; forced MBC3_RTC adds the
+    // 48-byte trailer and exposes the RTC registers.
+    try core.initIntoWithMbc(.gb, &rom, null, .mbc3);
+    try expect(!core.gb.bus.hasClock());
+    try core.initIntoWithMbc(.gb, &rom, null, .mbc3_rtc);
+    const rtc_bus = &core.gb.bus;
+    try expect(rtc_bus.hasClock());
+    try std.testing.expectEqual(@as(usize, 48), rtc_bus.clockSize());
+    rtc_bus.write(0x0000, 0x0a);
+    rtc_bus.write(0x4000, 0x08);
+    rtc_bus.write(0xa000, 0x1b);
+    try std.testing.expectEqual(@as(u8, 0x1b), rtc_bus.read(0xa000));
+    rtc_bus.write(0x6000, 0x00);
+    rtc_bus.write(0x6000, 0x01);
+    try std.testing.expectEqual(@as(u8, 0x1b), rtc_bus.read(0xa000));
+    const save = try a.alloc(u8, core.saveSize());
+    defer a.free(save);
+    try core.writeSave(save, 1_700_000_000);
+    try std.testing.expectEqual(@as(u32, 0x1b), std.mem.readInt(u32, save[0x8000..0x8004], .little));
+    try std.testing.expectEqual(@as(u64, 1_700_000_000), std.mem.readInt(u64, save[0x8028..0x8030], .little));
+    // MBC2: 512-byte nibble RAM, disabled until 0x0A; upper nibble reads ones.
+    try core.initIntoWithMbc(.gb, &rom, null, .mbc2);
+    const m2 = &core.gb.bus;
+    try std.testing.expectEqual(@as(u8, 0xff), m2.read(0xa000));
+    m2.write(0x0000, 0x0a);
+    m2.write(0xa000, 0x12);
+    try std.testing.expectEqual(@as(u8, 0xf2), m2.read(0xa000));
+    // MBC7: 256-byte EEPROM with tilt latch and the committed Core.setTilt API.
+    try core.initIntoWithMbc(.gb, &rom, null, .mbc7);
+    core.setTilt(0x8271, 0x8123);
+    const m7 = &core.gb.bus;
+    try std.testing.expectEqual(@as(u8, 0xff), m7.read(0xa020));
+    m7.write(0x0000, 0x0a);
+    m7.write(0x4000, 0x40);
+    m7.write(0xa000, 0x55);
+    m7.write(0xa010, 0xaa);
+    try std.testing.expectEqual(@as(u8, 0x71), m7.read(0xa020));
+    try std.testing.expectEqual(@as(u8, 0x82), m7.read(0xa030));
+    try std.testing.expectEqual(@as(u8, 0x23), m7.read(0xa040));
+    try std.testing.expectEqual(@as(u8, 0x81), m7.read(0xa050));
+    // Camera: 128 KiB RAM and register/capture path through the committed
+    // Core.setCameraImage API.
+    try core.initIntoWithMbc(.gb, &rom, null, .camera);
+    const cam = &core.gb.bus;
+    try std.testing.expectEqual(@as(usize, 0x20000), cam.ram_size);
+    var image: @import("../cartridge/camera.zig").Image = @splat(@splat(255));
+    image[0][0] = 0;
+    image[0][1] = 80;
+    image[0][2] = 160;
+    try core.setCameraImage(image);
+    cam.write(0x4000, 0x10);
+    cam.write(0xa002, 1);
+    for (0..48) |i| cam.write(0xa006 + @as(u16, @intCast(i)), ([_]u8{ 64, 128, 192 })[i % 3]);
+    cam.write(0xa000, 3);
+    try std.testing.expectEqual(@as(u8, 2), cam.read(0xa000));
+    cam.write(0x4000, 0);
+    cam.write(0, 10);
+    try std.testing.expectEqual(@as(u8, 0xa0), cam.read(0xa100));
+    try std.testing.expectEqual(@as(u8, 0xc0), cam.read(0xa101));
+}
+
+test "GB forced unlicensed mbc values select matching board families" {
+    const a = std.testing.allocator;
+    const unl = @import("../cartridge/unlicensed.zig");
+    var rom: [0x8000]u8 = @splat(0);
+    rom[0x149] = 0x03;
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    core.* = undefined;
+    const cases = [_]struct { mbc: Core.GbMbc, kind: unl.Kind, ram: usize }{
+        .{ .mbc = .wisdom_tree, .kind = .wisdom_tree, .ram = 0 },
+        .{ .mbc = .pkjd, .kind = .pkjd, .ram = 0x8000 },
+        .{ .mbc = .nt_old1, .kind = .nt_old1, .ram = 0x8000 },
+        .{ .mbc = .nt_old2, .kind = .nt_old2, .ram = 0x8000 },
+        .{ .mbc = .nt_new, .kind = .nt_new, .ram = 0x8000 },
+        .{ .mbc = .bbd, .kind = .bbd, .ram = 0x8000 },
+        .{ .mbc = .hitek, .kind = .hitek, .ram = 0x8000 },
+        .{ .mbc = .li_cheng, .kind = .li_cheng, .ram = 0x8000 },
+        .{ .mbc = .ggb81, .kind = .ggb81, .ram = 0x8000 },
+        .{ .mbc = .sachen_mmc1, .kind = .sachen_mmc1, .ram = 0 },
+        .{ .mbc = .sachen_mmc2, .kind = .sachen_mmc2, .ram = 0 },
+        .{ .mbc = .sintax, .kind = .sintax, .ram = 0x8000 },
+    };
+    for (cases) |case| {
+        try core.initIntoWithMbc(.gb, &rom, null, case.mbc);
+        const b = &core.gb.bus;
+        try expect(b.mapper == .unlicensed);
+        try expect(b.unlicensed.kind == case.kind);
+        try std.testing.expectEqual(case.ram, b.ram_size);
+        try expect(!b.ram_enabled);
+    }
 }

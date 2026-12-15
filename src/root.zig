@@ -41,6 +41,10 @@ pub const knownFirmware = core.knownFirmware;
 pub const autoModelForRom = core.autoModelForRom;
 /// Known firmware image to model mapping used by automatic selection.
 pub const firmwareModel = core.firmwareModel;
+/// Cartridge mapper override for Game Boy `mbc` config values.
+pub const GbMbc = core.GbMbc;
+/// Numeric `mbc` value to `GbMbc`, or null when unsupported.
+pub const gbMbcFromValue = core.gbMbcFromValue;
 
 // Optional features built on the machine API. Each borrows a `Core`.
 /// Two to four locally linked GBA systems sharing one cable clock.

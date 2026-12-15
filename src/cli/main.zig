@@ -43,8 +43,8 @@ pub fn main(init: std.process.Init) !void {
     const source = try cwd.readFileAlloc(init.io, opts.rom_path, arena, .limited(64 * 1024 * 1024 + 1));
     const rom = if (patch_path) |path| try miyu.Patch.apply(arena, source, try cwd.readFileAlloc(init.io, path, arena, .limited(64 * 1024 * 1024))) else source;
     // The override INI is parsed once before construction: a GB section may
-    // pick the model, and `applyGba`/`applyGb` run right after init, before
-    // save/RTC loading and `--save-kind`.
+    // pick the model and the `mbc` mapper override, and `applyGba`/`applyGb` run
+    // right after init, before save/RTC loading and `--save-kind`.
     var config_opt: ?miyu.Config = null;
     defer if (config_opt) |*config| config.deinit();
     if (config_path) |path| {
@@ -74,11 +74,20 @@ pub fn main(init: std.process.Init) !void {
         break :blk miyu.autoModelForRom(rom);
     };
     const core = try arena.create(miyu.Core);
+    // GB mapper override: an explicit `--mapper` wins over the config `mbc`
+    // key, which wins over header/board detection. GBA keeps the old path and
+    // ignores GB sections; an explicit GBA mapper still fails in the core.
+    const gb_mbc: ?miyu.Core.GbMbc = if (model == .gba or mapper != null)
+        null
+    else if (config_opt) |*config|
+        config.gbMbcOverride(rom)
+    else
+        null;
     if (bios_image) |image| {
         const known = try miyu.knownFirmware(model, image);
         std.debug.print("BIOS: {s}\n", .{if (known) "known" else "custom"});
-        try core.bootInto(model, rom, image, mapper);
-    } else try core.initInto(model, rom, mapper);
+        try core.bootIntoWithMbc(model, rom, image, mapper, gb_mbc);
+    } else try core.initIntoWithMbc(model, rom, mapper, gb_mbc);
     if (core.* == .gb and core.gb.bus.flashSize() != 0) {
         // MBC6 keeps its 1 MiB flash off the machine; the CLI owns the buffer.
         const flash = try arena.create([0x100000]u8);
@@ -87,7 +96,7 @@ pub fn main(init: std.process.Init) !void {
     }
     // Both appliers are gated on the effective model (GB sections never touch
     // GBA, and vice versa). `--palette` still wins over a configured palette;
-    // an `mbc` key is only reported, never applied to the mapper.
+    // a GB `mbc` key was already resolved before construction above.
     if (config_opt) |*config| {
         if (model == .gba) {
             _ = config.applyGba(core) catch |err| {

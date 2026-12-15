@@ -7,6 +7,11 @@
 const std = @import("std");
 /// Cartridge mapper override for boards with a missing or wrong header.
 pub const MapperKind = @import("cartridge/unlicensed.zig").Kind;
+/// Supported Game Boy cartridge mapper override (`mbc` in a GB override INI
+/// section). Numeric values map through `gbMbcFromValue`.
+pub const GbMbc = @import("gb.zig").GbMbc;
+/// Maps a numeric `mbc` override value to `GbMbc`, or null if unsupported.
+pub const gbMbcFromValue = @import("gb.zig").gbMbcFromValue;
 /// Four BGR555 colors tinting DMG output, lightest to darkest.
 pub const DmgPalette = @import("gb/video.zig").DmgPalette;
 /// Full twelve-color DMG set: BG, OBJ palette 0 and OBJ palette 1 shades.
@@ -163,6 +168,13 @@ pub const Core = union(enum) {
     gb: GameBoy,
     gba: Advance,
 
+    // Local alias avoids the ambiguity between this nested name and the
+    // top-level `core.GbMbc` export inside method signatures.
+    const MbcOverride = @import("gb.zig").GbMbc;
+    /// Supported Game Boy mapper override values; reachable from the package
+    /// root as `Core.GbMbc`.
+    pub const GbMbc = MbcOverride;
+
     /// Effective hardware capabilities for a model and cartridge. `gbc_auto`
     /// reads the CGB flag at 0x143 (bit 7); `auto` resolves the header via
     /// `autoModelForRom`; short ROMs error when the bus is built.
@@ -183,21 +195,30 @@ pub const Core = union(enum) {
     /// `rom` is borrowed and must outlive the core. Validation errors are
     /// returned untouched.
     pub inline fn init(model: Model, rom: []const u8) !Core {
-        return initWithMapper(model, rom, null);
+        return initWithMbc(model, rom, null, null);
     }
 
     /// Like `init` but uses `mapper` instead of the header; GBA returns
     /// `error.InvalidMapper` for an override.
     pub fn initWithMapper(model: Model, rom: []const u8, mapper: ?MapperKind) !Core {
+        return initWithMbc(model, rom, mapper, null);
+    }
+
+    /// Like `initWithMapper`, and also forces the Game Boy cartridge mapper
+    /// from a config `mbc` override (`GbMbc`; see `gbMbcFromValue`). An explicit
+    /// unlicensed `mapper` wins over `mbc`; both are ignored for `.auto`/GB
+    /// model selection. GBA returns `error.InvalidMapper` when either override
+    /// is non-null.
+    pub fn initWithMbc(model: Model, rom: []const u8, mapper: ?MapperKind, mbc: ?MbcOverride) !Core {
         // Return directly: a local Core would duplicate the machine on small stacks.
-        if (model == .gba and mapper != null) return error.InvalidMapper;
+        if (model == .gba and (mapper != null or mbc != null)) return error.InvalidMapper;
         const m = modes(model, rom);
         return switch (model) {
             .auto, .gb, .gbc, .gbc_auto, .sgb, .sgb2 => blk: {
                 const Bus = @import("gb.zig");
                 const bus = try std.heap.page_allocator.create(Bus);
                 defer std.heap.page_allocator.destroy(bus);
-                try bus.initWithModesInto(rom, m.cgb_hw, m.cgb_mode, m.sgb, m.sgb2, mapper);
+                try bus.initWithModesIntoMbc(rom, m.cgb_hw, m.cgb_mode, m.sgb, m.sgb2, mapper, mbc);
                 break :blk .{ .gb = .{ .cpu = if (m.sgb2) .initSgb2() else if (m.sgb) .initSgb() else .initModel(m.cgb_hw, m.cgb_mode), .bus = bus.* } };
             },
             .gba => blk: {
@@ -215,12 +236,18 @@ pub const Core = union(enum) {
     /// Initializes caller-owned storage in place; previous contents are
     /// discarded, borrowed buffers stay borrowed.
     pub noinline fn initInto(self: *Core, model: Model, rom: []const u8, mapper: ?MapperKind) !void {
-        if (model == .gba and mapper != null) return error.InvalidMapper;
+        return self.initIntoWithMbc(model, rom, mapper, null);
+    }
+
+    /// Like `initInto`, with a Game Boy `mbc` override applied at
+    /// construction. See `initWithMbc` for precedence and GBA handling.
+    pub noinline fn initIntoWithMbc(self: *Core, model: Model, rom: []const u8, mapper: ?MapperKind, mbc: ?MbcOverride) !void {
+        if (model == .gba and (mapper != null or mbc != null)) return error.InvalidMapper;
         switch (model) {
             .auto, .gb, .gbc, .gbc_auto, .sgb, .sgb2 => {
                 const m = modes(model, rom);
                 self.* = .{ .gb = .{ .cpu = if (m.sgb2) .initSgb2() else if (m.sgb) .initSgb() else .initModel(m.cgb_hw, m.cgb_mode), .bus = undefined } };
-                try self.gb.bus.initWithModesInto(rom, m.cgb_hw, m.cgb_mode, m.sgb, m.sgb2, mapper);
+                try self.gb.bus.initWithModesIntoMbc(rom, m.cgb_hw, m.cgb_mode, m.sgb, m.sgb2, mapper, mbc);
             },
             .gba => {
                 self.* = .{ .gba = .{ .cpu = .{}, .bus = undefined } };
@@ -247,6 +274,13 @@ pub const Core = union(enum) {
     /// the model first (CGB BIOS boots GBC, GBA BIOS boots GBA, and so on);
     /// custom/unknown firmware falls back to `autoModelForRom(rom)`.
     pub fn bootInto(core: *Core, model: Model, rom: []const u8, firmware: []const u8, mapper: ?MapperKind) !void {
+        return core.bootIntoWithMbc(model, rom, firmware, mapper, null);
+    }
+
+    /// Like `bootInto`, with a Game Boy `mbc` override applied at
+    /// construction. Model resolution and firmware validation are unchanged;
+    /// GBA returns `error.InvalidMapper` when either override is non-null.
+    pub fn bootIntoWithMbc(core: *Core, model: Model, rom: []const u8, firmware: []const u8, mapper: ?MapperKind, mbc: ?MbcOverride) !void {
         const resolved: Model = if (model == .auto) blk: {
             const known = try knownFirmware(.auto, firmware);
             if (known) {
@@ -255,7 +289,7 @@ pub const Core = union(enum) {
             break :blk autoModelForRom(rom);
         } else model;
         _ = try knownFirmware(resolved, firmware);
-        try core.initInto(resolved, rom, mapper);
+        try core.initIntoWithMbc(resolved, rom, mapper, mbc);
         switch (core.*) {
             .gb => |*m| {
                 m.bus.boot = firmware;
@@ -500,8 +534,12 @@ pub const Core = union(enum) {
         const printer_enabled = m.bus.printer.enabled;
         const mbc7_tilt_x = m.bus.mbc7.tilt_x;
         const mbc7_tilt_y = m.bus.mbc7.tilt_y;
+        // Rebuild with the active mapper so a forced `mbc` override (or an
+        // explicit unlicensed mapper) survives reset; auto-detected multicarts
+        // return null and are re-detected from the header.
+        const mbc = m.bus.activeMbc();
         m.cpu = if (sgb2) @import("cpu/sm83.zig").initSgb2() else if (sgb) @import("cpu/sm83.zig").initSgb() else @import("cpu/sm83.zig").initModel(cgb_hw, cgb_mode);
-        try m.bus.initWithModesInto(rom, cgb_hw, cgb_mode, sgb, sgb2, null);
+        try m.bus.initWithModesIntoMbc(rom, cgb_hw, cgb_mode, sgb, sgb2, null, mbc);
         m.bus.flash = flash;
         m.bus.camera.image = camera_image;
         m.bus.printer.enabled = printer_enabled;

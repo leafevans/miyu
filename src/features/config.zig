@@ -39,18 +39,32 @@
 //!   11 is also `error.InvalidConfigValue`. Any `pal` key makes
 //!   `GbApplyResult.palette_applied` true and replaces the core's 12-color
 //!   palette via `Core.setDmgColors`.
-//! - `mbc`: decimal or `0x` hexadecimal u32. Recognized and validated (bad
-//!   values fail `InvalidConfigValue`), reported through
-//!   `GbApplyResult.mbc_ignored`, but not applied: the mapper stays as
-//!   detected from the header/board heuristics.
+//! - `mbc`: decimal or `0x` hexadecimal u32 naming the cartridge mapper
+//!   override, mapped with the reference numeric table (`gbMbcFromValue`):
+//!   0 NONE (`none`), 1 MBC1, 2 MBC2, 3 MBC3, 5 MBC5, 6 MBC6, 7 MBC7,
+//!   0x10 MMM01, 0x11 HuC1, 0x12 HuC3, 0x13 Pocket Camera, 0x14 TAMA5,
+//!   0x15 M161, 0x103 MBC3_RTC, 0x105 MBC5_RUMBLE, and the unlicensed ids
+//!   0x200 wisdom_tree, 0x203 pkjd, 0x210..0x212 nt_old1/nt_old2/nt_new,
+//!   0x220..0x223 bbd/hitek/li_cheng/ggb81, 0x230..0x231 sachen_mmc1/2 and
+//!   0x240 sintax. Malformed
+//!   numbers fail with `error.InvalidConfigValue`; well-formed numbers
+//!   outside that table fail with `error.UnsupportedMbc`. The mapped value is
+//!   reported in `GbApplyResult.mbc` but applied by the caller before
+//!   construction: resolve it with `gbMbcOverride` and pass it to
+//!   `Core.initWithMbc`, `Core.initIntoWithMbc` or `Core.bootIntoWithMbc`.
+//!   An explicit CLI mapper wins over `mbc`, and `mbc` wins over header/board
+//!   detection. `applyGb` never changes the running mapper and a mismatch is
+//!   not an error.
 //!
 //! `Config.parse` owns its small override table and does not borrow the input
 //! text. `applyGba` sets a save type before the first step (and before
 //! `loadSave` sizes the battery image), so call it right after construction.
 //! `applyGb` only applies palette data; model and MBC are resolved by the
-//! caller before/at construction.
+//! caller before/at construction (`gbModelOverride`, `gbMbcOverride`).
 const std = @import("std");
 const Core = @import("../core.zig").Core;
+const GbMbc = @import("../core.zig").GbMbc;
+const gbMbcFromValue = @import("../core.zig").gbMbcFromValue;
 const Model = @import("../core.zig").Model;
 const DmgColors = @import("../core.zig").DmgColors;
 const overrides = @import("../gba/overrides.zig");
@@ -76,9 +90,12 @@ const gb_types = struct {
         /// True when the matched section had ≥1 `pal[i]`, applied via
         /// `Core.setDmgColors`.
         palette_applied: bool = false,
-        /// True when the matched section had an `mbc` key. It was recognized and
-        /// validated, but isn't applied; the detected mapper is left in place.
-        mbc_ignored: bool = false,
+        /// `mbc` declared by the matched section, mapped to `GbMbc`; null when
+        /// the key is absent. Informational only: callers resolve it before
+        /// construction with `gbMbcOverride` and pass it to the Core MBC entry
+        /// points. `applyGb` never changes the mapper, and a mismatch with the
+        /// running core is not an error.
+        mbc: ?GbMbc = null,
     };
 };
 
@@ -120,7 +137,8 @@ pub const Config = struct {
     /// Errors: `InvalidConfigEncoding` (non-UTF-8; a leading BOM is accepted),
     /// `InvalidConfigLine` (malformed line), `InvalidConfigValue` (recognized key,
     /// bad value), `UnsupportedHardware` (hardware bits Miyu can't represent),
-    /// `UnsupportedModel` (known GB model name Miyu does not implement).
+    /// `UnsupportedModel` (known GB model name Miyu does not implement),
+    /// `UnsupportedMbc` (well-formed GB `mbc` number outside the supported table).
     /// Nothing leaked on error.
     pub noinline fn parse(allocator: std.mem.Allocator, text: []const u8) !Config {
         if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidConfigEncoding;
@@ -203,7 +221,7 @@ pub const Config = struct {
                     current_gb = try ensureGbEntry(allocator, &gb_list, crc, current_gb);
                     gb_list.items[current_gb.?].model = parsed;
                 } else if (std.ascii.eqlIgnoreCase(key, "mbc")) {
-                    const parsed = try parseU32(value);
+                    const parsed = try parseGbMbc(value);
                     current_gb = try ensureGbEntry(allocator, &gb_list, crc, current_gb);
                     gb_list.items[current_gb.?].mbc = parsed;
                 } else if (try parsePaletteKey(key)) |index| {
@@ -242,6 +260,15 @@ pub const Config = struct {
     /// `[gb.override.XXXXXXXX]` section matches or it has no `model` key.
     pub fn gbModelOverride(self: *const Config, rom: []const u8) ?Model {
         return gbModelOverrideInner(self, rom);
+    }
+
+    /// Returns the mapper override configured for the ROM's 80-byte cartridge
+    /// header CRC32 (`mbc`, mapped to `GbMbc`), or null when no
+    /// `[gb.override.XXXXXXXX]` section matches or it has no `mbc` key. Never
+    /// changes a core; resolve before construction and pass the result to
+    /// `Core.initWithMbc`, `Core.initIntoWithMbc` or `Core.bootIntoWithMbc`.
+    pub fn gbMbcOverride(self: *const Config, rom: []const u8) ?GbMbc {
+        return gbMbcOverrideInner(self, rom);
     }
 
     /// Applies this config's GB header-CRC override to a Game Boy core. See
@@ -326,6 +353,20 @@ noinline fn gbModelOverrideInner(config: *const Config, rom: []const u8) ?Model 
     return entry.model;
 }
 
+/// Returns the `mbc` mapper override configured for `rom`'s 80-byte cartridge
+/// header CRC32 (ROM 0x100..0x150), or null when the ROM is too short, no
+/// section matches its header CRC, or the matched section has no `mbc` key.
+/// Never applies anything; resolve before construction and pass the value to
+/// `Core.initWithMbc` / `initIntoWithMbc` / `bootIntoWithMbc`.
+pub fn gbMbcOverride(config: *const Config, rom: []const u8) ?GbMbc {
+    return gbMbcOverrideInner(config, rom);
+}
+
+noinline fn gbMbcOverrideInner(config: *const Config, rom: []const u8) ?GbMbc {
+    const entry = findGbOverride(config, rom) orelse return null;
+    return entry.mbc;
+}
+
 /// Applies a Game Boy `[gb.override.XXXXXXXX]` override (header CRC32 at ROM
 /// 0x100..0x150) to a GB core. Non-GB cores, short ROMs and unmatched CRCs
 /// are left untouched (`matched == false`). On a match:
@@ -337,8 +378,10 @@ noinline fn gbModelOverrideInner(config: *const Config, rom: []const u8) ?Model 
 ///    `Core.setDmgColors`. The `i+4`/`i+8` expansions are applied in file
 ///    order at parse time, so later keys win; slots never written keep the
 ///    default DMG colors. Reported as `palette_applied`.
-///  - `mbc` was validated (u32 decimal/`0x` hex) at parse time but is not
-///    applied; the detected mapper stays in place. Reported as `mbc_ignored`.
+///  - `mbc` is reported in `GbApplyResult.mbc` (mapped at parse time) but is
+///    never applied here: callers resolve it with `gbMbcOverride` before
+///    construction and pass it to the Core MBC entry points. A difference from
+///    the running mapper is not an error.
 pub noinline fn applyGb(config: *const Config, core: *Core) !GbApplyResult {
     return applyGbInner(config, core);
 }
@@ -350,7 +393,7 @@ noinline fn applyGbInner(config: *const Config, core: *Core) !GbApplyResult {
         .matched = true,
         .model = entry.model,
         .palette_applied = entry.has_palette,
-        .mbc_ignored = entry.mbc != null,
+        .mbc = entry.mbc,
     };
     if (entry.has_palette) try core.setDmgColors(entry.colors);
     return result;
@@ -385,7 +428,7 @@ const GbOverride = struct {
     /// slot and any earlier key's expansion into it.
     colors: DmgColors = default_dmg_colors,
     has_palette: bool = false,
-    mbc: ?u32 = null,
+    mbc: ?GbMbc = null,
 };
 
 noinline fn ensureEntry(
@@ -521,9 +564,16 @@ fn parsePaletteKey(key: []const u8) !?usize {
     return index;
 }
 
-// `model` maps supported names to the model used before construction. Names
-// from the reference's GB model set that Miyu does not implement are reported
-// as UnsupportedModel rather than approximated; anything else is malformed.
+// `mbc` is the reference numeric mapper id (decimal or `0x` hex). Malformed
+// numbers are InvalidConfigValue from parseU32; well-formed ids outside the
+// supported table are UnsupportedMbc instead of being silently ignored.
+noinline fn parseGbMbc(value: []const u8) !GbMbc {
+    return gbMbcFromValue(try parseU32(value)) orelse error.UnsupportedMbc;
+}
+
+// `model` maps supported names to the model used before construction. Names in
+// the reference's GB model set that Miyu doesn't implement are reported as
+// UnsupportedModel rather than approximated; anything else is malformed.
 noinline fn parseGbModel(value: []const u8) !Model {
     const names = [_]struct { name: []const u8, model: Model }{
         .{ .name = "auto", .model = .auto },
@@ -1252,7 +1302,7 @@ test "gb override palettes convert 24-bit RGB and expand per reference slots" {
         try testing.expect(result.matched);
         try testing.expect(result.palette_applied);
         try testing.expect(result.model == null);
-        try testing.expect(!result.mbc_ignored);
+        try testing.expect(result.mbc == null);
         try testing.expectEqualSlices(u16, &expected, &core.gb.bus.video.dmg_palette);
         // Unmatched CRCs and palette-only sections leave the model lookup null.
         try testing.expectEqual(@as(?Model, null), config.gbModelOverride(&rom));
@@ -1341,64 +1391,139 @@ test "gb override rejects malformed palette values and keys" {
     try testing.expectEqual(@as(u16, 0x7FFF), config.gb_overrides[0].colors[8]);
 }
 
-test "gb mbc is validated, reported as ignored and never applied" {
+test "gb mbc maps every supported numeric value to GbMbc" {
     const a = testing.allocator;
     var rom = makeGbRom("MIYUMBC");
-    rom[0x147] = 0x01; // MBC1 header: detected mapper must stay MBC1
     const header = gbHeader(&rom, false);
     const core = try newGb(a, &rom);
     defer a.destroy(core);
-    try testing.expect(core.gb.bus.mapper == .mbc1);
+    try testing.expect(core.gb.bus.mapper == .plain);
     const before_mapper = core.gb.bus.mapper;
-    const cases = [_]struct { value: []const u8, mbc: u32 }{
-        .{ .value = "5", .mbc = 5 },
-        .{ .value = "0", .mbc = 0 },
-        .{ .value = "0x1B", .mbc = 0x1b },
-        .{ .value = "0X1b", .mbc = 0x1b },
-        .{ .value = "27", .mbc = 27 },
-        .{ .value = "4294967295", .mbc = 0xFFFFFFFF },
+    const cases = [_]struct { value: []const u8, raw: u32, mbc: GbMbc }{
+        .{ .value = "0", .raw = 0, .mbc = .none },
+        .{ .value = "1", .raw = 1, .mbc = .mbc1 },
+        .{ .value = "2", .raw = 2, .mbc = .mbc2 },
+        .{ .value = "3", .raw = 3, .mbc = .mbc3 },
+        .{ .value = "5", .raw = 5, .mbc = .mbc5 },
+        .{ .value = "6", .raw = 6, .mbc = .mbc6 },
+        .{ .value = "7", .raw = 7, .mbc = .mbc7 },
+        .{ .value = "0x10", .raw = 0x10, .mbc = .mmm01 },
+        .{ .value = "0X11", .raw = 0x11, .mbc = .huc1 },
+        .{ .value = "18", .raw = 0x12, .mbc = .huc3 },
+        .{ .value = "0x13", .raw = 0x13, .mbc = .camera },
+        .{ .value = "20", .raw = 0x14, .mbc = .tama5 },
+        .{ .value = "0x15", .raw = 0x15, .mbc = .m161 },
+        .{ .value = "0x103", .raw = 0x103, .mbc = .mbc3_rtc },
+        .{ .value = "261", .raw = 0x105, .mbc = .mbc5_rumble },
+        .{ .value = "0x200", .raw = 0x200, .mbc = .wisdom_tree },
+        .{ .value = "0x203", .raw = 0x203, .mbc = .pkjd },
+        .{ .value = "528", .raw = 0x210, .mbc = .nt_old1 },
+        .{ .value = "0x211", .raw = 0x211, .mbc = .nt_old2 },
+        .{ .value = "530", .raw = 0x212, .mbc = .nt_new },
+        .{ .value = "0x220", .raw = 0x220, .mbc = .bbd },
+        .{ .value = "0x221", .raw = 0x221, .mbc = .hitek },
+        .{ .value = "546", .raw = 0x222, .mbc = .li_cheng },
+        .{ .value = "0x223", .raw = 0x223, .mbc = .ggb81 },
+        .{ .value = "0x230", .raw = 0x230, .mbc = .sachen_mmc1 },
+        .{ .value = "561", .raw = 0x231, .mbc = .sachen_mmc2 },
+        .{ .value = "0x240", .raw = 0x240, .mbc = .sintax },
     };
     for (cases) |case| {
+        try testing.expectEqual(@as(?GbMbc, case.mbc), gbMbcFromValue(case.raw));
         var buffer: [160]u8 = undefined;
         const text = try std.fmt.bufPrint(&buffer, "{s}\nmbc = {s}\n", .{ header, case.value });
         var config = try Config.parse(a, text);
         defer config.deinit();
         try testing.expectEqual(@as(usize, 1), config.gb_overrides.len);
-        try testing.expectEqual(@as(?u32, case.mbc), config.gb_overrides[0].mbc);
+        try testing.expectEqual(@as(?GbMbc, case.mbc), config.gb_overrides[0].mbc);
+        try testing.expectEqual(@as(?GbMbc, case.mbc), config.gbMbcOverride(&rom));
+        try testing.expectEqual(@as(?GbMbc, case.mbc), gbMbcOverride(&config, &rom));
         try testing.expect(config.gbModelOverride(&rom) == null);
         const result = try config.applyGb(core);
         try testing.expect(result.matched);
-        try testing.expect(result.mbc_ignored);
+        try testing.expectEqual(@as(?GbMbc, case.mbc), result.mbc);
         try testing.expect(result.model == null);
         try testing.expect(!result.palette_applied);
-        // Not applied: the detected mapper and the palette are unchanged.
+        // Informational only: applyGb leaves the detected mapper and palette alone.
         try testing.expectEqual(before_mapper, core.gb.bus.mapper);
         try testing.expectEqualSlices(u16, &default_gb_colors, &core.gb.bus.video.dmg_palette);
     }
-    for ([_][]const u8{ "", "0x", "0X", "-1", "+5", "0x1g", "1 2", "mbc5", "0b1", "4294967296", "0x100000000", "5.0", "0x1B # mbc5" }) |bad| {
-        var buffer: [160]u8 = undefined;
-        const text = try std.fmt.bufPrint(&buffer, "{s}\nmbc = {s}\n", .{ header, bad });
-        try testing.expectError(error.InvalidConfigValue, Config.parse(a, text));
-    }
-    // Repeated mbc: last value wins (still ignored and never applied).
+    // Repeated mbc: last value wins; 0x105 / decimal 261 map to MBC5 rumble.
     var buffer: [256]u8 = undefined;
-    const merged = try std.fmt.bufPrint(&buffer, "{s}\nmbc = 5\nmbc = 0x1b\n", .{header});
+    const merged = try std.fmt.bufPrint(&buffer, "{s}\nmbc = 5\nmbc = 0x105\n", .{header});
     var config = try Config.parse(a, merged);
     defer config.deinit();
-    try testing.expectEqual(@as(?u32, 0x1b), config.gb_overrides[0].mbc);
+    try testing.expectEqual(@as(?GbMbc, .mbc5_rumble), config.gb_overrides[0].mbc);
+    try testing.expectEqual(@as(?GbMbc, .mbc5_rumble), config.gbMbcOverride(&rom));
     const result = try config.applyGb(core);
-    try testing.expect(result.mbc_ignored and result.matched);
-    try testing.expect(core.gb.bus.mapper == .mbc1);
+    try testing.expect(result.matched);
+    try testing.expectEqual(@as(?GbMbc, .mbc5_rumble), result.mbc);
+    try testing.expect(core.gb.bus.mapper == .plain);
+    // Lookup is header-CRC scoped; no mbc key, wrong ROM and short ROMs are null.
+    var other = makeGbRom("MIYUOTHER");
+    try testing.expect(config.gbMbcOverride(&other) == null);
+    try testing.expect(config.gbMbcOverride(rom[0..0x14f]) == null);
+    try testing.expect(config.gbMbcOverride(&.{}) == null);
+    const model_only = try std.fmt.bufPrint(&buffer, "{s}\nmodel = gb\n", .{header});
+    var no_mbc = try Config.parse(a, model_only);
+    defer no_mbc.deinit();
+    try testing.expect(no_mbc.gbMbcOverride(&rom) == null);
     // A GB section with only unknown keys creates no record and matches nothing.
     var unknown_buf: [256]u8 = undefined;
     const unknown_text = try std.fmt.bufPrint(&unknown_buf, "{s}\nfutureKey = MBC5\nmbc5 = 1\n", .{header});
     var unknown = try Config.parse(a, unknown_text);
     defer unknown.deinit();
     try testing.expectEqual(@as(usize, 0), unknown.gb_overrides.len);
+    try testing.expect(unknown.gbMbcOverride(&rom) == null);
     const unknown_result = try unknown.applyGb(core);
     try testing.expect(!unknown_result.matched);
-    try testing.expect(!unknown_result.mbc_ignored);
+    try testing.expect(unknown_result.mbc == null);
     try testing.expectEqual(before_mapper, core.gb.bus.mapper);
+}
+
+test "gb mbc rejects unsupported ids and malformed numbers" {
+    const a = testing.allocator;
+    var rom = makeGbRom("MIYUBADMBC");
+    const header = gbHeader(&rom, false);
+    // Well-formed u32 values outside the supported table are never ignored or
+    // approximated.
+    const unsupported = [_]struct { value: []const u8, raw: u32 }{
+        .{ .value = "4", .raw = 4 },
+        .{ .value = "8", .raw = 8 },
+        .{ .value = "9", .raw = 9 },
+        .{ .value = "0x0A", .raw = 0x0a },
+        .{ .value = "0x0f", .raw = 0x0f },
+        .{ .value = "14", .raw = 14 },
+        .{ .value = "0x16", .raw = 0x16 },
+        .{ .value = "0x100", .raw = 0x100 },
+        .{ .value = "0x104", .raw = 0x104 },
+        .{ .value = "0x106", .raw = 0x106 },
+        .{ .value = "0x1B", .raw = 0x1b },
+        .{ .value = "27", .raw = 27 },
+        .{ .value = "0x1ff", .raw = 0x1ff },
+        .{ .value = "0x201", .raw = 0x201 },
+        .{ .value = "0x202", .raw = 0x202 },
+        .{ .value = "0x204", .raw = 0x204 },
+        .{ .value = "0x20c", .raw = 0x20c },
+        .{ .value = "0x232", .raw = 0x232 },
+        .{ .value = "0x241", .raw = 0x241 },
+        .{ .value = "0xFFFFFFFF", .raw = 0xffffffff },
+        .{ .value = "4294967295", .raw = 0xffffffff },
+    };
+    for (unsupported) |case| {
+        try testing.expect(gbMbcFromValue(case.raw) == null);
+        var buffer: [192]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buffer, "{s}\nmbc = {s}\n", .{ header, case.value });
+        try testing.expectError(error.UnsupportedMbc, Config.parse(a, text));
+        // A valid model/palette in the same section does not soften the error.
+        const full = try std.fmt.bufPrint(&buffer, "{s}\nmodel = gb\npal[0] = 0xFF0000\nmbc = {s}\n", .{ header, case.value });
+        try testing.expectError(error.UnsupportedMbc, Config.parse(a, full));
+    }
+    for ([_][]const u8{ "", "0x", "0X", "-1", "+5", "0x1g", "1 2", "mbc5", "0b1", "4294967296", "0x100000000", "5.0", "0x1B # mbc5" }) |bad| {
+        var buffer: [160]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buffer, "{s}\nmbc = {s}\n", .{ header, bad });
+        try testing.expectError(error.InvalidConfigValue, Config.parse(a, text));
+    }
 }
 
 test "gb model lookup is header-CRC scoped and applyGb leaves model mismatch nonfatal" {
@@ -1422,7 +1547,7 @@ test "gb model lookup is header-CRC scoped and applyGb leaves model mismatch non
     try testing.expect(result.matched);
     try testing.expectEqual(@as(?Model, Model.sgb), result.model);
     try testing.expect(!result.palette_applied);
-    try testing.expect(!result.mbc_ignored);
+    try testing.expect(result.mbc == null);
     // Informational only: the plain DMG core keeps its hardware and palette; no error.
     try testing.expect(!core.gb.bus.cgb_hw and !core.gb.bus.video.cgb and !core.gb.bus.video.sgb.enabled);
     try testing.expectEqualSlices(u16, &default_gb_colors, &core.gb.bus.video.dmg_palette);
@@ -1434,7 +1559,7 @@ test "gb model lookup is header-CRC scoped and applyGb leaves model mismatch non
     try testing.expectEqual(@as(?Model, Model.auto), auto_config.gbModelOverride(&other));
     const no_match = try auto_config.applyGb(core);
     try testing.expect(!no_match.matched);
-    try testing.expect(no_match.model == null and !no_match.palette_applied and !no_match.mbc_ignored);
+    try testing.expect(no_match.model == null and !no_match.palette_applied and no_match.mbc == null);
     try testing.expectEqualSlices(u16, &default_gb_colors, &core.gb.bus.video.dmg_palette);
 
     // GBA and GB sections coexist in one config; each applier only touches its
@@ -1454,7 +1579,8 @@ test "gb model lookup is header-CRC scoped and applyGb leaves model mismatch non
     expected[4] = 0x001F;
     expected[8] = 0x001F;
     const gb_result = try mixed.applyGb(core);
-    try testing.expect(gb_result.matched and gb_result.palette_applied and gb_result.mbc_ignored);
+    try testing.expect(gb_result.matched and gb_result.palette_applied);
+    try testing.expectEqual(@as(?GbMbc, .mbc5), gb_result.mbc);
     try testing.expectEqual(@as(?Model, Model.gbc), gb_result.model);
     try testing.expectEqualSlices(u16, &expected, &core.gb.bus.video.dmg_palette);
     try testing.expect(!core.gb.bus.cgb_hw);
@@ -1469,7 +1595,7 @@ test "gb model lookup is header-CRC scoped and applyGb leaves model mismatch non
     // `applyGb` is a no-op on a GBA core even though its header CRC has a GB section.
     const gba_noop = try mixed.applyGb(gba_core);
     try testing.expect(!gba_noop.matched);
-    try testing.expect(gba_noop.model == null and !gba_noop.palette_applied and !gba_noop.mbc_ignored);
+    try testing.expect(gba_noop.model == null and !gba_noop.palette_applied and gba_noop.mbc == null);
     try testing.expectEqual(Core.SaveKind.flash128, gba_core.gba.bus.save.kind);
     // `applyGba` still handles only GBA and applies the GBA section on that core.
     const gba_result = try mixed.applyGba(gba_core);
@@ -1503,7 +1629,7 @@ test "gb override INI tolerates comments, CRLF, BOM, unknown settings and merges
         "[gb.override.{s}]\r\n" ++
         "model = gbc\r\n" ++
         "pal[4] = 0x0000FF\r\n" ++
-        "mbc = 0x1b\r\n" ++
+        "mbc = 0x105\r\n" ++
         "[gb.override.{s}]\r\n" ++
         "model = auto\r\n" ++
         "[gb.override.1234567G]\r\n" ++
@@ -1517,7 +1643,7 @@ test "gb override INI tolerates comments, CRLF, BOM, unknown settings and merges
     try testing.expectEqual(@as(usize, 2), config.gb_overrides.len);
     try testing.expectEqual(@as(?Model, Model.gbc), config.gbModelOverride(&rom));
     try testing.expectEqual(@as(?Model, Model.auto), config.gbModelOverride(&other));
-    try testing.expectEqual(@as(?u32, 0x1b), config.gb_overrides[0].mbc);
+    try testing.expectEqual(@as(?GbMbc, .mbc5_rumble), config.gb_overrides[0].mbc);
     // Merged record for `rom`: case-insensitive section prefix/hex, later model
     // wins, and palette keys accumulate in file order (pal[1] green fills OBJ
     // slots 5/9; pal[4] blue then fills OBJ 0/1 slots 4/8).
@@ -1532,7 +1658,8 @@ test "gb override INI tolerates comments, CRLF, BOM, unknown settings and merges
     const result = try config.applyGb(core);
     try testing.expect(result.matched);
     try testing.expectEqual(@as(?Model, Model.gbc), result.model);
-    try testing.expect(result.palette_applied and result.mbc_ignored);
+    try testing.expect(result.palette_applied);
+    try testing.expectEqual(@as(?GbMbc, .mbc5_rumble), result.mbc);
     try testing.expectEqualSlices(u16, &expected, &core.gb.bus.video.dmg_palette);
     // The GBA section in the same file still parses and applies as before.
     const gba_core = try a.create(Core);
@@ -1565,7 +1692,8 @@ test "parsed config does not borrow GB override source text" {
     const core = try newGb(a, &rom);
     defer a.destroy(core);
     const result = try config.applyGb(core);
-    try testing.expect(result.matched and result.palette_applied and result.mbc_ignored);
+    try testing.expect(result.matched and result.palette_applied);
+    try testing.expectEqual(@as(?GbMbc, .mbc5), result.mbc);
     try testing.expectEqual(@as(u16, 0x001F), core.gb.bus.video.dmg_palette[0]);
     try testing.expectEqual(@as(u16, 0x001F), core.gb.bus.video.dmg_palette[8]);
 }
