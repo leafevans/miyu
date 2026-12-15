@@ -2,7 +2,7 @@
 
 [Miyu](../README.md)
 
-This page records reproducible workload anchors for the emulation core. Run benchmarks with `-Doptimize=ReleaseFast`; a debug build is only useful for correctness.
+This page records reproducible workload anchors for the emulation core. Run benchmarks with `-Doptimize=ReleaseFast`; a debug build is only useful for correctness. The headline table below is a historical snapshot from before snapshot v14–v19; re-run the benchmarks for current numbers rather than quoting its byte sizes or timings as present-day results.
 
 ```sh
 zig build bench -Doptimize=ReleaseFast
@@ -13,9 +13,9 @@ zig build measure -Doptimize=ReleaseFast -- gba game.gba 60 600
 
 Measured on `x86_64-windows` with Zig 0.17.1 `fast` mode, 60 frames per sample and 5 samples per anchor. The host has shared background load; earlier 7-run baselines showed CV of 6–27% and min–max nearly 2×. Treat single-run numbers as order-of-magnitude anchors. For optimization claims use alternating base/optimized binaries, report medians and ranges, and keep the same bench program on both sides.
 
-## Current anchors
+## Historical anchors (pre-v14 tree, not re-measured)
 
-Final tree after audio fast paths, SGB and the VRAM halfword merge (one representative `zig build bench -Doptimize=ReleaseFast` run, internal median of 5 samples):
+These anchors were recorded on an earlier tree after the audio fast paths, SGB and the VRAM halfword merge, before snapshot v14–v19 added VFame, multicart, Battle Chip, Game Boy Player, SGB2 and the sample-rate/high-pass audio state. Treat them as order-of-magnitude history, not as current measurements: in particular the snapshot and structure sizes from that run are stale and are not quoted here. Re-run `zig build bench -Doptimize=ReleaseFast` to measure the present tree.
 
 | Anchor | Typical time |
 | --- | ---: |
@@ -30,21 +30,21 @@ Final tree after audio fast paths, SGB and the VRAM halfword merge (one represen
 | `gba` DMA3 VBlank repeat | 241,380 ns/frame |
 | `gb HALT` scalar stepping | 404,486 ns/frame |
 | `gb HALT` batched `runFrame` | 93,313 ns/frame |
-| `gb` snapshot save | 372,125 ns, 429,133 B |
+| `gb` snapshot save | 372,125 ns (historical; serialized size not current, re-measure) |
 | `gb` snapshot load | 461,262 ns |
-| `gba` snapshot save | 388,962 ns, 621,443 B |
+| `gba` snapshot save | 388,962 ns (historical; serialized size not current, re-measure) |
 | `gba` snapshot load | 599,225 ns |
 
-Structure sizes: `GB/GBC=443,456`, `GBA=726,984`, `Core=726,992` bytes. The Game Boy size and GB snapshot grew from the v12 baseline (`270,568` bytes / `256,248` B snapshot) because SGB state lives inline in the GB video block (256×224 frame, CHR/map/palette RAM, attribute files and SGB sound state). SGB is currently opt-in via `Model.sgb`, but the inline state is part of every Game Boy value and snapshot. A future size optimization could move the SGB-only buffers behind a bounded pool or an SGB-specific state overlay; that would require another snapshot version.
+Structure and snapshot sizes have changed since snapshot v14–v19 (VFame, multicart, Battle Chip, Game Boy Player, SGB2 and the sample-rate/high-pass fields), so the earlier byte counts and the inline-size comparison with the v12 baseline are deliberately omitted; re-run `zig build bench` to measure them. The design tradeoff is unchanged: SGB state lives inline in the GB video block (256×224 frame, CHR/map/palette RAM, attribute files and SGB sound state), so it is part of every Game Boy value even though SGB is opt-in via `Model.sgb`. A future size optimization could move the SGB-only buffers behind a bounded pool or an SGB-specific state overlay; that would require another snapshot version.
 
-Snapshot save timing includes the caller-owned buffer allocation and BLAKE3; load includes the temporary core allocation and validation. Loads are slower than saves, and a save+load pair is roughly 0.7–1.0 ms (~4–6% of a 60 Hz frame budget).
+Snapshot save timing includes the caller-owned buffer allocation and BLAKE3; load includes the temporary core allocation and validation. Loads are slower than saves; the 0.7–1.0 ms pair figure comes from the historical run above and has not been re-measured since.
 
 ## What the anchors cover
 
 - synthetic GB/GBC instruction loop (CPU + timer + video + audio clock)
 - synthetic SGB frame (same loop with SGB border/palette output enabled)
 - synthetic GBA ARM loop with a mode-3 VRAM halfword store
-- GBA frame plus stereo 48 kHz PCM drain
+- GBA frame plus stereo PCM drain at the configured sample rate (48 kHz default)
 - GB APU with all four channels active plus drain
 - GBA PSG and both Direct Sound FIFOs active via timers plus drain
 - GBA DMA3 VBlank repeat transfer (1 KiB per VBlank)
@@ -52,7 +52,7 @@ Snapshot save timing includes the caller-owned buffer allocation and BLAKE3; loa
 - GB/GBA snapshot save/load latency and serialized size
 - core/machine byte sizes and build mode
 
-`tools/measure` additionally reports per-ROM frame time, PCM RMS/peak and an RGB555 digest for external ROMs; see [verification](verification.md).
+`zig build measure -Doptimize=ReleaseFast -- <model> <rom> <warmup> <frames>` additionally reports per-ROM frame time, PCM RMS/peak and an RGB555 digest for external ROMs; see [verification](verification.md) and the tool index in [tools/README.md](../tools/README.md).
 
 ## Controlled A/B: audio fast paths
 
@@ -82,7 +82,7 @@ The GB/GBC wins are robust (non-overlapping ranges, 14–15/15 rounds): short bu
 | base | 484,345 ns | 476,733–496,315 ns |
 | optimized | 444,641 ns | 441,940–450,805 ns |
 
-That is an ~8.2% median improvement for a loop with one VRAM halfword store per iteration. Correctness: unit tests, GBA BGR555 cinema 3/3 and GBA Suite 6,986/6,998.
+That is an ~8.2% median improvement for a loop with one VRAM halfword store per iteration. Correctness at the time of this A/B: unit tests, GBA BGR555 cinema 3/3 and GBA Suite 6,986/6,998; the current GBA Suite result is 6,990/6,998, see [verification](verification.md).
 
 ## Interpreting changes
 

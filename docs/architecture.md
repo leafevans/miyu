@@ -12,7 +12,7 @@ Miyu is split into a hardware layer, host-facing features, and thin command-line
 | `src/gba/cartridge/` | GBA-specific unlicensed cartridges: VFame and 64 MiB multicart. |
 | `src/cartridge/` | Cartridge mappers and devices shared by GB/GBA (camera, RTC/clock mappers, MBC7, printer, GPIO sensors). |
 | `src/cpu/` | SM83 and ARM7TDMI interpreters. |
-| `src/audio.zig` | Shared PSG/Direct Sound mixing and 48 kHz PCM ring. |
+| `src/audio.zig` | Shared PSG/Direct Sound mixing and the stereo PCM ring (runtime-configurable 8,000–192,000 Hz, default 48 kHz). |
 | `src/debugger/` | Register/step debugger, ELF symbols, and the GDB RSP stub. |
 | `src/media/` | WAV audio and uncompressed AVI video recorders. |
 | `src/script/` | Optional Lua 5.4 host (`host.zig`), raw memory domains (`memory.zig`), embedded callback shim (`callbacks.lua`), and the translated C-header shim (`lua_c.h`). |

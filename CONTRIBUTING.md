@@ -19,7 +19,7 @@ zig build test -Doptimize=ReleaseFast
 - `src/debugger/` groups debugging tools (`debug.zig`, `gdb.zig`, `symbols.zig`). `src/media/` groups recorders (`wav.zig`, `avi.zig`). `src/script/` holds the optional Lua host, its memory-domain adapter, callback shim and translated C header. `src/features/` contains the remaining host-facing feature managers.
 - `src/cli/` contains argument parsing (`options.zig`), runners and benchmark anchors (`bench.zig`), and small command-line helpers. `src/tests/` holds cross-module regression tests that use the package entry.
 - The `miyu` module is the only one that links vendored Lua (`vendor/lua` via `src/script/lua_c.h` and `build.zig` translate-c). Do not import Lua or `src/script/` from `src/core.zig`, machine hardware, or `src/debugger/`/`src/media/` modules.
-- `src/root.zig` exports the full package. Keep host I/O in `src/cli/` and cross-module tests in `src/tests/`. See [docs/architecture.md](docs/architecture.md) for the dependency map and feature checklist.
+- `src/root.zig` exports the full package. Keep host I/O in `src/cli/` and cross-module tests in `src/tests/`. See [docs/architecture.md](docs/architecture.md) for the dependency map and feature-addition steps.
 - `tools/` contains Python validation scripts: CI battery/save/exchange checks, ROM-suite runners, and optional Pillow/mGBA reference comparisons. The index and dependency notes live in [tools/README.md](tools/README.md); scripts share paths through `tools/common.py`.
 
 ## Zig style
@@ -29,14 +29,6 @@ zig build test -Doptimize=ReleaseFast
 - Start every module with `//!` after its SPDX line: what it models, its key invariant and any known approximation.
 - Give public declarations `///` comments in complete sentences. State ownership, error conditions, units and register names.
 - Use inline `//` comments to explain why or which hardware quirk applies, not to restate the code. Keep comments in English. Mention upstream source files when they aid verification, but describe current behavior rather than promising parity.
-- Use `@branchHint(.unlikely)` only on cold device/error branches; measure hot-path work with the anchors in [docs/performance.md](docs/performance.md) before changing inline hints or layout.
-## Zig style
-
-- Follow `zig fmt`. Separate functions with a blank line.
-- Use `PascalCase` for types, `camelCase` for functions and `snake_case` for fields and variables.
-- Start every module with `//!` after its SPDX line: what it models, its key invariant and any known approximation.
-- Give public declarations `///` comments in complete sentences. State ownership, error conditions, units and register names.
-- Use inline `//` comments to explain why or which hardware quirk applies, not to restate the code. Keep comments in English.
 - Use `@branchHint(.unlikely)` only on cold device/error branches; measure hot-path work with the anchors in [docs/performance.md](docs/performance.md) before changing inline hints or layout.
 
 ## Pull requests
