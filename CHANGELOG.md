@@ -30,9 +30,14 @@ Changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 - Batched CpuSet and CpuFastSet copies and fills through the GBA bus.
 - Acid2 ROM and RGB checksums, shared RGB24 conversion and synthetic frame benchmarks.
 
+### Fixed
+
+- EEPROM save protection: a narrow 6-bit DMA command now re-identifies a provisional 512-byte part, so an invalid 8 KiB battery image for a 512-byte chip is rejected with `InvalidSaveSize` instead of being rewritten; `tools/test_battery.py` passes for Flash, EEPROM and MBC3.
+
 ### Changed
 
 - Finish the GB core P0: add `Model.gbc_auto` CGB hardware with DMG-compatibility boot state, early VBlank OAM STAT, unused CGB I/O masks and an 8 KiB fallback for RAM-capable boards with a zero RAM-size byte. Mooneye reaches 99 passed/14 unsupported; Blargg reaches 40 passed/1 failed/0 timeouts.
+- Breaking API cleanup (early project, no compatibility aliases): `Session.tick` → `refresh`, `Slots.exportSlot`/`importSlot` → `exportData`/`importData`, `Gba.store` → `writeByte`, `Gba.pollInterrupt` → `servicePending`, and CLI suite helpers `runGameBoy`/`runAdvance`/`mgbaRow`/`mgbaScore`.
 - Refactor the project layout: the GB bus is a small `src/gb.zig` facade over `src/gb/{timer,serial,dma,rtc,io,tests}.zig`; GBA e-Reader and dot code live under `src/gba/`, and ROM patch/save-exchange formats under `src/format/`. Snapshot v13 stores the nested GB peripheral state, SGB state, the GBA Direct Sound FIFO ring, DMA3 video-capture latch and EEPROM address width, and uses the v9 model tags for DMG hardware, CGB mode and CGB DMG compatibility plus tag 4 for SGB.
 - Align GBA audio with the mGBA reference: unipolar PSG levels with the 768-per-unit gain/volume scaling, SOUNDBIAS DAC clamp and ×48 output, 8×32-bit Direct Sound FIFO rings with internal-word prefetch, empty-FIFO silence, full-ring overwrite, DMA request threshold and byte/halfword writes through the IO latch. A 45-case differential probe matches mGBA steady-state values.
 - Optimize audio tick paths: GB/GBC sample/GB-bus fast paths skip division and voice settling when the span stays inside a sample/frame boundary, and GBA skips voice/mixer work while SOUNDCNT_X is off or all voices are idle. Controlled 15-round A/B: GB/GBC synthetic frames −16–20%, GB APU 4-channel −17%; GBA audio-heavy workloads within noise. Extend `bench` with APU, PSG+FIFO, DMA3 and snapshot anchors.

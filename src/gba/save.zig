@@ -172,15 +172,18 @@ pub fn isEeprom(self: *const Self, addr: u32) bool {
     return self.serial() and addr >> 24 == 0x0d and (!self.large_rom or addr >= 0x0dffff00);
 }
 
-/// Called once before a DMA transfer to EEPROM, not once per halfword: the
-/// transfer length selects the command's 6- or 14-bit address field and starts
-/// a new command. A 14-bit write command is only used by the 8 KiB part; a
-/// 14-bit read may upgrade a provisional 512-byte part when data is read.
-/// Other lengths are left alone so a pending 68-bit read reply survives.
+/// Called once per DMA transfer to EEPROM (not per halfword): the length picks
+/// the command's 6- or 14-bit address field and starts a new command. A 6-bit
+/// length identifies the 512-byte part, so an earlier wide probe is corrected
+/// before save serialization; a 14-bit read may still upgrade when high-block
+/// data is read. Other lengths are ignored, preserving a pending 68-bit reply.
 pub fn dmaCount(self: *Self, count: u32) void {
     if (!self.serial()) return;
     switch (count) {
-        9, 73 => self.address_bits = 6,
+        9, 73 => {
+            self.address_bits = 6;
+            self.kind = .eeprom512;
+        },
         17 => self.address_bits = 14,
         81 => {
             self.address_bits = 14;
@@ -359,4 +362,18 @@ test "EEPROM read and write above 512 bytes upgrade to the 8 KiB part" {
             try expect(std.mem.readInt(u64, save.data[512..][0..8], .big) == value);
         }
     }
+}
+
+test "narrow EEPROM DMA commands correct a provisional 8 KiB part" {
+    var save = init("EEPROM_V124");
+    save.dmaCount(17); // 14-bit read command keeps the part provisional
+    try std.testing.expect(save.kind == .eeprom512 and save.address_bits == 14);
+    save.kind = .eeprom8k; // as if a wide battery image had been loaded
+    save.dmaCount(9); // a 6-bit read command identifies the 512-byte chip
+    try std.testing.expect(save.kind == .eeprom512 and save.address_bits == 6);
+    save.kind = .eeprom8k;
+    save.dmaCount(73); // likewise for a 6-bit write command
+    try std.testing.expect(save.kind == .eeprom512 and save.address_bits == 6);
+    save.dmaCount(81);
+    try std.testing.expect(save.kind == .eeprom8k and save.address_bits == 14);
 }

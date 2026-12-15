@@ -63,7 +63,7 @@ pub fn step(self: *Self, keys: u16) !void {
 
 /// Advances one host refresh and returns how many emulated frames ran; zero when
 /// paused. Speed scales presentation pacing, never hardware clocks.
-pub fn tick(self: *Self, keys: u16) !u8 {
+pub fn refresh(self: *Self, keys: u16) !u8 {
     if (self.paused) return 0;
     self.phase += switch (self.speed) {
         .quarter => @as(u8, 1),
@@ -115,14 +115,14 @@ test "session speed, rewind branch and automatic slot" {
     defer s.deinit();
     s.mode = .record;
     s.paused = true;
-    try std.testing.expectEqual(0, try s.tick(0));
+    try std.testing.expectEqual(0, try s.refresh(0));
     try s.step(1);
     try s.save(1);
     s.paused = false;
     s.autosave_interval = 2;
     s.speed = .half;
-    try std.testing.expectEqual(0, try s.tick(0));
-    try std.testing.expectEqual(1, try s.tick(2));
+    try std.testing.expectEqual(0, try s.refresh(0));
+    try std.testing.expectEqual(1, try s.refresh(2));
     try s.back();
     try s.step(4);
     try std.testing.expectEqual(4, s.movie.keysAt(1));

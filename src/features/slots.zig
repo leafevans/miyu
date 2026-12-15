@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Ten in-memory save slots, each owning a Core snapshot, a frame number and a
 //! quarter-scale preview. Slot zero is reserved for autosaves; the host persists
-//! exportSlot bytes, which carry a BLAKE3 checksum but not the slot number.
+//! exportData bytes, which carry a BLAKE3 checksum but not the slot number.
 const std = @import("std");
 const Core = @import("../core.zig").Core;
 const Frame = @import("../core.zig").Frame;
@@ -47,9 +47,9 @@ fn get(self: *const Self, slot: usize) !Entry {
     return self.entries[slot] orelse error.EmptySlot;
 }
 
-/// Returns the borrowed quarter-scale preview; valid until that slot is
-/// replaced or cleared, or the store is destroyed. Returns `error.EmptySlot` or
-/// `error.InvalidSlot` when unavailable.
+/// Borrowed quarter-scale preview for `slot`; valid until the slot is
+/// replaced/cleared or the store is destroyed. Fails with `error.EmptySlot`
+/// or `error.InvalidSlot`.
 pub fn thumbnail(self: *const Self, slot: usize) !Frame {
     return (try self.get(slot)).preview;
 }
@@ -116,7 +116,7 @@ fn digest(data: []const u8) [32]u8 {
 /// Serializes a slot as MSL1 for the host to persist. Caller owns the returned
 /// bytes; the slot number is not part of the file. Returns `error.EmptySlot` or
 /// `error.InvalidSlot` when unavailable.
-pub fn exportSlot(self: *const Self, allocator: std.mem.Allocator, slot: usize) ![]u8 {
+pub fn exportData(self: *const Self, allocator: std.mem.Allocator, slot: usize) ![]u8 {
     const entry = try self.get(slot);
     const end = 12 + entry.state.len;
     const out = try allocator.alloc(u8, end + 32);
@@ -127,12 +127,12 @@ pub fn exportSlot(self: *const Self, allocator: std.mem.Allocator, slot: usize) 
     return out;
 }
 
-/// Imports MSL1 bytes into a slot. The snapshot is validated against the running
-/// cartridge on a temporary core without changing live state, and the slot is
-/// replaced only after validation succeeds. Returns `error.InvalidSlotData` when
-/// the header or checksum is invalid, `error.InvalidSlot` for a bad slot number,
-/// and the core's state errors when the snapshot does not match the cartridge.
-pub fn importSlot(self: *Self, core: *const Core, slot: usize, data: []const u8) !void {
+/// Imports MSL1 bytes into a slot. Validation runs on a temporary core, so
+/// live state is untouched, and the slot is replaced only on success. Fails
+/// with `error.InvalidSlotData` (bad header/checksum), `error.InvalidSlot`
+/// (bad slot number), or the core's state errors (snapshot doesn't match the
+/// cartridge).
+pub fn importData(self: *Self, core: *const Core, slot: usize, data: []const u8) !void {
     if (slot >= count) return error.InvalidSlot;
     if (data.len <= 44 or !std.mem.eql(u8, data[0..4], "MSL1")) return error.InvalidSlotData;
     const end = data.len - 32;
@@ -179,19 +179,19 @@ test "portable preview and transactional import" {
     defer slots.deinit();
     core.gba.bus.pixels[4] = 0x1234;
     try slots.save(core, 1, 0x100000001);
-    const data = try slots.exportSlot(a, 1);
+    const data = try slots.exportData(a, 1);
     defer a.free(data);
     try slots.clear(1);
     core.gba.bus.pixels[4] = 0;
-    try slots.importSlot(core, 2, data);
+    try slots.importData(core, 2, data);
     try std.testing.expectEqual(0, core.gba.bus.pixels[4]);
     const preview = try slots.thumbnail(2);
     try std.testing.expectEqual(60, preview.width);
     try std.testing.expectEqual(40, preview.height);
     try std.testing.expectEqual(0x1234, preview.pixels[1]);
     data[4] ^= 1;
-    try std.testing.expectError(error.InvalidSlotData, slots.importSlot(core, 2, data));
-    try std.testing.expectError(error.InvalidSlotData, slots.importSlot(core, 2, data[0..4]));
+    try std.testing.expectError(error.InvalidSlotData, slots.importData(core, 2, data));
+    try std.testing.expectError(error.InvalidSlotData, slots.importData(core, 2, data[0..4]));
     try std.testing.expectEqual(0x100000001, try slots.load(core, 2));
     try std.testing.expectEqual(0x1234, core.gba.bus.pixels[4]);
 }

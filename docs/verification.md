@@ -22,7 +22,7 @@ zig build regress -Doptimize=ReleaseFast -- .zig-cache/mgba/cinema/gb/acid
 python tools/cinema.py .zig-cache/mgba/cinema/gba --bgr555
 ```
 
-Latest local results: `test-core` 208/208 and ReleaseFast `test` 293/293; GBA BGR555 cinema 3/3. Mooneye 99 passed and 14 unsupported (SGB/MGB/AGB/DMG0/CGB0 hardware variants and visual fixtures); SGB boot ROMs `boot_regs-sgb`, `boot_hwio-S` and `boot_div-S` pass with `--model sgb` (SGB2 is not modelled). acceptance 66 passed and 9 unsupported. Blargg 40 passed, 1 failed (`dmg_sound/10`, also xfail in mGBA) and 0 timeouts. SameSuite 12 passed, 62 failed, 5 unsupported. GBA Suite r94 6,986/6,998 excluding video tests (NanoBoyAdvance 6,915/7,002; Timer count-up 935/936; Misc 5/12). State v13 cannot load older snapshots; battery saves are unchanged. Performance anchors, audio fast-path A/B and the VRAM halfword A/B result live in [performance.md](performance.md).
+Latest local results: `test-core` 209/209 and ReleaseFast `test` 294/294; GBA BGR555 cinema 3/3; battery protocol script (Flash/EEPROM/MBC3) OK. Mooneye 99 passed and 14 unsupported (SGB/MGB/AGB/DMG0/CGB0 hardware variants and visual fixtures); SGB boot ROMs `boot_regs-sgb`, `boot_hwio-S` and `boot_div-S` pass with `--model sgb` (SGB2 is not modelled). acceptance 66 passed and 9 unsupported. Blargg 40 passed, 1 failed (`dmg_sound/10`, also xfail in mGBA) and 0 timeouts. SameSuite 12 passed, 62 failed, 5 unsupported. GBA Suite r94 6,986/6,998 excluding video tests (NanoBoyAdvance 6,915/7,002; Timer count-up 935/936; Misc 5/12). State v13 cannot load older snapshots; battery saves are unchanged. Performance anchors, audio fast-path A/B and the VRAM halfword A/B result live in [performance.md](performance.md).
 
 ## Cartridge and state formats
 
@@ -38,7 +38,7 @@ Plain saves contain raw RAM. MBC3 RTC and SIIRTC cartridges append a Miyu-specif
 
 ## Sessions and devices
 
-`Session.init(allocator, core, budget)` borrows a core and sets the rewind budget in bytes (zero disables it). `tick(keys)` runs at 0.25× to 4× speed. Set `paused`, call `step(keys)` for one frame or `back()` to rewind.
+`Session.init(allocator, core, budget)` borrows a core and sets the rewind budget in bytes (zero disables it). `refresh(keys)` advances one host refresh at 0.25× to 4× speed. Set `paused`, call `step(keys)` for one frame or `back()` to rewind.
 
 Host peripheral APIs on `Core`: `setTilt(x, y)` updates the GBA tilt readings latched by the cartridge register window; `setGyro(rate)` updates the raw gyro count; `setSolar(level)` sets the 0..255 solar threshold; `rumble()` polls the current GBA GPIO or GB MBC5/unlicensed motor level. `setRtcTime(unix_seconds)` loads the GBA SIIRTC calendar from Unix seconds (2000–2099), and `writeSave(out, now)` / `loadSave(data, now)` use the host clock to persist the battery trailer and fast-forward the RTC while the game is closed. Snapshot v13 stores GPIO sensor state and the RTC calendar. The CLI exposes `--rtc-time`, `--tilt`, `--gyro` and `--solar`; an explicit `--rtc-time` seeds a fresh RTC and is the `now` passed to battery save/load. Host sensor values override values restored from a snapshot on the same run.
 

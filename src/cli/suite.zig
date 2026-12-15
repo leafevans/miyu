@@ -43,7 +43,7 @@ const Line = struct {
     }
 };
 
-fn gameBoy(m: *miyu.GameBoy, suite: Suite, limit: u32, result: *Result) !void {
+fn runGameBoy(m: *miyu.GameBoy, suite: Suite, limit: u32, result: *Result) !void {
     var line: Line = .{};
     var running = false;
     var failure_bytes: u8 = 0;
@@ -83,7 +83,7 @@ fn gameBoy(m: *miyu.GameBoy, suite: Suite, limit: u32, result: *Result) !void {
 }
 
 // BG1 screen block 1 stores menu text as ASCII offsets from space.
-fn row(m: *miyu.Advance, y: usize) [32]u8 {
+fn mgbaRow(m: *miyu.Advance, y: usize) [32]u8 {
     var text: [32]u8 = undefined;
     for (&text, 0..) |*ch, x| {
         const at = 0x800 + 64 * y + 2 * x;
@@ -93,13 +93,13 @@ fn row(m: *miyu.Advance, y: usize) [32]u8 {
     return text;
 }
 
-fn score(text: []const u8) ?u32 {
+fn mgbaScore(text: []const u8) ?u32 {
     const digits = std.mem.trim(u8, text, " ");
     for (digits) |ch| if (!std.ascii.isDigit(ch)) return null;
     return std.fmt.parseInt(u32, digits, 10) catch null;
 }
 
-fn advance(core: *miyu.Core, limit: u32, result: *Result) !void {
+fn runAdvance(core: *miyu.Core, limit: u32, result: *Result) !void {
     const m = &core.gba;
     var index: usize = 0;
     var name: [32]u8 = undefined;
@@ -114,18 +114,18 @@ fn advance(core: *miyu.Core, limit: u32, result: *Result) !void {
             key = 0;
             continue;
         }
-        if (!std.mem.startsWith(u8, &row(m, 0), "  Game Boy Advance Test Suite")) continue;
-        const header = row(m, 1);
+        if (!std.mem.startsWith(u8, &mgbaRow(m, 0), "  Game Boy Advance Test Suite")) continue;
+        const header = mgbaRow(m, 1);
         defer previous = header;
         if (!std.mem.eql(u8, &previous, &header)) continue;
         if (!active) {
             if (!std.mem.startsWith(u8, &header, "Select suite")) continue;
             if (index >= 16) return result.finish(.unsupported, "unknown menu layout");
-            if (index > 0 and row(m, index + 2)[0] == 62) {
+            if (index > 0 and mgbaRow(m, index + 2)[0] == 62) {
                 key = 128; // Down
                 continue;
             }
-            name = row(m, index + 3);
+            name = mgbaRow(m, index + 3);
             if (name[0] != 62) continue;
             // The last group is visual and has no automated total.
             if (std.mem.eql(u8, std.mem.trim(u8, &name, " "), ">Video tests")) {
@@ -135,9 +135,9 @@ fn advance(core: *miyu.Core, limit: u32, result: *Result) !void {
             active = true;
             key = 1; // A
         } else {
-            if (!std.mem.eql(u8, header[0..21], name[1..22]) or header[25] != 47 or row(m, 3)[0] != 62) continue;
-            const passed = score(header[21..25]) orelse continue;
-            const total = score(header[26..30]) orelse continue;
+            if (!std.mem.eql(u8, header[0..21], name[1..22]) or header[25] != 47 or mgbaRow(m, 3)[0] != 62) continue;
+            const passed = mgbaScore(header[21..25]) orelse continue;
+            const total = mgbaScore(header[26..30]) orelse continue;
             if (total == 0 or passed > total) continue;
             std.debug.print("{s} {d} {d}\n", .{ name[1..22], passed, total });
             result.passed += passed;
@@ -157,8 +157,8 @@ fn run(init: std.process.Init, suite: Suite, path: []const u8, limit: u32, resul
     if (suite == .mgba and std.mem.find(u8, rom, "Game Boy Advance Test Suite") == null) return error.UnknownSuite;
     const core = try arena.create(miyu.Core);
     core.* = try .init(result.model, rom);
-    if (suite == .mgba) return advance(core, limit, result);
-    return gameBoy(&core.gb, suite, limit, result);
+    if (suite == .mgba) return runAdvance(core, limit, result);
+    return runGameBoy(&core.gb, suite, limit, result);
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -189,8 +189,8 @@ test "Blargg requires complete terminal lines" {
 }
 
 test "mGBA score must be numeric" {
-    try std.testing.expect(score("  25") == 25);
-    try std.testing.expect(score("4321") == 4321);
-    try std.testing.expect(score("    ") == null);
-    try std.testing.expect(score("1_00") == null);
+    try std.testing.expect(mgbaScore("  25") == 25);
+    try std.testing.expect(mgbaScore("4321") == 4321);
+    try std.testing.expect(mgbaScore("    ") == null);
+    try std.testing.expect(mgbaScore("1_00") == null);
 }

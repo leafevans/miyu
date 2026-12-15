@@ -225,10 +225,10 @@ fn consumeFlags(self: *Self, mask: u16) bool {
     return true;
 }
 
-/// Dispatches BIOS call `id` with r0-r3 from `regs` and returns the CPU cycles
-/// the call costs. Halt, Stop and IntrWait suspend the CPU; CpuSet and
-/// CpuFastSet queue a `Transfer` that `pollInterrupt` advances. Unimplemented
-/// services are safe no-op stubs.
+/// Dispatches BIOS call `id` with r0–r3 from `regs`, returning its CPU-cycle
+/// cost. Halt/Stop/IntrWait suspend the CPU; CpuSet/CpuFastSet queue a
+/// `Transfer` that `servicePending` advances. Unimplemented services are
+/// safe no-op stubs.
 pub fn swi(self: *Self, id: u8, regs: *[4]u32) !u32 {
     self.bios_prefetch = swi_prefetch;
     switch (id) {
@@ -253,7 +253,7 @@ pub fn runUntil(self: *Self, cpu: anytype, cycles: *u64, budget: u64) !void {
     var batch: Timing.Batch = .{};
     const start = cycles.*;
     while (cycles.* -% start < budget) {
-        if (try self.pollInterrupt(cpu)) |elapsed| {
+        if (try self.servicePending(cpu)) |elapsed| {
             self.tick(elapsed);
             cycles.* +%= elapsed;
             continue;
@@ -304,7 +304,7 @@ fn runBatch(self: *Self, cpu: anytype, cycles: *u64, batch: *Timing.Batch, deadl
 /// Executes one instruction or wait step and returns the CPU cycles consumed.
 /// Costs above 255 are capped and carried as timing debt.
 pub fn step(self: *Self, cpu: anytype) !u8 {
-    if (try self.pollInterrupt(cpu)) |elapsed| {
+    if (try self.servicePending(cpu)) |elapsed| {
         self.tick(elapsed);
         return elapsed;
     }
@@ -342,7 +342,7 @@ inline fn executeCpu(self: *Self, cpu: anytype, view: *Timing.View(Self), compti
 /// Handles whatever must run between instructions: timing debt, DMA, a queued
 /// BIOS transfer, an IntrWait wake or an IRQ. Returns the CPU cycles to charge
 /// before the next step, or null when the CPU may execute normally.
-pub fn pollInterrupt(self: *Self, cpu: anytype) !?u8 {
+pub fn servicePending(self: *Self, cpu: anytype) !?u8 {
     if (self.timing.debt != 0) {
         const span = @min(self.timing.debt, 255);
         self.timing.debt -= span;
@@ -490,7 +490,7 @@ fn clampWindowH(io: *[0x400]u8, i: usize) void {
     io[base + 1] = start;
 }
 
-fn store(self: *Self, addr: u32, v: u8) void {
+fn writeByte(self: *Self, addr: u32, v: u8) void {
     if (self.reader) |*reader| {
         if (addr >> 25 == 7 and addr & 0xff80 == 0xff80) {
             reader.writeFlash(addr, v);
@@ -612,7 +612,7 @@ pub fn write8(self: *Self, addr: u32, v: u8) void {
             if (addr & 0x1ffff < obj) self.write16(addr, @as(u16, v) * 0x101);
         },
         7 => {},
-        else => self.store(addr, v),
+        else => self.writeByte(addr, v),
     }
 }
 
@@ -646,13 +646,13 @@ pub inline fn write16(self: *Self, addr: u32, v: u16) void {
         if (addr & 0xfe == 0xc4) self.gpio.write(self.rtc.pins);
         return;
     }
-    if (addr >> 25 == 7) return self.store(addr, @truncate(v >> @as(u4, if (addr & 1 == 0) 0 else 8)));
+    if (addr >> 25 == 7) return self.writeByte(addr, @truncate(v >> @as(u4, if (addr & 1 == 0) 0 else 8)));
     const a = addr & ~@as(u32, 1);
     if (addr >> 24 == 6) {
         // Normal VRAM halfwords share one cache page and one invalidation.
         const offset = self.videoOffset(a) orelse {
-            self.store(a, @truncate(v));
-            self.store(a + 1, @truncate(v >> 8));
+            self.writeByte(a, @truncate(v));
+            self.writeByte(a + 1, @truncate(v >> 8));
             return;
         };
         if (offset < 0x17fff and self.videoOffset(a + 1) == offset + 1) {
@@ -660,15 +660,15 @@ pub inline fn write16(self: *Self, addr: u32, v: u16) void {
             return;
         }
     }
-    self.store(a, @truncate(v));
-    self.store(a + 1, @truncate(v >> 8));
+    self.writeByte(a, @truncate(v));
+    self.writeByte(a + 1, @truncate(v >> 8));
 }
 
-/// Writes one word at `addr` as two halfword stores, so IO side effects and
-/// save-bus timing match two 16-bit writes. Save-bus addresses (`addr >> 25
-/// == 7`) use one byte store in the addressed lane instead.
+/// Writes a word as two halfword stores, so IO side effects and save-bus
+/// timing match two 16-bit writes. Save-bus addresses (`addr >> 25 == 7`)
+/// use one byte store in the addressed lane instead.
 pub inline fn write32(self: *Self, addr: u32, v: u32) void {
-    if (addr >> 25 == 7) return self.store(addr, @truncate(v >> @as(u5, @intCast((addr & 3) * 8))));
+    if (addr >> 25 == 7) return self.writeByte(addr, @truncate(v >> @as(u5, @intCast((addr & 3) * 8))));
     if (addr == 0x040000a0 or addr == 0x040000a4) {
         self.audio.writeFifoWord(if (addr == 0x040000a4) 1 else 0, v);
         return;

@@ -33,19 +33,19 @@ test "HALT follows prescaler phase, LCD boundaries and IRQ propagation" {
     var cpu: Cpu = .{};
     cpu.cpsr = 0x1f;
     b.halted = true;
-    try expect(255, (try b.pollInterrupt(&cpu)).?);
+    try expect(255, (try b.servicePending(&cpu)).?);
     b.tick(63);
     b.dot = 1000;
     b.write16(0x04000200, 8);
     b.write16(0x04000208, 1);
     b.write32(0x04000100, 0x00c1fffe);
-    try expect(8, (try b.pollInterrupt(&cpu)).?);
+    try expect(8, (try b.servicePending(&cpu)).?);
     b.tick(8);
-    try expect(58, (try b.pollInterrupt(&cpu)).?);
+    try expect(58, (try b.servicePending(&cpu)).?);
     b.tick(60); // two cycles past overflow
-    try expect(5, (try b.pollInterrupt(&cpu)).?);
+    try expect(5, (try b.servicePending(&cpu)).?);
     b.tick(5);
-    try expect(3, (try b.pollInterrupt(&cpu)).?);
+    try expect(3, (try b.servicePending(&cpu)).?);
     try expect(0x18, cpu.r[15]);
 }
 
@@ -58,9 +58,9 @@ test "DMA startup counts from HBlank and IRQ delay from completion" {
     b.write32(0x040000b8, 0xe4000001);
     b.dot = 1000;
     b.tick(10);
-    try expect(1, (try b.pollInterrupt(&cpu)).?);
+    try expect(1, (try b.servicePending(&cpu)).?);
     b.tick(1);
-    try expect(7, (try b.pollInterrupt(&cpu)).?);
+    try expect(7, (try b.servicePending(&cpu)).?);
     try expect(0, b.io[0x202]);
     b.tick(7);
     try expect(0x100, b.read16(0x04000202));
@@ -182,9 +182,9 @@ test "scheduled IRQ wakes HALT but rechecks IF before vectoring" {
     b.halted = true;
     b.tick(3);
     b.write16(0x04000202, 8);
-    try expect(4, (try b.pollInterrupt(&cpu)).?);
+    try expect(4, (try b.servicePending(&cpu)).?);
     b.tick(4);
-    try expect(null, try b.pollInterrupt(&cpu));
+    try expect(null, try b.servicePending(&cpu));
     try expect(false, b.halted);
     try expect(0x08000000, cpu.r[15]);
 }
@@ -274,9 +274,9 @@ test "running ARM samples timer IRQ before the vector refill" {
     b.write16(0x04000208, 1);
     b.write32(0x04000100, 0x00c0fffd);
     b.tick(7);
-    try expect(null, try b.pollInterrupt(&cpu));
+    try expect(null, try b.servicePending(&cpu));
     b.tick(1);
-    try expect(5, (try b.pollInterrupt(&cpu)).?);
+    try expect(5, (try b.servicePending(&cpu)).?);
     try expect(0x18, cpu.r[15]);
     try expect(0x08000004, cpu.r[14]);
 }
