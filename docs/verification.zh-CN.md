@@ -22,7 +22,7 @@ zig build regress -Doptimize=ReleaseFast -- .zig-cache/mgba/cinema/gb/acid
 python tools/cinema.py .zig-cache/mgba/cinema/gba --bgr555
 ```
 
-本地最新结果：`test-core` 238/238，ReleaseFast `test` 354/354；GBA BGR555 cinema 3/3；电池协议脚本（Flash/EEPROM/MBC3）通过。Mooneye 99 通过、14 不支持（SGB/MGB/AGB/DMG0/CGB0 机型变体与视觉测试）；SGB 启动 ROM `boot_regs-sgb`、`boot_hwio-S` 与 `boot_div-S` 在 `--model sgb` 下通过（SGB2 启动状态由 `--model sgb2` 建模；硬件专属音频/联机差异未单独验证）。acceptance 66 通过、9 不支持。Blargg 40 通过、1 失败（`dmg_sound/10`，mGBA 也 xfail）、0 超时。SameSuite 12 通过、62 失败、5 不支持。GBA Suite r94 6,986/6,998，排除视频项（NanoBoyAdvance 6,915/7,002；Timer count-up 935/936；Misc 5/12）。即时存档 v19 与旧版不兼容，电池存档不变。性能锚点、音频快速路径 A/B 与 VRAM halfword A/B 结果见 [performance.md](performance.md)。
+本地最新结果：`test-core` 238/238，ReleaseFast `test` 354/354；GBA BGR555 cinema 3/3；电池协议脚本（Flash/EEPROM/MBC3）通过。Mooneye 99 通过、14 不支持（SGB/MGB/AGB/DMG0/CGB0 机型变体与视觉测试）；SGB 启动 ROM `boot_regs-sgb`、`boot_hwio-S` 与 `boot_div-S` 在 `--model sgb` 下通过（SGB2 启动状态由 `--model sgb2` 建模；硬件专属音频/联机差异未单独验证）。acceptance 66 通过、9 不支持。Blargg 40 通过、1 失败（`dmg_sound/10`，mGBA 也 xfail）、0 超时。SameSuite 12 通过、62 失败、5 不支持。GBA Suite r94 6,990/6,998，排除视频项（NanoBoyAdvance 6,915/7,002；Timer count-up 935/936；SIO timing 4/4；Misc 5/12）。即时存档 v19 与旧版不兼容，电池存档不变。性能锚点、音频快速路径 A/B 与 VRAM halfword A/B 结果见 [performance.md](performance.md)。
 
 ## 卡带与状态格式
 
@@ -70,7 +70,7 @@ zig build regress -Doptimize=ReleaseFast -- .zig-cache/mgba/cinema/gb/acid
 python tools/cinema.py .zig-cache/mgba/cinema/gba --bgr555
 ```
 
-本地最新结果：`test-core` 238/238，ReleaseFast `test` 335/335；GBA BGR555 cinema 3/3；电池协议脚本（Flash/EEPROM/MBC3）通过。Mooneye 99 通过、14 不支持（SGB/MGB/AGB/DMG0/CGB0 机型变体与视觉测试）；SGB 启动 ROM `boot_regs-sgb`、`boot_hwio-S` 与 `boot_div-S` 在 `--model sgb` 下通过（SGB2 启动状态由 `--model sgb2` 建模；硬件专属音频/联机差异未单独验证）。acceptance 66 通过、9 不支持。Blargg 40 通过、1 失败（`dmg_sound/10`，mGBA 也 xfail）、0 超时。SameSuite 12 通过、62 失败、5 不支持。GBA Suite r94 6,986/6,998，排除视频项（NanoBoyAdvance 6,915/7,002；Timer count-up 935/936；Misc 5/12）。即时存档 v19 与旧版不兼容，电池存档不变。性能锚点、音频快速路径 A/B 与 VRAM halfword A/B 结果见 [performance.md](performance.md)。
+本地最新结果：`test-core` 238/238，ReleaseFast `test` 335/335；GBA BGR555 cinema 3/3；电池协议脚本（Flash/EEPROM/MBC3）通过。Mooneye 99 通过、14 不支持（SGB/MGB/AGB/DMG0/CGB0 机型变体与视觉测试）；SGB 启动 ROM `boot_regs-sgb`、`boot_hwio-S` 与 `boot_div-S` 在 `--model sgb` 下通过（SGB2 启动状态由 `--model sgb2` 建模；硬件专属音频/联机差异未单独验证）。acceptance 66 通过、9 不支持。Blargg 40 通过、1 失败（`dmg_sound/10`，mGBA 也 xfail）、0 超时。SameSuite 12 通过、62 失败、5 不支持。GBA Suite r94 6,990/6,998，排除视频项（NanoBoyAdvance 6,915/7,002；Timer count-up 935/936；SIO timing 4/4；Misc 5/12）。即时存档 v19 与旧版不兼容，电池存档不变。性能锚点、音频快速路径 A/B 与 VRAM halfword A/B 结果见 [performance.md](performance.md)。
 
 ## 卡带与状态格式
 
@@ -140,7 +140,7 @@ GBA 音频对齐 mGBA 参考模型：PSG 通道输出单极性 0..15 样本，�
 
 DMA3 视频捕获（timing 3）在 VCOUNT 162 锁存，在下一帧 VCOUNT 2..161 的每个 scanline 开始后触发，并在 VCOUNT 到 162 时自动清除，只捕获一帧；每行沿用通道正常的源、目标、计数与宽度模式。EEPROM 命令根据 DMA 传输长度决定 6 位或 14 位地址宽度；读写超过临时 512 字节范围的 block 会把器件升级为 8 KiB，同时保留低 512 字节。两项行为分别遵循 NanoBoyAdvance 的时序模型与 mGBA 的存档语义。
 
-DMA 在一条指令执行期间接管总线后，会把最后一个数据总线值留在 open bus 上，供紧随其后的那条指令的未映射/无驱动读取取回；这遵循 mGBA 的 `dmaPC`/`gba->bus` 规则与 NanoBoyAdvance 的 memory latch。Misc 的 DMA prefetch 读取项已通过（GBA Suite 6,986/6,998；Misc 5/12）。HBlank 标志翻转时序与 SIO 时序边界仍为近似。
+DMA 在一条指令执行期间接管总线后，会把最后一个数据总线值留在 open bus 上，供紧随其后的那条指令的未映射/无驱动读取取回；这遵循 mGBA 的 `dmaPC`/`gba->bus` 规则与 NanoBoyAdvance 的 memory latch。Misc 的 DMA prefetch 读取项已通过（GBA Suite 6,990/6,998；Misc 5/12）。HBlank 标志翻转时序与 SIO 时序边界仍为近似。
 
 VFame 盗版 GBA 卡带按 mGBA 的公共初始化代码签名、Moon/LOTR 标题字节、George Sango 标题或中文《数码宝贝蓝宝石》CRC32 识别。SRAM 偏移 0xFFF8-0xFFFE 的模式切换握手更新 SRAM/ROM 模式字节；之后 SRAM 写入按板型应用 16 位地址与 8 位值重排表、可选 XOR 0xAA 以及 0x7FFF 镜像。ROM 越界读取返回按地址计算的 8/16/32 位模式值。可选的协议状态由 v19 快照恢复。
 

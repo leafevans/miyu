@@ -451,8 +451,11 @@ pub fn servicePending(self: *Self, cpu: anytype) !?u8 {
     // the full propagation delay.
     if (self.irq_delay != 0 and self.halted) {
         // BIOS does IntrWait bookkeeping after the handler; HLE resumes
-        // directly, so keep the wake aligned with the hardware path.
-        return self.irq_delay + (if (self.wait_mask != null) hle_intr_wait_wake else 0);
+        // directly, so keep the wake aligned with the hardware path. Plain Halt
+        // waking from an SIO interrupt also includes the BIOS IRQ frame and
+        // return path, which the direct HLE wake would otherwise skip.
+        return self.irq_delay + (if (self.wait_mask != null) hle_intr_wait_wake else 0) +
+            (if (self.wait_mask == null and flags & 0x80 != 0) hle_halt_sio_wake else 0);
     }
     const timer_irq = flags & 0x78 != 0;
     if (self.irq_delay > 2 or (self.irq_delay != 0 and !timer_irq)) return null;
@@ -474,6 +477,8 @@ inline fn irqPending(self: *const Self) bool {
 const shifts = [_]u5{ 0, 6, 8, 10 };
 /// IntrWait return-path clocks that the HLE wake has to account for.
 const hle_intr_wait_wake: u8 = 43;
+/// Extra BIOS IRQ dispatch/return clocks for plain Halt woken by SIO.
+const hle_halt_sio_wake: u8 = 26;
 
 inline fn nextEvent(self: *const Self, limit: u8) u8 {
     const edge: u16 = if (self.dot < 1008) 1008 else 1232;
