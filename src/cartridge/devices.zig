@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Cartridge peripherals that share the GB/GBA bus with the mapper: the GBA
-//! solar, gyro, rumble and tilt devices, the MBC7 accelerometer with its serial
-//! EEPROM and the Game Boy Printer. Every device is plain state: callers pass the driven
-//! pin levels, the EEPROM slice or the serial byte per transfer, and nothing
-//! is allocated.
+//! Cartridge peripherals on the GB/GBA bus: GBA solar/gyro/rumble/tilt devices,
+//! the MBC7 accelerometer and its serial EEPROM, and the Game Boy Printer.
+//! All plain state — callers pass pin levels, the EEPROM slice or serial bytes
+//! per transfer; nothing is allocated.
 const std = @import("std");
 
-/// The bus supplies driven pins and masks the returned input bits by direction.
-/// Models the solar, gyro, rumble and tilt cartridges. The first three sit on
+/// The bus supplies driven pins and masks returned input bits by direction.
+/// Models the solar, gyro, rumble and tilt cartridges. Solar/gyro/rumble sit on
 /// GPIO port 0x080000c4; tilt exposes four byte registers in the SRAM window.
 pub const Gpio = struct {
     /// Enables the solar sensor model.
@@ -19,20 +18,20 @@ pub const Gpio = struct {
     /// Enables the Koro Koro / Yoshi tilt sensor register window.
     tilt: bool = false,
     solar_level: u8 = 255, // Clock threshold; smaller means brighter.
-    /// Angular velocity in raw sensor counts, shifted out one bit per clock.
+    /// Angular velocity in raw counts, shifted out one bit per clock.
     gyro_rate: u16 = 0x6c0,
-    /// Pin levels from the previous write, used for edge detection.
+    /// Pin levels from the previous write, for edge detection.
     previous_pins: u8 = 0,
-    /// Copy of `solar_level` taken when the sensor is latched.
+    /// `solar_level` captured when the sensor is latched.
     solar_threshold: u8 = 255,
     /// Rising edges counted since the last latch.
     solar_pulses: u8 = 0,
-    /// Gyro value captured while bit 0 of the written pins is high, shifted out
-    /// MSB first.
+    /// Gyro value captured while bit 0 of the written pins is high, shifted
+    /// out MSB first.
     gyro_sample: u16 = 0,
     /// Current gyro data bit, presented on bit 2 of a read.
     gyro_output: u8 = 0,
-    /// Current rumble motor level, updated from bit 3 of the driven pins.
+    /// Current rumble motor level, from bit 3 of the driven pins.
     rumble_motor: bool = false,
     /// Host-supplied tilt readings, normalised to 12 bits around 0x3A0.
     tilt_input_x: u16 = 0x3a0,
@@ -40,11 +39,11 @@ pub const Gpio = struct {
     /// Latched tilt values returned by the register window.
     tilt_x: u16 = 0x3a0,
     tilt_y: u16 = 0x3a0,
-    /// Set by writing 0x55 to 0x8000 and consumed by 0xAA at 0x8100.
+    /// Set by 0x55 at 0x8000, consumed by 0xAA at 0x8100.
     tilt_armed: bool = false,
 
-    /// Update the host-supplied tilt readings; they take effect on the next
-    /// cartridge latch (0x55/0xAA protocol).
+    /// Update host-supplied tilt readings; they take effect on the next latch
+    /// (0x55/0xAA protocol).
     pub fn setTiltInput(self: *Gpio, x: u16, y: u16) void {
         self.tilt_input_x = x;
         self.tilt_input_y = y;
@@ -60,11 +59,10 @@ pub const Gpio = struct {
         self.solar_level = level;
     }
 
-    /// Latches the pins driven by the bus. With the solar sensor selected (bit
-    /// 2 low), a high bit 1 latches the current brightness and clears the pulse
-    /// count, and every rising edge on bit 0 counts one pulse. The gyro captures
-    /// `rotation` while bit 0 is high and shifts a new data bit out on each
-    /// falling edge of bit 1.
+    /// Latches the pins driven by the bus. Solar (bit 2 low): high bit 1 latches
+    /// brightness and clears pulses; rising bit 0 edges count pulses. Gyro:
+    /// captures `rotation` while bit 0 is high and shifts a new data bit out on
+    /// each falling bit 1 edge.
     pub fn write(self: *Gpio, pins: u8) void {
         if (self.solar and pins & 4 == 0) {
             if (pins & 2 != 0) {
@@ -84,18 +82,17 @@ pub const Gpio = struct {
         self.previous_pins = pins;
     }
 
-    /// Returns the input pins: bit 3 reports the solar comparator and bit 2 the
-    /// current gyro data bit. Every other bit reads 0 so the bus can mask in
-    /// the direction register.
+    /// Input pins: bit 3 = solar comparator, bit 2 = current gyro data bit. Other
+    /// bits read 0 so the bus can mask in the direction register.
     pub fn read(self: *const Gpio) u8 {
         var result: u8 = if (self.gyro) self.gyro_output else 0;
         if (self.solar and self.previous_pins & 4 == 0 and self.solar_pulses >= self.solar_threshold) result |= 8;
         return result;
     }
 
-    /// Reads the tilt sensor registers at byte offsets 0x8200-0x8500 in the
-    /// cartridge SRAM window. The high nibbles carry the sensor values and
-    /// unused bits read as one, matching the GPIO chip.
+    /// Reads tilt registers at byte offsets 0x8200-0x8500 in the cart SRAM window;
+    /// high nibbles carry sensor values and unused bits read as one, like the GPIO
+    /// chip.
     pub fn tiltRead(self: *const Gpio, offset: u16) u8 {
         return switch (offset) {
             0x8200 => @truncate(self.tilt_x),
@@ -106,8 +103,8 @@ pub const Gpio = struct {
         };
     }
 
-    /// Decodes the tilt latch protocol: 0x55 to 0x8000 arms it, then 0xAA to
-    /// 0x8100 samples the host-supplied readings. Other offsets are ignored.
+    /// Tilt latch protocol: 0x55 to 0x8000 arms it, 0xAA to 0x8100 samples the
+    /// host-supplied readings. Other offsets are ignored.
     pub fn tiltWrite(self: *Gpio, offset: u16, value: u8) void {
         switch (offset) {
             0x8000 => self.tilt_armed = value == 0x55,
@@ -123,21 +120,20 @@ pub const Gpio = struct {
     }
 };
 
-/// The MBC7 accelerometer and its 256-byte serial EEPROM. ROM banking and both
-/// register enables are handled by the mapper, so this only decodes the
-/// 0xa000-0xa0ff window: the tilt registers, the accelerometer latch and the
-/// EEPROM bit stream.
+/// MBC7 accelerometer and its 256-byte serial EEPROM. The mapper handles ROM
+/// banking and both register enables, so this only decodes 0xa000-0xa0ff: tilt
+/// registers, the accelerometer latch and the EEPROM bit stream.
 pub const Mbc7 = struct {
-    /// Host-supplied acceleration in raw 16-bit sensor counts; 0x8000 is mid-scale.
+    /// Host-supplied acceleration in raw 16-bit counts; 0x8000 is mid-scale.
     tilt_x: u16 = 0x81d0,
     tilt_y: u16 = 0x81d0,
     /// Latched values the game reads back at 0xa020-0xa05f.
     x: u16 = 0x8000,
     y: u16 = 0x8000,
-    /// Set by writing 0x55 to 0xa000 and consumed by the 0xaa latch at 0xa010.
+    /// Set by 0x55 at 0xa000, consumed by the 0xaa latch at 0xa010.
     armed: bool = false,
-    /// EEPROM port bits as last written: bit 7 chip select, bit 6 clock, bit 1
-    /// data in and bit 0 data out.
+    /// EEPROM port bits as last written: bit 7 chip select, bit 6 clock,
+    /// bit 1 data in, bit 0 data out.
     pins: u8 = 1,
     /// EEPROM write enable, set by EWEN and cleared by EWDS.
     writable: bool = false,
@@ -150,9 +146,8 @@ pub const Mbc7 = struct {
     /// Word address into the 128 words (256 bytes) of EEPROM.
     address: u7 = 0,
 
-    /// Returns the register byte at `addr` in 0xa000-0xa0ff: the tilt values at
-    /// 0x20-0x5f, zero at 0x60 and the EEPROM port at 0x80. Any other address
-    /// reads 0xff.
+    /// Register byte at `addr` in 0xa000-0xa0ff: tilt values at 0x20-0x5f, zero
+    /// at 0x60, EEPROM port at 0x80; anything else reads 0xff.
     pub fn read(self: *const Mbc7, addr: u16) u8 {
         return switch (addr & 0xf0) {
             0x20 => @truncate(self.x),
@@ -165,11 +160,10 @@ pub const Mbc7 = struct {
         };
     }
 
-    /// Decodes a write in 0xa000-0xa0ff. Writing 0x55 to 0xa000 arms the tilt
-    /// latch and resets the readable values to mid-scale; writing 0xaa to 0xa010
-    /// then copies `tilt_x` and `tilt_y` across and always clears the arming.
-    /// 0xa080 drives the EEPROM bit stream and borrows the battery slice
-    /// `sram`, which must be at least 256 bytes long.
+    /// Decodes a write in 0xa000-0xa0ff: 0x55 to 0xa000 arms the tilt latch and
+    /// resets readable values to mid-scale; 0xaa to 0xa010 then copies `tilt_x`
+    /// and `tilt_y` across and clears arming. 0xa080 drives the EEPROM bit
+    /// stream, borrowing `sram` (must be >= 256 bytes).
     pub fn write(self: *Mbc7, addr: u16, value: u8, sram: []u8) void {
         switch (addr & 0xf0) {
             0 => {
@@ -191,9 +185,8 @@ pub const Mbc7 = struct {
         }
     }
 
-    // 2 Kbit EEPROM port: bit 7 is chip select, bit 6 the clock that samples
-    // data in on its rising edge, bit 1 data in and bit 0 data out. Clearing
-    // chip select aborts the current phase.
+    // 2 Kbit EEPROM port: bit 7 chip select, bit 6 clock (samples data in on
+    // rising edge), bit 1 data in, bit 0 data out. Clearing CS aborts the phase.
     fn serial(self: *Mbc7, value: u8, ram: *[256]u8) void {
         const old = self.pins;
         self.pins = (value & 0xc2) | (old & 1);
