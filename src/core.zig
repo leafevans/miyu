@@ -249,11 +249,28 @@ pub const Core = union(enum) {
         };
     }
 
-    /// Move up to `out.len` stereo frames at 48 kHz into `out` and return the
-    /// number of frames written.
+    /// Move up to `out.len` stereo frames at the configured sample rate into
+    /// `out` and return the number of frames written.
     pub fn drainAudio(self: *Core, out: [][2]i16) usize {
         return switch (self.*) {
             inline else => |*m| m.bus.audio.drain(out),
+        };
+    }
+
+    /// Selects the output sample rate (8,000–192,000 Hz). Intended for use
+    /// before running; queued frames at the old rate are dropped.
+    pub fn setAudioSampleRate(self: *Core, rate: u32) error{InvalidSampleRate}!void {
+        switch (self.*) {
+            .gb => |*m| try m.bus.audio.setSampleRate(rate),
+            .gba => |*m| try m.bus.audio.psg.setSampleRate(rate),
+        }
+    }
+
+    /// Current output sample rate in Hz (48,000 unless changed by the host).
+    pub fn audioSampleRate(self: *const Core) u32 {
+        return switch (self.*) {
+            .gb => |*m| m.bus.audio.sample_rate,
+            .gba => |*m| m.bus.audio.psg.sample_rate,
         };
     }
 
@@ -692,4 +709,14 @@ test "sgb2 model uses SGB frames with the SGB2 boot registers and divider phase"
     try std.testing.expectEqual(@as(u8, 0x30), core.gb.bus.io[0]);
     try std.testing.expectEqual(@as(u16, 0xd84c), core.gb.bus.timer.divider);
     _ = try core.runFrame();
+}
+
+test "host audio sample rate is configurable and rejected when out of range" {
+    var rom: [0x150]u8 = @splat(0);
+    var core = try Core.init(.gb, &rom);
+    try std.testing.expectEqual(@as(u32, 48000), core.audioSampleRate());
+    try core.setAudioSampleRate(24000);
+    try std.testing.expectEqual(@as(u32, 24000), core.audioSampleRate());
+    try std.testing.expectError(error.InvalidSampleRate, core.setAudioSampleRate(4000));
+    try std.testing.expectEqual(@as(u32, 24000), core.audioSampleRate());
 }

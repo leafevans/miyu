@@ -22,7 +22,7 @@ Tests need no external ROM. The second command exports frame 30. By default Miyu
 | `--bios FILE` | Boot local firmware before counting frames. |
 | `--patch FILE` | Apply IPS, UPS or BPS in memory. |
 | `--save FILE` | Load battery data and replace it atomically on normal exit. |
-| `--state-out FILE` / `--state-in FILE` | Save or resume a trusted v18 machine snapshot. |
+| `--state-out FILE` / `--state-in FILE` | Save or resume a trusted v19 machine snapshot. |
 | `--rtc-time UNIX` | Set the host wall clock used for GBA RTC initialisation and battery fast-forward. |
 | `--tilt X,Y` | Feed raw GBA tilt-sensor readings (12-bit, centred around `0x3a0`). |
 | `--gyro RATE` | Feed the GBA gyro angular-velocity count. |
@@ -42,7 +42,7 @@ Choose one package module: `miyu-core` for emulation and snapshots, or `miyu` fo
 - `step()` advances one instruction or wait step. `runFrame()` advances to the next nominal frame boundary.
 - `Frame.pixels` borrows BGR555 pixels (red in bits 0–4) until the next step. `rgb24(out)` writes three bytes per pixel. GB/GBC frames are 160×144, GBA frames are 240×160 and `.sgb` frames are 256×224 with the 160×144 Game Boy window centered at (48, 40) inside the border.
 - `setKeys(mask)` uses active-high bits from low to high: A, B, Select, Start, Right, Left, Up, Down, R, L.
-- `drainAudio(out)` returns 48 kHz stereo `i16` frames. Drain every frame. The CLI does not play audio, but `--wav FILE` records it through `WavRecorder`.
+- `drainAudio(out)` returns stereo `i16` frames at the configured rate (48 kHz by default). Drain every frame. The CLI does not play audio, but `--wav FILE` records it through `WavRecorder`. `setAudioSampleRate(hz)` accepts 8,000–192,000 Hz and `audioSampleRate()` reports the current value; changing the rate drops queued frames. `WavRecorder.initWithSampleRate(allocator, hz)` writes a matching WAV header.
 - `WavRecorder.init(allocator)`, `append(frames)`, `encode(allocator)` produce a canonical 16-bit stereo 48 kHz WAV. The recorder owns its samples; the encoded bytes are caller-owned.
 - `AviRecorder.init(allocator)`, `append(frame)`, `encode(allocator)` produce a video-only uncompressed 24-bit BGR AVI at 60 fps; frames must keep a fixed size.
 - `setTilt(x, y)`, `setGyro(rate)` and `setSolar(level)` feed live GBA cartridge sensors; `rumble()` returns the current motor level for GBA or GB. `setRtcTime(unix)` loads the GBA RTC; pass the host clock to `writeSave(out, now)` and `loadSave(data, now)` to persist and fast-forward it while the game is closed.

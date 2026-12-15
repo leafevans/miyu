@@ -14,12 +14,10 @@ const GBVideo = @import("gb/video.zig");
 // live audio slots only (not borrowed images). Bump `version` on any field
 // order, width, enum tag or meaning change.
 //
-// v18 adds the optional GBA Game Boy Player SIO state. v17 added the optional
-// Battle Chip Gate SIO state; v16 added the GB SGB2 mode flag and model tag 5;
-// v15 added optional GBA bootleg-multicart bank/settle state; v14 added
-// optional VFame bootleg state; earlier additions cover GB timers/serial/DMA/RTC,
-// GBA FIFO rings, DMA3 capture, DMA open-bus, EEPROM width and SGB state.
-const version = 18;
+// v19 adds the host audio sample rate and its precomputed DMG high-pass
+// charge to the audio state. v18 added optional GBA Game Boy Player SIO state;
+// v17 added the optional Battle Chip Gate state; v16 added SGB2 tag 5 and flag.
+const version = 19;
 const header = 71;
 const Digest = [32]u8;
 
@@ -403,7 +401,7 @@ test "snapshot restores SGB protocol, palette, attribute and sound state" {
     try std.testing.expectError(error.StateModelMismatch, decode(a, core, bytes));
 }
 
-test "host DMG tint is not part of the v18 snapshot wire" {
+test "host DMG tint is not part of the v19 snapshot wire" {
     const a = std.testing.allocator;
     var rom: [0x150]u8 = @splat(0);
     const core = try a.create(Core);
@@ -474,7 +472,7 @@ test "v17 snapshot round trips Battle Chip Gate SIO state" {
     try std.testing.expectEqual(@as(u16, 0xabcd), restored.battlechip.?.chip_id);
 }
 
-test "v18 snapshot round trips Game Boy Player state" {
+test "v19 snapshot round trips Game Boy Player state" {
     const a = std.testing.allocator;
     const rom = [_]u8{ 0, 0, 0, 0 };
     const core = try a.create(Core);
@@ -493,4 +491,16 @@ test "v18 snapshot round trips Game Boy Player state" {
     try std.testing.expectEqual(@as(u8, 9), gbp.tx_position);
     try std.testing.expect(gbp.rumble);
     try std.testing.expect(core.rumble());
+}
+
+test "v19 snapshot round trips host audio sample rate" {
+    const a = std.testing.allocator;
+    var rom: [0x150]u8 = @splat(0);
+    var core = try Core.init(.gb, &rom);
+    try core.setAudioSampleRate(24000);
+    const bytes = try encode(a, &core);
+    defer a.free(bytes);
+    var restored = try Core.init(.gb, &rom);
+    try decode(a, &restored, bytes);
+    try std.testing.expectEqual(@as(u32, 24000), restored.audioSampleRate());
 }

@@ -22,7 +22,7 @@ zig build run -Doptimize=ReleaseFast -- gbc game.gbc 30 frame.ppm
 | `--bios FILE` | 从固件启动，进入卡带后开始计帧。 |
 | `--patch FILE` | 在内存中应用 IPS、UPS 或 BPS 补丁。 |
 | `--save FILE` | 加载游戏内存档，正常退出时原子替换。 |
-| `--state-out FILE` / `--state-in FILE` | 保存或恢复可信的 v18 整机快照。 |
+| `--state-out FILE` / `--state-in FILE` | 保存或恢复可信的 v19 整机快照。 |
 | `--rtc-time UNIX` | 设置宿主墙钟，用于 GBA RTC 初始化与存档快进。 |
 | `--tilt X,Y` | 注入 GBA 倾斜传感器原始读数（12 位，中心约 `0x3a0`）。 |
 | `--gyro RATE` | 注入 GBA 陀螺仪角速度计数。 |
@@ -42,7 +42,7 @@ zig build run -Doptimize=ReleaseFast -- gbc game.gbc 30 frame.ppm
 - `step()` 执行一条指令或一个等待步。`runFrame()` 推进至下一个标称帧边界。
 - `Frame.pixels` 借用 BGR555 画面（红色在低 5 位），下一步可能改写。`rgb24(out)` 每像素输出 3 字节。GB/GBC 为 160×144，GBA 为 240×160；`.sgb` 为 256×224，160×144 的 Game Boy 窗口居中于 (48, 40) 的边框中。
 - `setKeys(mask)` 置 1 表示按下，从低位起为 A、B、Select、Start、右、左、上、下、R、L。
-- `drainAudio(out)` 输出 48 kHz 双声道 `i16` 样本，建议每帧读取。命令行不播放声音，但 `--wav FILE` 会通过 `WavRecorder` 录音。
+- `drainAudio(out)` 按当前采样率（默认 48 kHz）输出双声道 `i16` 样本，建议每帧读取。命令行不播放声音，但 `--wav FILE` 会通过 `WavRecorder` 录音。`setAudioSampleRate(hz)` 支持 8,000–192,000 Hz，`audioSampleRate()` 返回当前值；修改采样率会丢弃旧采样率下已排队的帧。`WavRecorder.initWithSampleRate(allocator, hz)` 可写出匹配的 WAV 头。
 - `WavRecorder.init(allocator)`、`append(frames)`、`encode(allocator)` 生成标准的 16-bit 双声道 48 kHz WAV；录音器拥有样本缓冲，编码结果由调用者释放。
 - `AviRecorder.init(allocator)`、`append(frame)`、`encode(allocator)` 生成 60 fps 的纯视频未压缩 24-bit BGR AVI；所有帧必须保持相同尺寸。
 - `setTilt(x, y)`、`setGyro(rate)`、`setSolar(level)` 注入 GBA 卡带传感器实时读数；`rumble()` 返回 GBA 或 GB 当前震动电机状态。`setRtcTime(unix)` 设置 GBA RTC；`writeSave(out, now)` 与 `loadSave(data, now)` 接收宿主时钟，用于存档持久化和离线快进。

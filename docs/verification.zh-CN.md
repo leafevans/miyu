@@ -22,7 +22,7 @@ zig build regress -Doptimize=ReleaseFast -- .zig-cache/mgba/cinema/gb/acid
 python tools/cinema.py .zig-cache/mgba/cinema/gba --bgr555
 ```
 
-本地最新结果：`test-core` 238/238，ReleaseFast `test` 350/350；GBA BGR555 cinema 3/3；电池协议脚本（Flash/EEPROM/MBC3）通过。Mooneye 99 通过、14 不支持（SGB/MGB/AGB/DMG0/CGB0 机型变体与视觉测试）；SGB 启动 ROM `boot_regs-sgb`、`boot_hwio-S` 与 `boot_div-S` 在 `--model sgb` 下通过（SGB2 启动状态由 `--model sgb2` 建模；硬件专属音频/联机差异未单独验证）。acceptance 66 通过、9 不支持。Blargg 40 通过、1 失败（`dmg_sound/10`，mGBA 也 xfail）、0 超时。SameSuite 12 通过、62 失败、5 不支持。GBA Suite r94 6,986/6,998，排除视频项（NanoBoyAdvance 6,915/7,002；Timer count-up 935/936；Misc 5/12）。即时存档 v18 与旧版不兼容，电池存档不变。性能锚点、音频快速路径 A/B 与 VRAM halfword A/B 结果见 [performance.md](performance.md)。
+本地最新结果：`test-core` 238/238，ReleaseFast `test` 354/354；GBA BGR555 cinema 3/3；电池协议脚本（Flash/EEPROM/MBC3）通过。Mooneye 99 通过、14 不支持（SGB/MGB/AGB/DMG0/CGB0 机型变体与视觉测试）；SGB 启动 ROM `boot_regs-sgb`、`boot_hwio-S` 与 `boot_div-S` 在 `--model sgb` 下通过（SGB2 启动状态由 `--model sgb2` 建模；硬件专属音频/联机差异未单独验证）。acceptance 66 通过、9 不支持。Blargg 40 通过、1 失败（`dmg_sound/10`，mGBA 也 xfail）、0 超时。SameSuite 12 通过、62 失败、5 不支持。GBA Suite r94 6,986/6,998，排除视频项（NanoBoyAdvance 6,915/7,002；Timer count-up 935/936；Misc 5/12）。即时存档 v19 与旧版不兼容，电池存档不变。性能锚点、音频快速路径 A/B 与 VRAM halfword A/B 结果见 [performance.md](performance.md)。
 
 ## 卡带与状态格式
 
@@ -34,17 +34,17 @@ python tools/cinema.py .zig-cache/mgba/cinema/gba --bgr555
 
 普通存档为原始 RAM。MBC3 时钟和带 SIIRTC 标记的卡带分别追加 20 和 24 字节的 Miyu 时钟数据，不是即时存档。`saveSize`、`loadSave` 和 `writeSave` 由调用方提供缓冲与 Unix 秒数。Flash 和 EEPROM 暂不模拟写入忙周期。
 
-`Core.saveState` 返回调用者拥有的缓冲，`Core.loadState` 在临时机器中校验后恢复。版本 18 按小端逐字段保存，包含有效音频队列，不嵌入 ROM 或固件；GB 外设状态嵌套在 `timer`、`serial`、`dma`、`rtc` 下，GBA Direct Sound FIFO 是带内部预取样本状态的 8×32 位字环，DMA3 视频捕获锁存、DMA 接管 open-bus 状态与 EEPROM 命令地址宽度、可选的 VFame SRAM 模式/序列状态以及可选盗版合卡的 bank/settle 状态随 GBA 总线保存，机型标签区分 DMG 硬件、CGB 模式、CGB 硬件运行 DMG 兼容模式、SGB（tag 4）、SGB2（tag 5）与 GBA。SGB/SGB2 快照还包含 ICD2 接收器、调色板/属性文件、CHR/map/system palette RAM、256×224 画面、screen indices 与 SOUND/SOU_TRN 包络状态。恢复需匹配机型、ROM、固件及格式版本。仅加载可信文件；BLAKE3 校验不等于来源认证。`--state-in` 不能和 `--save` 同用。
+`Core.saveState` 返回调用者拥有的缓冲，`Core.loadState` 在临时机器中校验后恢复。版本 19 按小端逐字段保存，包含有效音频队列及宿主选择的采样率与派生 DMG 高通系数，不嵌入 ROM 或固件；GB 外设状态嵌套在 `timer`、`serial`、`dma`、`rtc` 下，GBA Direct Sound FIFO 是带内部预取样本状态的 8×32 位字环，DMA3 视频捕获锁存、DMA 接管 open-bus 状态与 EEPROM 命令地址宽度、可选的 VFame SRAM 模式/序列状态以及可选盗版合卡的 bank/settle 状态随 GBA 总线保存，机型标签区分 DMG 硬件、CGB 模式、CGB 硬件运行 DMG 兼容模式、SGB（tag 4）、SGB2（tag 5）与 GBA。SGB/SGB2 快照还包含 ICD2 接收器、调色板/属性文件、CHR/map/system palette RAM、256×224 画面、screen indices 与 SOUND/SOU_TRN 包络状态。恢复需匹配机型、ROM、固件及格式版本。仅加载可信文件；BLAKE3 校验不等于来源认证。`--state-in` 不能和 `--save` 同用。
 
 ## 会话与外设
 
 `Session.init(allocator, core, budget)` 借用核心，回退预算以字节计，0 表示关闭。`refresh(keys)` 推进一次宿主刷新（0.25、0.5、1、2 或 4 倍速）；`paused` 暂停，`step(keys)` 单帧，`back()` 回退。
 
-`Core` 的宿主外设接口：`setTilt(x, y)` 更新 GBA 倾斜读数（由卡带寄存器窗口锁存），`setGyro(rate)` 更新原始陀螺计数，`setSolar(level)` 设置 0..255 光阈值，`rumble()` 轮询 GBA GPIO 或 GB MBC5/非官方板的当前震动电机状态。`setRtcTime(unix_seconds)` 从 Unix 秒载入 GBA SIIRTC 日历（2000–2099）；`writeSave(out, now)` / `loadSave(data, now)` 用宿主时钟保存电池 trailer 并在关机期间快进 RTC。快照 v18 已包含 GPIO 传感器状态与 RTC 日历。CLI 提供 `--rtc-time`、`--tilt`、`--gyro`、`--solar`；显式 `--rtc-time` 会初始化全新 RTC，并作为存档读写的 `now`。同一次运行中，宿主传感器值会覆盖快照恢复的值。
+`Core` 的宿主外设接口：`setTilt(x, y)` 更新 GBA 倾斜读数（由卡带寄存器窗口锁存），`setGyro(rate)` 更新原始陀螺计数，`setSolar(level)` 设置 0..255 光阈值，`rumble()` 轮询 GBA GPIO 或 GB MBC5/非官方板的当前震动电机状态。`setRtcTime(unix_seconds)` 从 Unix 秒载入 GBA SIIRTC 日历（2000–2099）；`writeSave(out, now)` / `loadSave(data, now)` 用宿主时钟保存电池 trailer 并在关机期间快进 RTC。快照 v19 已包含 GPIO 传感器状态与 RTC 日历。CLI 提供 `--rtc-time`、`--tilt`、`--gyro`、`--solar`；显式 `--rtc-time` 会初始化全新 RTC，并作为存档读写的 `now`。同一次运行中，宿主传感器值会覆盖快照恢复的值。
 
 `Core.setDmgPalette(colors)` 选择 DMG 渲染使用的四种 BGR555 色调并展开到 BG、OBJ0、OBJ1；`Core.setDmgColors(colors)` 接受完整 12 色。mGBA 的按标题配色表已移植（144 条 GBC 兼容配色、46 条 SGB 偏好配色，以 0x100 起 80 字节卡带头 CRC32 为键）；DMG/CGB 兼容模式初始化应用 GBC 表，SGB 模式应用 SGB 偏好表。SGB 运行时调色板数据包仍然优先。
 
-GBA Battle Chip Gate 系列通过 `Core.attachBattleChipGate(.battlechip | .progress | .beast_link | .beast_link_us)` 连接。外设按 mGBA 的 sync/resync、unknown、data、ID、end 状态机回复 SIOMLT_SEND 多人模式传输，并使用按波特率索引的单设备传输周期。Gate 状态位于 SIO 状态中并随 v18 快照往返保存。本地多人联机与 gate 互斥；当 `sio.linked` 置位时 gate 被忽略。
+GBA Battle Chip Gate 系列通过 `Core.attachBattleChipGate(.battlechip | .progress | .beast_link | .beast_link_us)` 连接。外设按 mGBA 的 sync/resync、unknown、data、ID、end 状态机回复 SIOMLT_SEND 多人模式传输，并使用按波特率索引的单设备传输周期。Gate 状态位于 SIO 状态中并随 v19 快照往返保存。本地多人联机与 gate 互斥；当 `sio.linked` 置位时 gate 被忽略。
 
 Game Boy Player 通过 `Core.attachGameBoyPlayer()` 显式连接、`detachGameBoyPlayer()` 移除。它在 normal-32 模式使用 mGBA 的 13 项回复表，每帧开始重置回复游标，按 mGBA 的 `writeSIOCNT` 掩码处理 SIOCNT，并把较晚的 `0x22` 启动命令解释为震动状态，`Core.rumble()` 会与卡带震动做或运算。每帧开始时 Miyu 也执行 mGBA 的屏幕 Logo 检测：128 字节调色板必须等于 GBP Logo 调色板，且 VRAM[0x4000..0x8000] 的 MurmurHash3-32 必须等于 0xEEDA6963；匹配时若本地联机、gate 或显式 GBP 均不存在则自动连接 GBP。`miyu.dmgPaletteByName` 接受 `Grayscale`、`DMG Green`、`GB Pocket`、`GB Light`，CLI 对应 `--palette`。CGB 调色板 RAM 与 SGB 调色板数据包优先。色调是宿主显示选项，按设计不写入快照。`miyu.Script` 托管内置 Lua 5.4.8（因 Zig 0.17 移除 `@cImport`，改用 `addTranslateC` 生成 `lua_c` 模块）。`Script.load` 执行受保护代码块，`Script.frame` 先通过 Lua `callbacks` 管理器（`add`/`oneshot`/`remove`）派发 `frame` 事件，再调用全局 `on_frame`，`lastError()` 返回 Lua 错误。`emu` 表支持点号与方法调用：字节/半字/字内存访问、范围读取、`pc`、`cycles`、`setKeys`、`addKeys`、`clearKeys`、`addKey`、`clearKey`、`getKey`、`getKeys`、`runFrame` 与 `step`；busRead8/16/32 与 busWrite8/16/32 是内存调用的别名。元数据绑定包括 platform、frameCounter、frameCycles、frequency、romSize、getGameTitle、getGameCode 和 checksum（CRC32 大端 / MD5 / SHA1），数据来自 Miyu Core 状态（新增 Core.keys 用于按键读回）。saveStateBuffer/loadStateBuffer 往返 Core 快照；getSaveData/setSaveData 读写原始电池字节并支持可选 RTC 时间戳；readRegister/writeRegister 使用具名 CPU 寄存器；Script.dispatch 可派发任意 callbacks 管理器事件。emu:reset([timestamp]) 调用 Core.reset(allocator, now)，以相同的模式标志重置 CPU/外设、从已加载固件重新启动，并恢复电池/SRAM、RTC 与串行附件；Script.reset(now) 还会派发 reset 回调。用 -Dlua=false 构建会省略 Lua 并编译 Script 禁用 stub。`emu.memory` 提供与 mGBA 形状一致的原始内存域，支持 read8/16/32、readRange、write8/16/32、base/bound/size/name。GBA 域为 mem、bios、wram、iwram、io、palette、vram、oam、cart0/1/2 以及按存档类型出现的 sram/flash/eeprom；GB 域为 mem、cart0、vram、sram、wram、oam、io、hram。偏移按映射窗口回绕；GBA EWRAM/IWRAM 与存档字节直接访问，palette/VRAM/OAM/IO 走总线以保持渲染缓存一致。CLI `--script FILE` 在运行前加载脚本，每个完成帧后调用 `on_frame`；测试覆盖内存访问、回调、错误和帧步进。mGBA 的反射式脚本对象模型与 LuaJIT 兼容尚未实现。`miyu.Gdb` 为 GBA ARM 目标提供与传输无关的 GDB RSP stub：带校验的帧编解码、target XML、`g/G/p/P` 寄存器、经 `Debugger.peek`/`poke` 的 `m/M` 内存访问、`Z0/Z1` 断点、`s` 单步以及轮询式 `c` 继续。`GdbStub.handle` 接收不含 `# 验证与格式说明
 
@@ -70,7 +70,7 @@ zig build regress -Doptimize=ReleaseFast -- .zig-cache/mgba/cinema/gb/acid
 python tools/cinema.py .zig-cache/mgba/cinema/gba --bgr555
 ```
 
-本地最新结果：`test-core` 238/238，ReleaseFast `test` 335/335；GBA BGR555 cinema 3/3；电池协议脚本（Flash/EEPROM/MBC3）通过。Mooneye 99 通过、14 不支持（SGB/MGB/AGB/DMG0/CGB0 机型变体与视觉测试）；SGB 启动 ROM `boot_regs-sgb`、`boot_hwio-S` 与 `boot_div-S` 在 `--model sgb` 下通过（SGB2 启动状态由 `--model sgb2` 建模；硬件专属音频/联机差异未单独验证）。acceptance 66 通过、9 不支持。Blargg 40 通过、1 失败（`dmg_sound/10`，mGBA 也 xfail）、0 超时。SameSuite 12 通过、62 失败、5 不支持。GBA Suite r94 6,986/6,998，排除视频项（NanoBoyAdvance 6,915/7,002；Timer count-up 935/936；Misc 5/12）。即时存档 v18 与旧版不兼容，电池存档不变。性能锚点、音频快速路径 A/B 与 VRAM halfword A/B 结果见 [performance.md](performance.md)。
+本地最新结果：`test-core` 238/238，ReleaseFast `test` 335/335；GBA BGR555 cinema 3/3；电池协议脚本（Flash/EEPROM/MBC3）通过。Mooneye 99 通过、14 不支持（SGB/MGB/AGB/DMG0/CGB0 机型变体与视觉测试）；SGB 启动 ROM `boot_regs-sgb`、`boot_hwio-S` 与 `boot_div-S` 在 `--model sgb` 下通过（SGB2 启动状态由 `--model sgb2` 建模；硬件专属音频/联机差异未单独验证）。acceptance 66 通过、9 不支持。Blargg 40 通过、1 失败（`dmg_sound/10`，mGBA 也 xfail）、0 超时。SameSuite 12 通过、62 失败、5 不支持。GBA Suite r94 6,986/6,998，排除视频项（NanoBoyAdvance 6,915/7,002；Timer count-up 935/936；Misc 5/12）。即时存档 v19 与旧版不兼容，电池存档不变。性能锚点、音频快速路径 A/B 与 VRAM halfword A/B 结果见 [performance.md](performance.md)。
 
 ## 卡带与状态格式
 
@@ -82,17 +82,17 @@ python tools/cinema.py .zig-cache/mgba/cinema/gba --bgr555
 
 普通存档为原始 RAM。MBC3 时钟和带 SIIRTC 标记的卡带分别追加 20 和 24 字节的 Miyu 时钟数据，不是即时存档。`saveSize`、`loadSave` 和 `writeSave` 由调用方提供缓冲与 Unix 秒数。Flash 和 EEPROM 暂不模拟写入忙周期。
 
-`Core.saveState` 返回调用者拥有的缓冲，`Core.loadState` 在临时机器中校验后恢复。版本 18 按小端逐字段保存，包含有效音频队列，不嵌入 ROM 或固件；GB 外设状态嵌套在 `timer`、`serial`、`dma`、`rtc` 下，GBA Direct Sound FIFO 是带内部预取样本状态的 8×32 位字环，DMA3 视频捕获锁存、DMA 接管 open-bus 状态与 EEPROM 命令地址宽度、可选的 VFame SRAM 模式/序列状态以及可选盗版合卡的 bank/settle 状态随 GBA 总线保存，机型标签区分 DMG 硬件、CGB 模式、CGB 硬件运行 DMG 兼容模式、SGB（tag 4）、SGB2（tag 5）与 GBA。SGB/SGB2 快照还包含 ICD2 接收器、调色板/属性文件、CHR/map/system palette RAM、256×224 画面、screen indices 与 SOUND/SOU_TRN 包络状态。恢复需匹配机型、ROM、固件及格式版本。仅加载可信文件；BLAKE3 校验不等于来源认证。`--state-in` 不能和 `--save` 同用。
+`Core.saveState` 返回调用者拥有的缓冲，`Core.loadState` 在临时机器中校验后恢复。版本 19 按小端逐字段保存，包含有效音频队列，不嵌入 ROM 或固件；GB 外设状态嵌套在 `timer`、`serial`、`dma`、`rtc` 下，GBA Direct Sound FIFO 是带内部预取样本状态的 8×32 位字环，DMA3 视频捕获锁存、DMA 接管 open-bus 状态与 EEPROM 命令地址宽度、可选的 VFame SRAM 模式/序列状态以及可选盗版合卡的 bank/settle 状态随 GBA 总线保存，机型标签区分 DMG 硬件、CGB 模式、CGB 硬件运行 DMG 兼容模式、SGB（tag 4）、SGB2（tag 5）与 GBA。SGB/SGB2 快照还包含 ICD2 接收器、调色板/属性文件、CHR/map/system palette RAM、256×224 画面、screen indices 与 SOUND/SOU_TRN 包络状态。恢复需匹配机型、ROM、固件及格式版本。仅加载可信文件；BLAKE3 校验不等于来源认证。`--state-in` 不能和 `--save` 同用。
 
 ## 会话与外设
 
 `Session.init(allocator, core, budget)` 借用核心，回退预算以字节计，0 表示关闭。`refresh(keys)` 推进一次宿主刷新（0.25、0.5、1、2 或 4 倍速）；`paused` 暂停，`step(keys)` 单帧，`back()` 回退。
 
-`Core` 的宿主外设接口：`setTilt(x, y)` 更新 GBA 倾斜读数（由卡带寄存器窗口锁存），`setGyro(rate)` 更新原始陀螺计数，`setSolar(level)` 设置 0..255 光阈值，`rumble()` 轮询 GBA GPIO 或 GB MBC5/非官方板的当前震动电机状态。`setRtcTime(unix_seconds)` 从 Unix 秒载入 GBA SIIRTC 日历（2000–2099）；`writeSave(out, now)` / `loadSave(data, now)` 用宿主时钟保存电池 trailer 并在关机期间快进 RTC。快照 v18 已包含 GPIO 传感器状态与 RTC 日历。CLI 提供 `--rtc-time`、`--tilt`、`--gyro`、`--solar`；显式 `--rtc-time` 会初始化全新 RTC，并作为存档读写的 `now`。同一次运行中，宿主传感器值会覆盖快照恢复的值。
+`Core` 的宿主外设接口：`setTilt(x, y)` 更新 GBA 倾斜读数（由卡带寄存器窗口锁存），`setGyro(rate)` 更新原始陀螺计数，`setSolar(level)` 设置 0..255 光阈值，`rumble()` 轮询 GBA GPIO 或 GB MBC5/非官方板的当前震动电机状态。`setRtcTime(unix_seconds)` 从 Unix 秒载入 GBA SIIRTC 日历（2000–2099）；`writeSave(out, now)` / `loadSave(data, now)` 用宿主时钟保存电池 trailer 并在关机期间快进 RTC。快照 v19 已包含 GPIO 传感器状态与 RTC 日历。CLI 提供 `--rtc-time`、`--tilt`、`--gyro`、`--solar`；显式 `--rtc-time` 会初始化全新 RTC，并作为存档读写的 `now`。同一次运行中，宿主传感器值会覆盖快照恢复的值。
 
 `Core.setDmgPalette(colors)` 选择 DMG 渲染使用的四种 BGR555 色调并展开到 BG、OBJ0、OBJ1；`Core.setDmgColors(colors)` 接受完整 12 色。mGBA 的按标题配色表已移植（144 条 GBC 兼容配色、46 条 SGB 偏好配色，以 0x100 起 80 字节卡带头 CRC32 为键）；DMG/CGB 兼容模式初始化应用 GBC 表，SGB 模式应用 SGB 偏好表。SGB 运行时调色板数据包仍然优先。
 
-GBA Battle Chip Gate 系列通过 `Core.attachBattleChipGate(.battlechip | .progress | .beast_link | .beast_link_us)` 连接。外设按 mGBA 的 sync/resync、unknown、data、ID、end 状态机回复 SIOMLT_SEND 多人模式传输，并使用按波特率索引的单设备传输周期。Gate 状态位于 SIO 状态中并随 v18 快照往返保存。本地多人联机与 gate 互斥；当 `sio.linked` 置位时 gate 被忽略。
+GBA Battle Chip Gate 系列通过 `Core.attachBattleChipGate(.battlechip | .progress | .beast_link | .beast_link_us)` 连接。外设按 mGBA 的 sync/resync、unknown、data、ID、end 状态机回复 SIOMLT_SEND 多人模式传输，并使用按波特率索引的单设备传输周期。Gate 状态位于 SIO 状态中并随 v19 快照往返保存。本地多人联机与 gate 互斥；当 `sio.linked` 置位时 gate 被忽略。
 
 Game Boy Player 通过 `Core.attachGameBoyPlayer()` 显式连接、`detachGameBoyPlayer()` 移除。它在 normal-32 模式使用 mGBA 的 13 项回复表，每帧开始重置回复游标，按 mGBA 的 `writeSIOCNT` 掩码处理 SIOCNT，并把较晚的 `0x22` 启动命令解释为震动状态，`Core.rumble()` 会与卡带震动做或运算。每帧开始时 Miyu 也执行 mGBA 的屏幕 Logo 检测：128 字节调色板必须等于 GBP Logo 调色板，且 VRAM[0x4000..0x8000] 的 MurmurHash3-32 必须等于 0xEEDA6963；匹配时若本地联机、gate 或显式 GBP 均不存在则自动连接 GBP。`miyu.dmgPaletteByName` 接受 `Grayscale`、`DMG Green`、`GB Pocket`、`GB Light`，CLI 对应 `--palette`。CGB 调色板 RAM 与 SGB 调色板数据包优先。色调是宿主显示选项，按设计不写入快照。/`#` 的 payload 并追加带框回复；`poll` 推动运行中的 continue 直到 debugger 断点/watchpoint 或单次步数预算。未包含 TCP listener 或 GDB 串口传输。`miyu` 包导出 `WavRecorder`，用于 48 kHz 双声道 i16 PCM：`append` 接收 `Core.drainAudio` 的帧，`encode` 返回标准 RIFF/WAVE 字节缓冲。CLI 的 `--wav FILE` 会在每个模拟帧后抽取音频并写出结果。`AviRecorder` 生成 60 fps 的纯视频未压缩 24-bit BGR RIFF/AVI：自底向上行、4 字节 stride 对齐、00db 数据块与 idx1 关键帧索引；CLI 的 `--avi FILE` 在每个完成帧后追加帧（按步对齐输入的路径仍只录音频），两个录制参数可同时使用。它还导出 `Search`：`find`/`findInRam` 在原始 RAM 中搜索字节、半字或字，不触碰 MMIO、EEPROM 或 RTC 窗口；`refine` 按候选值变化、不变、增大或减小进行二次筛选。
 
@@ -142,6 +142,6 @@ DMA3 视频捕获（timing 3）在 VCOUNT 162 锁存，在下一帧 VCOUNT 2..16
 
 DMA 在一条指令执行期间接管总线后，会把最后一个数据总线值留在 open bus 上，供紧随其后的那条指令的未映射/无驱动读取取回；这遵循 mGBA 的 `dmaPC`/`gba->bus` 规则与 NanoBoyAdvance 的 memory latch。Misc 的 DMA prefetch 读取项已通过（GBA Suite 6,986/6,998；Misc 5/12）。HBlank 标志翻转时序与 SIO 时序边界仍为近似。
 
-VFame 盗版 GBA 卡带按 mGBA 的公共初始化代码签名、Moon/LOTR 标题字节、George Sango 标题或中文《数码宝贝蓝宝石》CRC32 识别。SRAM 偏移 0xFFF8-0xFFFE 的模式切换握手更新 SRAM/ROM 模式字节；之后 SRAM 写入按板型应用 16 位地址与 8 位值重排表、可选 XOR 0xAA 以及 0x7FFF 镜像。ROM 越界读取返回按地址计算的 8/16/32 位模式值。可选的协议状态由 v18 快照恢复。
+VFame 盗版 GBA 卡带按 mGBA 的公共初始化代码签名、Moon/LOTR 标题字节、George Sango 标题或中文《数码宝贝蓝宝石》CRC32 识别。SRAM 偏移 0xFFF8-0xFFFE 的模式切换握手更新 SRAM/ROM 模式字节；之后 SRAM 写入按板型应用 16 位地址与 8 位值重排表、可选 XOR 0xAA 以及 0x7FFF 镜像。ROM 越界读取返回按地址计算的 8/16/32 位模式值。可选的协议状态由 v19 快照恢复。
 
-64 MiB 盗版 GBA 合卡通过游戏码 AXVJ01 或 BI3P52 识别。完整 64 MiB 镜像按 32 MiB bank 与 512 KiB block 开窗；SRAM 偏移 2–6 分别选择 bank、offset、size、SRAM 激活状态和未知字节。bank/offset/size 写入会启动 300 周期稳定计时器，offset 的 bit 7 锁定 bank/offset 变更，生效窗口同时反映到字节读、线性快速路径和指令批处理缓存。合卡强制 SRAM、关闭 GPIO 设备，其状态由 v18 快照保存。GBA 镜像允许 4 字节至 64 MiB。
+64 MiB 盗版 GBA 合卡通过游戏码 AXVJ01 或 BI3P52 识别。完整 64 MiB 镜像按 32 MiB bank 与 512 KiB block 开窗；SRAM 偏移 2–6 分别选择 bank、offset、size、SRAM 激活状态和未知字节。bank/offset/size 写入会启动 300 周期稳定计时器，offset 的 bit 7 锁定 bank/offset 变更，生效窗口同时反映到字节读、线性快速路径和指令批处理缓存。合卡强制 SRAM、关闭 GPIO 设备，其状态由 v19 快照保存。GBA 镜像允许 4 字节至 64 MiB。

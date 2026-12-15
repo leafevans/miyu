@@ -3,14 +3,23 @@
 //! recorder owns its sample buffer; `take`/`encode` return caller-owned bytes.
 const std = @import("std");
 
-pub const sample_rate: u32 = 48000;
+pub const default_sample_rate: u32 = 48000;
+/// Backwards-compatible default rate constant for the WAV recorder.
+pub const sample_rate = default_sample_rate;
 
 pub const WavRecorder = struct {
     allocator: std.mem.Allocator,
+    /// Rate written into the WAV fmt/data headers. Defaults to 48,000 Hz.
+    rate: u32 = default_sample_rate,
     samples: std.ArrayList(i16) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) WavRecorder {
         return .{ .allocator = allocator };
+    }
+
+    /// Creates a recorder for a non-default Core audio sample rate.
+    pub fn initWithSampleRate(allocator: std.mem.Allocator, rate: u32) WavRecorder {
+        return .{ .allocator = allocator, .rate = rate };
     }
 
     pub fn deinit(self: *WavRecorder) void {
@@ -52,8 +61,8 @@ pub const WavRecorder = struct {
         std.mem.writeInt(u32, out[16..20], 16, .little);
         std.mem.writeInt(u16, out[20..22], 1, .little); // PCM
         std.mem.writeInt(u16, out[22..24], 2, .little); // stereo
-        std.mem.writeInt(u32, out[24..28], sample_rate, .little);
-        std.mem.writeInt(u32, out[28..32], sample_rate * 4, .little);
+        std.mem.writeInt(u32, out[24..28], self.rate, .little);
+        std.mem.writeInt(u32, out[28..32], self.rate * 4, .little);
         std.mem.writeInt(u16, out[32..34], 4, .little);
         std.mem.writeInt(u16, out[34..36], 16, .little);
         @memcpy(out[36..40], "data");
@@ -87,4 +96,14 @@ test "WAV recorder writes a canonical stereo 48 kHz PCM header and samples" {
     try testing.expectEqual(@as(usize, 56), bytes.len);
     rec.clear();
     try testing.expectEqual(@as(usize, 0), rec.frameCount());
+}
+
+test "WAV recorder can write a custom 24 kHz sample rate" {
+    var rec = WavRecorder.initWithSampleRate(testing.allocator, 24000);
+    defer rec.deinit();
+    try rec.append(&.{.{ 1, -1 }});
+    const bytes = try rec.encode(testing.allocator);
+    defer testing.allocator.free(bytes);
+    try testing.expectEqual(@as(u32, 24000), std.mem.readInt(u32, bytes[24..28], .little));
+    try testing.expectEqual(@as(u32, 96000), std.mem.readInt(u32, bytes[28..32], .little));
 }
