@@ -50,18 +50,28 @@ def classify(rom, forced, model):
         elif parts & BLARGG or any(p.startswith("blargg") for p in parts):
             suite = "blargg"
     # Mooneye's `madness` ROMs are visual fixtures without a pass/fail protocol.
-    if not suite or "manual-only" in parts or ("sgb" in parts and model != "sgb") or (suite == "mooneye" and "madness" in parts):
+    if (
+        not suite
+        or "manual-only" in parts
+        or ("sgb" in parts and model != "sgb")
+        or (suite == "mooneye" and "madness" in parts)
+    ):
         return None, model
     suffix = name.rsplit("-", 1)[-1]
-    if suite == "mooneye" and suffix in {
-        "S",
-        "A",
-        "sgb",
-        "sgb2",
-        "mgb",
-        "dmg0",
-        "cgb0",
-    } and not (model == "sgb" and suffix in {"S", "sgb"}):
+    if (
+        suite == "mooneye"
+        and suffix
+        in {
+            "S",
+            "A",
+            "sgb",
+            "sgb2",
+            "mgb",
+            "dmg0",
+            "cgb0",
+        }
+        and not (model == "sgb" and suffix in {"S", "sgb"})
+    ):
         return None, model
     samesuite = any(p.startswith("samesuite") for p in parts)
     # A CGB boot ROM only enables CGB mode when the cartridge requests it in
@@ -135,7 +145,11 @@ def main():
         "paths", nargs="*", type=Path, default=[ROOT / ".zig-cache/mgba/cinema"]
     )
     parser.add_argument("--suite", choices=("blargg", "mooneye", "mgba"))
-    parser.add_argument("--model", choices=("gb", "gbc", "gbc_auto", "sgb", "gba"), help="force a model; use sgb for SGB-only ROMs")
+    parser.add_argument(
+        "--model",
+        choices=("gb", "gbc", "gbc_auto", "sgb", "gba"),
+        help="force a model; use sgb for SGB-only ROMs",
+    )
     parser.add_argument("--frames", type=int, default=3600)
     parser.add_argument("--timeout", type=int, default=30, help="seconds per ROM")
     parser.add_argument(

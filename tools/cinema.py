@@ -7,9 +7,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from PIL import Image
-
 from common import MIYU
+from PIL import Image
 
 
 def compare(rom, miyu, tmp, bgr555):

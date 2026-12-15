@@ -17,7 +17,7 @@ from pathlib import Path
 from time import perf_counter_ns
 
 from common import MEASURE, libretro_default
-from mgba_compare import CACHE, CASES, ROOT, Game, Info
+from mgba_compare import CASES, ROOT, Game, Info
 
 WORKLOADS = {mode: (path, mode, model) for path, mode, _, model in CASES}
 WORKLOADS["dmg_sound"] = ("gb/blargg/dmg_sound/03-trigger/test.gb", "gb", b"Game Boy")

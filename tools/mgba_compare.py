@@ -14,9 +14,8 @@ import hashlib
 import subprocess
 from pathlib import Path
 
-from PIL import Image
-
 from common import MIYU, ROOT, libretro_default
+from PIL import Image
 
 CACHE = ROOT / ".zig-cache" / "reference"
 CASES = (
