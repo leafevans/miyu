@@ -17,6 +17,7 @@ zig build test -Doptimize=ReleaseFast
 - `src/cpu/` holds the SM83 and ARM7TDMI cores. `src/audio.zig` is the shared PSG/APU engine used by the GB APU and GBA PSG/Direct Sound.
 - `src/cartridge/` holds cartridge mappers and devices (camera, clock mapper, GBC MBC7, Printer, shared GBA GPIO). `src/format/` holds file formats: ROM patches and battery-save exchange containers.
 - `src/features/` contains host-facing features, `src/cli/` argument parsing (`options.zig`), runners and benchmark anchors (`bench.zig`), and `src/tests/` cross-module regression tests.
+- `tools/` contains Python validation scripts: CI battery/save/exchange checks, ROM-suite runners, and optional Pillow/mGBA reference comparisons. The index and dependency notes live in [tools/README.md](tools/README.md); scripts share paths through `tools/common.py`.
 - `src/core.zig` owns the machine API. Hardware, CPU and state code must not import `features/` or the CLI.
 - `src/features/` builds on the machine API. Import siblings directly, not through `src/root.zig`.
 - `src/root.zig` exports the full package. Keep host I/O in `src/cli/` and cross-module tests in `src/tests/`.

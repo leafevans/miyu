@@ -2,14 +2,12 @@
 """Check raw battery saves across independent one-frame CLI runs."""
 
 import argparse
-import os
 import struct
 import subprocess
 import tempfile
 from pathlib import Path
 
-BIN = Path(__file__).resolve().parents[1] / "zig-out" / "bin"
-MIYU = BIN / ("miyu.exe" if os.name == "nt" else "miyu")
+from common import MIYU
 
 
 def gb_rom(color):

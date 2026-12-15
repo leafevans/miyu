@@ -16,6 +16,7 @@ from array import array
 from pathlib import Path
 from time import perf_counter_ns
 
+from common import MEASURE, libretro_default
 from mgba_compare import CACHE, CASES, ROOT, Game, Info
 
 WORKLOADS = {mode: (path, mode, model) for path, mode, _, model in CASES}
@@ -184,9 +185,9 @@ def child(command):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--core", type=Path, default=CACHE / "mgba_libretro.dll")
+    parser.add_argument("--core", type=Path, default=libretro_default())
     parser.add_argument("--cinema", type=Path, default=ROOT / ".zig-cache/mgba/cinema")
-    parser.add_argument("--miyu", type=Path, default=ROOT / "zig-out/bin/measure.exe")
+    parser.add_argument("--miyu", type=Path, default=MEASURE)
     parser.add_argument("--warmup", type=int, default=60)
     parser.add_argument("--frames", type=int, default=300)
     parser.add_argument("--mgba-only", action="store_true")

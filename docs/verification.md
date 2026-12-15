@@ -4,7 +4,7 @@
 
 ## Regression tests
 
-Run from the repository root. External checks require local ROMs; image comparison also needs Pillow.
+Run from the repository root. External checks require local ROMs; image comparison also needs Pillow. Tool descriptions, dependencies and optional reference-comparison commands are indexed in [tools/README.md](../tools/README.md).
 
 ```sh
 zig build test-core

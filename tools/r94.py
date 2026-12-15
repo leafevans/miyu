@@ -7,7 +7,8 @@ import hashlib
 import struct
 from pathlib import Path
 
-from mgba_compare import CACHE, Info, capture
+from common import libretro_default
+from mgba_compare import Info, capture
 
 
 class Descriptor(C.Structure):
@@ -99,7 +100,7 @@ class Menu:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("rom", type=Path)
-    parser.add_argument("--core", type=Path, default=CACHE / "mgba_libretro.dll")
+    parser.add_argument("--core", type=Path, default=libretro_default())
     args = parser.parse_args()
     core = C.CDLL(str(args.core.resolve()))
     core.retro_load_game.restype = C.c_bool

@@ -4,7 +4,7 @@
 
 ## 回归测试
 
-在仓库根目录运行。外部回归需要本地 ROM，图像对比另需 Pillow。
+在仓库根目录运行。外部回归需要本地 ROM，图像对比另需 Pillow。工具说明、依赖与可选参考对照命令见 [tools/README.md](../tools/README.md)。
 
 ```sh
 zig build test-core

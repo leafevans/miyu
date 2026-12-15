@@ -2,15 +2,13 @@
 """Exercise battery protocols across independent one-frame CLI processes."""
 
 import argparse
-import os
 import struct
 import subprocess
 import tempfile
 import time
 from pathlib import Path
 
-BIN = Path(__file__).resolve().parents[1] / "zig-out" / "bin"
-MIYU = BIN / ("miyu.exe" if os.name == "nt" else "miyu")
+from common import MIYU
 
 
 def gba(marker, code, literals):

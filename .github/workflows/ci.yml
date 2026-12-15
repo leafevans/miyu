@@ -23,6 +23,7 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
+      - run: python -m compileall -q tools
       - run: zig fmt --check build.zig build.zig.zon src
       - run: zig build
       - run: python tools/test_save.py

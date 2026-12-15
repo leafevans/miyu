@@ -3,15 +3,13 @@
 
 import argparse
 import configparser
-import os
 import subprocess
 import tempfile
 from pathlib import Path
 
 from PIL import Image
 
-BIN = Path(__file__).resolve().parents[1] / "zig-out" / "bin"
-MIYU = BIN / ("miyu.exe" if os.name == "nt" else "miyu")
+from common import MIYU
 
 
 def compare(rom, miyu, tmp, bgr555):

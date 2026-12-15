@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: MPL-2.0
 """Compare three Cinema snapshots with a live mGBA libretro core (Python + Pillow).
 
-On Windows x64 extract mgba_libretro.dll into .zig-cache/reference from
-https://buildbot.libretro.com/nightly/windows/x86_64/latest/mgba_libretro.dll.zip
-Run python tools/mgba_compare.py after building Miyu. Nightlies change; keep
-the DLL matching the reported SHA-256 to reproduce a particular run.
+Place a matching mGBA libretro core at the platform default in
+.zig-cache/reference or pass --core. Download nightly builds from
+https://buildbot.libretro.com/nightly/ and run python tools/mgba_compare.py after
+building Miyu. Nightlies change; keep the core matching the reported SHA-256 to
+reproduce a particular run.
 """
 
 import argparse
@@ -15,7 +16,8 @@ from pathlib import Path
 
 from PIL import Image
 
-ROOT = Path(__file__).resolve().parents[1]
+from common import MIYU, ROOT, libretro_default
+
 CACHE = ROOT / ".zig-cache" / "reference"
 CASES = (
     ("gb/acid/dmg-acid2/test.gb", "gb", 30, b"Game Boy"),
@@ -129,9 +131,9 @@ def compare(expected, actual):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--core", type=Path, default=CACHE / "mgba_libretro.dll")
+    parser.add_argument("--core", type=Path, default=libretro_default())
     parser.add_argument("--cinema", type=Path, default=ROOT / ".zig-cache/mgba/cinema")
-    parser.add_argument("--miyu", type=Path, default=ROOT / "zig-out/bin/miyu.exe")
+    parser.add_argument("--miyu", type=Path, default=MIYU)
     args = parser.parse_args()
     CACHE.mkdir(parents=True, exist_ok=True)
     core = C.CDLL(str(args.core.resolve()))

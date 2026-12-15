@@ -9,14 +9,13 @@ import argparse
 import hashlib
 import json
 import math
-import os
 import subprocess
 import tempfile
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-CLI = ROOT / "zig-out/bin" / ("miyu.exe" if os.name == "nt" else "miyu")
-SIZES = {"gb": (160, 144), "gbc": (160, 144), "gba": (240, 160)}
+from common import MIYU as CLI
+
+SIZES = {"gb": (160, 144), "gbc": (160, 144), "sgb": (256, 224), "gba": (240, 160)}
 
 
 def digest(path):

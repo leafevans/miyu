@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from test_save import MIYU
+from common import MIYU
 
 
 def main():
