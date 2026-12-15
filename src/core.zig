@@ -158,7 +158,7 @@ pub const Core = union(enum) {
             },
             .gba => {
                 self.* = .{ .gba = .{ .cpu = .{}, .bus = undefined } };
-                self.gba.bus = try .init(rom);
+                try self.gba.bus.initInto(rom);
             },
         }
     }

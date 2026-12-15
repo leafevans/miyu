@@ -74,18 +74,27 @@ pixels: [240 * 160]u16 = @splat(0),
 /// `error.InvalidRom`). Starts at post-BIOS state with identity BG2/BG3
 /// transforms and the LCD forced blank.
 pub fn init(rom: []const u8) !Self {
+    var bus: Self = undefined;
+    try bus.initInto(rom);
+    return bus;
+}
+
+/// Initializes `self` in place so callers with a heap-allocated Core never
+/// materialize the ~710 KiB bus on the stack. Used by `Core.initInto`;
+/// returns `error.InvalidRom` for images outside 4 B..64 MiB.
+pub noinline fn initInto(self: *Self, rom: []const u8) !void {
     if (rom.len < 4 or rom.len > 0x4000000) return error.InvalidRom;
-    var bus: Self = .{ .rom = rom, .save = .init(rom), .rtc = .init(rom) };
-    bus.vfame = VFame.detect(rom);
-    if (bus.vfame == null) bus.multicart = Multicart.detect(rom);
+    self.* = .{ .rom = rom, .save = .init(rom), .rtc = .init(rom) };
+    self.vfame = VFame.detect(rom);
+    if (self.vfame == null) self.multicart = Multicart.detect(rom);
     const override = if (rom.len >= 0xb0) overrides.find(rom) else null;
     // mGBA checks the Pokémon-hack heuristic before the static table, so a hack
     // that keeps the Ruby game code (AXVE) still gets the hack fallback instead
     // of the retail entry. Known retail CRCs return false and use the table.
     const pokemon_hack = overrides.isPokemonHack(rom);
     if (override) |o| {
-        bus.save.kind = switch (o.save) {
-            .auto => bus.save.kind,
+        self.save.kind = switch (o.save) {
+            .auto => self.save.kind,
             .none => .none,
             .sram => .sram,
             .flash64 => .flash64,
@@ -95,45 +104,43 @@ pub fn init(rom: []const u8) !Self {
             // touches a high block would otherwise keep a 512 B battery.
             .eeprom8k => .eeprom8k,
         };
-        if (o.hardware.rtc) bus.rtc.enabled = true;
-        if (o.hardware.solar) bus.gpio.solar = true;
-        if (o.hardware.gyro) bus.gpio.gyro = true;
-        if (o.hardware.tilt) bus.gpio.tilt = true;
-        if (o.hardware.rumble) bus.gpio.rumble = true;
+        if (o.hardware.rtc) self.rtc.enabled = true;
+        if (o.hardware.solar) self.gpio.solar = true;
+        if (o.hardware.gyro) self.gpio.gyro = true;
+        if (o.hardware.tilt) self.gpio.tilt = true;
+        if (o.hardware.rumble) self.gpio.rumble = true;
     }
     if (pokemon_hack) {
         // Gen III Pokémon hacks use 128 KiB Flash + RTC and need VBA quirks.
-        bus.save.kind = .flash128;
-        bus.rtc.enabled = true;
-        bus.vba_bug_compat = true;
+        self.save.kind = .flash128;
+        self.rtc.enabled = true;
+        self.vba_bug_compat = true;
     } else if (override == null) {
         // mGBA's remaining table fallback: Classic NES Series IDs starting with
         // F use 8 KiB EEPROM.
-        if (rom.len >= 0xb0 and rom[0xac] == 'F') bus.save.kind = .eeprom8k;
+        if (rom.len >= 0xb0 and rom[0xac] == 'F') self.save.kind = .eeprom8k;
     }
     const ereader_id = rom.len >= 0xb0 and (std.mem.eql(u8, rom[0xac..0xb0], "PEAJ") or
         std.mem.eql(u8, rom[0xac..0xb0], "PSAJ") or std.mem.eql(u8, rom[0xac..0xb0], "PSAE"));
     if (ereader_id or (override != null and override.?.hardware.ereader)) {
-        bus.reader = .{};
-        bus.save.kind = .flash128;
-        EReader.calibrate(bus.save.bytes());
+        self.reader = .{};
+        self.save.kind = .flash128;
+        EReader.calibrate(self.save.bytes());
     }
-    if (bus.multicart != null) {
+    if (self.multicart != null) {
         // Force SRAM and disconnect GPIO for these bootleg boards.
-        bus.save.kind = .sram;
-        bus.rtc.enabled = false;
-        bus.gpio.solar = false;
-        bus.gpio.gyro = false;
-        bus.gpio.tilt = false;
-        bus.gpio.rumble = false;
+        self.save.kind = .sram;
+        self.rtc.enabled = false;
+        self.gpio.solar = false;
+        self.gpio.gyro = false;
+        self.gpio.tilt = false;
+        self.gpio.rumble = false;
     }
-    bus.io[0] = 0x80;
-    bus.io[4] = 4;
-    for ([_]usize{ 0x21, 0x27, 0x31, 0x37, 0x300 }) |i| bus.io[i] = 1;
-    bus.setKeys(0);
-    return bus;
+    self.io[0] = 0x80;
+    self.io[4] = 4;
+    for ([_]usize{ 0x21, 0x27, 0x31, 0x37, 0x300 }) |i| self.io[i] = 1;
+    self.setKeys(0);
 }
-
 fn half(data: []const u8, i: usize) u16 {
     return data[i] | (@as(u16, data[i + 1]) << 8);
 }
