@@ -193,6 +193,46 @@ fn monthDays(year: u8, month: u8) u8 {
     };
 }
 
+/// Unix timestamp of 2000-01-01T00:00:00Z, the earliest RTC calendar date.
+pub const unix_epoch: i64 = 946_684_800;
+/// Exclusive upper bound: 2100-01-01T00:00:00Z.
+pub const unix_limit: i64 = 4_102_444_800;
+
+/// Loads the calendar from Unix seconds, interpreted as a plain UTC-style
+/// wall clock (the SIIRTC has no timezone notion). The sub-second fraction is
+/// reset. Dates outside 2000..2099 are rejected before changing the clock.
+pub fn setUnix(self: *Self, unix_seconds: i64) !void {
+    if (!self.enabled) return error.RtcUnavailable;
+    if (unix_seconds < unix_epoch or unix_seconds >= unix_limit) return error.InvalidRtcTime;
+    const since = unix_seconds - unix_epoch;
+    var days: u32 = @intCast(@divTrunc(since, 86400));
+    const rem: u32 = @intCast(@mod(since, 86400));
+    var year: u8 = 0;
+    while (true) {
+        const year_days: u32 = if (year % 4 == 0) 366 else 365;
+        if (days < year_days) break;
+        days -= year_days;
+        year += 1;
+    }
+    var month: u8 = 1;
+    while (true) {
+        const days_in_month: u32 = monthDays(year, month);
+        if (days < days_in_month) break;
+        days -= days_in_month;
+        month += 1;
+    }
+    self.clock = .{
+        year,
+        month,
+        @intCast(days + 1),
+        @intCast(@mod(6 + @divTrunc(since, 86400), 7)), // 2000-01-01 was Saturday
+        @intCast(rem / 3600),
+        @intCast(rem / 60 % 60),
+        @intCast(rem % 60),
+    };
+    self.fraction = 0;
+}
+
 /// Advances the clock by `cycles` CPU cycles. The clock runs at the CPU rate,
 /// so 1<<24 cycles make one second and `fraction` carries the remainder.
 pub fn tick(self: *Self, cycles: u8) void {
@@ -295,6 +335,22 @@ test "GPIO detection, direction, mirrors and ROM fallback" {
     try std.testing.expect(rtc.read(0x090000c6) == null);
     rtc.write(ctrl_reg, 0);
     try std.testing.expect(rtc.read(dir_reg) == null);
+}
+
+test "setUnix maps calendar fields, leap years and weekday" {
+    var rtc: Self = .{ .enabled = true, .fraction = 42 };
+    try rtc.setUnix(unix_epoch);
+    try std.testing.expectEqual([7]u8{ 0, 1, 1, 6, 0, 0, 0 }, rtc.clock);
+    try std.testing.expectEqual(0, rtc.fraction);
+    try rtc.setUnix(1_700_000_000); // 2023-11-14 22:13:20 UTC, Tuesday
+    try std.testing.expectEqual([7]u8{ 23, 11, 14, 2, 22, 13, 20 }, rtc.clock);
+    try rtc.setUnix(1_709_164_800); // 2024-02-29 00:00:00 UTC, Thursday
+    try std.testing.expectEqual([7]u8{ 24, 2, 29, 4, 0, 0, 0 }, rtc.clock);
+    try std.testing.expectError(error.InvalidRtcTime, rtc.setUnix(unix_epoch - 1));
+    try std.testing.expectError(error.InvalidRtcTime, rtc.setUnix(unix_limit));
+    try std.testing.expectEqual([7]u8{ 24, 2, 29, 4, 0, 0, 0 }, rtc.clock);
+    var disabled: Self = .{};
+    try std.testing.expectError(error.RtcUnavailable, disabled.setUnix(unix_epoch));
 }
 
 test "serial datetime read stays latched over leap day rollover" {

@@ -6,11 +6,13 @@ Changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ### Added
 
+- Expose host peripheral APIs: `Core.setTilt`, `setGyro`, `setSolar`, `setRtcTime` and `rumble`; the CLI adds `--rtc-time`, `--tilt`, `--gyro` and `--solar`. RTC battery trailers now take an explicit host `now` for persistence/fast-forward; host sensor values are included in snapshots.
 - Expose `miyu-core` for embedding without session features. Keep the existing `miyu` API and CLI.
 - Add special GB mappers, e-Reader, local four-player transfers, UART, JoyBus, expanded cheats and SPS/XPS/GSV exchange. Snapshot v12 replaces v7.
 - Add session controls, rewind, movies, slots, ROM patches, cheats, debugging, local link and cartridge devices. Snapshot v6 adds peripheral state.
 - Add Blargg and Mooneye test runners, ARM edge cases and GBA BIOS affine and decompression services.
 - Add versioned save states with cartridge and firmware identity checks and deterministic replay tests.
+- Refactor structure and performance anchors: GBA bus tests moved to `src/gba/tests.zig`, CLI parsing to `src/cli/options.zig`, GPIO sensor fields renamed for clarity, cold cartridge branches hinted, and `bench` now reports synthetic frames, audio drain and HALT schedule anchors. A merged VRAM halfword cache path improves the synthetic GBA mode-3 anchor by about 8% in alternating A/B runs.
 - GB/GBC battery RAM, GBA SRAM, Flash, EEPROM and cartridge clocks with opt-in atomic CLI saves.
 - 48 kHz stereo PCM from GB and GBA PSG channels and GBA timer-driven Direct Sound FIFOs.
 - GBA text and affine backgrounds, regular and transformed sprites, windows, mosaic, alpha blending and brightness effects.

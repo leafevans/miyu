@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Command-line option parsing and validation for the headless runner. All
+//! strings borrow the caller's argument slice; parsing has no side effects.
+const std = @import("std");
+const miyu = @import("miyu");
+
+pub const Options = struct {
+    model: miyu.Model,
+    rom_path: []const u8,
+    count: u32 = 1,
+    output: ?[]const u8 = null,
+    bios_path: ?[]const u8 = null,
+    patch_path: ?[]const u8 = null,
+    input: ?[]const u8 = null,
+    save_path: ?[]const u8 = null,
+    card: ?[]const u8 = null,
+    imported: ?[]const u8 = null,
+    exported: ?[]const u8 = null,
+    mapper: ?miyu.MapperKind = null,
+    state_in: ?[]const u8 = null,
+    state_out: ?[]const u8 = null,
+    kind: ?miyu.Core.SaveKind = null,
+    rtc_time: ?i64 = null,
+    tilt: ?[2]u16 = null,
+    gyro: ?u16 = null,
+    solar: ?u8 = null,
+
+    pub const usage = "miyu [--bios FILE] [--patch FILE] [--card FILE] [--mapper TYPE] [--import-save FILE] [--export-save FILE.sps|FILE.gsv] [--input FRAME:KEYS,...] [--save FILE] [--state-in FILE] [--state-out FILE] [--save-kind TYPE] [--rtc-time UNIX] [--tilt X,Y] [--gyro RATE] [--solar LEVEL] gb|gbc|gbc_auto|gba ROM [frames] [output.ppm]\n";
+
+    /// Parse `args` (including argv[0]) and validate model/path constraints.
+    pub fn parse(args: []const []const u8) !Options {
+        var opts: Options = .{ .model = .gba, .rom_path = "" };
+        var i: usize = 1;
+        while (i < args.len and std.mem.startsWith(u8, args[i], "--")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            const option = args[i];
+            const value = args[i + 1];
+            if (std.mem.eql(u8, option, "--bios")) {
+                opts.bios_path = value;
+            } else if (std.mem.eql(u8, option, "--patch")) {
+                opts.patch_path = value;
+            } else if (std.mem.eql(u8, option, "--input")) {
+                opts.input = value;
+            } else if (std.mem.eql(u8, option, "--card")) {
+                opts.card = value;
+            } else if (std.mem.eql(u8, option, "--mapper")) {
+                opts.mapper = std.meta.stringToEnum(miyu.MapperKind, value) orelse return error.InvalidMapper;
+            } else if (std.mem.eql(u8, option, "--import-save")) {
+                opts.imported = value;
+            } else if (std.mem.eql(u8, option, "--export-save")) {
+                opts.exported = value;
+            } else if (std.mem.eql(u8, option, "--save")) {
+                opts.save_path = value;
+            } else if (std.mem.eql(u8, option, "--state-in")) {
+                opts.state_in = value;
+            } else if (std.mem.eql(u8, option, "--state-out")) {
+                opts.state_out = value;
+            } else if (std.mem.eql(u8, option, "--save-kind")) {
+                opts.kind = std.meta.stringToEnum(miyu.Core.SaveKind, value) orelse return error.InvalidSaveKind;
+            } else if (std.mem.eql(u8, option, "--rtc-time")) {
+                opts.rtc_time = std.fmt.parseInt(i64, value, 10) catch return error.InvalidRtcTime;
+            } else if (std.mem.eql(u8, option, "--tilt")) {
+                const sep = std.mem.indexOfScalar(u8, value, ',') orelse return error.InvalidTilt;
+                opts.tilt = .{
+                    std.fmt.parseInt(u16, value[0..sep], 10) catch return error.InvalidTilt,
+                    std.fmt.parseInt(u16, value[sep + 1 ..], 10) catch return error.InvalidTilt,
+                };
+            } else if (std.mem.eql(u8, option, "--gyro")) {
+                opts.gyro = std.fmt.parseInt(u16, value, 10) catch return error.InvalidGyro;
+            } else if (std.mem.eql(u8, option, "--solar")) {
+                opts.solar = std.fmt.parseInt(u8, value, 10) catch return error.InvalidSolar;
+            } else return error.InvalidArguments;
+            i += 2;
+        }
+        const positional = args.len - i;
+        if (positional < 2 or positional > 4) {
+            std.debug.print("usage: {s}\n", .{usage});
+            return error.InvalidArguments;
+        }
+        opts.model = std.meta.stringToEnum(miyu.Model, args[i]) orelse return error.InvalidModel;
+        opts.rom_path = args[i + 1];
+        if (positional >= 3) opts.count = try std.fmt.parseInt(u32, args[i + 2], 10);
+        if (positional == 4) opts.output = args[i + 3];
+        try opts.validate();
+        return opts;
+    }
+
+    fn validate(opts: *const Options) !void {
+        const gba_only = opts.card != null or opts.imported != null or opts.exported != null or
+            opts.tilt != null or opts.gyro != null or opts.solar != null or opts.rtc_time != null;
+        if (gba_only and opts.model != .gba) return error.ExpectedGba;
+        if (opts.imported != null and (opts.state_in != null or opts.save_path != null)) return error.ConflictingSaveSources;
+        if (opts.state_in != null and opts.save_path != null) return error.ConflictingSaveSources;
+        const outputs = [_]?[]const u8{ opts.output, opts.state_out, opts.save_path, opts.exported };
+        const sources = [_]?[]const u8{ opts.rom_path, opts.bios_path, opts.patch_path, opts.imported, opts.card };
+        for (outputs, 0..) |maybe, n| {
+            const dest = maybe orelse continue;
+            for (sources) |source_path| {
+                if (source_path) |source| if (std.mem.eql(u8, dest, source)) return error.ConflictingPaths;
+            }
+            for (outputs[0..n]) |other| {
+                if (other) |previous| if (std.mem.eql(u8, dest, previous)) return error.ConflictingPaths;
+            }
+        }
+    }
+};
+
+const expect = std.testing.expectEqual;
+
+test "parse host peripherals and optional positional arguments" {
+    const args = [_][]const u8{ "miyu", "--rtc-time", "1700000000", "--tilt", "321,654", "--gyro", "1200", "--solar", "9", "gba", "cart.gba", "3", "out.ppm" };
+    const opts = try Options.parse(&args);
+    try expect(miyu.Model.gba, opts.model);
+    try std.testing.expectEqualStrings("cart.gba", opts.rom_path);
+    try expect(3, opts.count);
+    try std.testing.expectEqualStrings("out.ppm", opts.output.?);
+    try expect(1_700_000_000, opts.rtc_time.?);
+    try expect([2]u16{ 321, 654 }, opts.tilt.?);
+    try expect(1200, opts.gyro.?);
+    try expect(9, opts.solar.?);
+}
+
+test "parse defaults and rejects conflicts or GBA-only flags on GB" {
+    const defaults = [_][]const u8{ "miyu", "gb", "rom.gb" };
+    const d = try Options.parse(&defaults);
+    try expect(miyu.Model.gb, d.model);
+    try expect(1, d.count);
+    try std.testing.expect(d.output == null);
+    const both = [_][]const u8{ "miyu", "--save", "a.sav", "--state-in", "a.state", "gb", "rom.gb" };
+    try std.testing.expectError(error.ConflictingSaveSources, Options.parse(&both));
+    const gb_rtc = [_][]const u8{ "miyu", "--rtc-time", "1700000000", "gb", "rom.gb" };
+    try std.testing.expectError(error.ExpectedGba, Options.parse(&gb_rtc));
+    const bad_tilt = [_][]const u8{ "miyu", "--tilt", "1", "gba", "rom.gba" };
+    try std.testing.expectError(error.InvalidTilt, Options.parse(&bad_tilt));
+}

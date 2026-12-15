@@ -45,7 +45,7 @@ test "solar sensor drives only input pins" {
     core.* = try .init(.gba, &.{ 0, 0, 0, 0 });
     const b = &core.gba.bus;
     b.gpio.solar = true;
-    b.gpio.light = 1;
+    b.gpio.setSolarLevel(1);
     b.write16(0x080000c8, 1);
     b.write16(0x080000c6, 7);
     b.write16(0x080000c4, 2);

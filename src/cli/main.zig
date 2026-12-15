@@ -6,72 +6,34 @@
 //! because a machine contains several hundred kilobytes of embedded RAM.
 const std = @import("std");
 const miyu = @import("miyu");
+const Options = @import("options.zig").Options;
 const persistence = @import("persistence.zig");
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const raw = try init.minimal.args.toSlice(arena);
-    var args = raw;
-    var bios_path: ?[]const u8 = null;
-    var patch_path: ?[]const u8 = null;
-    var input: ?[]const u8 = null;
-    var save_path: ?[]const u8 = null;
-    var card: ?[]const u8 = null;
-    var imported: ?[]const u8 = null;
-    var exported: ?[]const u8 = null;
-    var mapper: ?miyu.MapperKind = null;
-    var state_in: ?[]const u8 = null;
-    var state_out: ?[]const u8 = null;
-    var kind: ?miyu.Core.SaveKind = null;
-    while (args.len >= 3 and std.mem.startsWith(u8, args[1], "--")) : (args = args[2..]) {
-        const option = args[1];
-        if (std.mem.eql(u8, option, "--bios")) {
-            bios_path = args[2];
-        } else if (std.mem.eql(u8, option, "--patch")) {
-            patch_path = args[2];
-        } else if (std.mem.eql(u8, option, "--input")) {
-            input = args[2];
-        } else if (std.mem.eql(u8, option, "--card")) {
-            card = args[2];
-        } else if (std.mem.eql(u8, option, "--mapper")) {
-            mapper = std.meta.stringToEnum(miyu.MapperKind, args[2]) orelse return error.InvalidMapper;
-        } else if (std.mem.eql(u8, option, "--import-save")) {
-            imported = args[2];
-        } else if (std.mem.eql(u8, option, "--export-save")) {
-            exported = args[2];
-        } else if (std.mem.eql(u8, option, "--save")) {
-            save_path = args[2];
-        } else if (std.mem.eql(u8, option, "--state-in")) {
-            state_in = args[2];
-        } else if (std.mem.eql(u8, option, "--state-out")) {
-            state_out = args[2];
-        } else if (std.mem.eql(u8, option, "--save-kind")) {
-            kind = std.meta.stringToEnum(miyu.Core.SaveKind, args[2]) orelse return error.InvalidSaveKind;
-        } else return error.InvalidArguments;
-    }
+    const opts = try Options.parse(raw);
+    const model = opts.model;
+    const count = opts.count;
+    const output = opts.output;
+    const bios_path = opts.bios_path;
+    const patch_path = opts.patch_path;
+    const input = opts.input;
+    const save_path = opts.save_path;
+    const card = opts.card;
+    const imported = opts.imported;
+    const exported = opts.exported;
+    const mapper = opts.mapper;
+    const state_in = opts.state_in;
+    const state_out = opts.state_out;
+    const kind = opts.kind;
+    const rtc_time = opts.rtc_time;
+    const tilt = opts.tilt;
+    const gyro = opts.gyro;
+    const solar = opts.solar;
     const replay = input != null;
-    if (args.len < 3 or args.len > 5) {
-        std.debug.print("usage: miyu [--bios FILE] [--patch FILE] [--card FILE] [--mapper TYPE] [--import-save FILE] [--export-save FILE.sps|FILE.gsv] [--input FRAME:KEYS,...] [--save FILE] [--state-in FILE] [--state-out FILE] [--save-kind TYPE] gb|gbc|gbc_auto|gba ROM [frames] [output.ppm]\n", .{});
-        return error.InvalidArguments;
-    }
-    const model = std.meta.stringToEnum(miyu.Model, args[1]) orelse return error.InvalidModel;
-    const count = if (args.len >= 4) try std.fmt.parseInt(u32, args[3], 10) else 1;
     const cwd = std.Io.Dir.cwd();
-    if ((card != null or imported != null or exported != null) and model != .gba) return error.ExpectedGba;
-    if (imported != null and (state_in != null or save_path != null)) return error.ConflictingSaveSources;
-    const output = if (args.len == 5) args[4] else null;
-    const outputs = [_]?[]const u8{ output, state_out, save_path, exported };
-    for (outputs, 0..) |maybe, i| {
-        const dest = maybe orelse continue;
-        for ([_]?[]const u8{ args[2], bios_path, patch_path, imported, card }) |source_path| {
-            if (source_path) |source| if (std.mem.eql(u8, dest, source)) return error.ConflictingPaths;
-        }
-        for (outputs[0..i]) |other| {
-            if (other) |previous| if (std.mem.eql(u8, dest, previous)) return error.ConflictingPaths;
-        }
-    }
-    if (state_in != null and save_path != null) return error.ConflictingSaveSources;
-    const source = try cwd.readFileAlloc(init.io, args[2], arena, .limited(32 * 1024 * 1024 + 1));
+    const source = try cwd.readFileAlloc(init.io, opts.rom_path, arena, .limited(32 * 1024 * 1024 + 1));
     const rom = if (patch_path) |path| try miyu.Patch.apply(arena, source, try cwd.readFileAlloc(init.io, path, arena, .limited(64 * 1024 * 1024))) else source;
     const core = try arena.create(miyu.Core);
     if (bios_path) |path| {
@@ -87,9 +49,10 @@ pub fn main(init: std.process.Init) !void {
         core.gb.bus.flash = flash;
     }
     if (kind) |k| try core.setSaveKind(k);
+    const host_now = rtc_time orelse std.Io.Clock.real.now(init.io).toSeconds();
     var loaded_size: ?usize = null;
     if (save_path) |path| {
-        loaded_size = try persistence.load(init.io, arena, core, path);
+        loaded_size = try persistence.load(init.io, arena, core, path, host_now);
     }
     if (imported) |path| {
         const raw_save = try miyu.SharkPort.decode(arena, rom, try cwd.readFileAlloc(init.io, path, arena, .limited(1024 * 1024)));
@@ -114,6 +77,14 @@ pub fn main(init: std.process.Init) !void {
             elapsed += try core.step();
         }
         std.debug.print("Boot: pc=0x{x} cycles={d}\n", .{ core.pc(), elapsed });
+    }
+    // Live host sensors override initial or restored values. An explicit host
+    // clock initialises a fresh RTC only when no battery/snapshot supplied it.
+    if (tilt) |xy| core.setTilt(xy[0], xy[1]);
+    if (gyro) |rate| core.setGyro(rate);
+    if (solar) |light| core.setSolar(light);
+    if (rtc_time) |t| {
+        if (loaded_size == null and state_in == null) try core.setRtcTime(t);
     }
     if (card) |path| {
         const reader = if (core.gba.bus.reader) |*device| device else return error.ExpectedEReader;
@@ -145,14 +116,14 @@ pub fn main(init: std.process.Init) !void {
         const encoded = try miyu.SharkPort.encode(arena, format, rom, core.gba.bus.save.bytes());
         try persistence.writeAtomic(init.io, path, encoded);
     }
-    if (save_path) |path| try persistence.save(init.io, arena, core, path, loaded_size);
+    if (save_path) |path| try persistence.save(init.io, arena, core, path, loaded_size, host_now);
     if (state_out) |path| {
         const data = try core.saveState(arena);
         defer arena.free(data);
         try persistence.writeAtomic(init.io, path, data);
     }
     const frame = core.frame();
-    std.debug.print("{s} {d}x{d} frames={d}\n", .{ args[1], frame.width, frame.height, count });
+    std.debug.print("{s} {d}x{d} frames={d}\n", .{ @tagName(model), frame.width, frame.height, count });
     if (output) |path| {
         const data = try arena.alloc(u8, 32 + frame.pixels.len * 3);
         const header = try std.fmt.bufPrint(data, "P6\n{d} {d}\n255\n", .{ frame.width, frame.height });

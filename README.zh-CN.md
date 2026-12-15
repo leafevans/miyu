@@ -23,6 +23,10 @@ zig build run -Doptimize=ReleaseFast -- gbc game.gbc 30 frame.ppm
 | `--patch FILE` | 在内存中应用 IPS、UPS 或 BPS 补丁。 |
 | `--save FILE` | 加载游戏内存档，正常退出时原子替换。 |
 | `--state-out FILE` / `--state-in FILE` | 保存或恢复可信的 v12 整机快照。 |
+| `--rtc-time UNIX` | 设置宿主墙钟，用于 GBA RTC 初始化与存档快进。 |
+| `--tilt X,Y` | 注入 GBA 倾斜传感器原始读数（12 位，中心约 `0x3a0`）。 |
+| `--gyro RATE` | 注入 GBA 陀螺仪角速度计数。 |
+| `--solar LEVEL` | 注入 GBA 光传感器等级：`0` 最亮，`255` 最暗。 |
 
 每份卡带使用独立存档。恢复快照需要相同的 ROM、固件和机型。`--state-in` 与 `--save` 不能同时使用。
 
@@ -35,14 +39,15 @@ zig build run -Doptimize=ReleaseFast -- gbc game.gbc 30 frame.ppm
 - `Frame.pixels` 借用 BGR555 画面（红色在低 5 位），下一步可能改写。`rgb24(out)` 每像素输出 3 字节。
 - `setKeys(mask)` 置 1 表示按下，从低位起为 A、B、Select、Start、右、左、上、下、R、L。
 - `drainAudio(out)` 输出 48 kHz 双声道 `i16` 样本，建议每帧读取。命令行不播放声音。
+- `setTilt(x, y)`、`setGyro(rate)`、`setSolar(level)` 注入 GBA 卡带传感器实时读数；`rumble()` 返回 GBA 或 GB 当前震动电机状态。`setRtcTime(unix)` 设置 GBA RTC；`writeSave(out, now)` 与 `loadSave(data, now)` 接收宿主时钟，用于存档持久化和离线快进。
 
 ## 兼容性
 
 | 机型 | 已实现 | 尚未实现 |
 | --- | --- | --- |
 | GB / GBC | SM83、MBC1/2/3/5/30、MBC1M、MMM01、MBC6、M161、HuC1、HuC3、TAMA5、MBC7、Game Boy Camera、部分非官方映射、CGB 倍速、CGB 硬件运行 DMG 兼容模式、像素 FIFO、OAM/HDMA、VBlank STAT 边界、MBC3 RTC | SGB；少量总线争用和 LCD/APU 时序边界 |
-| GBA | ARM7TDMI/Thumb、WAITCNT 时序、DMA（含 DMA3 视频捕获与接管后的 open-bus 读回）、定时器、IRQ、HLE BIOS 与真实 BIOS 启动、与 mGBA 对齐的 PSG/Direct Sound 音频（单极混音、FIFO 环形缓冲、SOUNDBIAS）、EEPROM 512 B/8 KiB 自动识别、模式 0–5、普通与仿射精灵、窗口、马赛克、混色、亮度、GREENSWAP、标题 override 及倾斜/震动/光/陀螺仪设备 | SGB 仅涉及 GB；行中光栅效果、部分 HBlank 标志/SIO/Misc 时序边界、固定 48 kHz / SOUNDBIAS 过渡近似、传感器/震动宿主输入、无线与 Battle Chip Gate |
+| GBA | ARM7TDMI/Thumb、WAITCNT 时序、DMA（含 DMA3 视频捕获与接管后的 open-bus 读回）、定时器、IRQ、HLE BIOS 与真实 BIOS 启动、与 mGBA 对齐的 PSG/Direct Sound 音频（单极混音、FIFO 环形缓冲、SOUNDBIAS）、EEPROM 512 B/8 KiB 自动识别、模式 0–5、普通与仿射精灵、窗口、马赛克、混色、亮度、GREENSWAP、标题 override 及带宿主接口的倾斜/震动/光/陀螺仪设备 | SGB 仅涉及 GB；行中光栅效果、部分 HBlank 标志/SIO/Misc 时序边界、固定 48 kHz / SOUNDBIAS 过渡近似、无线与 Battle Chip Gate |
 
-[验证与格式说明](docs/verification.zh-CN.md) · [更新日志](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md)
+[验证与格式说明](docs/verification.zh-CN.md) · [性能锚点](docs/performance.md) · [更新日志](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md)
 
 不分发 ROM 或固件。[MPL-2.0](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md)

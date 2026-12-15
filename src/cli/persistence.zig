@@ -8,21 +8,21 @@ const miyu = @import("miyu");
 
 /// Read a battery image into `core` and return its size. A missing file is not
 /// an error: the caller receives `null` and may create the image on exit.
-pub fn load(io: std.Io, arena: std.mem.Allocator, core: *miyu.Core, path: []const u8) !?usize {
+pub fn load(io: std.Io, arena: std.mem.Allocator, core: *miyu.Core, path: []const u8, now: i64) !?usize {
     // Allow room for RTC metadata and saves larger than the autodetected default.
     const data = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(2 * 1024 * 1024)) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => return err,
     };
     defer arena.free(data);
-    try core.loadSave(data, std.Io.Clock.real.now(io).toSeconds());
+    try core.loadSave(data, now);
     return data.len;
 }
 
 /// Replace the battery image at `path`. `loaded_size` guards against a save type
 /// that changed after the original file was read; a mismatch fails before the
 /// file is touched.
-pub fn save(io: std.Io, arena: std.mem.Allocator, core: *miyu.Core, path: []const u8, loaded_size: ?usize) !void {
+pub fn save(io: std.Io, arena: std.mem.Allocator, core: *miyu.Core, path: []const u8, loaded_size: ?usize, now: i64) !void {
     const size = core.saveSize();
     // A later DMA probe can contradict the size inferred from the original save.
     if (loaded_size) |original| {
@@ -31,7 +31,7 @@ pub fn save(io: std.Io, arena: std.mem.Allocator, core: *miyu.Core, path: []cons
     if (size == 0) return;
     const data = try arena.alloc(u8, size);
     defer arena.free(data);
-    try core.writeSave(data, std.Io.Clock.real.now(io).toSeconds());
+    try core.writeSave(data, now);
     try writeAtomic(io, path, data);
 }
 

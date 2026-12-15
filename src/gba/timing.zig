@@ -316,8 +316,7 @@ pub fn View(comptime Bus: type) type {
         // Reconstruct the fetch-stage value only for an undriven data read.
         fn openBus(self: *Self) u32 {
             // A transfer scheduled during the previous instruction leaves its
-            // data on the bus for the immediately following one, exactly as
-            // mGBA's GBALoadBad does (`gba->bus` when PC - dmaPC == width).
+            // data on the bus for the immediately following one.
             const dma = &self.bus.dma;
             if (dma.takeover_valid) {
                 const width: u32 = if (self.thumb) 2 else 4;

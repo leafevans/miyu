@@ -56,7 +56,17 @@ pub fn build(b: *std.Build) void {
         }),
         .use_llvm = llvm,
     });
+    const option_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/cli/options.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "miyu", .module = core }},
+        }),
+        .use_llvm = llvm,
+    });
     const test_step = b.step("test", "Test the core and CLI helpers");
     test_step.dependOn(&b.addRunArtifact(tests).step);
     test_step.dependOn(&b.addRunArtifact(suite_tests).step);
+    test_step.dependOn(&b.addRunArtifact(option_tests).step);
 }

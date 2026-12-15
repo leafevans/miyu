@@ -46,7 +46,26 @@ pub fn bitmap(self: *Self, y: usize, start: usize, len: usize) void {
 pub fn vramWrite(self: *Self, vram: *[0x18000]u8, offset: usize, value: u8) void {
     if (vram[offset] == value) return;
     vram[offset] = value;
-    const page = &self.pages[offset / 1024];
+    self.invalidatePage(offset / 1024);
+}
+
+/// Writes an aligned VRAM halfword in one pass. Both bytes usually share a
+/// 1 KiB page; a halfword straddling a page boundary invalidates both.
+pub fn vramWriteHalf(self: *Self, vram: *[0x18000]u8, offset: usize, value: u16) void {
+    const lo: u8 = @truncate(value);
+    const hi: u8 = @truncate(value >> 8);
+    if (vram[offset] == lo and vram[offset + 1] == hi) return;
+    vram[offset] = lo;
+    vram[offset + 1] = hi;
+    const first = offset / 1024;
+    self.invalidatePage(first);
+    const second = (offset + 1) / 1024;
+    if (second != first) self.invalidatePage(second);
+}
+
+/// Drops every cached line that may read the given 1 KiB VRAM page.
+fn invalidatePage(self: *Self, index: usize) void {
+    const page = &self.pages[index];
     for (&self.dirty, self.general, page) |*dirty, all, rows| dirty.* |= all | rows;
     page.* = @splat(0);
 }

@@ -22,7 +22,7 @@ zig build regress -Doptimize=ReleaseFast -- .zig-cache/mgba/cinema/gb/acid
 python tools/cinema.py .zig-cache/mgba/cinema/gba --bgr555
 ```
 
-本地最新结果：Mooneye 99 通过、14 不支持（SGB/MGB/AGB/DMG0/CGB0 机型变体与视觉测试）；acceptance 66 通过、9 不支持。Blargg 40 通过、1 失败（`dmg_sound/10`，mGBA 也 xfail）、0 超时。SameSuite 12 通过、62 失败、5 不支持。GBA Suite r94 6,986/6,998，排除视频项（NanoBoyAdvance 6,915/7,002；Timer count-up 935/936；Misc 5/12）。即时存档 v12 与旧版不兼容，电池存档不变。
+本地最新结果：`test-core` 195/195，ReleaseFast `test` 280/280；GBA BGR555 cinema 3/3。Mooneye 99 通过、14 不支持（SGB/MGB/AGB/DMG0/CGB0 机型变体与视觉测试）；acceptance 66 通过、9 不支持。Blargg 40 通过、1 失败（`dmg_sound/10`，mGBA 也 xfail）、0 超时。SameSuite 12 通过、62 失败、5 不支持。GBA Suite r94 6,986/6,998，排除视频项（NanoBoyAdvance 6,915/7,002；Timer count-up 935/936；Misc 5/12）。即时存档 v12 与旧版不兼容，电池存档不变。性能锚点与 VRAM halfword A/B 结果见 [performance.md](performance.md)。
 
 ## 卡带与状态格式
 
@@ -39,6 +39,8 @@ python tools/cinema.py .zig-cache/mgba/cinema/gba --bgr555
 ## 会话与外设
 
 `Session.init(allocator, core, budget)` 借用核心，回退预算以字节计，0 表示关闭。`tick(keys)` 按 0.25、0.5、1、2 或 4 倍速推进；`paused` 暂停，`step(keys)` 单帧，`back()` 回退。
+
+`Core` 的宿主外设接口：`setTilt(x, y)` 更新 GBA 倾斜读数（由卡带寄存器窗口锁存），`setGyro(rate)` 更新原始陀螺计数，`setSolar(level)` 设置 0..255 光阈值，`rumble()` 轮询 GBA GPIO 或 GB MBC5/非官方板的当前震动电机状态。`setRtcTime(unix_seconds)` 从 Unix 秒载入 GBA SIIRTC 日历（2000–2099）；`writeSave(out, now)` / `loadSave(data, now)` 用宿主时钟保存电池 trailer 并在关机期间快进 RTC。快照 v12 已包含 GPIO 传感器状态与 RTC 日历。CLI 提供 `--rtc-time`、`--tilt`、`--gyro`、`--solar`；显式 `--rtc-time` 会初始化全新 RTC，并作为存档读写的 `now`。同一次运行中，宿主传感器值会覆盖快照恢复的值。
 
 - `Session` 需调用 `deinit()`。`mode` 可选 `live`、`record`、`playback`。`Input.Movie` 只记录输入，请从相同初始状态回放。`input.combos` 和 `turbo_mask` 配置组合键与连发。
 - `save(1..9)` 和 `restore(slot)` 管理手动槽。`autosave_interval` 按帧写入槽 0。`Slots` 提供缩略图与导入导出；持久化由宿主负责。回退预算不含序列化临时缓冲。

@@ -18,22 +18,22 @@ pub const Gpio = struct {
     rumble: bool = false,
     /// Enables the Koro Koro / Yoshi tilt sensor register window.
     tilt: bool = false,
-    light: u8 = 255, // Clock threshold; smaller means brighter.
+    solar_level: u8 = 255, // Clock threshold; smaller means brighter.
     /// Angular velocity in raw sensor counts, shifted out one bit per clock.
-    rotation: u16 = 0x6c0,
+    gyro_rate: u16 = 0x6c0,
     /// Pin levels from the previous write, used for edge detection.
-    previous: u8 = 0,
-    /// Copy of `light` taken when the sensor is latched.
-    threshold: u8 = 255,
+    previous_pins: u8 = 0,
+    /// Copy of `solar_level` taken when the sensor is latched.
+    solar_threshold: u8 = 255,
     /// Rising edges counted since the last latch.
-    pulses: u8 = 0,
+    solar_pulses: u8 = 0,
     /// Gyro value captured while bit 0 of the written pins is high, shifted out
     /// MSB first.
-    sample: u16 = 0,
+    gyro_sample: u16 = 0,
     /// Current gyro data bit, presented on bit 2 of a read.
-    output: u8 = 0,
+    gyro_output: u8 = 0,
     /// Current rumble motor level, updated from bit 3 of the driven pins.
-    motor: bool = false,
+    rumble_motor: bool = false,
     /// Host-supplied tilt readings, normalised to 12 bits around 0x3A0.
     tilt_input_x: u16 = 0x3a0,
     tilt_input_y: u16 = 0x3a0,
@@ -43,6 +43,23 @@ pub const Gpio = struct {
     /// Set by writing 0x55 to 0x8000 and consumed by 0xAA at 0x8100.
     tilt_armed: bool = false,
 
+    /// Update the host-supplied tilt readings; they take effect on the next
+    /// cartridge latch (0x55/0xAA protocol).
+    pub fn setTiltInput(self: *Gpio, x: u16, y: u16) void {
+        self.tilt_input_x = x;
+        self.tilt_input_y = y;
+    }
+
+    /// Update the raw angular-velocity count captured at the next gyro sample.
+    pub fn setGyroRate(self: *Gpio, rate: u16) void {
+        self.gyro_rate = rate;
+    }
+
+    /// Update the ambient light level (smaller is brighter).
+    pub fn setSolarLevel(self: *Gpio, level: u8) void {
+        self.solar_level = level;
+    }
+
     /// Latches the pins driven by the bus. With the solar sensor selected (bit
     /// 2 low), a high bit 1 latches the current brightness and clears the pulse
     /// count, and every rising edge on bit 0 counts one pulse. The gyro captures
@@ -51,28 +68,28 @@ pub const Gpio = struct {
     pub fn write(self: *Gpio, pins: u8) void {
         if (self.solar and pins & 4 == 0) {
             if (pins & 2 != 0) {
-                self.threshold = self.light;
-                self.pulses = 0;
+                self.solar_threshold = self.solar_level;
+                self.solar_pulses = 0;
             }
-            if (pins & 1 != 0 and self.previous & 1 == 0) self.pulses +|= 1;
+            if (pins & 1 != 0 and self.previous_pins & 1 == 0) self.solar_pulses +|= 1;
         }
         if (self.gyro) {
-            if (pins & 1 != 0) self.sample = self.rotation;
-            if (self.previous & 2 != 0 and pins & 2 == 0) {
-                self.output = @intCast((self.sample >> 15) << 2);
-                self.sample <<= 1;
+            if (pins & 1 != 0) self.gyro_sample = self.gyro_rate;
+            if (self.previous_pins & 2 != 0 and pins & 2 == 0) {
+                self.gyro_output = @intCast((self.gyro_sample >> 15) << 2);
+                self.gyro_sample <<= 1;
             }
         }
-        if (self.rumble) self.motor = pins & 8 != 0;
-        self.previous = pins;
+        if (self.rumble) self.rumble_motor = pins & 8 != 0;
+        self.previous_pins = pins;
     }
 
     /// Returns the input pins: bit 3 reports the solar comparator and bit 2 the
     /// current gyro data bit. Every other bit reads 0 so the bus can mask in
     /// the direction register.
     pub fn read(self: *const Gpio) u8 {
-        var result: u8 = if (self.gyro) self.output else 0;
-        if (self.solar and self.previous & 4 == 0 and self.pulses >= self.threshold) result |= 8;
+        var result: u8 = if (self.gyro) self.gyro_output else 0;
+        if (self.solar and self.previous_pins & 4 == 0 and self.solar_pulses >= self.solar_threshold) result |= 8;
         return result;
     }
 
@@ -423,9 +440,9 @@ pub const Printer = struct {
 };
 
 test "cartDevices GPIO clocks and samples" {
-    var g: Gpio = .{ .solar = true, .light = 2 };
+    var g: Gpio = .{ .solar = true, .solar_level = 2 };
     g.write(2);
-    g.light = 10;
+    g.setSolarLevel(10);
     g.write(1);
     g.write(1);
     try std.testing.expectEqual(0, g.read());
@@ -434,9 +451,9 @@ test "cartDevices GPIO clocks and samples" {
     try std.testing.expectEqual(8, g.read());
     g.write(4);
     try std.testing.expectEqual(0, g.read());
-    g = .{ .gyro = true, .rotation = 0xa4c1 };
+    g = .{ .gyro = true, .gyro_rate = 0xa4c1 };
     g.write(1);
-    g.rotation = 0;
+    g.setGyroRate(0);
     var word: u16 = 0;
     for (0..16) |_| {
         g.write(2);
@@ -449,9 +466,9 @@ test "cartDevices GPIO clocks and samples" {
 test "cartDevices rumble and tilt protocols" {
     var g: Gpio = .{ .rumble = true, .tilt = true, .tilt_input_x = 0x123, .tilt_input_y = 0x456 };
     g.write(8);
-    try std.testing.expect(g.motor);
+    try std.testing.expect(g.rumble_motor);
     g.write(0);
-    try std.testing.expect(!g.motor);
+    try std.testing.expect(!g.rumble_motor);
     g.tiltWrite(0x8000, 0x55);
     g.tiltWrite(0x8100, 0xaa);
     g.tilt_input_x = 0;

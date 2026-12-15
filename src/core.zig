@@ -305,6 +305,53 @@ pub const Core = union(enum) {
         }
     }
 
+    /// Set the GBA tilt sensor's 12-bit X/Y readings (centred around 0x3a0).
+    /// The cartridge copies them into its register window when it latches the
+    /// sensor. No-op on GB/GBC.
+    pub fn setTilt(self: *Core, x: u16, y: u16) void {
+        switch (self.*) {
+            .gb => {},
+            .gba => |*m| m.bus.gpio.setTiltInput(x, y),
+        }
+    }
+
+    /// Set the raw GBA gyro angular-velocity count shifted out on the next
+    /// sample. No-op on GB/GBC.
+    pub fn setGyro(self: *Core, rate: u16) void {
+        switch (self.*) {
+            .gb => {},
+            .gba => |*m| m.bus.gpio.setGyroRate(rate),
+        }
+    }
+
+    /// Set the GBA solar sensor level: 0 is brightest and 255 darkest. No-op
+    /// on GB/GBC.
+    pub fn setSolar(self: *Core, light: u8) void {
+        switch (self.*) {
+            .gb => {},
+            .gba => |*m| m.bus.gpio.setSolarLevel(light),
+        }
+    }
+
+    /// Load the GBA RTC calendar from Unix seconds (2000..2099). The cartridge
+    /// RTC keeps ticking afterwards; `writeSave`/`loadSave` use a host `now`
+    /// argument to persist and fast-forward it while the game is closed.
+    /// Returns `error.RtcUnavailable` without an RTC cartridge and
+    /// `error.InvalidRtcTime` outside the representable range.
+    pub fn setRtcTime(self: *Core, unix_seconds: i64) !void {
+        if (self.* != .gba or !self.gba.bus.rtc.enabled) return error.RtcUnavailable;
+        try self.gba.bus.rtc.setUnix(unix_seconds);
+    }
+
+    /// Current rumble motor level: GBA cartridge GPIO or GB MBC5/unlicensed
+    /// motor. Hosts poll this after stepping or per frame.
+    pub fn rumble(self: *const Core) bool {
+        return switch (self.*) {
+            .gb => |*m| m.bus.rumble,
+            .gba => |*m| m.bus.gpio.rumble_motor,
+        };
+    }
+
     /// Press active-high keys in mask order A, B, Select, Start, Right, Left,
     /// Up, Down, R, L. Bits above 9 are ignored, and R and L do nothing on GB.
     pub fn setKeys(self: *Core, keys: u16) void {
@@ -402,4 +449,66 @@ test "gbc forces CGB mode while gb stays DMG hardware" {
     core.* = try .init(.gbc, &rom);
     try std.testing.expect(core.gb.bus.cgb_hw and core.gb.bus.video.cgb and core.gb.cpu.cgb_mode);
     try std.testing.expectEqual(@as(u8, 0x2f), core.gb.bus.read(0xff04));
+}
+
+test "host sensor API drives GBA tilt, gyro, solar and rumble and snapshots" {
+    const a = std.testing.allocator;
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    core.* = try .init(.gba, &.{ 0, 0, 0, 0 });
+    const b = &core.gba.bus;
+    b.gpio.tilt = true;
+    b.gpio.gyro = true;
+    b.gpio.solar = true;
+    b.gpio.rumble = true;
+    core.setTilt(0x123, 0x456);
+    core.setGyro(0xa4c1);
+    core.setSolar(7);
+    try std.testing.expectEqual(@as(u16, 0x123), b.gpio.tilt_input_x);
+    try std.testing.expectEqual(@as(u16, 0x456), b.gpio.tilt_input_y);
+    try std.testing.expectEqual(@as(u16, 0xa4c1), b.gpio.gyro_rate);
+    try std.testing.expectEqual(@as(u8, 7), b.gpio.solar_level);
+    // The cartridge latches the host readings into its tilt register window.
+    b.write8(0x0e008000, 0x55);
+    b.write8(0x0e008100, 0xaa);
+    try std.testing.expectEqual(0x23, b.read8(0x0e008200));
+    try std.testing.expectEqual(0x81, b.read8(0x0e008300));
+    try std.testing.expectEqual(0x56, b.read8(0x0e008400));
+    try std.testing.expectEqual(0x04, b.read8(0x0e008500));
+    b.gpio.write(8);
+    try std.testing.expect(core.rumble());
+    b.gpio.write(0);
+    try std.testing.expect(!core.rumble());
+    const snapshot = try core.saveState(a);
+    defer a.free(snapshot);
+    core.setTilt(0, 0);
+    core.setGyro(0);
+    core.setSolar(0);
+    try core.loadState(a, snapshot);
+    const restored = &core.gba.bus;
+    try std.testing.expectEqual(@as(u16, 0x123), restored.gpio.tilt_input_x);
+    try std.testing.expectEqual(@as(u16, 0xa4c1), restored.gpio.gyro_rate);
+    try std.testing.expectEqual(@as(u8, 7), restored.gpio.solar_level);
+}
+
+test "host RTC time persists in the battery trailer and fast-forwards" {
+    const a = std.testing.allocator;
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    var rom: [0x100]u8 = @splat(0);
+    rom[0x20..0x28].* = "SIIRTC_V".*;
+    core.* = try .init(.gba, &rom);
+    try core.setRtcTime(1_700_000_000); // 2023-11-14 22:13:20 UTC
+    try std.testing.expectEqual([7]u8{ 23, 11, 14, 2, 22, 13, 20 }, core.gba.bus.rtc.clock);
+    const size = core.saveSize();
+    const out = try a.alloc(u8, size);
+    defer a.free(out);
+    try core.writeSave(out, 1_700_000_000);
+    core.* = try .init(.gba, &rom);
+    try core.loadSave(out, 1_700_003_600);
+    try std.testing.expectEqual([7]u8{ 23, 11, 14, 2, 23, 13, 20 }, core.gba.bus.rtc.clock);
+    try std.testing.expectError(error.InvalidRtcTime, core.setRtcTime(0));
+    var gb_rom: [0x8000]u8 = @splat(0);
+    core.* = try .init(.gb, &gb_rom);
+    try std.testing.expectError(error.RtcUnavailable, core.setRtcTime(1_700_000_000));
 }

@@ -46,7 +46,7 @@ cpu_started: bool = false,
 video_active: bool = false,
 /// Value the last completed DMA beat drove on the data bus. An unmapped or
 /// open-bus read returns it for the instruction that follows the one during
-/// which the transfer was scheduled (mGBA's `gba->bus`/`dmaPC` rule).
+/// which the transfer was scheduled.
 bus_value: u32 = 0,
 /// Fallthrough address of the instruction during which the last transfer was
 /// scheduled; the following sequential instruction is the open-bus window.
