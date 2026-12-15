@@ -1,14 +1,25 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Public package entry: the machine API plus optional host features.
 //!
-//! Embedders that only emulate hardware can import the smaller `miyu-core`
-//! module, whose root is `core.zig`. Host I/O and argument parsing live under
-//! `src/cli/` and are deliberately not re-exported here.
+//! Hardware-only embedders can import the smaller `miyu-core` module (root:
+//! `core.zig`). Host I/O and argument parsing live under `src/cli/` and are
+//! deliberately not re-exported here.
 const core = @import("core.zig");
 
 // Machine API, re-exported so embedders need a single import.
 /// Runtime machine union; construct it with `Core.init` or `Core.boot`.
 pub const Core = core.Core;
+/// Four-tone DMG display palette accepted by `Core.setDmgPalette`.
+pub const DmgPalette = core.DmgPalette;
+/// Full twelve-color DMG palette set accepted by `Core.setDmgColors`.
+pub const DmgColors = core.DmgColors;
+/// Battle Chip Gate attachment protocol and flavor selection.
+pub const BattleChip = core.BattleChip;
+/// Game Boy Player attachment protocol and rumble state.
+pub const GameBoyPlayer = core.GameBoyPlayer;
+/// Named DMG palette presets and a case-insensitive lookup.
+pub const dmgPresets = core.dmgPresets;
+pub const dmgPaletteByName = core.dmgPaletteByName;
 /// Hardware model passed at construction: `gb`, `gbc`, `gbc_auto` (CGB
 /// hardware that follows the cartridge header's CGB flag), `sgb` (DMG
 /// hardware plus the Super Game Boy ICD2) or `gba`.
@@ -45,6 +56,18 @@ pub const Patch = @import("format/patch.zig");
 pub const Debugger = @import("features/debug.zig");
 /// Two-machine GB/GBC or GBA link cable.
 pub const Link = @import("features/link.zig");
+/// Side-effect-free value search and candidate refinement for cheat discovery.
+pub const Search = @import("features/search.zig");
+/// Minimal ELF32 symbol table reader for debugger trace names.
+pub const Symbols = @import("features/symbols.zig");
+/// 48 kHz stereo i16 PCM recorder with canonical WAV encoding.
+pub const WavRecorder = @import("features/wav.zig").WavRecorder;
+/// Uncompressed 24-bit BGR video recorder with RIFF/AVI output.
+pub const AviRecorder = @import("features/avi.zig").AviRecorder;
+/// Transport-agnostic GDB Remote Serial Protocol stub and frame codec.
+pub const Gdb = @import("features/gdb.zig");
+/// Sample rate of Miyu's PCM output and WAV recordings.
+pub const wavSampleRate = @import("features/wav.zig").sample_rate;
 /// Cheat code parsing and per-frame application.
 pub const Cheats = @import("features/cheats.zig");
 /// Cartridge devices: solar/gyro GPIO, MBC7 motion and the GB Printer.
@@ -63,6 +86,11 @@ test {
     _ = Patch;
     _ = Debugger;
     _ = Link;
+    _ = Search;
+    _ = Symbols;
+    _ = WavRecorder;
+    _ = AviRecorder;
+    _ = Gdb;
     _ = Cheats;
     _ = Devices;
     _ = GbaOverrides;

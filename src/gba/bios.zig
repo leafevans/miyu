@@ -1,19 +1,17 @@
 // SPDX-License-Identifier: MPL-2.0
 //! HLE implementations of the GBA BIOS SWIs: integer math, affine transforms,
-//! decompression, memory copy and fill, and the reset service. Clock counts
-//! model the BIOS loops approximately. Calls without an HLE (SoftReset, the
-//! sound driver and music player services, and unknown ids) return safely
-//! without modifying registers.
+//! decompression, memory copy/fill and reset. Clock counts approximate the BIOS
+//! loops. SoftReset needs CPU context and lives in `Gba.swiWithCpu`; sound
+//! driver/music player services and unknown ids are safe no-ops.
 const std = @import("std");
 const decompress = @import("decompress.zig");
 
 const io = 0x04000000;
 
-/// Returns the fixed clocks a SWI adds beyond the instruction fetch. The
-/// hardware GBASwi16 call charges 45 clocks for Div, DivArm, Sqrt, ArcTan and
-/// ArcTan2, two of which are already counted as refill slots. The transfer
-/// calls add 48 clocks for setup, the failed final condition and register
-/// restore.
+/// Fixed clocks a SWI adds beyond the instruction fetch. The hardware
+/// GBASwi16 call charges 45 for Div/DivArm/Sqrt/ArcTan/ArcTan2 (two already
+/// counted as refill slots); transfer calls add 48 for setup, failed final
+/// condition and register restore.
 pub fn dispatchCycles(id: u8) u32 {
     return switch (id) {
         0x06...0x0a => 45 - 2,
@@ -22,18 +20,19 @@ pub fn dispatchCycles(id: u8) u32 {
     };
 }
 
-/// Runs the HLE BIOS call `id` with r0-r3 from `regs` and returns the clocks it
-/// consumes, including the base dispatch cost. Results are written back through
-/// `regs`; bus accesses go through the borrowed `bus`. Unimplemented services
-/// are safe stubs that return without modifying registers.
+/// Runs HLE BIOS call `id` with r0–r3 from `regs`, returning the clocks it
+/// consumes including base dispatch. Results are written back through `regs`;
+/// bus accesses go through the borrowed `bus`. Unimplemented services are
+/// safe stubs that leave registers untouched.
 pub fn service(bus: anytype, id: u8, regs: *[4]u32) !u32 {
     var cycles: u32 = 3;
     switch (id) {
-        // SoftReset, SoundDriverInit/Mode/Main/VSync/SoundChannelClear,
-        // MusicPlayerOpen/Start/Stop/Continue/FadeOut, MultiBoot, HardReset,
-        // CustomHalt and SoundDriverVsyncOff/On/GetJumpList: these services map to
-        // NopCall (or raise the real BIOS SWI, which is a no-op in the HLE table),
-        // so a plain return is the closest match.
+        // No-op services: SoundDriver* (0x1a..0x1e), MusicPlayer* (0x20..0x24),
+        // SoundDriverVsync* (0x28..0x2a), MultiBoot, HardReset, CustomHalt,
+        // SoundChannelClear. Real BIOS returns immediately and the HLE table
+        // treats them as no-ops, so a plain return matches. SoftReset (0x00)
+        // is handled earlier by `Gba.swiWithCpu`; the 0x00 case here is a
+        // defensive no-op.
         0x00, 0x1a...0x1e, 0x20...0x2a => {},
         0x01 => cycles += reset(bus, regs[0]),
         0x06, 0x07 => cycles += divide(regs, id == 0x07),
@@ -52,7 +51,7 @@ pub fn service(bus: anytype, id: u8, regs: *[4]u32) !u32 {
         0x10 => decompress.unpack(bus, regs, &cycles),
         0x11...0x18 => decompress.decode(bus, id, regs, &cycles),
         // Transfer SWIs normally queue through the bus (gba.zig); direct HLE
-        // callers still observe the official BIOS clobber of r3.
+        // callers still see the official BIOS clobber of r3.
         0x0b, 0x0c => regs[3] = 0x170,
         0x19 => {
             const mode = bus.read16(io + 0x88) & 0xc000;
@@ -64,8 +63,7 @@ pub fn service(bus: anytype, id: u8, regs: *[4]u32) !u32 {
             const fine: f64 = @floatFromInt(regs[2] & 0xff);
             regs[0] = @intFromFloat(@min(0xffffffff, freq * @exp2((key + fine / 256 - 180) / 12)));
         },
-        // Unknown SWIs are safe stubs: log and return instead of failing the
-        // machine.
+        // Unknown SWIs: safe stub, keep the machine alive instead of failing.
         else => {},
     }
     return cycles;
@@ -89,9 +87,9 @@ fn reset(bus: anytype, flags: u32) u32 {
         cycles += 6;
     }
     if (flags & 0x40 != 0) {
-        // Channel 3 plays the wave bank the CPU cannot see. Enable the unit so
-        // the bank select and wave RAM writes are honoured, swap once to wipe
-        // the playing bank, swap back, and clear the CPU-visible bank too.
+        // Channel 3 plays a wave bank the CPU can't see; enable the unit so
+        // bank select and wave RAM writes apply, swap once to wipe the playing
+        // bank, swap back, and clear the CPU-visible bank too.
         bus.write16(io + 0x84, 0x80);
         bus.write16(io + 0x70, 0x40);
         for (0..4) |i| bus.write32(io + 0x90 + @as(u32, @intCast(i * 4)), 0);
@@ -231,26 +229,25 @@ fn sqrt(value: u32, cycles: *u32) u32 {
 }
 
 /// A queued CpuSet or CpuFastSet transfer. `advance` moves at most eight units
-/// per call so the CPU can interleave with the transfer; `init` returns null
-/// when the count is zero or the source is below EWRAM.
+/// per call so the CPU can interleave; `init` returns null when the count is
+/// zero or the source is below EWRAM.
 pub const Transfer = struct {
     /// Source address, advanced after each copied unit.
     src: u32,
     /// Destination address, advanced after each written unit.
     dst: u32,
-    /// Units left: the CpuSet count, rounded up to a group of 8 for CpuFastSet.
+    /// Units left: CpuSet count, or CpuFastSet rounded up to a group of 8.
     remaining: u32,
     /// Transfer width in bytes, 2 or 4.
     width: u32,
-    /// True for CpuFastSet, which always moves words in groups of eight.
+    /// True for CpuFastSet (always word groups of eight).
     fast: bool,
     /// Preloaded value for a fixed source, or null when every unit is read.
     fill: ?u32,
 
-    /// Parses the source, destination and control words in `regs` and latches
-    /// a fixed-source fill value. `fast` selects CpuFastSet. Returns null when
-    /// the count is zero or the source lies below EWRAM, which DMA cannot read.
-    /// The official BIOS also clobbers r3 with 0x170.
+    /// Parses source/dest/control in `regs` and latches a fill value. `fast`
+    /// selects CpuFastSet. Returns null for a zero count or a source below
+    /// EWRAM (DMA can't read it). The BIOS also clobbers r3 with 0x170.
     pub fn init(bus: anytype, regs: *[4]u32, fast: bool) ?Transfer {
         regs[3] = 0x170;
         const control = regs[2];
@@ -270,9 +267,9 @@ pub const Transfer = struct {
         };
     }
 
-    /// Performs one batch of at most eight units and returns the clocks it
-    /// costs, capped at 255; the rest is added to the timing debt. Fast copies
-    /// load the whole register group before the first store.
+    /// Performs one batch of at most eight units and returns its clocks, capped
+    /// at 255 (rest goes to timing debt). Fast copies load the whole register
+    /// group before the first store.
     pub fn advance(self: *Transfer, bus: anytype) u8 {
         const count: u8 = @min(self.remaining, 8);
         // hle-bios.s: CMP, LDM (+2), STM (+1), taken branch. CpuFastSet

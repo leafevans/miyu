@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-//! GB/GBC bus and cartridge mappers. The ROM image is borrowed for the lifetime
-//! of the value; work RAM, cartridge RAM and I/O state are owned. Timing runs in
-//! CPU T-cycles, while video and HDMA run in base-clock dots.
+//! GB/GBC bus and cartridge mappers. `rom` is borrowed for the value's
+//! lifetime; work RAM, cart RAM and I/O state are owned. Timing is in CPU
+//! T-cycles; video and HDMA in base-clock dots.
 const std = @import("std");
 const Self = @This();
 const maps = @import("cartridge/mappers.zig");
@@ -11,23 +11,26 @@ const Serial = @import("gb/serial.zig").Serial;
 const Dma = @import("gb/dma.zig").Dma;
 const Rtc = @import("gb/rtc.zig").Rtc;
 const hw = @import("gb/io.zig");
-const Mapper = enum { plain, mbc1, mbc2, mbc3, mbc5, huc1, mbc7, camera, mbc1m, mmm01, mbc6, m161, huc3, tama5, unlicensed };
-
+const header_overrides = @import("gb/overrides.zig");
+const color_overrides = @import("gb/color_overrides.zig");
+const Mapper = enum { plain, mbc1, mbc2, mbc3, mbc5, huc1, mbc7, camera, mbc1m, mmm01, mbc6, m161, huc3, tama5, unlicensed, mbc3_rtc };
 /// Sound state: PSG channels and the 48 kHz sample ring.
 audio: @import("audio.zig") = .{},
 /// Pixel processing unit state, including the owned 160x144 framebuffer.
 video: @import("gb/video.zig") = .{},
 /// Borrowed cartridge image; must outlive the bus.
 rom: []const u8,
-/// Borrowed firmware image, retained so a snapshot restore can remap boot.
+/// Borrowed firmware image, kept so a snapshot restore can remap boot.
 firmware: ?[]const u8 = null,
 /// Active boot mapping while firmware is still mapped; FF50 clears it.
 boot: ?[]const u8 = null,
-/// True when the hardware is a CGB, even if a DMG-only cartridge puts it in
-/// DMG compatibility mode. CGB-only hardware registers (BGPI/OBPI, PCM and
-/// the VRAM bank readback) stay visible; `video.cgb` selects CGB mode.
+/// True on CGB hardware even when a DMG-only cart forces compat mode. CGB-only
+/// registers (BGPI/OBPI, PCM, VRAM bank readback) stay visible; `video.cgb`
+/// selects CGB mode.
 cgb_hw: bool = false,
-/// Cartridge mapper selected from the header, or forced by `initWithMapper`.
+/// True for the Super Game Boy 2 variant (SGB ICD2 plus SGB2 boot state).
+sgb2: bool = false,
+/// Cartridge mapper from the header, or forced by `initWithMapper`.
 mapper: Mapper,
 /// Latched mapper bank state for MMM01, MBC6 and M161.
 banks: maps.Banks = .{},
@@ -39,36 +42,36 @@ unlicensed: unl.Mapper = unl.Mapper.init(.wisdom_tree),
 camera: @import("cartridge/camera.zig") = .{},
 /// MBC7 accelerometer and EEPROM state.
 mbc7: @import("cartridge/devices.zig").Mbc7 = .{},
-/// Game Boy Printer state used when serial is routed to it.
+/// Game Boy Printer state used when serial routes to it.
 printer: @import("cartridge/devices.zig").Printer = .{},
-/// Rumble motor state, updated by the MBC5 bank register or an unlicensed board.
+/// Rumble motor state, from the MBC5 bank register or an unlicensed board.
 rumble: bool = false,
-/// HuC1 IR transmitter bit written through the cartridge RAM port.
+/// HuC1 IR transmitter bit written through the cart RAM port.
 ir_output: bool = false,
-/// HuC1 IR receiver bit returned by the cartridge RAM port.
+/// HuC1 IR receiver bit returned by the cart RAM port.
 ir_input: bool = false,
 /// Selected 16 KiB ROM bank for the 4000-7FFF window.
 rom_bank: u16 = 1,
-/// Selected cartridge RAM bank; MBC3 uses 8-12 for the RTC registers.
+/// Selected cart RAM bank; MBC3 uses 8-12 for the RTC registers.
 ram_bank: u8 = 0,
-/// MBC1 banking mode: 0 keeps the low ROM window fixed and selects RAM bank 0,
+/// MBC1 banking mode: 0 keeps the low ROM window fixed and selects RAM bank 0;
 /// 1 applies the upper bank bits to both windows.
 ram_mode: bool = false,
-/// Cartridge RAM enable latch; plain cartridges leave it always enabled.
+/// Cart RAM enable latch; plain cartridges leave it always enabled.
 ram_enabled: bool,
-/// Active cartridge RAM size in bytes; zero means the board has no RAM.
+/// Active cart RAM size in bytes; zero means no RAM.
 ram_size: usize,
-/// Cartridge RAM; sized by `ram_size` and initialised to 0xff.
+/// Cart RAM; sized by `ram_size`, initialised to 0xff.
 sram: [0x20000]u8 = @splat(0xff),
-/// Optional caller-owned flash buffer for MBC6; null when none is attached.
+/// Optional caller-owned flash buffer for MBC6; null when unattached.
 flash: ?*[maps.flash_size]u8 = null,
-/// 32 KiB work RAM in eight 4 KiB banks; SVBK selects the bank at D000-DFFF
+/// 32 KiB work RAM in eight 4 KiB banks; SVBK selects the D000-DFFF bank
 /// (0 maps bank 1).
 wram: [0x8000]u8 = @splat(0),
-/// Low address byte indexes I/O, HRAM and IE, so this covers 0xff00-0xffff.
+/// Low address byte indexes I/O, HRAM and IE, covering 0xff00-0xffff.
 io: [256]u8 = @splat(0),
-/// Active-high button mask: A, B, Select, Start in bits 0-3 and Right, Left,
-/// Up, Down in bits 4-7.
+/// Active-high button mask: A, B, Select, Start in bits 0-3, Right, Left, Up,
+/// Down in bits 4-7.
 keys: u8 = 0,
 /// DIV/TIMA/TMA/TAC timer state and register handling.
 timer: Timer = .{},
@@ -78,7 +81,7 @@ serial: Serial = .{},
 dma: Dma = .{},
 /// CGB half-dot remainder carried between ticks at double speed.
 half_dot: u1 = 0,
-/// Remaining steps of the CGB speed-switch settling period entered through STOP.
+/// Remaining steps of the CGB speed-switch settling period entered via STOP.
 switch_wait: u16 = 0,
 /// STOP mode; cleared when a selected joypad line falls.
 stopped: bool = false,
@@ -104,9 +107,9 @@ fn headerRamSize(code: u8) usize {
     };
 }
 
-/// True when the cartridge type wires external RAM. Test/homebrew ROMs built on
-/// RAM-capable boards sometimes leave the RAM-size header byte at zero
-/// (blargg's halt_bug and interrupt_time write their report to A000 that way).
+/// True when the cartridge type wires external RAM. Homebrew on RAM-capable
+/// boards sometimes leaves the RAM-size byte at zero (e.g. blargg's tests write
+/// reports to A000 that way).
 pub fn typeHasRam(kind: u8) bool {
     return switch (kind) {
         0x02, 0x03, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x10, 0x12, 0x13, 0x1a, 0x1b, 0x1d, 0x1e, 0xfe, 0xff => true,
@@ -114,29 +117,40 @@ pub fn typeHasRam(kind: u8) bool {
     };
 }
 
-/// Creates a bus for `rom` without firmware and borrows the ROM slice.
-/// Returns `error.InvalidRom` for images shorter than 0x150 bytes and
-/// `error.UnsupportedMapper` when the header names an unknown mapper.
+/// Creates a bus for `rom` without firmware (borrows the slice). Errors:
+/// `InvalidRom` if shorter than 0x150 bytes, `UnsupportedMapper` on an unknown
+/// header mapper.
 pub fn init(rom: []const u8, cgb: bool) !Self {
     return initWithMapper(rom, cgb, null);
 }
 
-/// Creates a bus for `rom`, forcing `override` as the unlicensed mapper when set.
-/// Borrows `rom` for the lifetime of the bus and returns the same errors as `init`.
+/// Creates a bus for `rom`, forcing `override` as the unlicensed mapper when
+/// set. Borrows `rom` for the bus's lifetime; same errors as `init`.
 pub fn initWithMapper(rom: []const u8, cgb: bool, override: ?unl.Kind) !Self {
-    return initWithModes(rom, cgb, cgb, false, override);
+    return initWithModes(rom, cgb, cgb, false, false, override);
 }
 
-/// Creates a bus for a CGB that may be in DMG compatibility mode. `cgb_hw`
-/// enables CGB hardware registers; `cgb_mode` selects CGB mode for the PPU,
-/// APU, register writes, speed switch and post-boot register values. A
-/// DMG-only cartridge on CGB hardware uses `cgb_hw = true, cgb_mode = false`.
-/// `sgb` keeps the DMG hardware but enables the Super Game Boy ICD2 on JOYP.
-pub fn initWithModes(rom: []const u8, cgb_hw: bool, cgb_mode: bool, sgb: bool, override: ?unl.Kind) !Self {
+/// Creates a bus for a CGB that may be in DMG compat mode. `cgb_hw` enables CGB
+/// hardware registers; `cgb_mode` selects CGB mode for PPU, APU, register
+/// writes, speed switch and post-boot values. A DMG-only cart on CGB uses
+/// `cgb_hw = true, cgb_mode = false`. `sgb` enables the SGB ICD2 on JOYP.
+pub fn initWithModes(rom: []const u8, cgb_hw: bool, cgb_mode: bool, sgb: bool, sgb2: bool, override: ?unl.Kind) !Self {
     if (rom.len < 0x150) return error.InvalidRom;
     const cart = maps.header(rom);
-    const kind = override orelse if (cart.len == rom.len) unl.detect(rom) else null;
-    const mapper: Mapper = if (kind != null) .unlicensed else if (maps.isM161(rom)) .m161 else switch (cart[0x147]) {
+    const forced: ?header_overrides.Forced = if (override == null) header_overrides.find(rom[0x100..0x150]) else null;
+    const kind: ?unl.Kind = override orelse blk: {
+        if (forced) |forced_mapper| switch (forced_mapper) {
+            .unlicensed => |forced_kind| break :blk forced_kind,
+            else => break :blk null,
+        };
+        if (cart.len == rom.len) break :blk unl.detect(rom);
+        break :blk null;
+    };
+    const mapper: Mapper = if (kind != null) .unlicensed else if (forced) |forced_mapper| switch (forced_mapper) {
+        .m161 => .m161,
+        .mbc3_rtc => .mbc3_rtc,
+        .unlicensed => unreachable,
+    } else if (maps.isM161(rom)) .m161 else switch (cart[0x147]) {
         0, 8, 9 => .plain,
         1...3 => if (maps.isMulticart(rom)) .mbc1m else .mbc1,
         0x0b...0x0d => .mmm01,
@@ -157,13 +171,18 @@ pub fn initWithModes(rom: []const u8, cgb_hw: bool, cgb_mode: bool, sgb: bool, o
         .ram_enabled = mapper == .plain,
         .ram_size = headerRamSize(cart[0x149]),
         .cgb_hw = cgb_hw,
+        .sgb2 = sgb2,
     };
-    // A RAM-capable board with a zero size byte still has its RAM chip wired;
-    // assume the smallest bank so reports/saves written there are kept.
+    // A RAM-capable board with a zero size byte still has its RAM wired; assume
+    // the smallest bank so reports/saves are kept.
     if (self.ram_size == 0 and typeHasRam(cart[0x147])) self.ram_size = 0x2000;
     self.video.cgb = cgb_mode;
     self.video.cgb_hw = cgb_hw;
     if (sgb) self.video.sgb.init();
+    if (!cgb_mode) {
+        const table = if (sgb) &color_overrides.sgb else &color_overrides.gbc;
+        if (color_overrides.find(table, rom[0x100..0x150])) |colors| self.video.dmg_palette = colors;
+    }
     switch (mapper) {
         .camera => self.ram_size = 0x20000,
         .mbc2 => self.ram_size = 512,
@@ -181,19 +200,19 @@ pub fn initWithModes(rom: []const u8, cgb_hw: bool, cgb_mode: bool, sgb: bool, o
     self.audio.cgb = cgb_mode;
     // The bus clocks the PSG frame sequencer from DIV falling edges.
     self.audio.external_frame = true;
-    // Post-boot sound state (DMG and CGB): the boot chime has decayed, but
-    // channel 1 remains enabled with NR11=0x80/NR12=0xF3, so NR52 reads 0xF1.
+    // Post-boot sound state: boot chime decayed, but channel 1 stays enabled
+    // with NR11=0x80/NR12=0xF3, so NR52 reads 0xF1.
     self.audio.regs[1] = 0x80;
     self.audio.regs[2] = 0xf3;
-    // The SGB boot ROM leaves NR52=0xF0 (no channels active); DMG/CGB keep
-    // channel 1 enabled so NR52 reads 0xF1.
+    // SGB boot ROM leaves NR52=0xF0 (no channels active); DMG/CGB keep channel
+    // 1 enabled so NR52 reads 0xF1.
     if (!sgb) self.audio.voices[0].active = true;
     hw.initPostBoot(&self, cgb_hw, cgb_mode);
     if (sgb) {
-        // SGB boot ROM post-boot JOYP (both lines high) and DIV phase: the
-        // first read after 33 NOPs sees 0xD9 (mooneye boot_div-S).
+        // SGB post-boot JOYP (both lines high) and DIV phase: the first read
+        // after 33 NOPs sees 0xD9 (mooneye boot_div-S).
         self.io[0] = 0x30;
-        self.timer.divider = 0xd85c;
+        self.timer.divider = if (sgb2) 0xd84c else 0xd85c;
     }
     return self;
 }
@@ -210,9 +229,9 @@ pub fn writeClock(self: *const Self, out: []u8, now: i64) void {
     self.rtc.save(out, now);
 }
 
-/// Restores a clock image written by `writeClock`, advancing the MBC3 RTC by the
-/// seconds elapsed between the stored timestamp and `now`. Returns
-/// `error.InvalidClock` for a wrong length, signature or cycle count.
+/// Restores a clock image from `writeClock`, advancing the RTC by the seconds
+/// since the stored timestamp. Errors `InvalidClock` on bad length, signature
+/// or cycle count.
 pub fn loadClock(self: *Self, data: []const u8, now: i64) !void {
     if (data.len != self.clockSize()) return error.InvalidClock;
     if (self.mapper == .huc3 or self.mapper == .tama5) {
@@ -232,6 +251,7 @@ pub fn clockSize(self: *const Self) usize {
 /// Returns whether the mapper exposes an RTC (MBC3 timer carts, HuC3 or TAMA5).
 pub fn hasClock(self: *const Self) bool {
     return self.mapper == .huc3 or self.mapper == .tama5 or
+        self.mapper == .mbc3_rtc or
         (self.mapper == .mbc3 and (self.rom[0x147] == 0x0f or self.rom[0x147] == 0x10));
 }
 
@@ -283,7 +303,7 @@ fn select(self: *Self, addr: u16, v: u8) void {
         0x2000...0x3fff => self.rom_bank = switch (self.mapper) {
             .mbc1 => @max(1, v & 31),
             .mbc1m => @max(1, v & 31) & 15,
-            .mbc3 => @max(1, if (self.extended()) v else v & 127),
+            .mbc3, .mbc3_rtc => @max(1, if (self.extended()) v else v & 127),
             .huc1 => v & 63,
             .mbc5 => if (addr < 0x3000) (self.rom_bank & 0x100) | v else (self.rom_bank & 255) | (@as(u16, v & 1) << 8),
             else => unreachable,
@@ -332,7 +352,7 @@ fn cartRam(self: *Self, addr: u16, value: ?u8) u8 {
         return ptr.*;
     }
     const bank: usize = if ((self.mapper == .mbc1 or self.mapper == .mbc1m) and !self.ram_mode) 0 else self.ram_bank;
-    if (self.mapper == .mbc3 and bank >= (if (self.extended()) @as(usize, 8) else 4)) {
+    if ((self.mapper == .mbc3 or self.mapper == .mbc3_rtc) and bank >= (if (self.extended()) @as(usize, 8) else 4)) {
         if (!self.hasClock() or bank < 8 or bank > 12) return 0xff;
         const i = bank - 8;
         if (value) |v| self.rtc.writeReg(i, v);
@@ -351,9 +371,8 @@ fn workRam(self: *Self, addr: u16) *u8 {
 
 fn joypad(self: *Self) u8 {
     if (self.video.sgb.enabled) {
-        // SGB JOYP: both lines high returns the current controller id ($xF,
-        // $xE, $xD, $xC) instead of the button state; only controller 1 has
-        // host button data.
+        // SGB JOYP: both lines high returns the controller id ($xF..$xC)
+        // instead of buttons; only controller 1 has host button data.
         const joyp = self.io[0] & 0x30;
         var keys: u8 = if (self.video.sgb.current_controller != 0) 0 else self.keys;
         switch (joyp) {
@@ -441,7 +460,8 @@ pub fn readMapped(self: *Self, addr: u16) u8 {
     };
 }
 
-/// Writes `addr` through the CPU bus, applying mapper, boot-ROM and I/O side effects.
+/// Writes `addr` through the CPU bus, applying mapper, boot-ROM and I/O side
+/// effects.
 pub fn write(self: *Self, addr: u16, v: u8) void {
     if (self.dma.blocked(self, addr)) return;
     if (addr == 0xff50 and v != 0) self.boot = null;
@@ -470,8 +490,8 @@ pub fn write(self: *Self, addr: u16, v: u8) void {
         0xff51...0xff54, 0xff6c => if (self.video.cgb) {
             reg.* = v;
         },
-        // FF72-FF75 are CGB hardware registers even in DMG compatibility mode:
-        // FF72/FF73/FF75 are writable PCM latches and FF74 is write-only storage.
+        // FF72-FF75 are CGB hardware regs even in DMG compat: FF72/73/75 are
+        // writable PCM latches, FF74 write-only storage.
         0xff72...0xff75 => if (self.cgb_hw) {
             reg.* = v;
         },
@@ -482,8 +502,8 @@ pub fn write(self: *Self, addr: u16, v: u8) void {
         0xff10...0xff3f => {
             const was_powered = self.audio.powered;
             self.audio.write(addr, v);
-            // Powering the APU on while DIV bit 4 (bit 5 at double speed) is
-            // set swallows the first frame-sequencer step.
+            // Powering the APU on with DIV bit 4 (bit 5 in double speed) set
+            // swallows the first frame-sequencer step.
             if (addr == 0xff26 and !was_powered and self.audio.powered and
                 self.timer.divider & (@as(u16, 0x1000) << self.speed()) != 0) self.audio.frame_skip = true;
         },
@@ -546,9 +566,9 @@ pub fn speed(self: *const Self) u1 {
     return @intCast(self.io[0x4d] >> 7);
 }
 
-/// Advances in one batch only when VBlank is the only possible wake event.
-/// Returns zero when another source could fire within `budget`, otherwise the
-/// base-clock dots skipped; the caller adds them to its own cycle count.
+/// Advances in one batch only when VBlank is the sole possible wake event.
+/// Returns 0 if another source could fire within `budget`; otherwise the
+/// base-clock dots skipped, which the caller adds to its cycle count.
 pub fn idleFrame(self: *Self, budget: u64) u8 {
     if (self.stopped or self.switch_wait != 0 or self.serial.remaining != 0 or self.io[7] & 4 != 0 or
         self.timer.reload != 0 or self.dma.remaining != 0 or self.dma.delay != 0 or self.dma.left != 0 or
@@ -562,8 +582,8 @@ pub fn idleFrame(self: *Self, budget: u64) u8 {
     return cycles >> shift;
 }
 
-/// Advances one instruction or wait step and returns base-clock dots, not CPU
-/// T-cycles. The bus advances devices as each memory access consumes cycles.
+/// Advances one instruction or wait step, returning base-clock dots (not CPU
+/// T-cycles). The bus advances devices as each memory access consumes cycles.
 pub fn step(self: *Self, cpu: *Cpu) !u8 {
     const shift = self.speed();
     if (self.stopped) {
@@ -586,9 +606,8 @@ pub fn step(self: *Self, cpu: *Cpu) !u8 {
     return cycles >> shift;
 }
 
-/// Advances the timer, serial, OAM/HBlank DMA and PPU by `cycles` CPU T-cycles.
-/// At CGB double speed the internal dot count advances by half as much, with the
-/// remainder carried in `half_dot`.
+/// Advances timer, serial, DMA and PPU by `cycles` CPU T-cycles. At CGB double
+/// speed the dot count advances half as fast, with the remainder in `half_dot`.
 pub fn tick(self: *Self, cycles: u8) void {
     const old_div = self.timer.divider;
     const total = @as(u16, cycles) + self.half_dot;
@@ -600,9 +619,9 @@ pub fn tick(self: *Self, cycles: u8) void {
 }
 
 fn tickBase(self: *Self, dots: u8, old_div: u16, advance: u16) void {
-    // Split the audio tick around a DIV falling edge so the PSG frame sequencer
-    // is clocked at the exact half-dot. Edges occur every 8192 dots (16384 in
-    // double speed), so at most one fits in one bus tick.
+    // Split the audio tick at a DIV falling edge so the PSG frame sequencer
+    // clocks at the exact half-dot. Edges are 8192 dots apart (16384 in double
+    // speed), so at most one fits per bus tick.
     const speed_bit = self.speed();
     const period: u16 = @as(u16, 0x2000) << speed_bit;
     const total_units: u32 = @as(u32, dots) * 2;

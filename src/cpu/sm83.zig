@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-//! SM83 CPU core shared by the GB and GBC. It owns register and interrupt state,
-//! fetches every byte through the caller's bus, and returns T-cycles from
-//! `step`. Opcode timing can be longer when the bus inserts idle cycles.
+//! SM83 CPU core shared by GB and GBC. Owns register/interrupt state, fetches
+//! bytes through the caller's bus, and returns T-cycles from `step`. Opcode
+//! timing can lengthen when the bus inserts idle cycles.
 const Cpu = @This();
 const Z: u8 = 0x80;
 const N: u8 = 0x40;
@@ -11,20 +11,20 @@ const C: u8 = 0x10;
 pc: u16 = 0x100,
 sp: u16 = 0xfffe,
 a: u8 = 1,
-/// Flags: Z, N, H and C in bits 7-4; POP AF discards the low nibble.
+/// Flags: Z, N, H, C in bits 7-4; POP AF discards the low nibble.
 f: u8 = 0xb0,
 bc: u16 = 0x13,
 de: u16 = 0xd8,
 hl: u16 = 0x14d,
 /// Interrupt master enable; EI sets it after one more instruction.
 ime: bool = false,
-/// Set by EI so IME becomes set after the next instruction, unless that is DI.
+/// Set by EI; IME set after the next instruction unless DI.
 enable_next: bool = false,
-/// HALT state; an enabled pending interrupt clears it, with or without IME.
+/// HALT state; any enabled pending interrupt clears it, IME or not.
 halted: bool = false,
 /// HALT bug: the next instruction fetch omits the usual PC increment.
 halt_bug: bool = false,
-/// Records that this core was initialised in CGB post-boot state.
+/// True if initialised in CGB post-boot state.
 cgb_mode: bool = false,
 
 /// Returns a CPU in DMG or CGB post-boot register state. The caller supplies the
@@ -34,10 +34,9 @@ pub fn init(cgb: bool) Cpu {
     return .{ .a = 0x11, .f = Z, .bc = 0, .de = 0xff56, .hl = 0xd, .cgb_mode = true };
 }
 
-/// Returns a CPU in the post-boot register state for the given hardware and
-/// mode. A CGB running a DMG-only cartridge in compatibility mode leaves
-/// A/F as the CGB boot ROM does, but sets DE=0x0008 and HL=0x007C, and does
-/// not record CGB mode.
+/// CPU in the post-boot register state for the given hardware and mode. A CGB
+/// running a DMG-only cart in compat mode leaves A/F as the CGB boot ROM does,
+/// but sets DE=0x0008, HL=0x007C and doesn't record CGB mode.
 pub fn initModel(cgb_hw: bool, cgb_mode: bool) Cpu {
     if (!cgb_hw) return .{};
     if (cgb_mode) return init(true);
@@ -48,6 +47,11 @@ pub fn initModel(cgb_hw: bool, cgb_mode: bool) Cpu {
 /// SGB boot ROM: A=01 F=00 BC=0014 DE=0000 HL=C060.
 pub fn initSgb() Cpu {
     return .{ .a = 0x01, .f = 0, .bc = 0x0014, .de = 0, .hl = 0xc060 };
+}
+
+/// Super Game Boy 2 leaves the same BC/DE/HL as SGB but A=FF and F=00.
+pub fn initSgb2() Cpu {
+    return .{ .a = 0xff, .f = 0, .bc = 0x0014, .de = 0, .hl = 0xc060 };
 }
 
 fn pair(self: *Cpu, p: u2) *u16 {
@@ -192,13 +196,13 @@ fn prefix(self: *Cpu, bus: anytype) u8 {
     return if (r == 6) 16 else 8;
 }
 
-/// Executes one instruction, HALT wait or interrupt dispatch and returns T-cycles.
-/// Returns `error.IllegalOpcode` for undefined opcodes. The bus must expose
-/// `read` and `write`; `irq_bus`, `idle` and `stop` are optional.
+/// Executes one instruction, HALT wait or interrupt dispatch, returning
+/// T-cycles. `error.IllegalOpcode` for undefined opcodes. The bus must expose
+/// `read`/`write`; `irq_bus`, `idle` and `stop` are optional.
 pub fn step(self: *Cpu, bus: anytype) !u8 {
     const irq_bus = if (@hasField(@TypeOf(bus.*), "irq_bus")) bus.irq_bus else bus;
     const requests = irq_bus.read(0xff0f);
-    // IF reads set unused high bits, so only the low five select pending sources.
+    // IF reads set unused high bits; only the low five select pending sources.
     const pending = if (requests & 31 == 0) 0 else requests & irq_bus.read(0xffff) & 31;
     if (pending != 0) {
         self.halted = false;
@@ -211,7 +215,7 @@ pub fn step(self: *Cpu, bus: anytype) !u8 {
             self.sp -%= 1;
             bus.write(self.sp, @truncate(self.pc >> 8));
             // IE can change through the high-byte push, cancelling or
-            // redirecting dispatch. The low byte is pushed too late.
+            // redirecting dispatch; the low byte is pushed too late.
             const flags = irq_bus.read(0xff0f);
             const active = flags & irq_bus.read(0xffff) & 31;
             self.sp -%= 1;
@@ -229,7 +233,7 @@ pub fn step(self: *Cpu, bus: anytype) !u8 {
     const op = bus.read(self.pc);
     if (!self.halt_bug) self.pc +%= 1;
     self.halt_bug = false;
-    // EI takes effect after the following instruction; DI can cancel it.
+    // EI takes effect after the next instruction; DI can cancel it.
     const enable = self.enable_next;
     self.enable_next = false;
     const cycles = try self.execute(bus, op, pending);

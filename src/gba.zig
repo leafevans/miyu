@@ -1,31 +1,35 @@
 // SPDX-License-Identifier: MPL-2.0
-//! GBA bus and machine state: the memory map, IO registers and the LCD,
-//! timer, DMA and IRQ timeline. Time advances in CPU cycles (1232 per
-//! scanline) and peripherals change state only at edges found by `nextEvent`.
-//! The ROM and firmware images are borrowed for the bus's lifetime.
+//! GBA bus and machine state: memory map, IO registers and the LCD, timer, DMA
+//! and IRQ timeline. Time advances in CPU cycles (1232 per scanline) and
+//! peripherals change only at edges found by `nextEvent`. ROM and firmware
+//! images are borrowed for the bus's lifetime.
 const std = @import("std");
 const bios = @import("gba/bios.zig");
 const overrides = @import("gba/overrides.zig");
 const Timing = @import("gba/timing.zig");
 const EReader = @import("gba/ereader.zig").EReader;
+const VFame = @import("gba/cart/vfame.zig").VFame;
+const Multicart = @import("gba/cart/multicart.zig").Multicart;
 const Self = @This();
 // Frequently accessed execution state precedes the large backing stores.
 reader: ?EReader = null,
+/// Vast Fame bootleg SRAM/ROM behavior; null for ordinary cartridges.
+vfame: ?VFame = null,
+/// Bootleg 64 MiB multicart bank window; null for ordinary cartridges.
+multicart: ?Multicart = null,
 rom: []const u8,
 keypad: @import("gba/keypad.zig") = .{},
 firmware: ?[]const u8 = null,
 bios_prefetch: u32 = 0xe129f000, // Last BIOS fetch after boot.
 timing: Timing = .{},
-/// Scanline state: BG2/BG3 affine references, layer enable pipeline and
-/// reference latches (see `gba/video.zig`).
+/// Scanline state: BG2/BG3 affine refs, layer enable pipeline, ref latches.
 affine: @import("gba/video.zig").Affine = .{},
 io: [0x400]u8 = @splat(0),
-/// Position in the current scanline in CPU cycles: 1232 per line, 1008
-/// before HBlank starts.
+/// Position in the current scanline in CPU cycles: 1232 per line, HBlank at 1008.
 dot: u16 = 0,
-/// Fallthrough address of the instruction the CPU last fetched; a transfer
-/// scheduled during that instruction keeps its data on the bus for the next
-/// sequential instruction (see `Timing.View.openBus`).
+/// Fallthrough address of the CPU's last fetched instruction; a transfer
+/// scheduled during it keeps its data on the bus for the next sequential
+/// instruction (see `Timing.View.openBus`).
 cpu_fallthrough: u32 = 0,
 halted: bool = false,
 stopped: bool = false,
@@ -62,13 +66,14 @@ oam: [0x400]u8 = @splat(0),
 video_cache: @import("gba/video/cache.zig") = .{},
 pixels: [240 * 160]u16 = @splat(0),
 
-/// Creates a bus around `rom`, which is borrowed for the bus's lifetime and
-/// must be 4 B to 32 MiB; any other length returns `error.InvalidRom`. The
-/// machine starts at the post-BIOS state, with identity BG2/BG3 transforms and
-/// the LCD forced blank.
+/// Creates a bus around `rom` (borrowed, 4 B to 64 MiB; otherwise
+/// `error.InvalidRom`). Starts at post-BIOS state with identity BG2/BG3
+/// transforms and the LCD forced blank.
 pub fn init(rom: []const u8) !Self {
-    if (rom.len < 4 or rom.len > 0x2000000) return error.InvalidRom;
+    if (rom.len < 4 or rom.len > 0x4000000) return error.InvalidRom;
     var bus: Self = .{ .rom = rom, .save = .init(rom), .rtc = .init(rom) };
+    bus.vfame = VFame.detect(rom);
+    if (bus.vfame == null) bus.multicart = Multicart.detect(rom);
     const override = if (rom.len >= 0xb0) overrides.find(rom) else null;
     if (override) |o| {
         bus.save.kind = switch (o.save) {
@@ -92,6 +97,15 @@ pub fn init(rom: []const u8) !Self {
         bus.save.kind = .flash128;
         EReader.calibrate(bus.save.bytes());
     }
+    if (bus.multicart != null) {
+        // Force SRAM and disconnect GPIO for these bootleg boards.
+        bus.save.kind = .sram;
+        bus.rtc.enabled = false;
+        bus.gpio.solar = false;
+        bus.gpio.gyro = false;
+        bus.gpio.tilt = false;
+        bus.gpio.rumble = false;
+    }
     bus.io[0] = 0x80;
     bus.io[4] = 4;
     for ([_]usize{ 0x21, 0x27, 0x31, 0x37, 0x300 }) |i| bus.io[i] = 1;
@@ -103,9 +117,26 @@ fn half(data: []const u8, i: usize) u16 {
     return data[i] | (@as(u16, data[i + 1]) << 8);
 }
 
-/// Presses the active-high buttons in `keys`, ordered A, B, Select, Start,
-/// Right, Left, Up, Down, R and L. Bits above the tenth are ignored; a KEYCNT
-/// match raises IRQ12.
+/// Returns the currently mapped ROM window: the full image normally, or the
+/// active bank-sized slice for a 64 MiB bootleg multicart.
+pub fn activeRom(self: *const Self) []const u8 {
+    if (self.multicart) |mc| return mc.activeRom(self.rom);
+    return self.rom;
+}
+
+inline fn romByte(self: *const Self, addr: u32) ?u8 {
+    const i = addr & 0x1ffffff;
+    if (self.multicart) |mc| {
+        if (i >= mc.active_size) return null;
+        const index = mc.active_offset + i;
+        return if (index < self.rom.len) self.rom[index] else null;
+    }
+    return if (i < self.rom.len) self.rom[i] else null;
+}
+
+/// Presses active-high buttons in `keys`, ordered A, B, Select, Start, Right,
+/// Left, Up, Down, R, L. Bits above the tenth are ignored; a KEYCNT match
+/// raises IRQ12.
 pub fn setKeys(self: *Self, keys: u16) void {
     self.keypad.setKeys(&self.io, keys);
 }
@@ -124,8 +155,8 @@ pub fn uartReceive(self: *Self, byte: u8) void {
 }
 
 /// Runs one JoyBus command packet against the SIO port and returns the reply,
-/// or null when RCNT does not select JoyBus mode. A reply that asks for an
-/// interrupt raises the serial IRQ.
+/// or null when RCNT doesn't select JoyBus mode. Replies requesting an
+/// interrupt raise the serial IRQ.
 pub fn joyCommand(self: *Self, packet: []const u8) ?@import("gba/sio.zig").JoyBus.Reply {
     const reply = self.sio.joyCommand(packet) orelse return null;
     if (reply.irq) self.io[0x202] |= 0x80;
@@ -153,7 +184,8 @@ pub fn read8(self: *Self, addr: u32) u8 {
         7 => self.oam[addr & 0x3ff],
         8...13 => blk: {
             const i = addr & 0x1ffffff;
-            if (i < self.rom.len) return self.rom[i];
+            if (self.romByte(addr)) |byte| return byte;
+            if (self.vfame != null) return @truncate(VFame.patternValue(addr, 8));
             break :blk @truncate(i >> @as(u5, if (i & 1 == 0) 1 else 9));
         },
         14, 15 => if (self.gpio.tilt) self.gpio.tiltRead(@truncate(addr)) else self.save.read(addr),
@@ -161,9 +193,8 @@ pub fn read8(self: *Self, addr: u32) u8 {
     };
 }
 
-/// Returns true when the cartridge drives the GPIO port for an RTC, solar,
-/// gyro or rumble device. Those reads have side effects, so fast aligned loads fall
-/// back to the byte bus.
+/// True when the cartridge drives the GPIO port (RTC, solar, gyro or rumble);
+/// such reads have side effects, so aligned loads use the byte bus.
 pub fn hasGpio(self: *const Self) bool {
     return self.rtc.enabled or self.gpio.solar or self.gpio.gyro or self.gpio.rumble;
 }
@@ -181,6 +212,10 @@ inline fn linear(self: *const Self, comptime T: type, addr: u32) ?T {
             if (a >= 0x080000c4 and a <= 0x080000c8 and self.hasGpio()) return null;
             if (a >> 24 == 13 and self.save.isEeprom(a)) return null;
             const offset = a & 0x1ffffff;
+            if (self.multicart) |mc| {
+                if (offset + width > mc.active_size) return null;
+                break :blk self.rom[mc.active_offset + offset ..][0..width];
+            }
             if (offset + width > self.rom.len) return null;
             break :blk self.rom[offset..][0..width];
         },
@@ -212,6 +247,11 @@ pub inline fn read16(self: *Self, addr: u32) u16 {
         };
         if (self.rtc.read(addr & ~@as(u32, 1))) |v| return v;
     }
+    if (self.vfame != null) {
+        if (addr >> 24 >= 8 and addr >> 24 <= 13 and
+            (addr & 0x1fffffe) >= self.rom.len)
+            return @truncate(VFame.patternValue(addr, 16));
+    }
     if (addr >> 25 == 7) return @as(u16, self.read8(addr)) * 0x101;
     const a = addr & ~@as(u32, 1);
     return self.read8(a) | (@as(u16, self.read8(a + 1)) << 8);
@@ -227,8 +267,7 @@ fn consumeFlags(self: *Self, mask: u16) bool {
 
 /// Dispatches BIOS call `id` with r0–r3 from `regs`, returning its CPU-cycle
 /// cost. Halt/Stop/IntrWait suspend the CPU; CpuSet/CpuFastSet queue a
-/// `Transfer` that `servicePending` advances. Unimplemented services are
-/// safe no-op stubs.
+/// `Transfer` advanced by `servicePending`. Unimplemented services are no-ops.
 pub fn swi(self: *Self, id: u8, regs: *[4]u32) !u32 {
     self.bios_prefetch = swi_prefetch;
     switch (id) {
@@ -246,9 +285,20 @@ pub fn swi(self: *Self, id: u8, regs: *[4]u32) !u32 {
     return 3;
 }
 
-/// Runs `cpu` for up to `budget` CPU cycles and advances `cycles` by the time
-/// charged, servicing pending waits between instructions. Always stops at an
-/// instruction boundary, so the last instruction can overshoot `budget`.
+/// CPU-aware SWI entry. `SoftReset` (0x00) clears the low registers and the
+/// 512 mirrored IWRAM bytes, then restarts at ROM unless the BIOS flag at
+/// 0x03fffffa requests an EWRAM entry point.
+pub fn swiWithCpu(self: *Self, cpu: anytype, id: u8) !u32 {
+    if (id != 0x00) return self.swi(id, cpu.r[0..4]);
+    const target: u32 = if (self.iwram[0x7ffa] == 0) 0x08000000 else 0x02000000;
+    @memset(self.iwram[0x7e00..0x8000], 0);
+    cpu.softReset(target);
+    return 3;
+}
+
+/// Runs `cpu` for up to `budget` CPU cycles, advancing `cycles` by the time
+/// charged and servicing pending waits between instructions. Always stops at
+/// an instruction boundary, so the last instruction can overshoot `budget`.
 pub fn runUntil(self: *Self, cpu: anytype, cycles: *u64, budget: u64) !void {
     var batch: Timing.Batch = .{};
     const start = cycles.*;
@@ -260,7 +310,8 @@ pub fn runUntil(self: *Self, cpu: anytype, cycles: *u64, budget: u64) !void {
         }
         const remaining = budget - (cycles.* -% start);
         const deadline = self.nextEvent(@intCast(@min(remaining, 255)));
-        const single = self.irq_delay != 7 or self.irqPending() or self.wait_mask != null or self.dma.ready != 0;
+        if (self.multicart != null) batch = .{};
+        const single = self.irq_delay != 7 or self.irqPending() or self.wait_mask != null or self.dma.ready != 0 or self.multicart != null;
         if (cpu.cpsr & 0x20 != 0) {
             try self.runBatch(cpu, cycles, &batch, deadline, single, true);
         } else {
@@ -339,19 +390,18 @@ inline fn executeCpu(self: *Self, cpu: anytype, view: *Timing.View(Self), compti
     return elapsed;
 }
 
-/// Handles whatever must run between instructions: timing debt, DMA, a queued
-/// BIOS transfer, an IntrWait wake or an IRQ. Returns the CPU cycles to charge
-/// before the next step, or null when the CPU may execute normally.
+/// Handles what must run between instructions: timing debt, DMA, queued BIOS
+/// transfer, IntrWait wake or IRQ. Returns cycles to charge before the next
+/// step, or null when the CPU may execute normally.
 pub fn servicePending(self: *Self, cpu: anytype) !?u8 {
     if (self.timing.debt != 0) {
         const span = @min(self.timing.debt, 255);
         self.timing.debt -= span;
         return @intCast(span);
     }
-    // An MSR that re-enables interrupts (the libgba dispatcher does this before
-    // acknowledging IF) schedules the pending request again after the normal
-    // seven-cycle propagation delay. Without this, a second IRQ would be taken
-    // between the MSR and the following acknowledgement store.
+    // An MSR that re-enables interrupts (libgba's dispatcher does this before
+    // acknowledging IF) reschedules the pending request after the seven-cycle
+    // propagation delay; otherwise a second IRQ fires before the ack store.
     if (cpu.irq_unmasked) {
         cpu.irq_unmasked = false;
         if (self.irq_delay == 0 and self.irqPending()) self.irq_delay = 7;
@@ -362,8 +412,8 @@ pub fn servicePending(self: *Self, cpu: anytype) !?u8 {
         self.stopped = false;
     }
     if (self.dma.ready != 0) {
-        // The CPU keeps running from IWRAM while a DMA transfer uses other
-        // buses; the transfer is advanced from `tick` in wall-clock time.
+        // While DMA uses other buses the CPU keeps running from IWRAM; the
+        // transfer advances from `tick` in wall-clock time.
         const region = cpu.r[15] >> 24;
         const thumb_prefetch = cpu.cpsr & 0x20 != 0 and self.timing.prefetch and
             self.timing.seq[0] == 2 and region >= 8 and region <= 13;
@@ -397,12 +447,11 @@ pub fn servicePending(self: *Self, cpu: anytype) !?u8 {
     if (self.irq_delay == 7 and flags == 0) {
         return if (self.halted) self.nextEvent(255) else null;
     }
-    // Timer requests overlap two pipeline clocks. External requests and HALT
-    // retain the full propagation delay.
+    // Timer requests overlap two pipeline clocks; external requests and HALT keep
+    // the full propagation delay.
     if (self.irq_delay != 0 and self.halted) {
-        // The real BIOS does its IntrWait bookkeeping and exception return after
-        // the handler; HLE resumes directly. Keep the HLE wake aligned with the
-        // documented hardware path (and with NanoBoyAdvance's timer timeline).
+        // BIOS does IntrWait bookkeeping after the handler; HLE resumes
+        // directly, so keep the wake aligned with the hardware path.
         return self.irq_delay + (if (self.wait_mask != null) hle_intr_wait_wake else 0);
     }
     const timer_irq = flags & 0x78 != 0;
@@ -430,6 +479,9 @@ inline fn nextEvent(self: *const Self, limit: u8) u8 {
     const edge: u16 = if (self.dot < 1008) 1008 else 1232;
     var left: u32 = @min(limit, edge - self.dot);
     if (self.sio.remaining != 0) left = @min(left, self.sio.remaining);
+    if (self.multicart) |mc| {
+        if (mc.settle != 0) left = @min(left, mc.settle);
+    }
     if (self.timers_enabled != 0) {
         var enabled = self.timers_enabled;
         while (enabled != 0) {
@@ -448,13 +500,13 @@ inline fn nextEvent(self: *const Self, limit: u8) u8 {
     return @intCast(left);
 }
 
-/// Reads the little-endian word containing `addr`. Unaligned addresses select
-/// the aligned word. Without firmware, the low BIOS exception vectors are
-/// synthesized so the ARM decoder can run them.
+/// Reads the little-endian word at `addr` (unaligned selects the aligned word).
+/// Without firmware, the low BIOS exception vectors are synthesized so the ARM
+/// decoder can run them.
 pub inline fn read32(self: *Self, addr: u32) u32 {
     if (self.linear(u32, addr)) |value| return value;
-    // Synthetic IRQ vector for firmware-less runs. The normal ARM decoder
-    // executes it, so stack and return semantics stay accurate.
+    // Synthetic IRQ vector for firmware-less runs; the normal ARM decoder runs
+    // it, keeping stack and return semantics accurate.
     if (self.firmware == null and addr >= 0x18 and addr < 0x34) {
         const vector = [_]u32{
             0xe92d500f, // push {r0-r3,r12,lr}
@@ -468,14 +520,18 @@ pub inline fn read32(self: *Self, addr: u32) u32 {
         return vector[(addr - 0x18) >> 2];
     }
     if (addr >> 25 == 7) return @as(u32, self.read8(addr)) * 0x01010101;
+    if (self.vfame != null) {
+        if (addr >> 24 >= 8 and addr >> 24 <= 13 and !(addr >> 24 == 13 and self.save.isEeprom(addr)) and
+            (addr & 0x1fffffc) >= self.rom.len)
+            return VFame.patternValue(addr, 32);
+    }
     const a = addr & ~@as(u32, 3);
     return self.read16(a) | (@as(u32, self.read16(a + 2)) << 16);
 }
 
-/// Clamps a WIN0H/WIN1H pair like the PPU: an end past the 240-pixel display
-/// reads back as 240, and a start past it wraps to zero when it also lies
-/// beyond the end. A halfword store lands the end byte first, so the pair is
-/// resolved when the start byte arrives.
+/// Clamps a WIN0H/WIN1H pair like the PPU: an end past 240 reads back as 240,
+/// and a start past 240 wraps to 0 if also beyond the end. A halfword store
+/// lands the end byte first, so the pair resolves when the start byte arrives.
 fn clampWindowH(io: *[0x400]u8, i: usize) void {
     if (i & 1 == 0) return;
     const base = i & ~@as(usize, 1);
@@ -596,14 +652,18 @@ fn writeByte(self: *Self, addr: u32, v: u8) void {
         5 => self.video_cache.paletteWrite(&self.palette, addr & 0x3ff, v),
         6 => self.video_cache.vramWrite(&self.vram, self.videoOffset(addr) orelse return, v),
         7 => self.video_cache.store(&self.oam[addr & 0x3ff], v),
-        14, 15 => if (self.gpio.tilt) self.gpio.tiltWrite(@truncate(addr), v) else self.save.write(addr, v),
+        14, 15 => if (self.gpio.tilt) self.gpio.tiltWrite(@truncate(addr), v) else if (self.vfame) |*vfame| {
+            if (self.save.kind == .sram) vfame.writeSram(@truncate(addr), v, self.save.bytes()) else self.save.write(addr, v);
+        } else {
+            if (self.multicart) |*mc| if (self.save.kind == .sram) mc.writeSram(@truncate(addr), v);
+            self.save.write(addr, v);
+        },
         else => {},
     }
 }
 
-/// Writes one byte at `addr`. Palette and object VRAM widen the store to a
-/// halfword, and OAM ignores byte stores because those memories are
-/// halfword-only.
+/// Writes one byte at `addr`. Palette and object VRAM widen to halfword stores;
+/// OAM ignores byte writes (halfword-only memories).
 pub fn write8(self: *Self, addr: u32, v: u8) void {
     switch (addr >> 24) {
         5 => self.write16(addr, @as(u16, v) * 0x101),
@@ -664,9 +724,8 @@ pub inline fn write16(self: *Self, addr: u32, v: u16) void {
     self.writeByte(a + 1, @truncate(v >> 8));
 }
 
-/// Writes a word as two halfword stores, so IO side effects and save-bus
-/// timing match two 16-bit writes. Save-bus addresses (`addr >> 25 == 7`)
-/// use one byte store in the addressed lane instead.
+/// Writes a word as two halfword stores, matching IO side effects and save-bus
+/// timing. Save-bus addresses use one byte store in the addressed lane.
 pub inline fn write32(self: *Self, addr: u32, v: u32) void {
     if (addr >> 25 == 7) return self.writeByte(addr, @truncate(v >> @as(u5, @intCast((addr & 3) * 8))));
     if (addr == 0x040000a0 or addr == 0x040000a4) {
@@ -731,12 +790,13 @@ inline fn tickTimers(self: *Self, cycles: u8) void {
     }
 }
 
-/// Advances peripherals, the cartridge and the LCD by `cycles` CPU cycles,
-/// splitting the span at every peripheral edge. A DMA completion IRQ raised by
-/// the last beat becomes visible only after that beat finishes.
+/// Advances peripherals, cartridge and LCD by `cycles` CPU cycles, splitting
+/// at each peripheral edge. A DMA completion IRQ from the last beat becomes
+/// visible only after that beat finishes.
 pub fn tick(self: *Self, cycles: u8) void {
     if (self.stopped) {
         if (self.rtc.enabled) self.rtc.tick(cycles);
+        if (self.multicart) |*mc| mc.tick(cycles);
         return;
     }
     if (self.dma.overlap and self.dma.ready != 0) self.dma.background(self, cycles);
@@ -749,7 +809,7 @@ pub fn tick(self: *Self, cycles: u8) void {
         left -= span;
     }
     if (self.dma.ready == 0) self.dma.overlap = false;
-    // The final DMA beat must finish before its IRQ starts propagating.
+    // Final beat must finish before its IRQ propagates.
     if (self.dma.completion_irq != 0) {
         self.io[0x202] |= @truncate(self.dma.completion_irq);
         self.io[0x203] |= @truncate(self.dma.completion_irq >> 8);
@@ -758,6 +818,7 @@ pub fn tick(self: *Self, cycles: u8) void {
 }
 
 inline fn advance(self: *Self, cycles: u8) void {
+    if (self.multicart) |*mc| mc.tick(cycles);
     if (self.reader) |*reader| {
         if (reader.tick(cycles)) self.io[0x203] |= 0x20;
     }
@@ -780,7 +841,13 @@ inline fn advance(self: *Self, cycles: u8) void {
     self.io[6] = (self.io[6] + 1) % 228;
     self.io[4] &= 0xfd;
     self.compareLine();
-    if (self.io[6] == 0) self.keypad.check(&self.io);
+    if (self.io[6] == 0) {
+        self.keypad.check(&self.io);
+        if (self.sio.gbp) |*gbp| gbp.frame();
+        if (self.sio.gbp == null and !self.sio.linked and self.sio.battlechip == null and
+            @import("gba/gameboyplayer.zig").checkScreen(self.palette[0..128], self.vram[0x4000..0x8000]))
+            self.sio.gbp = .{};
+    }
     if (self.io[6] == 160) {
         self.io[4] |= 1;
         if (self.io[4] & 8 != 0) self.io[0x202] |= 1;

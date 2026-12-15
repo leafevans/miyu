@@ -1,27 +1,36 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Machine lifecycle and the borrowed frame, audio and cartridge interfaces.
 //!
-//! A `Core` stores its machine inline and allocates nothing, so it is large and
-//! should not be copied repeatedly. ROM, firmware and battery buffers stay
-//! borrowed; `Frame.pixels` is only valid until the next step.
+//! `Core` stores its machine inline and allocates nothing, so it is large and
+//! shouldn't be copied repeatedly. ROM, firmware and battery buffers stay
+//! borrowed; `Frame.pixels` is valid only until the next step.
 const std = @import("std");
 /// Cartridge mapper override for boards with a missing or wrong header.
 pub const MapperKind = @import("cartridge/unlicensed.zig").Kind;
+/// Four BGR555 colors used to tint DMG output, lightest to darkest.
+pub const DmgPalette = @import("gb/video.zig").DmgPalette;
+/// Full twelve-color DMG set: BG, OBJ palette 0 and OBJ palette 1 shades.
+pub const DmgColors = @import("gb/video.zig").DmgColors;
+/// Battle Chip Gate / Progress / Beast Link multi-mode accessory protocol.
+pub const BattleChip = @import("gba/battlechip.zig").BattleChip;
+/// Game Boy Player normal-32 serial protocol and rumble state.
+pub const GameBoyPlayer = @import("gba/gameboyplayer.zig").GameBoyPlayer;
+/// Named DMG palette presets and lookup, shared by embedders and the CLI.
+pub const dmgPresets = @import("gb/video.zig").dmg_presets;
+pub const dmgPaletteByName = @import("gb/video.zig").dmgPaletteByName;
 
-/// Machine model chosen at construction. `gb`: DMG hardware. `gbc`: CGB
-/// hardware forced into CGB mode, ignoring the cartridge header. `gbc_auto`:
-/// CGB hardware that enters CGB mode only if the cartridge header asks for it
-/// (a DMG-only cart gets DMG compatibility mode). `sgb`: DMG plus the Super
-/// Game Boy ICD2 (JOYP protocol, SGB palettes/attributes/border, 256x224
-/// frames). `gba`: Game Boy Advance.
-pub const Model = enum { gb, gbc, gbc_auto, sgb, gba };
+/// Machine model chosen at construction. `gb`: DMG. `gbc`: CGB forced into CGB
+/// mode. `gbc_auto`: CGB enters CGB mode only if the cartridge header asks
+/// (otherwise DMG compat). `sgb`: DMG plus Super Game Boy ICD2 (JOYP protocol,
+/// palettes/attributes/border, 256x224 frames). `sgb2`: Super Game Boy 2
+/// with its distinct boot registers. `gba`: Game Boy Advance.
+pub const Model = enum { gb, gbc, gbc_auto, sgb, sgb2, gba };
 
-/// Validate firmware for `model`. Returns true when the MD5 matches a known
-/// dump; custom images are accepted when the size is correct, and any other
-/// length returns `error.InvalidBiosSize`.
+/// Validate firmware for `model`: true if the MD5 matches a known dump, custom
+/// images accepted at the right size, any other length `error.InvalidBiosSize`.
 pub fn knownFirmware(model: Model, bytes: []const u8) !bool {
     const size: usize = switch (model) {
-        .gb, .sgb => 256,
+        .gb, .sgb, .sgb2 => 256,
         .gbc, .gbc_auto => 2304,
         .gba => 16384,
     };
@@ -29,6 +38,7 @@ pub fn knownFirmware(model: Model, bytes: []const u8) !bool {
     const expected = switch (model) {
         .gb => "32fbbd84168d3482956eb3c5051637f5",
         .sgb => "d574d4f9c12f305074798f54c091a8b4",
+        .sgb2 => "e0430bca9925fb9882148fd2dc2418c1",
         .gbc, .gbc_auto => "dbfce9db9deaa2567f6a84fde55f9680",
         .gba => "a860e8c0b6d573d191e4ec7db1b1e4f6",
     };
@@ -107,23 +117,21 @@ pub const Core = union(enum) {
     gba: Advance,
 
     /// Effective hardware capabilities for a model and cartridge. `gbc_auto`
-    /// reads the CGB flag at 0x143 (bit 7); a DMG-only cart leaves CGB hardware in
-    /// DMG compatibility mode. Short ROMs surface as `error.InvalidRom` when the
-    /// bus is created.
-    const Modes = struct { cgb_hw: bool, cgb_mode: bool, sgb: bool };
+    /// reads the CGB flag at 0x143 (bit 7); short ROMs error when the bus is built.
+    const Modes = struct { cgb_hw: bool, cgb_mode: bool, sgb: bool, sgb2: bool = false };
     fn modes(model: Model, rom: []const u8) Modes {
         return switch (model) {
             .gb => .{ .cgb_hw = false, .cgb_mode = false, .sgb = false },
             .gbc => .{ .cgb_hw = true, .cgb_mode = true, .sgb = false },
             .gbc_auto => .{ .cgb_hw = true, .cgb_mode = rom.len >= 0x150 and rom[0x143] & 0x80 != 0, .sgb = false },
             .sgb => .{ .cgb_hw = false, .cgb_mode = false, .sgb = true },
+            .sgb2 => .{ .cgb_hw = false, .cgb_mode = false, .sgb = true, .sgb2 = true },
             .gba => .{ .cgb_hw = false, .cgb_mode = false, .sgb = false },
         };
     }
 
     /// Create a machine from a cartridge image, skipping firmware startup.
-    /// `rom` stays borrowed and must outlive the returned core; validation
-    /// errors such as `error.InvalidRom` and `error.UnsupportedMapper` are
+    /// `rom` is borrowed and must outlive the core; validation errors are
     /// returned untouched.
     pub inline fn init(model: Model, rom: []const u8) !Core {
         return initWithMapper(model, rom, null);
@@ -136,21 +144,20 @@ pub const Core = union(enum) {
         if (model == .gba and mapper != null) return error.InvalidMapper;
         const m = modes(model, rom);
         return switch (model) {
-            .gb, .gbc, .gbc_auto, .sgb => .{ .gb = .{ .cpu = if (m.sgb) .initSgb() else .initModel(m.cgb_hw, m.cgb_mode), .bus = try .initWithModes(rom, m.cgb_hw, m.cgb_mode, m.sgb, mapper) } },
+            .gb, .gbc, .gbc_auto, .sgb, .sgb2 => .{ .gb = .{ .cpu = if (m.sgb2) .initSgb2() else if (m.sgb) .initSgb() else .initModel(m.cgb_hw, m.cgb_mode), .bus = try .initWithModes(rom, m.cgb_hw, m.cgb_mode, m.sgb, m.sgb2, mapper) } },
             .gba => .{ .gba = .{ .cpu = .{}, .bus = try .init(rom) } },
         };
     }
 
-    /// Initialize caller-owned storage instead of returning a machine by value.
-    /// The previous contents of `self` are discarded; ROM, firmware and battery
-    /// buffers stay borrowed.
+    /// Initialize caller-owned storage in place; previous `self` contents are
+    /// discarded, while ROM, firmware and battery buffers stay borrowed.
     pub noinline fn initInto(self: *Core, model: Model, rom: []const u8, mapper: ?MapperKind) !void {
         if (model == .gba and mapper != null) return error.InvalidMapper;
         switch (model) {
-            .gb, .gbc, .gbc_auto, .sgb => {
+            .gb, .gbc, .gbc_auto, .sgb, .sgb2 => {
                 const m = modes(model, rom);
-                self.* = .{ .gb = .{ .cpu = if (m.sgb) .initSgb() else .initModel(m.cgb_hw, m.cgb_mode), .bus = undefined } };
-                self.gb.bus = try .initWithModes(rom, m.cgb_hw, m.cgb_mode, m.sgb, mapper);
+                self.* = .{ .gb = .{ .cpu = if (m.sgb2) .initSgb2() else if (m.sgb) .initSgb() else .initModel(m.cgb_hw, m.cgb_mode), .bus = undefined } };
+                self.gb.bus = try .initWithModes(rom, m.cgb_hw, m.cgb_mode, m.sgb, m.sgb2, mapper);
             },
             .gba => {
                 self.* = .{ .gba = .{ .cpu = .{}, .bus = undefined } };
@@ -288,10 +295,10 @@ pub const Core = union(enum) {
         }
     }
 
-    /// Apply a battery image. `data` must match `saveSize()`, except that a
-    /// 512-byte EEPROM image may carry the 7680-byte tail of an 8 KiB save, in
-    /// which case the save type is upgraded. `now` is Unix seconds; a length
-    /// mismatch returns `error.InvalidSaveSize` before RAM changes.
+    /// Apply a battery image. `data` must match `saveSize()`, except a 512-byte
+    /// EEPROM image may carry the 7680-byte tail of an 8 KiB save (upgrading
+    /// the type). `now` is Unix seconds; a length mismatch errors before RAM
+    /// changes.
     pub fn loadSave(self: *Core, data: []const u8, now: i64) !void {
         if (self.* == .gba and self.gba.bus.save.kind == .eeprom512 and data.len == self.saveSize() + 7680) self.gba.bus.save.kind = .eeprom8k;
         if (data.len != self.saveSize()) return error.InvalidSaveSize;
@@ -310,9 +317,8 @@ pub const Core = union(enum) {
         }
     }
 
-    /// Set the GBA tilt sensor's 12-bit X/Y readings (centred around 0x3a0).
-    /// The cartridge copies them into its register window when it latches the
-    /// sensor. No-op on GB/GBC.
+    /// Set the GBA tilt sensor's 12-bit X/Y readings (centred at 0x3a0); the cart
+    /// latches them into its register window. No-op on GB/GBC.
     pub fn setTilt(self: *Core, x: u16, y: u16) void {
         switch (self.*) {
             .gb => {},
@@ -338,11 +344,10 @@ pub const Core = union(enum) {
         }
     }
 
-    /// Load the GBA RTC calendar from Unix seconds (2000..2099). The cartridge
-    /// RTC keeps ticking afterwards; `writeSave`/`loadSave` use a host `now`
-    /// argument to persist and fast-forward it while the game is closed.
-    /// Returns `error.RtcUnavailable` without an RTC cartridge and
-    /// `error.InvalidRtcTime` outside the representable range.
+    /// Load the GBA RTC calendar from Unix seconds (2000..2099); it keeps ticking
+    /// afterwards. `writeSave`/`loadSave` take a host `now` to persist and
+    /// fast-forward while closed. Errors: `RtcUnavailable` without an RTC cart,
+    /// `InvalidRtcTime` outside the range.
     pub fn setRtcTime(self: *Core, unix_seconds: i64) !void {
         if (self.* != .gba or !self.gba.bus.rtc.enabled) return error.RtcUnavailable;
         try self.gba.bus.rtc.setUnix(unix_seconds);
@@ -353,7 +358,7 @@ pub const Core = union(enum) {
     pub fn rumble(self: *const Core) bool {
         return switch (self.*) {
             .gb => |*m| m.bus.rumble,
-            .gba => |*m| m.bus.gpio.rumble_motor,
+            .gba => |*m| m.bus.gpio.rumble_motor or if (m.bus.sio.gbp) |gbp| gbp.rumble else false,
         };
     }
 
@@ -363,6 +368,51 @@ pub const Core = union(enum) {
         switch (self.*) {
             .gb => |*m| m.bus.setKeys(@truncate(keys)),
             .gba => |*m| m.bus.setKeys(keys & 0x3ff),
+        }
+    }
+
+    /// Selects the four-tone tint for DMG rendering; SGB and CGB modes use
+    /// palette data from the game or cartridge. Host presentation setting, so
+    /// not part of snapshots.
+    pub fn setDmgPalette(self: *Core, colors: DmgPalette) !void {
+        try self.setDmgColors(@import("gb/video.zig").expandDmgPalette(colors));
+    }
+
+    /// Attach a Battle Chip Gate-compatible accessory to the GBA serial port.
+    /// The gate answers multi-mode transfers; detach any local multiplayer
+    /// cable first. GBA-only, otherwise `error.InvalidModel`.
+    pub fn attachBattleChipGate(self: *Core, flavor: BattleChip.Flavor) !void {
+        switch (self.*) {
+            .gba => |*machine| machine.bus.sio.battlechip = BattleChip.init(flavor),
+            .gb => return error.InvalidModel,
+        }
+    }
+
+    /// Remove an attached Battle Chip Gate.
+    pub fn detachBattleChipGate(self: *Core) void {
+        if (self.* == .gba) self.gba.bus.sio.battlechip = null;
+    }
+
+    /// Attach a Game Boy Player on the GBA normal-32 serial port. Its replies
+    /// and rumble command follow mGBA's `gbp.c`; GBA-only, else `error.InvalidModel`.
+    pub fn attachGameBoyPlayer(self: *Core) !void {
+        switch (self.*) {
+            .gba => |*machine| machine.bus.sio.gbp = .{},
+            .gb => return error.InvalidModel,
+        }
+    }
+
+    /// Remove an attached Game Boy Player.
+    pub fn detachGameBoyPlayer(self: *Core) void {
+        if (self.* == .gba) self.gba.bus.sio.gbp = null;
+    }
+
+    /// Select independent BG and object palettes, as used by per-title
+    /// colorization overrides. This is a host presentation setting.
+    pub fn setDmgColors(self: *Core, colors: DmgColors) !void {
+        switch (self.*) {
+            .gb => |*machine| machine.bus.video.dmg_palette = colors,
+            .gba => return error.InvalidModel,
         }
     }
 };
@@ -547,4 +597,25 @@ test "sgb model reports a 256x224 frame with border and centered window" {
     core.* = try .init(.gb, &rom);
     try std.testing.expect(core.frame().width == 160 and core.frame().height == 144);
     try std.testing.expectEqual(@as(usize, 160 * 144), core.frame().pixels.len);
+}
+
+test "sgb2 model uses SGB frames with the SGB2 boot registers and divider phase" {
+    const a = std.testing.allocator;
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    var rom: [0x8000]u8 = @splat(0);
+    core.* = try .init(.sgb2, &rom);
+    const frame = core.frame();
+    try std.testing.expectEqual(@as(u16, 256), frame.width);
+    try std.testing.expectEqual(@as(u16, 224), frame.height);
+    try std.testing.expect(core.gb.bus.video.sgb.enabled and core.gb.bus.sgb2);
+    // SGB2 post-boot registers: A=FF F=00 BC=0014 DE=0000 HL=C060.
+    try std.testing.expectEqual(@as(u8, 0xff), core.gb.cpu.a);
+    try std.testing.expectEqual(@as(u8, 0x00), core.gb.cpu.f);
+    try std.testing.expectEqual(@as(u16, 0x0014), core.gb.cpu.bc);
+    try std.testing.expectEqual(@as(u16, 0x0000), core.gb.cpu.de);
+    try std.testing.expectEqual(@as(u16, 0xc060), core.gb.cpu.hl);
+    try std.testing.expectEqual(@as(u8, 0x30), core.gb.bus.io[0]);
+    try std.testing.expectEqual(@as(u16, 0xd84c), core.gb.bus.timer.divider);
+    _ = try core.runFrame();
 }

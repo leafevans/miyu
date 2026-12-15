@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-//! GBA bus wait states and CPU pipeline timing. WAITCNT sets the Game Pak and
-//! SRAM costs; `View` charges fetch and data waits to the CPU, and `Batch`
-//! serves repeated fetches from live backing memory. All costs are CPU cycles.
+//! GBA bus wait states and CPU pipeline timing. WAITCNT sets Game Pak and SRAM
+//! costs; `View` charges fetch/data waits to the CPU, `Batch` serves repeated
+//! fetches from live backing memory. Costs are CPU cycles.
 const std = @import("std");
 const Timing = @This();
 
@@ -56,10 +56,8 @@ pub fn refill(t: *Timing, pc: u32, width: u32) u8 {
     return first + second - 2;
 }
 
-/// Returns the CPU cycles a `width`-byte access at `addr` costs. Game Pak
-/// banks use the configured first or sequential wait, and a 32-bit access
-/// pays both; save accesses pay one SRAM wait because the bus selects a
-/// single byte lane.
+/// CPU cycles for a `width`-byte access at `addr`: Game Pak banks use first or
+/// sequential wait (32-bit pays both); save accesses pay one SRAM wait.
 pub inline fn cost(t: *const Timing, addr: u32, width: u32, sequential: bool) u8 {
     const region = addr >> 24;
     const wide = width == 4;
@@ -71,7 +69,7 @@ pub inline fn cost(t: *const Timing, addr: u32, width: u32, sequential: bool) u8
             const first = if (sequential and addr & 0x1ffff != 0) t.seq[i] else t.first[i];
             break :blk if (wide) first + t.seq[i] else first;
         },
-        14, 15 => t.sram, // The save bus selects a single byte lane.
+        14, 15 => t.sram, // Save bus selects a single byte lane.
         else => 1,
     };
 }
@@ -129,7 +127,8 @@ pub const Batch = struct {
                 self.base = addr & 0xfe000000;
                 // GPIO and EEPROM reads can have side effects.
                 const limit: usize = if (self.base == 0x0c000000) 0x1000000 else 0x2000000;
-                self.bytes = bus.rom[0..@min(limit, bus.rom.len)];
+                const rom = if (@hasDecl(@TypeOf(bus.*), "activeRom")) bus.activeRom() else bus.rom;
+                self.bytes = rom[0..@min(limit, rom.len)];
                 if (self.base == 0x08000000 and bus.hasGpio()) self.bytes = &.{};
             },
             else => self.bytes = &.{},
@@ -158,9 +157,9 @@ pub const Batch = struct {
     }
 };
 
-/// Timed bus view used only by the CPU. It charges wait states and pipeline
-/// refills, serves IO and open-bus reads, and carries cycles above 255 as
-/// timing debt. Bus internals, DMA and debugger reads use `*bus` untimed.
+/// Timed bus view for the CPU only: charges wait states and pipeline refills,
+/// serves IO and open-bus reads, and carries cycles above 255 as timing debt.
+/// Bus internals, DMA and debugger reads use `*bus` untimed.
 pub fn View(comptime Bus: type) type {
     return struct {
         const Self = @This();
@@ -183,8 +182,8 @@ pub fn View(comptime Bus: type) type {
             self.synced = 0;
         }
 
-        /// Fetches an instruction of type `T` from `addr` and charges its bus
-        /// cost. A `Batch` mapping serves most fetches; IO returns the internal
+        /// Fetches an instruction of type `T` from `addr` and charges its bus cost.
+        /// A `Batch` mapping serves most fetches; IO returns the internal
         /// register value even for write-only lanes because DMA needs it.
         pub inline fn fetch(self: *Self, comptime T: type, addr: u32) T {
             self.beginFetch(addr, @sizeOf(T));
@@ -263,9 +262,9 @@ pub fn View(comptime Bus: type) type {
             return self.executeMode(cpu, null);
         }
 
-        /// Executes one instruction with the specialized `mode` decoder when
-        /// `mode` is non-null, and returns the charged cycles capped at 255.
-        /// Refills the pipeline when the instruction branched or changed ISA.
+        /// Executes one instruction with the specialized `mode` decoder if non-null,
+        /// returning charged cycles capped at 255 and refilling the pipeline after a
+        /// branch or ISA change.
         pub inline fn executeMode(self: *Self, cpu: anytype, comptime mode: ?bool) !u8 {
             const t = &self.bus.timing;
             errdefer t.flush();
@@ -274,8 +273,8 @@ pub fn View(comptime Bus: type) type {
             if (self.fallthrough != cpu.r[15] or self.thumb != thumb) {
                 self.extra += t.refill(cpu.r[15], if (thumb) 2 else 4);
             } else if (!self.swi_return) {
-                // An internal cycle (multiply, register shift or load completion)
-                // breaks the sequential fetch unless the prefetcher owns the bus.
+                // Internal cycles (multiply, register shift, load completion)
+                // break the sequential fetch unless the prefetcher owns the bus.
                 const internal = base -| (self.data_count + 1);
                 if (internal != 0) {
                     if (t.prefetch) t.idle(internal) else t.interruptFetch();
@@ -293,22 +292,33 @@ pub fn View(comptime Bus: type) type {
             return self.bus.firmware != null;
         }
 
-        /// Charges and performs an HLE software interrupt: the BIOS service
-        /// byte read, the `bios.service` body and the refill at the return
-        /// address. `regs` holds r0-r3 and receives the results. Returns the
-        /// capped cycle count.
+        /// Charges and performs an HLE software interrupt: BIOS service-byte read,
+        /// the `bios.service` body and the return-address refill. `regs` is r0-r3
+        /// in/out. Returns the capped cycle count.
         pub fn swi(self: *Self, id: u8, regs: *[4]u32) !u8 {
             if (self.batch) |batch| batch.sync(self.bus);
             const t = &self.bus.timing;
             const resume_pc = self.fallthrough;
             const width: u32 = if (self.thumb) 2 else 4;
-            // The BIOS reads the service byte at LR-2, then returns by
-            // restoring PC. HLE includes the base clocks, not bus waits.
+            // BIOS reads the service byte at LR-2, then restores PC; HLE
+            // includes base clocks only, not bus waits.
             self.extra += t.cost(resume_pc -% 2, 1, false) - 1;
             const total = try self.bus.swi(id, regs);
             self.extra += @import("bios.zig").dispatchCycles(id);
             self.extra += t.refill(resume_pc, width);
             self.swi_return = true;
+            self.extra += total -| 255;
+            return @intCast(@min(total, 255));
+        }
+
+        /// CPU-aware HLE SWI entry. SoftReset changes CPU banks and jumps to a
+        /// ROM/EWRAM entry point instead of returning, so no ordinary return
+        /// refill is charged.
+        pub fn swiWithCpu(self: *Self, cpu: anytype, id: u8) !u8 {
+            if (id != 0x00) return self.swi(id, cpu.r[0..4]);
+            if (self.batch) |batch| batch.sync(self.bus);
+            const total = try self.bus.swiWithCpu(cpu, id);
+            self.swi_return = false;
             self.extra += total -| 255;
             return @intCast(@min(total, 255));
         }

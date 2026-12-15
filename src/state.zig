@@ -1,25 +1,25 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Versioned machine snapshots: magic, model, image digests, machine fields and
-//! a BLAKE3 trailer.
-//!
-//! Snapshots never embed ROM or firmware bytes, and BLAKE3 only detects damage:
-//! it does not authenticate a file, so only load snapshots from trusted sources.
+//! a BLAKE3 trailer. Never embed ROM/firmware bytes. BLAKE3 only detects damage,
+//! not authenticity — load snapshots only from trusted sources.
 const std = @import("std");
 const Core = @import("core.zig").Core;
 const Audio = @import("audio.zig");
 const GB = @import("gb.zig");
 const GBA = @import("gba.zig");
+const GBVideo = @import("gb/video.zig");
 
 // Wire layout: MIYU | version (LE16) | model | ROM/firmware digests (zero if
 // absent) | machine fields | BLAKE3 of all preceding bytes. Version 13 hashes
-// live audio slots only, excluding borrowed images. Bump `version` on any
-// field order, width, enum tag or meaning change.
+// live audio slots only (not borrowed images). Bump `version` on any field
+// order, width, enum tag or meaning change.
 //
-// v13 additions: GB timer/serial/DMA/RTC state, GBA Direct Sound FIFO ring +
-// prefetch, DMA3 video-capture latch, DMA takeover open-bus, EEPROM command
-// address width, and full SGB state (`video.sgb`). Model tag 4 = SGB; v9 tags
-// still cover DMG, CGB and CGB DMG-compat.
-const version = 13;
+// v18 adds the optional GBA Game Boy Player SIO state. v17 added the optional
+// Battle Chip Gate SIO state; v16 added the GB SGB2 mode flag and model tag 5;
+// v15 added optional GBA bootleg-multicart bank/settle state; v14 added
+// optional VFame bootleg state; earlier additions cover GB timers/serial/DMA/RTC,
+// GBA FIFO rings, DMA3 capture, DMA open-bus, EEPROM width and SGB state.
+const version = 18;
 const header = 71;
 const Digest = [32]u8;
 
@@ -31,9 +31,8 @@ fn digest(bytes: []const u8) Digest {
 
 fn model(core: *const Core) u8 {
     return switch (core.*) {
-        // 0: DMG hardware, 1: CGB hardware in CGB mode, 3: CGB hardware in
-        // DMG compatibility mode, 4: SGB (DMG hardware plus ICD2), 2: GBA.
-        .gb => |*m| if (m.bus.video.sgb.enabled) 4 else if (!m.bus.cgb_hw) 0 else if (m.bus.video.cgb) 1 else 3,
+        // 0: DMG, 1: CGB, 2: GBA, 3: CGB DMG-compat, 4: SGB, 5: SGB2.
+        .gb => |*m| if (m.bus.video.sgb.enabled) (if (m.bus.sgb2) 5 else 4) else if (!m.bus.cgb_hw) 0 else if (m.bus.video.cgb) 1 else 3,
         .gba => 2,
     };
 }
@@ -45,8 +44,8 @@ fn imageIds(core: *const Core) [64]u8 {
 }
 
 /// Serialize `core` into a caller-owned buffer. ROM, firmware and other
-/// borrowed images are represented by digests, never copied. The caller frees
-/// the result with the same allocator.
+/// borrowed images are stored as digests, never copied. Free with the same
+/// allocator.
 pub fn encode(allocator: std.mem.Allocator, core: *const Core) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
@@ -66,9 +65,8 @@ pub fn encode(allocator: std.mem.Allocator, core: *const Core) ![]u8 {
 
 /// Restores a snapshot from `encode` (same version, model, ROM and firmware).
 /// Decodes into a scratch machine first, leaving `core` untouched on failure.
-/// Fails with `error.InvalidState`, `error.UnsupportedStateVersion`,
-/// `error.StateModelMismatch`, `error.StateImageMismatch` or
-/// `error.OutOfMemory`.
+/// Errors: `InvalidState`, `UnsupportedStateVersion`, `StateModelMismatch`,
+/// `StateImageMismatch`, `OutOfMemory`.
 pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void {
     if (data.len < header + 32 or !std.mem.eql(u8, data[0..4], "MIYU")) return error.InvalidState;
     if (std.mem.readInt(u16, data[4..6], .little) != version) return error.UnsupportedStateVersion;
@@ -79,9 +77,9 @@ pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void
 
     const next = try allocator.create(Core);
     defer allocator.destroy(next);
-    // Copy the whole union as bytes: assigning a ~700 KiB Core by value can
-    // spill a temporary on the stack in debug builds (seen on macOS arm64).
-    // Starting from the live machine also keeps borrowed image pointers alive.
+    // Copy as bytes: assigning a ~700 KiB Core by value can spill a temp on the
+    // stack in debug builds (macOS arm64). Copying the live machine also keeps
+    // borrowed image pointers alive.
     @memcpy(std.mem.asBytes(next), std.mem.asBytes(core));
     var reader: Reader = .{ .rest = data[header..end] };
     switch (next.*) {
@@ -121,8 +119,8 @@ pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void
     @memcpy(std.mem.asBytes(core), std.mem.asBytes(next));
 }
 
-// Wire helpers. `fields` below accepts either one, which keeps encoding and
-// decoding in a single definition.
+// Wire helpers. `fields` accepts either one, keeping encode and decode in a
+// single definition.
 const Writer = struct {
     out: *std.ArrayList(u8),
     allocator: std.mem.Allocator,
@@ -163,6 +161,8 @@ fn wireType(comptime T: type) type {
 // fields can be regrouped without changing the snapshot format or version.
 const gba_fields = [_][]const u8{
     "reader",
+    "vfame",
+    "multicart",
     "keypad",
     "bios_prefetch",
     "timing",
@@ -245,6 +245,8 @@ fn fields(io: anytype, ptr: anytype) !void {
                 // MBC6 flash is a borrowed, read-only cartridge image.
                 if (comptime T == GB and std.mem.eql(u8, name, "flash")) continue;
                 if (comptime T == GB and (std.mem.eql(u8, name, "rom") or std.mem.eql(u8, name, "firmware"))) continue;
+                // The DMG tint is a host presentation option, not guest state.
+                if (comptime T == GBVideo and std.mem.eql(u8, name, "dmg_palette")) continue;
                 if (comptime T == Audio and std.mem.eql(u8, name, "samples")) continue;
                 if (comptime T == GB and std.mem.eql(u8, name, "boot")) {
                     var mapped = if (writing) ptr.boot != null else false;
@@ -270,7 +272,7 @@ test "snapshot round trips all models and wrapped audio" {
     const rom: [512]u8 = @splat(0);
     const core = try a.create(Core);
     defer a.destroy(core);
-    for ([_]@import("core.zig").Model{ .gb, .gbc, .gbc_auto, .sgb, .gba }) |kind| {
+    for ([_]@import("core.zig").Model{ .gb, .gbc, .gbc_auto, .sgb, .sgb2, .gba }) |kind| {
         core.* = try Core.init(kind, &rom);
         _ = try core.step();
         const audio = switch (core.*) {
@@ -399,4 +401,96 @@ test "snapshot restores SGB protocol, palette, attribute and sound state" {
     // SGB snapshots are tagged separately and do not load into plain DMG.
     core.* = try Core.init(.gb, &rom);
     try std.testing.expectError(error.StateModelMismatch, decode(a, core, bytes));
+}
+
+test "host DMG tint is not part of the v18 snapshot wire" {
+    const a = std.testing.allocator;
+    var rom: [0x150]u8 = @splat(0);
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    core.* = try Core.init(.gb, &rom);
+    const before = try encode(a, core);
+    defer a.free(before);
+    try core.setDmgPalette(.{ 0x2691, 0x19a9, 0x1105, 0x04a3 });
+    const after = try encode(a, core);
+    defer a.free(after);
+    try std.testing.expectEqualSlices(u8, before, after);
+    core.* = try Core.init(.gb, &rom);
+    try core.setDmgPalette(.{ 0x7fcf, 0x738b, 0x56c3, 0x39e0 });
+    try decode(a, core, before);
+    try std.testing.expectEqual(@import("gb/video.zig").expandDmgPalette(.{ 0x7fcf, 0x738b, 0x56c3, 0x39e0 }), core.gb.bus.video.dmg_palette);
+}
+
+test "v14 snapshot round trips VFame bootleg protocol state" {
+    const a = std.testing.allocator;
+    var rom: [0x1000]u8 = @splat(0);
+    const init_sequence = [16]u8{ 0xb4, 0x00, 0x9f, 0xe5, 0x99, 0x10, 0xa0, 0xe3, 0x00, 0x10, 0xc0, 0xe5, 0xac, 0x00, 0x9f, 0xe5 };
+    @memcpy(rom[0x57..0x67], &init_sequence);
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    core.* = try Core.init(.gba, &rom);
+    const vf = &core.gba.bus.vfame.?;
+    vf.sram_mode = 0x83;
+    vf.rom_mode = 7;
+    vf.accepting = true;
+    vf.write_sequence = .{ 0x99, 3, 0x62, 2, 0x56 };
+    const bytes = try encode(a, core);
+    defer a.free(bytes);
+    core.* = try Core.init(.gba, &rom);
+    try decode(a, core, bytes);
+    const restored = core.gba.bus.vfame.?;
+    try std.testing.expectEqual(@as(i16, 0x83), restored.sram_mode);
+    try std.testing.expectEqual(@as(i16, 7), restored.rom_mode);
+    try std.testing.expect(restored.accepting);
+    try std.testing.expectEqualSlices(u8, &.{ 0x99, 3, 0x62, 2, 0x56 }, &restored.write_sequence);
+}
+
+test "v17 snapshot round trips Battle Chip Gate SIO state" {
+    const a = std.testing.allocator;
+    const rom = [_]u8{ 0, 0, 0, 0 };
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    core.* = try Core.init(.gba, &rom);
+    try core.attachBattleChipGate(.progress);
+    const sio = &core.gba.bus.sio;
+    if (sio.battlechip) |*chip| {
+        chip.state = 3;
+        chip.data[0] = 0x1234;
+        chip.chip_id = 0xabcd;
+    }
+    sio.control = 0x88;
+    sio.remaining = 10998;
+    const bytes = try encode(a, core);
+    defer a.free(bytes);
+    core.* = try Core.init(.gba, &rom);
+    try decode(a, core, bytes);
+    const restored = &core.gba.bus.sio;
+    try std.testing.expectEqual(@as(u8, 0x88), restored.control);
+    try std.testing.expectEqual(@as(u16, 10998), restored.remaining);
+    try std.testing.expect(restored.battlechip != null);
+    try std.testing.expectEqual(@import("gba/battlechip.zig").BattleChip.Flavor.progress, restored.battlechip.?.flavor);
+    try std.testing.expectEqual(@as(i8, 3), restored.battlechip.?.state);
+    try std.testing.expectEqual(@as(u16, 0x1234), restored.battlechip.?.data[0]);
+    try std.testing.expectEqual(@as(u16, 0xabcd), restored.battlechip.?.chip_id);
+}
+
+test "v18 snapshot round trips Game Boy Player state" {
+    const a = std.testing.allocator;
+    const rom = [_]u8{ 0, 0, 0, 0 };
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    core.* = try Core.init(.gba, &rom);
+    try core.attachGameBoyPlayer();
+    if (core.gba.bus.sio.gbp) |*gbp| {
+        gbp.tx_position = 9;
+        gbp.rumble = true;
+    }
+    const bytes = try encode(a, core);
+    defer a.free(bytes);
+    core.* = try Core.init(.gba, &rom);
+    try decode(a, core, bytes);
+    const gbp = core.gba.bus.sio.gbp orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u8, 9), gbp.tx_position);
+    try std.testing.expect(gbp.rumble);
+    try std.testing.expect(core.rumble());
 }

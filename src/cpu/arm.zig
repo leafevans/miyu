@@ -1,24 +1,23 @@
 // SPDX-License-Identifier: MPL-2.0
-//! ARM7TDMI interpreter. r15 holds the next fetch address between steps.
-//! The bus supplies instruction fetch and data accessors; unsupported
-//! operations and illegal bank switches return `error.UnsupportedInstruction`.
+//! ARM7TDMI interpreter. r15 holds the next fetch address between steps. The
+//! bus supplies fetch and data accessors; unsupported ops and illegal bank
+//! switches return `error.UnsupportedInstruction`.
 const std = @import("std");
 const Cpu = @This();
-/// The 16 architectural registers; r13, r14 and r15 are SP, LR and PC.
+/// The 16 architectural registers; r13/14/15 are SP/LR/PC.
 r: [16]u32 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x03007f00, 0, 0x08000000 },
-/// Current program status register: condition flags, interrupt masks and mode.
+/// Current program status register: flags, interrupt masks and mode.
 cpsr: u32 = 0x1f,
-/// Saved status register for each banked exception mode.
+/// Saved status register per banked exception mode.
 saved: [6]u32 = @splat(0),
-/// Banked SP and LR per mode, indexed by `bank()`: 0 User/System, 1 FIQ, 2 IRQ,
-/// 3 Supervisor, 4 Abort and 5 Undefined.
+/// Banked SP/LR per mode, indexed by `bank()`: 0 User/System, 1 FIQ, 2 IRQ,
+/// 3 Supervisor, 4 Abort, 5 Undefined.
 banks: [6][2]u32 = .{ .{ 0, 0 }, .{ 0, 0 }, .{ 0x03007fa0, 0 }, .{ 0x03007fe0, 0 }, .{ 0, 0 }, .{ 0, 0 } },
-/// r8-r12 of the inactive FIQ bank; swapped with `r[8..13]` on every entry to
-/// or exit from FIQ mode.
+/// r8-r12 of the inactive FIQ bank; swapped with `r[8..13]` on FIQ entry/exit.
 inactive_high: [5]u32 = @splat(0),
 /// Set when an MSR clears the IRQ mask. The GBA bus consumes it to delay the
-/// next IRQ by the ARM7TDMI's interrupt-enable latency instead of vectoring
-/// before the instruction that follows the CPSR write.
+/// next IRQ by the interrupt-enable latency instead of vectoring before the
+/// instruction after the CPSR write.
 irq_unmasked: bool = false,
 
 const N: u32 = 1 << 31;
@@ -120,18 +119,17 @@ inline fn shift(s: *Cpu, x: u32, kind: u2, amount: u32, reg: bool, set: bool) u3
     };
 }
 
-// ARM7TDMI consumes one multiplier byte per internal cycle. Unsigned multiplies
-// terminate on zero high bytes; signed multiplies terminate on zero for a
-// positive multiplier and all ones for a negative one.
+// ARM7TDMI consumes one multiplier byte per internal cycle, terminating early
+// on zero high bytes (or all-ones for a negative signed multiplier).
 inline fn mulCycles(multiplier: u32, signed: bool, long: bool, accumulate: bool) u8 {
     const bits = if (signed and multiplier & N != 0) ~multiplier else multiplier;
     const extra: u8 = if (bits <= 0xff) 1 else if (bits <= 0xffff) 2 else if (bits <= 0xffffff) 3 else 4;
     return 1 + extra + @as(u8, @intFromBool(long)) + @as(u8, @intFromBool(accumulate));
 }
 
-// The ARM7TDMI multiplier is a Booth carry-save adder; when the multiply
-// starts early termination, the C flag is the final carry of that adder rather
-// than a property of the result. Ported from NanoBoyAdvance's MultiplyCarry.
+// ARM7TDMI's Booth multiplier: with early termination, C is the final adder
+// carry, not a property of the result. Ported from NanoBoyAdvance's
+// MultiplyCarry.
 inline fn mulFull(multiplier: u32, signed: bool) bool {
     const bits = if (signed and multiplier & N != 0) ~multiplier else multiplier;
     return bits > 0xffffff;
@@ -307,11 +305,31 @@ fn exception(s: *Cpu, mode: u32, vector: u32, link: u32) !void {
     s.r[15] = vector;
 }
 
-/// Takes the IRQ exception when CPSR does not mask interrupts: LR receives the
-/// return address and PC the vector at 0x18. Returns `error.UnsupportedInstruction`
-/// when the banked status registers cannot be switched.
+/// Takes the IRQ exception if CPSR doesn't mask it: LR gets the return address,
+/// PC the vector at 0x18. Errors `UnsupportedInstruction` if the banked status
+/// registers can't be switched.
 pub fn irq(s: *Cpu) !void {
     if (s.cpsr & 0x80 == 0) try s.exception(0x12, 0x18, s.r[15] +% 4);
+}
+
+/// Applies the state left by the HLE BIOS `SoftReset`: clears r0-r12, installs
+/// IRQ/Supervisor stacks, keeps the user SP/LR bank, clears flags and resumes
+/// at `target` in System mode.
+pub fn softReset(s: *Cpu, target: u32) void {
+    const current: usize = bank(s.cpsr) catch 0;
+    if (current == 1) std.mem.swap([5]u32, s.r[8..13], &s.inactive_high);
+    if (current != 0) {
+        s.banks[current] = s.r[13..15].*;
+        s.r[13..15].* = s.banks[0];
+    }
+    @memset(s.r[0..13], 0);
+    s.banks[2] = .{ 0x03007fa0, 0 };
+    s.banks[3] = .{ 0x03007fe0, 0 };
+    s.saved[2] = 0;
+    s.saved[3] = 0;
+    s.cpsr = 0x1f;
+    s.r[15] = target;
+    s.irq_unmasked = false;
 }
 
 fn undef(s: *Cpu) !u8 {
@@ -339,6 +357,7 @@ fn swi(s: *Cpu, bus: anytype, id: u8) !u8 {
         try s.exception(0x13, 8, s.r[15]);
         return 3;
     }
+    if (@hasDecl(@TypeOf(bus.*), "swiWithCpu")) return bus.swiWithCpu(s, id);
     if (@hasDecl(@TypeOf(bus.*), "swi")) return bus.swi(id, s.r[0..4]);
     return unsupported;
 }

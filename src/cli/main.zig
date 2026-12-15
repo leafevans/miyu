@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Headless CLI: parse options, prepare cartridge images and run a fixed number
-//! of frames before writing snapshots, battery data or a PPM frame.
+//! Headless CLI: parse options, prepare cartridge images, run a fixed number of
+//! frames, then write snapshots, battery data or a PPM frame.
 //!
-//! Every path is borrowed from the argument arena. The core lives on the heap
-//! because a machine contains several hundred kilobytes of embedded RAM.
+//! Paths are borrowed from the argument arena. The core lives on the heap since
+//! a machine embeds several hundred kilobytes of RAM.
 const std = @import("std");
 const miyu = @import("miyu");
 const Options = @import("options.zig").Options;
@@ -31,9 +31,12 @@ pub fn main(init: std.process.Init) !void {
     const tilt = opts.tilt;
     const gyro = opts.gyro;
     const solar = opts.solar;
+    const palette = opts.palette;
+    const wav_path = opts.wav_path;
+    const avi_path = opts.avi_path;
     const replay = input != null;
     const cwd = std.Io.Dir.cwd();
-    const source = try cwd.readFileAlloc(init.io, opts.rom_path, arena, .limited(32 * 1024 * 1024 + 1));
+    const source = try cwd.readFileAlloc(init.io, opts.rom_path, arena, .limited(64 * 1024 * 1024 + 1));
     const rom = if (patch_path) |path| try miyu.Patch.apply(arena, source, try cwd.readFileAlloc(init.io, path, arena, .limited(64 * 1024 * 1024))) else source;
     const core = try arena.create(miyu.Core);
     if (bios_path) |path| {
@@ -83,6 +86,7 @@ pub fn main(init: std.process.Init) !void {
     if (tilt) |xy| core.setTilt(xy[0], xy[1]);
     if (gyro) |rate| core.setGyro(rate);
     if (solar) |light| core.setSolar(light);
+    if (palette) |colors| try core.setDmgPalette(colors);
     if (rtc_time) |t| {
         if (loaded_size == null and state_in == null) try core.setRtcTime(t);
     }
@@ -90,6 +94,10 @@ pub fn main(init: std.process.Init) !void {
         const reader = if (core.gba.bus.reader) |*device| device else return error.ExpectedEReader;
         if (!reader.queueCard(try cwd.readFileAlloc(init.io, path, arena, .limited(5457)))) return error.InvalidCard;
     }
+    var wav_recorder: ?miyu.WavRecorder = null;
+    if (wav_path != null) wav_recorder = miyu.WavRecorder.init(arena);
+    var avi_recorder: ?miyu.AviRecorder = null;
+    if (avi_path != null) avi_recorder = miyu.AviRecorder.init(arena);
     const origin = if (model == .gba) core.gba.cycles / 280896 * 280896 else 0;
     var next: u32 = 0;
     if (input) |events_text| {
@@ -103,14 +111,33 @@ pub fn main(init: std.process.Init) !void {
             if (model == .gba and at != 0) {
                 const cycle = origin + @as(u64, at - 1) * 280896 + 160 * 1232;
                 while (core.gba.cycles < cycle) _ = try core.step();
-            } else for (next..at) |_| _ = try core.runFrame();
+                try captureAudio(core, &wav_recorder);
+            } else for (next..at) |_| {
+                _ = try core.runFrame();
+                try captureFrame(core, &avi_recorder, &wav_recorder);
+            }
             core.setKeys(try std.fmt.parseInt(u16, event[sep + 1 ..], 16));
             next = at;
         }
     }
     if (replay and model == .gba) {
-        while (core.gba.cycles < origin + @as(u64, count) * 280896) _ = try core.runFrame();
-    } else for (next..count) |_| _ = try core.runFrame();
+        while (core.gba.cycles < origin + @as(u64, count) * 280896) {
+            _ = try core.runFrame();
+            try captureFrame(core, &avi_recorder, &wav_recorder);
+        }
+    } else for (next..count) |_| {
+        _ = try core.runFrame();
+        try captureFrame(core, &avi_recorder, &wav_recorder);
+    }
+    if (wav_recorder) |*recorder| {
+        try captureAudio(core, &wav_recorder);
+        const wav = try recorder.encode(arena);
+        try cwd.writeFile(init.io, .{ .sub_path = wav_path.?, .data = wav });
+    }
+    if (avi_recorder) |*recorder| {
+        const avi = try recorder.encode(arena);
+        try cwd.writeFile(init.io, .{ .sub_path = avi_path.?, .data = avi });
+    }
     if (exported) |path| {
         const format: miyu.SharkPort.Format = if (std.ascii.endsWithIgnoreCase(path, ".gsv")) .gsv else if (std.ascii.endsWithIgnoreCase(path, ".sps") or std.ascii.endsWithIgnoreCase(path, ".xps")) .sps else return error.InvalidSaveFormat;
         const encoded = try miyu.SharkPort.encode(arena, format, rom, core.gba.bus.save.bytes());
@@ -130,5 +157,21 @@ pub fn main(init: std.process.Init) !void {
         const end = header.len + frame.pixels.len * 3;
         frame.rgb24(data[header.len..end]);
         try cwd.writeFile(init.io, .{ .sub_path = path, .data = data[0..end] });
+    }
+}
+
+fn captureFrame(core: *miyu.Core, video: *?miyu.AviRecorder, audio: *?miyu.WavRecorder) !void {
+    if (video.*) |*recorder| try recorder.append(core.frame());
+    try captureAudio(core, audio);
+}
+
+fn captureAudio(core: *miyu.Core, recorder: *?miyu.WavRecorder) !void {
+    if (recorder.* == null) return;
+    var buffer: [4096][2]i16 = undefined;
+    while (true) {
+        const frames = core.drainAudio(&buffer);
+        if (frames == 0) break;
+        try recorder.*.?.append(buffer[0..frames]);
+        if (frames < buffer.len) break;
     }
 }

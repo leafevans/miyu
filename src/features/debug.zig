@@ -5,16 +5,43 @@
 //! borrowed and must outlive the debugger.
 const std = @import("std");
 const Core = @import("../core.zig").Core;
+const Symbols = @import("symbols.zig").Symbols;
 const Self = @This();
 
 core: *Core,
+/// Optional ELF symbol table borrowed from the caller.
+symbols: ?*const Symbols = null,
 points: [32]u32 = undefined,
 count: usize = 0,
+watchpoints: [max_watchpoints]Watchpoint = undefined,
+watch_count: usize = 0,
+watch_before: [max_watchpoints][max_watch_bytes]u8 = undefined,
+/// First byte changed by the most recent step, if any.
+watch_hit: ?u32 = null,
+
+pub const max_watchpoints = 16;
+pub const max_watch_bytes = 32;
+/// A contiguous byte range sampled at instruction boundaries. Watchpoints
+/// detect changes made by a step; transient accesses that restore the same
+/// bytes before the instruction ends are not observable this way.
+pub const Watchpoint = struct { address: u32, length: u8 };
 
 /// Creates a debugger over a borrowed core. The caller keeps ownership and must
 /// not free the core while the debugger is in use.
 pub fn init(core: *Core) Self {
     return .{ .core = core };
+}
+
+/// Attaches an ELF symbol table to trace/disassembly lookup. The caller keeps
+/// ownership and must keep it alive while the debugger uses it.
+pub fn setSymbols(self: *Self, symbols: ?*const Symbols) void {
+    self.symbols = symbols;
+}
+
+/// Returns the symbol name covering `addr`, if any.
+pub fn symbolAt(self: *const Self, addr: u32) ?[]const u8 {
+    const symbols = self.symbols orelse return null;
+    return symbols.nameAt(addr);
 }
 
 /// Copy of either CPU's register file, tagged with the active model.
@@ -39,6 +66,15 @@ pub fn peek(self: *const Self, addr: u32) u8 {
         .gb => |*m| m.bus.read(@truncate(addr)),
         .gba => |*m| m.bus.read8(addr),
     };
+}
+
+/// Writes one byte through the CPU byte map. GBA IO and save accesses keep
+/// their normal side effects; this is a debugger poke, not a raw memory map.
+pub fn poke(self: *Self, addr: u32, value: u8) void {
+    switch (self.core.*) {
+        .gb => |*m| m.bus.write(@truncate(addr), value),
+        .gba => |*m| m.bus.write8(addr, value),
+    }
 }
 
 fn index(self: *const Self, addr: u32) ?usize {
@@ -67,6 +103,52 @@ pub fn removeBreakpoint(self: *Self, addr: u32) bool {
     return true;
 }
 
+/// Adds a byte-range change watchpoint (`length` 1..32, must stay in the
+/// address space). Errors: `InvalidWatchpointLength`, `InvalidAddress`,
+/// `WatchpointsFull`.
+pub fn addWatchpoint(self: *Self, addr: u32, length: u8) !void {
+    if (length == 0 or length > max_watch_bytes) return error.InvalidWatchpointLength;
+    const end = @as(u64, addr) + length;
+    if (self.core.* == .gb and end > 0x10000) return error.InvalidAddress;
+    if (end > @as(u64, 1) << 32) return error.InvalidAddress;
+    if (self.watch_count == max_watchpoints) return error.WatchpointsFull;
+    self.watchpoints[self.watch_count] = .{ .address = addr, .length = length };
+    self.watch_count += 1;
+}
+
+/// Removes all change watchpoints and clears the last hit.
+pub fn clearWatchpoints(self: *Self) void {
+    self.watch_count = 0;
+    self.watch_hit = null;
+}
+
+fn captureWatch(self: *Self) void {
+    for (self.watchpoints[0..self.watch_count], 0..) |watch, wi| {
+        for (0..watch.length) |i| {
+            self.watch_before[wi][i] = self.peek(watch.address + @as(u32, @intCast(i)));
+        }
+    }
+}
+
+fn checkWatch(self: *Self) void {
+    self.watch_hit = null;
+    for (self.watchpoints[0..self.watch_count], 0..) |watch, wi| {
+        for (0..watch.length) |i| {
+            const address = watch.address + @as(u32, @intCast(i));
+            if (self.peek(address) != self.watch_before[wi][i]) {
+                self.watch_hit = address;
+                return;
+            }
+        }
+    }
+}
+
+fn advance(self: *Self) !void {
+    self.captureWatch();
+    _ = try self.core.step();
+    self.checkWatch();
+}
+
 /// A debugger snapshot: register copies, elapsed dots and the next instruction.
 pub const Trace = struct {
     /// Copy of the CPU registers at capture time.
@@ -75,6 +157,8 @@ pub const Trace = struct {
     cycles: u64,
     /// Disassembly of the next fetch; its text() borrows this field.
     instruction: Instruction,
+    /// ELF symbol containing the next fetch PC, when a symbol table is loaded.
+    symbol: ?[]const u8 = null,
 };
 
 /// Returns the current registers, dot count and disassembly of the next fetch
@@ -86,26 +170,30 @@ pub fn trace(self: *const Self) Trace {
             inline else => |*m| m.cycles,
         },
         .instruction = self.disassemble(self.core.pc()),
+        .symbol = self.symbolAt(self.core.pc()),
     };
 }
 
 /// Steps once and returns the pre-step snapshot, ignoring a breakpoint at the
-/// current PC. Errors from Core.step are propagated.
+/// current PC. Sets `watch_hit` when a change watchpoint fired. Errors from
+/// Core.step are propagated.
 pub fn step(self: *Self) !Trace {
     const before = self.trace();
-    _ = try self.core.step();
+    try self.advance();
     return before;
 }
 
 /// Outcome of run or runTraced: why it stopped, how many steps ran and the PC
 /// that was checked when it stopped.
 pub const Stop = struct {
-    /// Breakpoint or budget, whichever the check reached first.
-    reason: enum { breakpoint, budget },
+    /// Breakpoint, change watchpoint or budget, whichever the check reached first.
+    reason: enum { breakpoint, watchpoint, budget },
     /// Number of completed Core.step calls in this run.
     steps: usize,
     /// PC inspected at the stop; that instruction has not run yet.
     pc: u32,
+    /// First changed watched address when `reason == .watchpoint`.
+    watch: ?u32 = null,
 };
 
 /// Runs until a breakpoint or until `budget` steps have run, without recording a
@@ -114,10 +202,11 @@ pub fn run(self: *Self, budget: usize) !Stop {
     return self.runTraced(budget, &.{});
 }
 
-/// Records the first min(out.len, steps) snapshots. Each Core.step costs
-/// one unit even in HALT. A breakpoint wins ties with budget exhaustion.
-/// Entries past the stop stay untouched, and Core.step errors propagate.
+/// Records the first min(out.len, steps) snapshots; each step costs one unit
+/// even in HALT. A breakpoint wins ties with budget exhaustion. Entries past
+/// the stop stay untouched; step errors propagate.
 pub fn runTraced(self: *Self, budget: usize, out: []Trace) !Stop {
+    self.watch_hit = null;
     var n: usize = 0;
     while (true) : (n += 1) {
         const pc = self.core.pc();
@@ -126,16 +215,17 @@ pub fn runTraced(self: *Self, budget: usize, out: []Trace) !Stop {
         if (n < out.len) {
             out[n] = try self.step();
         } else {
-            _ = try self.core.step();
+            try self.advance();
         }
+        if (self.watch_hit) |address| return .{ .reason = .watchpoint, .steps = n + 1, .pc = self.core.pc(), .watch = address };
     }
 }
 
 /// One decoded instruction: fetch address, ISA, width and formatted text. The
-/// text buffer is inline, so a copied Instruction keeps its text; text() borrows
-/// the value and is invalidated when the instruction is decoded again.
+/// text buffer is inline, so a copied Instruction keeps its text; `text()`
+/// borrows the value and is invalidated on re-decode.
 pub const Instruction = struct {
-    /// Logical address used for decoding; GB addresses are masked to 16 bits.
+    /// Logical decode address; GB addresses are masked to 16 bits.
     address: u32,
     /// Instruction set selected from the current CPU mode.
     isa: enum { sm83, arm, thumb },
@@ -146,8 +236,8 @@ pub const Instruction = struct {
     buffer: [64]u8 = undefined,
     len: usize = 0,
 
-    /// Returns the mnemonic and operands in the inline buffer. The slice borrows
-    /// this instruction and is invalidated when it is decoded again or destroyed.
+    /// Mnemonic and operands in the inline buffer; invalidated on re-decode or
+    /// destroy.
     pub fn text(self: *const Instruction) []const u8 {
         return self.buffer[0..self.len];
     }
@@ -157,9 +247,9 @@ pub const Instruction = struct {
     }
 };
 
-/// Uses the current CPU mode. Decodes common loads, arithmetic and control
-/// flow; preserves other encodings as data with their actual fetch width.
-/// Decoding uses only byte reads, so GBA save and GPIO registers are not clocked.
+/// Decodes in the current CPU mode: common loads, arithmetic and control flow;
+/// other encodings stay as data with their real width. Byte reads only, so GBA
+/// save/GPIO registers aren't clocked.
 pub fn disassemble(self: *const Self, addr: u32) Instruction {
     var ins: Instruction = switch (self.core.*) {
         .gb => .{ .address = addr & 0xffff, .isa = .sm83, .size = gbSize(self.peek(addr)) },
@@ -315,4 +405,41 @@ test "GBA byte view preserves EEPROM and decodes both modes" {
     core.gba.cpu.cpsr |= 32;
     try std.testing.expectEqualStrings("b 0x08000008", dbg.disassemble(0x08000008).text());
     try std.testing.expectEqualStrings(".hword 0x0000", dbg.disassemble(0x0800000a).text());
+}
+
+test "change watchpoints stop on the instruction that modifies watched bytes" {
+    var rom: [0x150]u8 = @splat(0);
+    // ld a,$42; ld ($c000),a; ld a,$43; ld ($c001),a; jr -2
+    @memcpy(rom[0x100..0x10c], &[_]u8{ 0x3e, 0x42, 0xea, 0x00, 0xc0, 0x3e, 0x43, 0xea, 0x01, 0xc0, 0x18, 0xfe });
+    var core = try Core.init(.gb, &rom);
+    var dbg = init(&core);
+    try std.testing.expectError(error.InvalidWatchpointLength, dbg.addWatchpoint(0xc000, 0));
+    try std.testing.expectError(error.InvalidAddress, dbg.addWatchpoint(0xffff, 2));
+    try dbg.addWatchpoint(0xc000, 2);
+    const stop = try dbg.run(10);
+    try std.testing.expect(stop.reason == .watchpoint and stop.steps == 2 and stop.pc == 0x105);
+    try std.testing.expectEqual(@as(?u32, 0xc000), stop.watch);
+    try std.testing.expect(dbg.watch_hit.? == 0xc000 and dbg.peek(0xc000) == 0x42);
+    try std.testing.expectEqual(@as(u8, 0x42), dbg.peek(0xc000));
+    try std.testing.expectEqual(@as(u8, 0x42), core.gb.bus.wram[0]);
+    // Next step changes the same watched range at its second byte.
+    const next = try dbg.run(2);
+    try std.testing.expect(next.reason == .watchpoint and next.steps == 2 and next.watch.? == 0xc001);
+    dbg.clearWatchpoints();
+    const after = try dbg.run(100);
+    try std.testing.expect(after.reason == .budget);
+}
+
+test "debugger traces expose the ELF symbol covering the next PC" {
+    const rom = [_]u8{ 0, 0, 0xa0, 0xe3 };
+    var core = try Core.init(.gba, &rom);
+    var entries = [_]@import("symbols.zig").Entry{.{ .address = 0x08000000, .size = 4, .name = "main" }};
+    var bytes: [0]u8 = .{};
+    var symbols: Symbols = .{ .bytes = bytes[0..], .entries = entries[0..] };
+    var dbg = init(&core);
+    dbg.setSymbols(&symbols);
+    try std.testing.expectEqualStrings("main", dbg.symbolAt(0x08000002).?);
+    try std.testing.expectEqualStrings("main", dbg.trace().symbol.?);
+    dbg.setSymbols(null);
+    try std.testing.expect(dbg.trace().symbol == null);
 }

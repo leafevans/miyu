@@ -1,18 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
 //! GameShark, Game Genie, CodeBreaker and Action Replay cheat sets for GB/GBC
-//! and GBA. One platform per set: no code runs as an execution hook, and static
-//! patches reach a caller-owned ROM copy through patchRom before Core.init. GBA
-//! IO writes, PAR slowdown, disable commands, game ID checks and conditional
-//! ROM patches are unsupported.
+//! and GBA. One platform per set; no code runs as an execution hook, and static
+//! patches reach a caller-owned ROM copy via patchRom before Core.init. GBA
+//! static IO writes go through the IO bus. Unsupported: PAR slowdown, disable
+//! commands, game ID checks, execution hooks, conditional ROM patches.
 const cipher = @import("codes.zig");
 const std = @import("std");
 const Core = @import("../core.zig").Core;
 const Self = @This();
 
-/// Cheat text syntax, one format per line. `gb_gameshark`, `game_genie`,
-/// `gb_vba` and `gb_codebreaker` decode GB codes; the GBA formats are
-/// `codebreaker`, `gameshark` and `action_replay`. The `_raw` GameShark and
-/// Action Replay variants skip TEA decryption.
+/// Cheat text syntax, one format per line. `gb_*` formats decode GB; `_raw`
+/// variants skip TEA decryption.
 pub const Format = enum { gb_gameshark, game_genie, codebreaker, gameshark, gameshark_raw, action_replay, action_replay_raw, gb_vba, gb_codebreaker };
 const Op = enum { write, add, bit_or, bit_and, eq, ne, gt, lt, le, ge, signed_lt, signed_gt, bits, keys, never, jump, pointer, patch, bank };
 const Code = struct {
@@ -27,6 +25,8 @@ const Code = struct {
     button: bool = false,
     continuation: bool = false,
     block_span: bool = false,
+    /// Static PAR v3 IO-register write (address in 0x04000000..0x04000400).
+    io: bool = false,
 };
 const Pending = struct {
     format: Format,
@@ -39,30 +39,29 @@ const Pending = struct {
 /// Decoded operations in load order; only `codes[0..len]` are live.
 codes: [256]Code = undefined,
 len: usize = 0,
-/// Set once any line selected a GB format; mixing GB and GBA is rejected.
+/// True once any line selected a GB format; mixing GB and GBA is rejected.
 gb: bool = false,
-/// Host activator state for button-activated codes; see setButton.
+/// Host activator state for button-activated codes (see setButton).
 button: bool = false,
-/// Current GBA GameShark key, replaced by a DEADFACE master code.
+/// Current GBA GameShark key; replaced by a DEADFACE master code.
 gsa: cipher.Key = cipher.gsa,
-/// Current GBA Action Replay key, replaced by a DEADFACE master code.
+/// Current GBA Action Replay key; replaced by a DEADFACE master code.
 par: cipher.Key = cipher.par,
 /// CodeBreaker cipher state, installed by a type-9 master code.
 breaker: ?cipher.Breaker = null,
-/// A multi-line code waiting for its remaining lines.
+/// A multi-line code awaiting its remaining lines.
 pending: ?Pending = null,
 /// Index of the open conditional block, or null outside one.
 block: ?usize = null,
 
-/// Gates button-activated codes; they run only while the host reports the
-/// activator held.
+/// Gates button-activated codes; they run only while the activator is held.
 pub fn setButton(self: *Self, pressed: bool) void {
     self.button = pressed;
 }
 
-/// Replaces the set atomically. Blank lines and `#` comments are ignored; a
-/// malformed, unsupported or unfinished line returns its decode error
-/// (including `error.IncompleteCode`) and leaves the previous set live.
+/// Replaces the set atomically. Blank lines and `#` comments are skipped; any
+/// malformed, unsupported or unfinished line returns its decode error (or
+/// `error.IncompleteCode`) and keeps the previous set live.
 pub fn load(self: *Self, format: Format, text: []const u8) !void {
     var next: Self = .{};
     var lines = std.mem.tokenizeAny(u8, text, "\r\n");
@@ -74,10 +73,10 @@ pub fn load(self: *Self, format: Format, text: []const u8) !void {
     self.* = next;
 }
 
-/// Appends one physical line, keeping earlier accepted lines. A code split
-/// across lines stays pending and inactive until closed; mixing platforms or
-/// starting another format while pending returns `error.MixedPlatforms` or
-/// `error.IncompleteCode`, and other decode errors keep the earlier lines.
+/// Appends one physical line, keeping earlier accepted lines. A multi-line code
+/// stays pending/inactive until closed; mixing platforms or starting another
+/// format while pending errors (`MixedPlatforms`/`IncompleteCode`), and other
+/// decode errors keep earlier lines.
 pub fn add(self: *Self, format: Format, text: []const u8) !void {
     const line = std.mem.trim(u8, text, " \t\r\n");
     const gb = switch (format) {
@@ -154,7 +153,10 @@ fn push(self: *Self, c: Code) !void {
         .patch, .jump, .keys, .never => {},
         .pointer => try check(c.address, 4),
         else => {
-            try check(c.address, c.width);
+            if (c.io) {
+                if (c.address < 0x04000000 or c.address >= 0x04000400) return error.UnsupportedAddress;
+                if (c.address % c.width != 0) return error.UnalignedAddress;
+            } else try check(c.address, c.width);
             if (c.op == .write) {
                 if (c.repeat == 0 or c.repeat > 65536 or c.step % c.width != 0) return error.InvalidRange;
                 const last = @as(u64, c.address) + @as(u64, c.step) * (c.repeat - 1) + c.width - 1;
@@ -279,7 +281,8 @@ fn replay(self: *Self, format: Format, a: u32, b: u32) !void {
             else => return error.UnsupportedCode,
         }
     }
-    if (a & 0x01000000 != 0 or b == 0x001dc0de) return error.UnsupportedCode;
+    if (a & 0x01000000 != 0 and (a & 0xfe000000) != 0xc6000000) return error.UnsupportedCode;
+    if (b == 0x001dc0de) return error.UnsupportedCode;
     const action = a >> 30;
     const width = @as(u8, 1) << @as(u2, @truncate(a >> 25));
     const value = b & switch (width) {
@@ -289,8 +292,8 @@ fn replay(self: *Self, format: Format, a: u32, b: u32) !void {
     };
     var c: Code = .{ .address = parAddr(a), .width = width, .value = value };
     const cond = (a >> 27) & 7;
-    if (action == 3) return error.UnsupportedCode;
     if (cond != 0) {
+        if (action == 3) return error.UnsupportedCode;
         const ops = [_]Op{ .never, .eq, .ne, .signed_lt, .signed_gt, .lt, .gt, .bits };
         c.op = if (width > 4) .never else ops[cond];
         c.repeat = action + 1;
@@ -302,8 +305,8 @@ fn replay(self: *Self, format: Format, a: u32, b: u32) !void {
             return;
         }
     } else {
-        if (width > 4) return error.UnsupportedCode;
-        const extra = if (width < 4) b >> @intCast(width * 8) else 0;
+        if (action != 3 and width > 4) return error.UnsupportedCode;
+        const extra = if (action != 3 and width < 4) b >> @intCast(width * 8) else 0;
         switch (action) {
             0 => {
                 c.repeat = extra + 1;
@@ -313,7 +316,22 @@ fn replay(self: *Self, format: Format, a: u32, b: u32) !void {
                 c.op = .pointer;
                 c.step = extra * width;
             },
-            else => c.op = .add,
+            2 => c.op = .add,
+            3 => {
+                // PAR3_BASE_OTHER: static GBA IO write. 0xC6/0xC7 select a
+                // one- or two-byte operand and the low 24 bits are the offset.
+                c.io = true;
+                c.op = .write;
+                c.address = 0x04000000 | (a & 0x00ffffff);
+                c.width = @intCast(((a >> 24) & 1) + 1);
+                c.value = b & switch (c.width) {
+                    1 => @as(u32, 0xff),
+                    else => @as(u32, 0xffff),
+                };
+                c.repeat = 1;
+                c.step = 0;
+            },
+            else => unreachable,
         }
     }
     try self.push(c);
@@ -566,4 +584,14 @@ test "DEADFACE wraps both tables and keeps device keys independent" {
     try std.testing.expectEqual(cipher.Key{ 0xdcbda8af, 0x2809f4fb, 0xb5968188, 0x54352027 }, set.gsa);
     try std.testing.expectEqual(cipher.Key{ 0xfc9ccb86, 0xda7aa964, 0xdf7fae69, 0x20c0efaa }, set.par);
     try std.testing.expectError(error.InvalidRange, set.load(.codebreaker, "52fffffe 0002"));
+}
+
+test "PAR v3 static IO opcodes write the GBA IO page and reject out-of-page offsets" {
+    var set: Self = .{};
+    var core = try Core.init(.gba, "test");
+    // 0xC7 selects a two-byte IO write at 0x04000204 (WAITCNT).
+    try set.load(.action_replay_raw, "C7000204 00004018");
+    set.apply(&core);
+    try std.testing.expectEqual(@as(u16, 0x4018), core.gba.bus.read16(0x04000204));
+    try std.testing.expectError(error.UnsupportedAddress, set.load(.action_replay_raw, "C6FFFFFC 00000001"));
 }

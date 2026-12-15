@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 //! GB bus regression tests: timer, serial, DMA/HDMA, RTC, post-boot I/O,
-//! KEY1/STOP, cartridge mappers and cartridge RAM behaviour.
+//! KEY1/STOP, cartridge mappers and cart RAM behaviour.
 //!
-//! The facade keeps only mapping, I/O dispatch, stepping and ticking, so these
-//! behaviour tests live beside the gb package modules. gb.zig references this
-//! file from its test block so both test-core and the full test run include it.
+//! Lives beside the gb package modules (referenced from gb.zig's test block) so
+//! both test-core and the full test run include it.
 const std = @import("std");
 const expect = std.testing.expect;
 const GB = @import("../gb.zig");
@@ -493,7 +492,7 @@ test "SGB JOYP protocol and MLT_REQ controller selection" {
     var rom: [0x8000]u8 = @splat(0);
     const bus = try std.testing.allocator.create(GB);
     defer std.testing.allocator.destroy(bus);
-    bus.* = try GB.initWithModes(&rom, false, false, true, null);
+    bus.* = try GB.initWithModes(&rom, false, false, true, false, null);
     try expect(bus.video.sgb.enabled);
     try expect(bus.read(0xff00) == 0xff); // both lines high: controller 1 reads $xF
     var p: [16]u8 = @splat(0);
@@ -536,7 +535,7 @@ test "SGB palette, attribute and MASK_EN pixels" {
     var rom: [0x8000]u8 = @splat(0);
     const bus = try std.testing.allocator.create(GB);
     defer std.testing.allocator.destroy(bus);
-    bus.* = try GB.initWithModes(&rom, false, false, true, null);
+    bus.* = try GB.initWithModes(&rom, false, false, true, false, null);
     sgbFillScreen(bus, 3);
     bus.video.write(0xff47, 0xe4); // BGP identity: DMG colour == tile index
     var p: [16]u8 = @splat(0);
@@ -607,7 +606,7 @@ test "SGB CHR_TRN and PCT_TRN capture the displayed screen" {
     var rom: [0x8000]u8 = @splat(0);
     const bus = try std.testing.allocator.create(GB);
     defer std.testing.allocator.destroy(bus);
-    bus.* = try GB.initWithModes(&rom, false, false, true, null);
+    bus.* = try GB.initWithModes(&rom, false, false, true, false, null);
     const v = &bus.video.vram[0];
     for (0..0x1000) |i| v[i] = @truncate((i * 37 + 11) & 0xff);
     for (0..18) |row| {
@@ -637,7 +636,7 @@ test "SGB DATA_SND, DATA_TRN, SOU_TRN, JUMP and control commands" {
     var rom: [0x8000]u8 = @splat(0);
     const bus = try std.testing.allocator.create(GB);
     defer std.testing.allocator.destroy(bus);
-    bus.* = try GB.initWithModes(&rom, false, false, true, null);
+    bus.* = try GB.initWithModes(&rom, false, false, true, false, null);
     const sgb = &bus.video.sgb;
     var p: [16]u8 = @splat(0);
     // DATA_SND into bank 0 0x1800-0x1FFF.
@@ -697,4 +696,42 @@ test "SGB DATA_SND, DATA_TRN, SOU_TRN, JUMP and control commands" {
     sgbRunFrames(bus, 5);
     try expect(sgb.sound.transfers == 1);
     try expect(sgb.sound.apu_data[0] == 0x00 and sgb.sound.apu_data[1] == 0xff);
+}
+
+test "header-CRC overrides repair MBC3 RTC and unlicensed board detection" {
+    // Header-CRC overrides: Pokemon Gold/Silver Spaceworld demo and PKJD.
+    // The four header bytes were solved so each 80-byte header hashes exactly.
+    var rom: [0x8000]u8 = @splat(0);
+    rom[0x147] = 0x13;
+    rom[0x104..0x108].* = .{ 0x2e, 0x05, 0x44, 0xa9 };
+    var rtc_bus = try init(&rom, false);
+    try expect(rtc_bus.hasClock());
+    try expect(rtc_bus.clockSize() != 0);
+
+    var pkjd_rom: [0x8000]u8 = @splat(0);
+    pkjd_rom[0x104..0x108].* = .{ 0x0e, 0xf5, 0xbe, 0xc8 };
+    const pkjd_bus = try init(&pkjd_rom, false);
+    try expect(pkjd_bus.unlicensed.kind == .pkjd);
+
+    var m161_rom: [0x8000]u8 = @splat(0);
+    m161_rom[0x104..0x108].* = .{ 0x5b, 0x8f, 0xfa, 0x44 };
+    const m161_bus = try init(&m161_rom, false);
+    try expect(m161_bus.mapper == .m161);
+}
+
+test "per-title GB color overrides apply to DMG/CGB-compat and SGB modes" {
+    const colors = @import("color_overrides.zig");
+    var rom: [0x8000]u8 = @splat(0);
+    // Solved header bytes matching gbcOverrides[0] (header CRC 0x00E9474B).
+    rom[0x104..0x108].* = .{ 0x41, 0x8b, 0x56, 0xcc };
+    const dmg_bus = try init(&rom, false);
+    try std.testing.expectEqualSlices(u16, &colors.gbc[0].colors, &dmg_bus.video.dmg_palette);
+    // Solved header bytes matching sgbOverrides[0] (CRC 0x03E3ED72).
+    rom[0x104..0x108].* = .{ 0x00, 0x41, 0xfe, 0xf3 };
+    const sgb_bus = try GB.initWithModes(&rom, false, false, true, false, null);
+    try std.testing.expectEqualSlices(u16, &colors.sgb[0].colors, &sgb_bus.video.dmg_palette);
+    // A header with no table entry keeps the grayscale default.
+    rom[0x104..0x108].* = .{ 0, 0, 0, 0 };
+    const plain = try init(&rom, false);
+    try std.testing.expectEqualSlices(u16, &@import("video.zig").default_dmg_colors, &plain.video.dmg_palette);
 }

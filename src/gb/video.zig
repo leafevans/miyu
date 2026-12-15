@@ -1,35 +1,68 @@
 // SPDX-License-Identifier: MPL-2.0
-//! GB/GBC PPU implementing the pixel FIFO and per-dot LCD timing. It owns VRAM,
-//! OAM, CGB palette RAM and the 160x144 BGR555 framebuffer that the caller reads.
-//! `tick` advances base-clock dots and returns pending VBlank and STAT IRQ bits.
+//! GB/GBC PPU with a pixel FIFO and per-dot LCD timing: owns VRAM, OAM, CGB
+//! palette RAM and the 160x144 BGR555 framebuffer. `tick` advances base-clock
+//! dots and returns pending VBlank/STAT IRQ bits.
 const Self = @This();
 const std = @import("std");
 const Sgb = @import("sgb.zig").Sgb;
 const expect = std.testing.expect;
 
+/// Four DMG shade colors (BGR555), lightest to darkest.
+pub const DmgPalette = [4]u16;
+/// Full DMG palette set: BG, OBJ palette 0 and OBJ palette 1 shades. Per-title
+/// colorization overrides supply all three.
+pub const DmgColors = [12]u16;
+/// Repeats a four-color tint across BG and both object palettes.
+pub fn expandDmgPalette(colors: DmgPalette) DmgColors {
+    return colors ++ colors ++ colors;
+}
+/// Grayscale output used unless the host selects another tint.
+pub const default_dmg_palette: DmgPalette = .{ 0x7fff, 0x56b5, 0x294a, 0 };
+pub const default_dmg_colors: DmgColors = expandDmgPalette(default_dmg_palette);
+/// A named DMG color preset and its BGR555 shades.
+pub const PalettePreset = struct { name: []const u8, colors: DmgPalette };
+/// DMG presets tint DMG output only; CGB palette RAM and SGB palette packets
+/// stay authoritative.
+pub const dmg_presets = [_]PalettePreset{
+    .{ .name = "Grayscale", .colors = .{ 0x7fff, 0x56b5, 0x294a, 0x0000 } },
+    .{ .name = "DMG Green", .colors = .{ 0x2691, 0x19a9, 0x1105, 0x04a3 } },
+    .{ .name = "GB Pocket", .colors = .{ 0x52d4, 0x4270, 0x2989, 0x10a3 } },
+    .{ .name = "GB Light", .colors = .{ 0x7fcf, 0x738b, 0x56c3, 0x39e0 } },
+};
+
+/// Looks up a named DMG palette, ignoring ASCII case.
+pub fn dmgPaletteByName(name: []const u8) ?DmgPalette {
+    for (dmg_presets) |preset| {
+        if (std.ascii.eqlIgnoreCase(preset.name, name)) return preset.colors;
+    }
+    return null;
+}
+
 cgb: bool = false,
-/// True when the hardware is a CGB even if `cgb` (CGB mode) is off. A CGB
-/// running a DMG-only cartridge in DMG compatibility mode keeps the CGB-only
-/// register behaviour: VBK reads back with bank 0, and BGPI/OBPI stay
-/// accessible and read bit 6 as one.
+/// True on CGB hardware even when `cgb` (CGB mode) is off. A DMG-only cart in
+/// compat mode keeps CGB-only register behavior: VBK reads back bank 0, and
+/// BGPI/OBPI stay accessible with bit 6 reading as one.
 cgb_hw: bool = false,
-/// BGR555 framebuffer, 160x144, with red in bits 0-4.
+/// DMG color set: host-selected tint or per-title override. Presentation
+/// option, not guest state, but snapshots preserve the live value.
+dmg_palette: DmgColors = default_dmg_colors,
+/// BGR555 framebuffer, 160x144, red in bits 0-4.
 pixels: [160 * 144]u16 = @splat(0x7fff),
-/// Two 8 KiB VRAM banks; DMG uses only bank 0.
+/// Two 8 KiB VRAM banks; DMG uses bank 0 only.
 vram: [2][8192]u8 = @splat(@splat(0)),
 /// VBK (FF4F) bit 0: the VRAM bank mapped to the CPU.
 bank: u8 = 0,
 oam: [160]u8 = @splat(0),
-/// CGB palette RAM: 64 bytes for BG and 64 for OBJ, as BGR555 byte pairs.
+/// CGB palette RAM: 64 bytes BG + 64 bytes OBJ, as BGR555 byte pairs.
 pal: [2][64]u8 = @splat(@splat(0xff)),
-/// BCPS and OCPS write index, including the auto-increment bit.
+/// BCPS/OCPS write index, including the auto-increment bit.
 index: [2]u8 = @splat(0),
 lcdc: u8 = 0x91,
-/// STAT bits 3-6 plus the coincidence flag; mode bits come from `busMode`.
+/// STAT bits 3-6 plus coincidence flag; mode bits come from `busMode`.
 stat: u8 = 4,
 scy: u8 = 0,
 scx: u8 = 0,
-/// Internal LY; `ly` reports 153 for the first four dots of line 153 and 0 after.
+/// Internal LY; `ly` reports 153 for the first four dots of line 153, then 0.
 line: u8 = 0,
 lyc: u8 = 0,
 bgp: u8 = 0xfc,
@@ -40,7 +73,7 @@ wx: u8 = 0,
 window_y: u8 = 0,
 /// Set once LY reaches WY, keeping the window eligible for the rest of the frame.
 wy_match: bool = false,
-/// Dots elapsed in the current scanline, from 0 to 455.
+/// Dots elapsed in the current scanline, 0..455.
 dot: u16 = 0,
 /// Internal PPU mode 0-3; DMG bus reads use `busMode` instead.
 mode: u8 = 2,
@@ -54,16 +87,16 @@ x: u8 = 0,
 window: bool = false,
 /// Horizontal position inside the active window.
 window_x: u8 = 0,
-/// Dots the fetcher still stalls before it can produce the next pixel.
+/// Dots the fetcher still stalls before producing the next pixel.
 fetch_wait: u8 = 0,
 /// Background FIFO: eight pixels, each byte holding both bit-plane bits.
 fifo: [8]u8 = @splat(0),
-/// Pixels still valid in the FIFO before a new tile fetch.
+/// Valid pixels left in the FIFO before a new tile fetch.
 fifo_left: u8 = 0,
 /// CGB attribute byte of the tile currently in the FIFO.
 fifo_attr: u8 = 0,
-/// Super Game Boy state and its 256x224 border/window framebuffer. Inert
-/// unless `sgb.enabled` is set by Model.sgb; non-SGB machines never read it.
+/// Super Game Boy state and 256x224 border/window framebuffer. Inert unless
+/// `sgb.enabled` (Model.sgb).
 sgb: Sgb = .{},
 /// Index into `sprites` of the next OBJ whose fetch interrupts the BG fetcher.
 next_sprite: u8 = 0,
@@ -71,9 +104,9 @@ next_sprite: u8 = 0,
 last_tile: ?u8 = null,
 /// Previous level of the shared STAT interrupt line, for edge detection.
 stat_high: bool = false,
-/// Pending interrupt bits: VBlank in bit 0 and STAT in bit 1.
+/// Pending IRQ bits: VBlank in bit 0, STAT in bit 1.
 pending: u8 = 0,
-/// OAM indices of the up to ten sprites selected for this line, sorted by X.
+/// OAM indices of up to ten sprites selected for this line, sorted by X.
 sprites: [10]u8 = @splat(0),
 /// Number of entries used in `sprites`.
 count: u8 = 0,
@@ -82,8 +115,8 @@ fn ly(s: *const Self) u8 {
     return if (s.line == 153 and s.dot >= 4) 0 else s.line;
 }
 
-// DMG mode bits lag the internal IRQ sources. Read locks can assert
-// earlier than the corresponding write locks at the start of a mode.
+// DMG mode bits lag the internal IRQ sources: read locks can assert earlier
+// than the matching write locks at the start of a mode.
 fn busMode(s: *const Self) u8 {
     if (s.cgb) return s.mode;
     return switch (s.mode) {
@@ -185,8 +218,8 @@ fn updateStat(s: *Self) void {
     s.stat_high = high;
 }
 
-/// Advances the PPU by `cycles` base-clock dots and returns the interrupt bits
-/// raised (VBlank bit 0, STAT bit 1). The caller adds them to IF.
+/// Advances the PPU by `cycles` base-clock dots and returns raised IRQ bits
+/// (VBlank bit 0, STAT bit 1). The caller adds them to IF.
 pub fn tick(s: *Self, cycles: u8) u8 {
     var left: u16 = cycles;
     while (left != 0 and s.lcdc & 0x80 != 0) {
@@ -228,9 +261,8 @@ pub fn tick(s: *Self, cycles: u8) u8 {
             continue;
         }
         const end: u16 = if (s.dot < 4) 4 else 456;
-        // CGB hardware raises the OAM STAT source four dots before VBlank
-        // entry, even in DMG compatibility mode. The pre-trigger is skipped
-        // while the shared STAT line is already high (STAT blocking).
+        // CGB hardware raises the OAM STAT source four dots before VBlank entry
+        // even in DMG compat; skipped while the shared STAT line is already high.
         if (s.cgb_hw and s.line == 143 and s.dot < 452) {
             const step = @min(left, @min(end, 452) - s.dot);
             s.dot += step;
@@ -248,9 +280,8 @@ pub fn tick(s: *Self, cycles: u8) u8 {
             s.line += 1;
             if (s.line == 144) {
                 s.pending |= 1;
-                // Entering VBlank also fires the OAM STAT source once when the
-                // line was not already asserted; on CGB hardware that happened
-                // four dots earlier above, and this only refreshes a pending bit.
+                // Entering VBlank fires OAM STAT once if the line wasn't already
+                // asserted; on CGB hardware that happened above.
                 if (!s.stat_high and s.stat & 0x20 != 0) s.pending |= 2;
             }
             if (s.line == 154) {
@@ -300,9 +331,9 @@ fn color(s: *const Self, obj: bool, attr: u8, id: u8) u16 {
         const i = (attr & 7) * 8 + id * 2;
         return pal[i] | (@as(u16, pal[i + 1] & 0x7f) << 8);
     }
-    const gray = [_]u16{ 0x7fff, 0x56b5, 0x294a, 0 };
+    const palette_index: usize = if (obj) 4 + 4 * ((attr >> 4) & 1) else 0;
     const reg = if (obj) s.obp[(attr >> 4) & 1] else s.bgp;
-    return gray[(reg >> @intCast(id * 2)) & 3];
+    return s.dmg_palette[palette_index + ((reg >> @intCast(id * 2)) & 3)];
 }
 
 /// SGB window colour for a palette-mapped DMG colour index (0..3): the 8x8
@@ -593,4 +624,23 @@ test "CGB hardware raises the OAM STAT source four dots before VBlank" {
             try expect(s.tick(4) == 3 and s.line == 144 and s.dot == 0);
         }
     }
+}
+
+test "DMG tint palette maps all four shades and accepts named presets" {
+    var s: Self = .{};
+    s.bgp = 0xe4; // id 0..3 selects palette entry 0..3
+    s.dmg_palette = expandDmgPalette(.{ 0x1234, 0x2345, 0x3456, 0x0456 });
+    for (0..4) |id| try expect(s.color(false, 0, @intCast(id)) == s.dmg_palette[id]);
+    s.obp = .{ 0xe4, 0x1b }; // OBP1 id1 selects shade 2
+    try expect(s.color(true, 0x10, 1) == s.dmg_palette[8 + 2]);
+    try expect(dmgPaletteByName("dmg green").?[0] == 0x2691);
+    try expect(dmgPaletteByName("GB Pocket").?[3] == 0x10a3);
+    try expect(dmgPaletteByName("missing") == null);
+}
+
+test "DMG tint does not override CGB palette RAM" {
+    var s: Self = .{ .cgb = true, .cgb_hw = true, .dmg_palette = expandDmgPalette(.{ 1, 2, 3, 4 }) };
+    s.pal[0][2] = 0x20;
+    s.pal[0][3] = 0;
+    try expect(s.color(false, 0, 1) == 0x0020);
 }

@@ -21,6 +21,7 @@ def main():
         restored = root / "restored.state"
         for kind, size in (
             ("sram", 32768),
+            ("sram64", 65536),
             ("flash64", 65536),
             ("flash128", 131072),
             ("eeprom512", 512),

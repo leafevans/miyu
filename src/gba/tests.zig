@@ -3,14 +3,14 @@
 //! and repeat, video capture, timers, LCD/keypad, PPU scanlines and cartridge
 //! overrides/GPIO.
 //!
-//! The facade keeps only mapping, I/O dispatch, stepping and ticking, so these
-//! behaviour tests live beside the gba package modules. gba.zig references this
-//! file from its test block so both test-core and the full test run include it.
+//! Lives beside the gba package modules (referenced from gba.zig's test block)
+//! so both test-core and the full test run include it.
 const std = @import("std");
 const expect = std.testing.expectEqual;
 const init = @import("../gba.zig").init;
 const Cpu = @import("../cpu/arm.zig");
 const save = @import("save.zig");
+const VFame = @import("cart/vfame.zig").VFame;
 
 test "pipeline refill charges target N+S, then fetches sequentially" {
     var b = try init(&.{ 0xfe, 0xff, 0xff, 0xea }); // b .
@@ -399,4 +399,97 @@ test "tilt register window and rumble motor use cartridge GPIO" {
     try expect(true, b.gpio.rumble_motor);
     b.write16(0x080000c4, 0);
     try expect(false, b.gpio.rumble_motor);
+}
+
+test "HLE SoftReset restores BIOS stacks, clears top IWRAM and restarts at ROM" {
+    var rom: [0x200]u8 = @splat(0);
+    // ARM `swi #0` at 0x08000100.
+    std.mem.writeInt(u32, rom[0x100..0x104], 0xef000000, .little);
+    var b = try init(&rom);
+    var cpu: Cpu = .{};
+    cpu.cpsr = 0x1f;
+    cpu.r[15] = 0x08000100;
+    cpu.r[0..13].* = .{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 };
+    cpu.r[13] = 0x03007e00;
+    cpu.r[14] = 0xdeadbeef;
+    cpu.banks[2] = .{ 0x11111111, 0x22222222 };
+    cpu.saved[2] = 0x60000010;
+    cpu.banks[3] = .{ 0x33333333, 0x44444444 };
+    cpu.saved[3] = 0x800000d3;
+    cpu.irq_unmasked = true;
+    b.iwram[0x7df0] = 0x5a;
+    @memset(b.iwram[0x7e00..0x8000], 0xaa);
+    b.iwram[0x7ffa] = 0;
+    _ = try b.step(&cpu);
+    try expect(0x08000000, cpu.r[15]);
+    try expect(0x1f, cpu.cpsr);
+    for (cpu.r[0..13]) |value| try expect(0, value);
+    try expect(0x03007e00, cpu.r[13]);
+    try expect(0xdeadbeef, cpu.r[14]);
+    try expect(0x03007fa0, cpu.banks[2][0]);
+    try expect(0, cpu.banks[2][1]);
+    try expect(0, cpu.saved[2]);
+    try expect(0x03007fe0, cpu.banks[3][0]);
+    try expect(0, cpu.banks[3][1]);
+    try expect(0, cpu.saved[3]);
+    try expect(false, cpu.irq_unmasked);
+    try expect(0x5a, b.iwram[0x7df0]);
+    for (b.iwram[0x7e00..0x8000]) |value| try expect(0, value);
+}
+
+test "HLE SoftReset uses the EWRAM entry point when the BIOS flag is set" {
+    var rom: [0x200]u8 = @splat(0);
+    std.mem.writeInt(u32, rom[0x100..0x104], 0xef000000, .little);
+    var b = try init(&rom);
+    var cpu: Cpu = .{};
+    cpu.r[15] = 0x08000100;
+    b.iwram[0x7ffa] = 1;
+    _ = try b.step(&cpu);
+    try expect(0x02000000, cpu.r[15]);
+    try expect(0x1f, cpu.cpsr);
+    try expect(0, b.iwram[0x7ffa]);
+}
+
+test "VFame cart returns pattern data beyond ROM and remaps SRAM writes" {
+    var rom: [0x1000]u8 = @splat(0);
+    const init_sequence = [16]u8{ 0xb4, 0x00, 0x9f, 0xe5, 0x99, 0x10, 0xa0, 0xe3, 0x00, 0x10, 0xc0, 0xe5, 0xac, 0x00, 0x9f, 0xe5 };
+    @memcpy(rom[0x57..0x67], &init_sequence);
+    var bus = try init(&rom);
+    try std.testing.expect(bus.vfame != null);
+    const out16 = 0x08001234;
+    try expect(@as(u16, @truncate(VFame.patternValue(out16, 16))), bus.read16(out16));
+    try expect(VFame.patternValue(out16, 32), bus.read32(out16));
+    // Install SRAM mode 0 through the documented 0xFFF8..0xFFFC handshake.
+    for ([_]u8{ 0x99, 0x02, 0x05, 0x02, 0x03 }, 0..) |byte, i|
+        bus.write8(0x0e00fff8 + @as(u32, @intCast(i)), byte);
+    bus.write8(0x0e00fffe, 0);
+    bus.write8(0x0e001234, 0x5a);
+    try expect(0x5a, bus.save.bytes()[0x1234]);
+    try std.testing.expect(bus.save.kind == .sram);
+}
+
+test "64 MiB bootleg multicart maps the selected bank after the settle delay" {
+    const rom = try std.testing.allocator.alloc(u8, 0x4000000);
+    defer std.testing.allocator.free(rom);
+    @memset(rom, 0);
+    @memcpy(rom[0xac..0xb2], "AXVJ01");
+    rom[0x1000] = 0x22;
+    rom[0x2001000] = 0x11;
+    var bus = try init(rom);
+    try std.testing.expect(bus.multicart != null and bus.vfame == null and bus.save.kind == .sram);
+    try expect(@as(u8, 0x22), bus.read8(0x08001000));
+    bus.write8(0x0e000002, 0x10); // bank 1; schedules 300-cycle settle
+    bus.write8(0x0e000004, 0); // size 0x40 blocks = full 32 MiB window
+    try expect(@as(u16, 300), bus.multicart.?.settle);
+    try expect(@as(u8, 1), bus.multicart.?.bank);
+    bus.tick(255);
+    try expect(@as(u16, 45), bus.multicart.?.settle);
+    bus.tick(44);
+    try expect(@as(u16, 1), bus.multicart.?.settle);
+    try expect(@as(u8, 0x22), bus.read8(0x08001000));
+    bus.tick(1);
+    try expect(@as(u32, 0x2000000), bus.multicart.?.active_offset);
+    try expect(@as(u32, 0x2000000), bus.multicart.?.active_size);
+    try expect(@as(u8, 0x11), bus.read8(0x08001000));
+    try expect(@as(usize, 0x2000000), bus.activeRom().len);
 }

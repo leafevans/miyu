@@ -1,16 +1,24 @@
 // SPDX-License-Identifier: MPL-2.0
 //! GBA serial port: normal 8/32-bit, multi-player and UART modes in SIOCNT at
-//! 0x04000120..0x0400012B, the GPIO/RCNT pins and dispatch to the JoyBus port.
-//! No cable is attached, so normal transfers shift in ones; the host injects
-//! UART frames and drains the completed ones.
+//! 0x04000120..0x0400012B, GPIO/RCNT pins and JoyBus dispatch. With no cable,
+//! normal transfers shift in ones; the host injects UART frames and drains
+//! completed ones.
 const std = @import("std");
 const Self = @This();
+const BattleChip = @import("battlechip.zig").BattleChip;
+const GameBoyPlayer = @import("gameboyplayer.zig").GameBoyPlayer;
 // UART baud rates selected by SIOCNT bits 0-1.
 const uart_baud = [4]u32{ 9600, 38400, 57600, 115200 };
+// Multi-mode transfer cycles for one connected device, indexed by baud.
+const multi_cycles = [4]u16{ 63427, 16241, 10998, 5755 };
 
 /// True while a local multiplayer cable owns this port; multi-mode reads and
 /// writes then go through the cable scheduler.
 linked: bool = false,
+/// Optional Battle Chip Gate (or Progress/Beast Link variant) multi-mode device.
+battlechip: ?BattleChip = null,
+/// Optional Game Boy Player normal-32 serial device.
+gbp: ?GameBoyPlayer = null,
 /// One received byte per player slot in multi mode.
 multi: [8]u8 = @splat(0xff),
 /// SIODATA32, the 32-bit normal-mode shift register.
@@ -86,10 +94,9 @@ fn uartByte(self: *const Self, byte: u8) u8 {
     return if (self.control & 0x80 != 0) byte else byte & 0x7f;
 }
 
-/// Injects one received UART frame and returns true when the caller should
-/// raise the serial interrupt (IF bit 7), that is when the receive FIFO is full
-/// and IRQs are enabled. A frame arriving with the FIFO full sets the overrun
-/// flag; the call is ignored unless UART mode is active with reception enabled.
+/// Injects one received UART frame; true means the caller should raise the
+/// serial IRQ (FIFO full and IRQs enabled). A frame hitting a full FIFO sets
+/// the overrun flag; ignored unless UART mode is active with RX enabled.
 pub fn uartReceive(self: *Self, byte: u8) bool {
     if (!self.uartActive() or self.config & 8 == 0) return false;
     if (self.rx.len == self.capacity()) {
@@ -119,6 +126,25 @@ fn mode(self: *const Self) Mode {
     return @fromBackingInt(@intCast(@as(u2, @truncate(self.config >> 4))));
 }
 
+fn gateActive(self: *const Self) bool {
+    return self.battlechip != null and !self.linked and self.mode() == .multi;
+}
+
+fn gbpActive(self: *const Self) bool {
+    return self.gbp != null and !self.linked and self.mode() == .normal32;
+}
+
+fn updateGate(self: *Self) void {
+    if (!self.gateActive()) return;
+    // The gate's writeSIOCNT clears slave/ready and reports ready (master, id 0).
+    self.control = (self.control & ~@as(u8, 0x04)) | 0x08;
+    if (self.control & 0x80 == 0) {
+        self.remaining = 0;
+        return;
+    }
+    if (self.remaining == 0) self.remaining = multi_cycles[self.control & 3];
+}
+
 fn pins(self: *const Self) u8 {
     // GPIO inputs float high. Other modes drive the pins independently
     // of the GPIO output latch.
@@ -132,10 +158,15 @@ fn pins(self: *const Self) u8 {
     };
 }
 
-/// Returns the serial register byte at `offset`, an IO offset in
-/// 0x0120..0x0158. UART reads pull queued frames from SIODATA8 and clear the
-/// overrun flag; normal transfers with no cable attached report SI high.
+/// Returns the serial register byte at `offset` (IO 0x0120..0x0158). UART reads
+/// pop queued frames from SIODATA8 and clear overrun; normal transfers with no
+/// cable report SI high.
 pub fn read(self: *Self, offset: u16) u8 {
+    if (self.gateActive()) {
+        if (offset >= 0x120 and offset <= 0x127) return self.multi[offset - 0x120];
+        if (offset == 0x128) return self.control;
+    }
+    if (self.gbpActive() and offset == 0x128) return self.control;
     if (self.linked) {
         if (self.mode() == .multi and offset >= 0x120 and offset <= 0x127) return self.multi[offset - 0x120];
         if (offset == 0x128 and self.mode() != .uart) return self.control;
@@ -179,11 +210,17 @@ pub fn write(self: *Self, offset: u16, v: u8) void {
             }
             const changed = self.control ^ v;
             self.control = v & 0x8f;
+            if (self.gbpActive()) self.control &= 0xfb;
             if (changed & 0x83 != 0 and !self.uartActive()) self.updateClock();
+            if (self.gateActive()) self.updateGate();
+            if (self.gbpActive() and changed & 0x80 != 0 and v & 0x80 != 0) {
+                if (self.gbp) |*gbp| gbp.start(std.mem.readInt(u32, &self.data, .little));
+            }
         },
         0x129 => {
             const changed = self.config ^ v;
             self.config = v & 0x7f;
+            if (self.gbp != null and !self.linked and (self.config >> 4 & 3) == 1) self.config &= 0x78;
             if (changed & 0x30 != 0) self.control &= 0x8f;
             if (self.uartActive()) {
                 if (changed & 0x39 != 0) {
@@ -197,6 +234,7 @@ pub fn write(self: *Self, offset: u16, v: u8) void {
             }
             // The bus may deliver START before the mode byte.
             if (changed & 0x30 != 0) self.updateClock();
+            if (self.gateActive()) self.updateGate();
         },
         0x12a, 0x12b => if (self.mode() != .uart) {
             self.send[offset - 0x12a] = v;
@@ -233,9 +271,8 @@ fn updateClock(self: *Self) void {
     self.remaining = bits * clocks_per_bit;
 }
 
-/// Advances the serial clock by `cycles` and returns whether the completion
-/// interrupt should be raised. Normal transfers finish exactly once and shift
-/// in ones because no cable is attached.
+/// Advances the serial clock by `cycles`; returns whether the completion IRQ
+/// should fire. Normal transfers finish once and shift in ones (no cable).
 pub fn tick(self: *Self, cycles: u8) bool {
     if (self.remaining == 0) return false;
     const elapsed = self.remaining;
@@ -247,6 +284,26 @@ pub fn tick(self: *Self, cycles: u8) bool {
         self.startFrame();
         self.remaining -|= cycles - elapsed;
         return self.tx.len == 0 and self.config & 0x40 != 0;
+    }
+
+    if (self.gateActive()) {
+        self.control &= ~@as(u8, 0x80);
+        self.control &= ~@as(u8, 0x30);
+        const cmd = @as(u16, self.send[0]) | (@as(u16, self.send[1]) << 8);
+        if (self.battlechip) |*chip| {
+            const words = chip.finish(cmd);
+            for (words, 0..) |word, i| {
+                self.multi[2 * i] = @truncate(word);
+                self.multi[2 * i + 1] = @truncate(word >> 8);
+            }
+        }
+        return self.config & 0x40 != 0;
+    }
+
+    if (self.gbpActive()) {
+        self.control &= ~@as(u8, 0x80);
+        if (self.gbp) |*gbp| std.mem.writeInt(u32, &self.data, gbp.nextReply(), .little);
+        return self.config & 0x40 != 0;
     }
 
     self.control &= ~@as(u8, 0x80);
@@ -365,4 +422,48 @@ test "linked slave writes retain ID, ready and busy" {
     sio.control = 0x1c;
     sio.write(0x128, 0x80);
     try std.testing.expectEqual(0x1c, sio.read(0x128));
+}
+
+test "Battle Chip Gate answers multi-mode transfers and advances state" {
+    var sio: Self = .{};
+    sio.battlechip = BattleChip.init(.battlechip);
+    sio.write(0x129, 0x60); // multi mode, SIO IRQ enabled
+    sio.write(0x12a, 0xff);
+    sio.write(0x12b, 0x8f); // SIOMLT_SEND = 0x8FFF (sync/OK command)
+    sio.write(0x128, 0x80); // master start
+    try std.testing.expectEqual(@as(u8, 0x88), sio.read(0x128));
+    try std.testing.expectEqual(@as(u16, 63427), sio.remaining);
+    var fired = false;
+    while (sio.remaining != 0) fired = sio.tick(255);
+    try std.testing.expect(fired);
+    try std.testing.expect(sio.read(0x128) & 0x80 == 0);
+    try std.testing.expectEqualSlices(u8, &.{ 0xff, 0x8f, 0xc6, 0xff, 0xff, 0xff, 0xff, 0xff }, sio.multi[0..8]);
+}
+
+test "Game Boy Player replies in normal32 mode and handles late rumble commands" {
+    var sio: Self = .{};
+    sio.gbp = .{};
+    sio.write(0x135, 0); // RCNT: normal serial mode, internal clock
+    sio.write(0x129, 0x50); // normal32 + SIO IRQ
+    sio.write(0x128, 0x81); // internal clock + start
+    try std.testing.expectEqual(@as(u16, 2048), sio.remaining);
+    try std.testing.expectEqual(@as(u8, 0x81), sio.read(0x128));
+    var fired = false;
+    while (sio.remaining != 0) fired = sio.tick(255);
+    try std.testing.expect(fired);
+    try std.testing.expectEqual(@as(u8, 0x4e), sio.read(0x120));
+    try std.testing.expectEqual(@as(u8, 0x49), sio.read(0x121));
+    try std.testing.expectEqual(@as(u8, 0x00), sio.read(0x122));
+    try std.testing.expectEqual(@as(u8, 0x00), sio.read(0x123));
+    // Second reply in the same frame repeats 0x0000494E.
+    sio.write(0x128, 0x81);
+    while (sio.remaining != 0) fired = sio.tick(255);
+    try std.testing.expectEqual(@as(u8, 0x4e), sio.data[0]);
+    // Late command 0x22 toggles rumble, as mGBA's gbp.c does.
+    sio.gbp.?.tx_position = 12;
+    sio.data = .{ 0x22, 0, 0, 0 };
+    sio.write(0x128, 0x81);
+    try std.testing.expect(sio.gbp.?.rumble);
+    sio.gbp.?.frame();
+    try std.testing.expectEqual(@as(u8, 0), sio.gbp.?.tx_position);
 }

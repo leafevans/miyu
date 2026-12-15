@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! GBA Game Pak save types: 32 KiB SRAM, 64/128 KiB flash with its unlock and
+//! GBA Game Pak save types: 32/64 KiB SRAM, 64/128 KiB flash with its unlock and
 //! erase state machine, and bit-serial 512 B/8 KiB EEPROM. The type is detected
 //! from library marker strings in the ROM; flash and EEPROM program delays are
 //! not modelled.
@@ -8,7 +8,7 @@ const Self = @This();
 
 /// Detected save type. `eeprom512` is provisional until `dmaCount` sees a
 /// transfer length selecting the 8 KiB part.
-pub const Kind = enum { none, sram, flash64, flash128, eeprom512, eeprom8k };
+pub const Kind = enum { none, sram, sram64, flash64, flash128, eeprom512, eeprom8k };
 
 kind: Kind = .none,
 /// Backing store sized for the largest part (128 KiB flash); `bytes` exposes
@@ -57,13 +57,14 @@ fn detect(rom: []const u8) Kind {
     return .sram;
 }
 
-/// Returns this object's save region as a mutable slice: 32 KiB SRAM, 64 or
+/// Returns this object's save region as a mutable slice: 32/64 KiB SRAM, 64 or
 /// 128 KiB flash, or 512 B/8 KiB EEPROM, and an empty slice for `none`. The
 /// slice is borrowed and lives as long as the save object.
 pub fn bytes(self: *Self) []u8 {
     const len: usize = switch (self.kind) {
         .none => 0,
         .sram => 0x8000,
+        .sram64 => 0x10000,
         .flash64 => 0x10000,
         .flash128 => 0x20000,
         .eeprom512 => 512,
@@ -73,13 +74,14 @@ pub fn bytes(self: *Self) []u8 {
 }
 
 /// Reads one byte from the save port at `addr` (0x0E000000 or a mirror), using
-/// the low 16 address bits. SRAM mirrors every 32 KiB, flash adds the selected
-/// bank and unsupported types read as 0xFF.
+/// the low 16 address bits. 32 KiB SRAM mirrors through its 64 KiB window,
+/// 64 KiB SRAM uses the full window, flash adds the selected bank and
+/// unsupported types read as 0xFF.
 pub fn read(self: *Self, addr: u32) u8 {
     const offset = addr & 0xffff;
     switch (self.kind) {
-        // SRAM is 32 KiB and mirrors through its 64 KiB window.
         .sram => return self.data[offset & 0x7fff],
+        .sram64 => return self.data[offset],
         .flash64, .flash128 => {
             if (self.identify) {
                 // Panasonic MN63F805MNP / Sanyo LE26FV10N1TS.
@@ -99,6 +101,7 @@ pub fn write(self: *Self, addr: u32, v: u8) void {
     const offset = addr & 0xffff;
     switch (self.kind) {
         .sram => self.data[offset & 0x7fff] = v,
+        .sram64 => self.data[offset] = v,
         .flash64, .flash128 => self.writeFlash(offset, v),
         else => {},
     }
@@ -172,11 +175,11 @@ pub fn isEeprom(self: *const Self, addr: u32) bool {
     return self.serial() and addr >> 24 == 0x0d and (!self.large_rom or addr >= 0x0dffff00);
 }
 
-/// Called once per DMA transfer to EEPROM (not per halfword): the length picks
-/// the command's 6- or 14-bit address field and starts a new command. A 6-bit
-/// length identifies the 512-byte part, so an earlier wide probe is corrected
-/// before save serialization; a 14-bit read may still upgrade when high-block
-/// data is read. Other lengths are ignored, preserving a pending 68-bit reply.
+/// Called once per DMA transfer to EEPROM (not per halfword): the length
+/// selects the 6- or 14-bit address field and starts a new command.
+/// 6-bit lengths identify the 512-byte part, correcting an earlier wide probe
+/// before save serialization; 14-bit reads may still upgrade on high-block
+/// data. Other lengths are ignored, preserving a pending 68-bit reply.
 pub fn dmaCount(self: *Self, count: u32) void {
     if (!self.serial()) return;
     switch (count) {
@@ -189,15 +192,15 @@ pub fn dmaCount(self: *Self, count: u32) void {
             self.address_bits = 14;
             self.kind = .eeprom8k;
         },
-        else => return, // In particular, leave the 68-bit response intact.
+        else => return, // Leave the 68-bit response intact.
     }
     self.input_bits = 0;
     self.output_bits = 0;
 }
 
 /// Shifts one bit into the EEPROM command: a two-bit opcode, a 6- or 14-bit
-/// block address, then 64 data bits on a write, terminated by a 0 stop bit. A
-/// read reply is latched when the stop bit arrives.
+/// block address, then 64 data bits on a write, terminated by a 0 stop bit.
+/// A read reply is latched when the stop bit arrives.
 pub fn writeBit(self: *Self, v: u16) void {
     if (!self.serial()) return;
     const bit = v & 1;
@@ -211,16 +214,15 @@ pub fn writeBit(self: *Self, v: u16) void {
     } else if (pos == 1) {
         self.reading = bit != 0;
     } else if (pos < header) {
-        // The top four bits of a 14-bit block address are unused.
+        // Top four bits of a 14-bit block address are unused.
         self.block = ((self.block << 1) | bit) & 0x3ff;
     } else if (!self.reading and pos < header + 64) {
         self.payload = (self.payload << 1) | bit;
     } else {
         self.input_bits = 0;
         if (bit != 0) return;
-        // A 512-byte part only has 64 blocks; reading or writing a higher
-        // 14-bit block address reveals the 8 KiB part. Keep the existing low
-        // 512 bytes and let the rest of the backing store stay erased (0xff).
+        // A 512-byte part has only 64 blocks; a higher 14-bit address reveals
+        // the 8 KiB part. Keep the low 512 bytes; the rest stays erased (0xff).
         if (self.kind == .eeprom512 and self.block >= 64) self.kind = .eeprom8k;
         const page = self.data[self.block * 8 ..][0..8];
         if (self.reading) {
@@ -254,6 +256,17 @@ test "SRAM markers and fallback mirror 32 KiB" {
         try expect(save.read(1) == 0x42);
         try expect(!save.isEeprom(0x0dffffff));
     }
+}
+
+test "64 KiB SRAM uses the whole save window without mirroring" {
+    var save = init("unknown");
+    save.kind = .sram64;
+    try expect(save.bytes().len == 0x10000);
+    save.write(0x0e000001, 0x12);
+    save.write(0x0e008001, 0x34);
+    try expect(save.read(1) == 0x12 and save.read(0x8001) == 0x34);
+    save.write(0x0e00ffff, 0x56);
+    try expect(save.read(0xffff) == 0x56 and save.bytes()[0xffff] == 0x56);
 }
 
 fn unlock(save: *Self, addr: u32, value: u8) void {
