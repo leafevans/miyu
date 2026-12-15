@@ -60,6 +60,6 @@ zig build run -Doptimize=ReleaseFast -- gbc game.gbc 30 frame.ppm
 | GB / GBC / SGB | SM83、MBC1/2/3/5/30、MBC1M、MMM01、MBC6、M161、HuC1、HuC3、TAMA5、MBC7、Game Boy Camera、部分非官方映射、与 mGBA 对齐的卡带头 CRC 映射覆盖（强制 MBC3 RTC、M161、PKJD、NT 板、Li Cheng）、VFame 盗版卡的 SRAM 重排与越界 ROM 模式读、64 MiB 盗版合卡切 bank、CGB 倍速、CGB 硬件运行 DMG 兼容模式、像素 FIFO、OAM/HDMA、VBlank STAT 边界、MBC3 RTC、可选 DMG 色调与 mGBA 的按标题 GB 配色表；Super Game Boy ICD2（JOYP 包协议、MLT_REQ、PAL/ATTR/MASK、CHR/PCT/ATTR 传输、256×224 默认边框、SOUND/SOU_TRN 命令状态） | SNES S-APU 实际发声（已记录 SOUND/SOU_TRN 状态与包络，但未混入 PCM）；少量总线争用和 LCD/APU 时序边界 |
 | GBA | ARM7TDMI/Thumb、WAITCNT 时序、DMA（含 DMA3 视频捕获与接管后的 open-bus 读回）、定时器、IRQ、HLE BIOS（含 SoftReset）与真实 BIOS 启动、与 mGBA 对齐的 PSG/Direct Sound 音频（单极混音、FIFO 环形缓冲、SOUNDBIAS）、32/64 KiB SRAM 与 EEPROM 512 B/8 KiB 自动识别、模式 0–5、普通与仿射精灵、窗口、马赛克、混色、亮度、GREENSWAP、标题 override、带宿主接口的倾斜/震动/光/陀螺仪设备，通过 `Core.attachBattleChipGate` 模拟 Battle Chip Gate / Progress / Beast Link，以及带震动和 mGBA 屏幕 Logo 自动检测的 Game Boy Player normal-32 串行设备 | 行中光栅效果、部分 HBlank 标志/SIO/Misc 时序边界、固定 48 kHz / SOUNDBIAS 过渡近似、无线与 Dolphin 传输 |
 
-[验证与格式说明](docs/verification.zh-CN.md) · [性能锚点](docs/performance.md) · [更新日志](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md)
+[架构与代码约定](docs/architecture.md) · [验证与格式说明](docs/verification.zh-CN.md) · [性能锚点](docs/performance.md) · [更新日志](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md)
 
 不分发 ROM 或固件。[MPL-2.0](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md)

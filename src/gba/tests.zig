@@ -10,7 +10,7 @@ const expect = std.testing.expectEqual;
 const init = @import("../gba.zig").init;
 const Cpu = @import("../cpu/arm.zig");
 const save = @import("save.zig");
-const VFame = @import("cart/vfame.zig").VFame;
+const VFame = @import("cartridge/vfame.zig").VFame;
 
 test "pipeline refill charges target N+S, then fetches sequentially" {
     var b = try init(&.{ 0xfe, 0xff, 0xff, 0xea }); // b .

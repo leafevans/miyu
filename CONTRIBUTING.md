@@ -12,16 +12,24 @@ zig build test -Doptimize=ReleaseFast
 
 ## Module boundaries
 
-- `src/core.zig`, `src/state.zig` and `src/root.zig` are the public machine API, snapshot format and package exports.
-- `src/gb.zig` is the GB/GBC bus facade; its peripheral state lives in `src/gb/` (`timer`, `serial`, `dma`, `io`, `rtc`, `video`, `sgb`) and its bus tests in `src/gb/tests.zig`. `src/gba.zig` is the GBA bus facade; its hardware blocks live in `src/gba/`, with bus/PPU regression tests in `src/gba/tests.zig`.
+- `src/core.zig`, `src/state.zig` and `src/root.zig` are the public machine API, snapshot format and package exports. `miyu-core` (root `src/core.zig`) must stay independent of host features.
+- `src/gb.zig` is the GB/GBC bus facade; its peripheral state lives in `src/gb/` and its bus tests in `src/gb/tests.zig`. `src/gba.zig` is the GBA bus facade; its blocks live in `src/gba/`, with GBA-only cartridges under `src/gba/cartridge/` and regression tests in `src/gba/tests.zig`.
 - `src/cpu/` holds the SM83 and ARM7TDMI cores. `src/audio.zig` is the shared PSG/APU engine used by the GB APU and GBA PSG/Direct Sound.
-- `src/cartridge/` holds cartridge mappers and devices (camera, clock mapper, GBC MBC7, Printer, shared GBA GPIO). `src/format/` holds file formats: ROM patches and battery-save exchange containers.
-- `src/features/` contains host-facing features, `src/cli/` argument parsing (`options.zig`), runners and benchmark anchors (`bench.zig`), and `src/tests/` cross-module regression tests.
+- `src/cartridge/` holds cartridge mappers and devices shared by GB/GBA; `src/format/` holds file formats such as ROM patches and battery-save exchange containers.
+- `src/debugger/` groups debugging tools (`debug.zig`, `gdb.zig`, `symbols.zig`). `src/media/` groups recorders (`wav.zig`, `avi.zig`). `src/script/` holds the optional Lua host, its memory-domain adapter, callback shim and translated C header. `src/features/` contains the remaining host-facing feature managers.
+- `src/cli/` contains argument parsing (`options.zig`), runners and benchmark anchors (`bench.zig`), and small command-line helpers. `src/tests/` holds cross-module regression tests that use the package entry.
+- The `miyu` module is the only one that links vendored Lua (`vendor/lua` via `src/script/lua_c.h` and `build.zig` translate-c). Do not import Lua or `src/script/` from `src/core.zig`, machine hardware, or `src/debugger/`/`src/media/` modules.
+- `src/root.zig` exports the full package. Keep host I/O in `src/cli/` and cross-module tests in `src/tests/`. See [docs/architecture.md](docs/architecture.md) for the dependency map and feature checklist.
 - `tools/` contains Python validation scripts: CI battery/save/exchange checks, ROM-suite runners, and optional Pillow/mGBA reference comparisons. The index and dependency notes live in [tools/README.md](tools/README.md); scripts share paths through `tools/common.py`.
-- `src/core.zig` owns the machine API. Hardware, CPU and state code must not import `features/` or the CLI.
-- `src/features/` builds on the machine API. Import siblings directly, not through `src/root.zig`.
-- `src/root.zig` exports the full package. Keep host I/O in `src/cli/` and cross-module tests in `src/tests/`.
 
+## Zig style
+
+- Follow `zig fmt`. Separate functions with a blank line.
+- Use `PascalCase` for types, `camelCase` for functions and `snake_case` for fields and variables. Prefer a domain word over an abbreviation when the domain word is clearer (`state`, `tableKey`, `saveInfo`).
+- Start every module with `//!` after its SPDX line: what it models, its key invariant and any known approximation.
+- Give public declarations `///` comments in complete sentences. State ownership, error conditions, units and register names.
+- Use inline `//` comments to explain why or which hardware quirk applies, not to restate the code. Keep comments in English. Mention upstream source files when they aid verification, but describe current behavior rather than promising parity.
+- Use `@branchHint(.unlikely)` only on cold device/error branches; measure hot-path work with the anchors in [docs/performance.md](docs/performance.md) before changing inline hints or layout.
 ## Zig style
 
 - Follow `zig fmt`. Separate functions with a blank line.

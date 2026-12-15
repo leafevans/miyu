@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Game Boy Player serial protocol (normal-32 mode), ported from mGBA's
-//! `src/gba/sio/gbp.c`. The host attaches a player explicitly; its reply table
-//! and rumble state serialize with the SIO state.
+//! Game Boy Player serial protocol (normal-32 mode). The host attaches a
+//! player explicitly; its reply table and rumble state serialize with the
+//! SIO state.
 const std = @import("std");
 
 const reply_data = [_]u32{
@@ -15,14 +15,13 @@ pub const GameBoyPlayer = struct {
     tx_position: u8 = 0,
     rumble: bool = false,
 
-    /// Resets the reply cursor at the start of a display frame, mirroring
-    /// mGBA's per-frame `GBASIOPlayerUpdate`.
+    /// Resets the reply cursor at the start of a display frame.
     pub fn frame(self: *GameBoyPlayer) void {
         self.tx_position = 0;
     }
 
-    /// Returns the next normal-32 reply. As in mGBA, positions 13..16 clamp
-    /// to the final table entry until the next frame resets the cursor.
+    /// Returns the next normal-32 reply. Positions 13..16 clamp to the final
+    /// table entry until the next frame resets the cursor.
     pub fn nextReply(self: *GameBoyPlayer) u32 {
         if (self.tx_position > 16) {
             self.tx_position = 0;
@@ -53,7 +52,7 @@ const logo_palette = [128]u8{
 };
 const logo_hash: u32 = 0xeeda6963;
 
-/// mGBA screen check: exact 128 palette bytes plus Murmur3-32 of the 16 KiB at
+/// Screen check: exact 128 palette bytes plus Murmur3-32 of the 16 KiB at
 /// VRAM offset 0x4000 must match the Game Boy Player logo.
 pub fn checkScreen(palette: []const u8, vram: []const u8) bool {
     if (palette.len < logo_palette.len or vram.len < 0x4000) return false;
@@ -75,7 +74,7 @@ fn fmix32(input: u32) u32 {
     return h;
 }
 
-/// MurmurHash3 x86-32 with an explicit seed, matching mGBA `hash32`.
+/// MurmurHash3 x86-32 with an explicit seed.
 pub fn hash32(data: []const u8, seed: u32) u32 {
     const c1: u32 = 0xcc9e2d51;
     const c2: u32 = 0x1b873593;
@@ -107,7 +106,7 @@ pub fn hash32(data: []const u8, seed: u32) u32 {
 
 const testing = std.testing;
 
-test "Murmur3 hash32 matches mGBA known vectors" {
+test "Murmur3 hash32 matches known vectors" {
     const bytes = [_]u8{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0xa, 0xb, 0xc, 0xd, 0xe, 0xf };
     try testing.expectEqual(@as(u32, 0x191573dd), hash32(&bytes, 0));
     try testing.expectEqual(@as(u32, 0xbba77653), hash32(&bytes, 1));

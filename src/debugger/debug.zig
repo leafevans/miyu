@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
-//! A non-invasive debugger whose breakpoints match logical PC, not bank or ISA.
-//! Trace entries describe the next fetch, not retirement: an interrupt or
-//! idle cycle can take the place of the displayed instruction. The core is
-//! borrowed and must outlive the debugger.
+//! Non-invasive debugger: breakpoints match logical PC, not bank/ISA. Trace
+//! entries describe the next fetch, not retirement — an interrupt or idle cycle
+//! can replace the displayed instruction. The core is borrowed and outlives
+//! the debugger.
 const std = @import("std");
 const Core = @import("../core.zig").Core;
 const Symbols = @import("symbols.zig").Symbols;
@@ -21,19 +21,18 @@ watch_hit: ?u32 = null,
 
 pub const max_watchpoints = 16;
 pub const max_watch_bytes = 32;
-/// A contiguous byte range sampled at instruction boundaries. Watchpoints
-/// detect changes made by a step; transient accesses that restore the same
-/// bytes before the instruction ends are not observable this way.
+/// A contiguous byte range sampled at instruction boundaries. Detects changes
+/// made by a step; transient accesses restored within the same instruction
+/// aren't observable.
 pub const Watchpoint = struct { address: u32, length: u8 };
 
-/// Creates a debugger over a borrowed core. The caller keeps ownership and must
-/// not free the core while the debugger is in use.
+/// Debugger over a borrowed core; the caller owns the core and keeps it alive.
 pub fn init(core: *Core) Self {
     return .{ .core = core };
 }
 
-/// Attaches an ELF symbol table to trace/disassembly lookup. The caller keeps
-/// ownership and must keep it alive while the debugger uses it.
+/// Attaches an ELF symbol table for trace/disassembly lookup; borrowed, caller
+/// keeps it alive.
 pub fn setSymbols(self: *Self, symbols: ?*const Symbols) void {
     self.symbols = symbols;
 }

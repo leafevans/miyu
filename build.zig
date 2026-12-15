@@ -5,27 +5,27 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const llvm = b.option(bool, "llvm", "Override the default Zig code generation backend");
-    const machine = b.addModule("miyu-core", .{
+    const core_module = b.addModule("miyu-core", .{
         .root_source_file = b.path("src/core.zig"),
         .target = target,
         .optimize = optimize,
     });
-    const machine_tests = b.addTest(.{ .root_module = machine, .use_llvm = llvm });
-    b.step("test-core", "Test hardware without session features").dependOn(&b.addRunArtifact(machine_tests).step);
+    const core_tests = b.addTest(.{ .root_module = core_module, .use_llvm = llvm });
+    b.step("test-core", "Test hardware without session features").dependOn(&b.addRunArtifact(core_tests).step);
 
-    const core = b.addModule("miyu", .{
+    const miyu = b.addModule("miyu", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
     });
-    const lua_c = b.addTranslateC(.{
-        .root_source_file = b.path("src/lua_c.h"),
+    const lua_bindings = b.addTranslateC(.{
+        .root_source_file = b.path("src/script/lua_c.h"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
     });
-    lua_c.addIncludePath(b.path("vendor/lua"));
-    core.addImport("lua_c", lua_c.createModule());
+    lua_bindings.addIncludePath(b.path("vendor/lua"));
+    miyu.addImport("lua_c", lua_bindings.createModule());
 
     // Optional scripting host: vendored Lua 5.4.8 core/library for `Script`.
     const lua_sources = [_][]const u8{
@@ -41,9 +41,9 @@ pub fn build(b: *std.Build) void {
         "vendor/lua/ltm.c",      "vendor/lua/lundump.c",  "vendor/lua/lutf8lib.c",
         "vendor/lua/lvm.c",      "vendor/lua/lzio.c",
     };
-    core.addCSourceFiles(.{ .files = &lua_sources, .flags = &.{"-std=c99"} });
-    core.addIncludePath(b.path("vendor/lua"));
-    core.link_libc = true;
+    miyu.addCSourceFiles(.{ .files = &lua_sources, .flags = &.{"-std=c99"} });
+    miyu.addIncludePath(b.path("vendor/lua"));
+    miyu.link_libc = true;
     const commands = .{
         .{ "run", "main", "Run a ROM headlessly" },
         .{ "bench", "bench", "Measure synthetic frame workloads" },
@@ -62,7 +62,7 @@ pub fn build(b: *std.Build) void {
                 .root_source_file = b.path("src/cli/" ++ source ++ ".zig"),
                 .target = target,
                 .optimize = optimize,
-                .imports = &.{.{ .name = "miyu", .module = core }},
+                .imports = &.{.{ .name = "miyu", .module = miyu }},
             }),
         });
         if (install) b.installArtifact(exe);
@@ -71,13 +71,13 @@ pub fn build(b: *std.Build) void {
         b.step(name, description).dependOn(&run.step);
     }
 
-    const tests = b.addTest(.{ .root_module = core, .use_llvm = llvm });
+    const all_tests = b.addTest(.{ .root_module = miyu, .use_llvm = llvm });
     const suite_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/cli/suite.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "miyu", .module = core }},
+            .imports = &.{.{ .name = "miyu", .module = miyu }},
         }),
         .use_llvm = llvm,
     });
@@ -86,12 +86,12 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/cli/options.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "miyu", .module = core }},
+            .imports = &.{.{ .name = "miyu", .module = miyu }},
         }),
         .use_llvm = llvm,
     });
     const test_step = b.step("test", "Test the core and CLI helpers");
-    test_step.dependOn(&b.addRunArtifact(tests).step);
+    test_step.dependOn(&b.addRunArtifact(all_tests).step);
     test_step.dependOn(&b.addRunArtifact(suite_tests).step);
     test_step.dependOn(&b.addRunArtifact(option_tests).step);
 }

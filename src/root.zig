@@ -53,23 +53,23 @@ pub const Slots = @import("features/slots.zig");
 /// IPS, UPS and BPS ROM patches applied before construction.
 pub const Patch = @import("format/patch.zig");
 /// Registers, memory inspection, breakpoints and tracing.
-pub const Debugger = @import("features/debug.zig");
+pub const Debugger = @import("debugger/debug.zig");
 /// Two-machine GB/GBC or GBA link cable.
 pub const Link = @import("features/link.zig");
 /// Side-effect-free value search and candidate refinement for cheat discovery.
 pub const Search = @import("features/search.zig");
 /// Minimal ELF32 symbol table reader for debugger trace names.
-pub const Symbols = @import("features/symbols.zig");
+pub const Symbols = @import("debugger/symbols.zig");
 /// 48 kHz stereo i16 PCM recorder with canonical WAV encoding.
-pub const WavRecorder = @import("features/wav.zig").WavRecorder;
+pub const WavRecorder = @import("media/wav.zig").WavRecorder;
 /// Uncompressed 24-bit BGR video recorder with RIFF/AVI output.
-pub const AviRecorder = @import("features/avi.zig").AviRecorder;
+pub const AviRecorder = @import("media/avi.zig").AviRecorder;
 /// Transport-agnostic GDB Remote Serial Protocol stub and frame codec.
-pub const Gdb = @import("features/gdb.zig");
+pub const Gdb = @import("debugger/gdb.zig");
 /// Optional Lua 5.4 scripting host with emulator memory and frame hooks.
-pub const Script = @import("features/script.zig").Script;
+pub const Script = @import("script/host.zig").Script;
 /// Sample rate of Miyu's PCM output and WAV recordings.
-pub const wavSampleRate = @import("features/wav.zig").sample_rate;
+pub const wavSampleRate = @import("media/wav.zig").sample_rate;
 /// Cheat code parsing and per-frame application.
 pub const Cheats = @import("features/cheats.zig");
 /// Cartridge devices: solar/gyro GPIO, MBC7 motion and the GB Printer.

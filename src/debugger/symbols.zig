@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Minimal ELF32 little-endian symbol table reader for the debugger: reads the
-//! section table and SHT_SYMTAB name/value/size fields only.
+//! Minimal ELF32 LE symbol reader for the debugger: section table and
+//! SHT_SYMTAB name/value/size only.
 const std = @import("std");
 
 pub const Entry = struct { address: u32, size: u32, name: []const u8 };

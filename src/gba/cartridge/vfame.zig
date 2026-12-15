@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Vast Fame (VFame) unlicensed GBA cartridge support. These bootleg boards
-//! hide their save RAM behind a write-triggered mode change at 0xFFF8-0xFFFE
-//! and return algorithmic data for reads beyond ROM.
+//! Vast Fame (VFame) unlicensed GBA carts. These bootlegs hide save RAM behind
+//! a write-triggered mode change at 0xFFF8-0xFFFE and return algorithmic data
+//! for reads beyond ROM.
 const std = @import("std");
 
 /// Board behavior variants.

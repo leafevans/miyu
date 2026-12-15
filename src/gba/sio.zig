@@ -459,7 +459,7 @@ test "Game Boy Player replies in normal32 mode and handles late rumble commands"
     sio.write(0x128, 0x81);
     while (sio.remaining != 0) fired = sio.tick(255);
     try std.testing.expectEqual(@as(u8, 0x4e), sio.data[0]);
-    // Late command 0x22 toggles rumble, as mGBA's gbp.c does.
+    // Late command 0x22 toggles rumble.
     sio.gbp.?.tx_position = 12;
     sio.data = .{ 0x22, 0, 0, 0 };
     sio.write(0x128, 0x81);

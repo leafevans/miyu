@@ -8,8 +8,8 @@ const bios = @import("gba/bios.zig");
 const overrides = @import("gba/overrides.zig");
 const Timing = @import("gba/timing.zig");
 const EReader = @import("gba/ereader.zig").EReader;
-const VFame = @import("gba/cart/vfame.zig").VFame;
-const Multicart = @import("gba/cart/multicart.zig").Multicart;
+const VFame = @import("gba/cartridge/vfame.zig").VFame;
+const Multicart = @import("gba/cartridge/multicart.zig").Multicart;
 const Self = @This();
 // Frequently accessed execution state precedes the large backing stores.
 reader: ?EReader = null,

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Bootleg GBA multicart bank switching. The 64 MiB image is split into
-//! 32 MiB banks and 512 KiB blocks; SRAM configuration writes remap the
-//! visible 32 MiB ROM window after a 300-cycle settle delay.
+//! Bootleg GBA multicart bank switching. The 64 MiB image splits into 32 MiB
+//! banks and 512 KiB blocks; SRAM config writes remap the visible 32 MiB ROM
+//! window after a 300-cycle settle delay.
 const std = @import("std");
 
 pub const settle_cycles = 300;

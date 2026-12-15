@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Transport-agnostic GDB Remote Serial Protocol stub for GBA ARM cores. The
-//! host feeds payloads between `$` and `#xx` to `handle`/`poll` and sends the
-//! returned framed bytes over its own TCP or pipe transport.
+//! Transport-agnostic GDB RSP stub for GBA ARM cores: the host feeds `$...#xx`
+//! payloads to `handle`/`poll` and sends the framed replies over its transport.
 const std = @import("std");
 const Debugger = @import("debug.zig");
 

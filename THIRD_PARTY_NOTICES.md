@@ -10,7 +10,7 @@ The `miyu-core` module has no external runtime dependencies beyond the Zig toolc
 
 The files under `vendor/lua` are the Lua 5.4.8 core, standard libraries and headers,
 from <https://www.lua.org/ftp/lua-5.4.8.tar.gz>. They are used by the optional `Script`
-scripting host (`src/features/script.zig`). Lua is distributed under the following license:
+scripting host (`src/script/host.zig`). Lua is distributed under the following license:
 
 Copyright (C) 1994-2025 Lua.org, PUC-Rio.
 

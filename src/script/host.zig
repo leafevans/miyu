@@ -3,68 +3,26 @@
 //! `miyu` package module; `miyu-core` stays pure Zig.
 const std = @import("std");
 const Core = @import("../core.zig").Core;
-const Debugger = @import("debug.zig");
-const script_memory = @import("script_memory.zig");
+const Debugger = @import("../debugger/debug.zig");
+const script_memory = @import("memory.zig");
 /// Translated from vendor/lua headers by build.zig (`addTranslateC`).
-const c = @import("lua_c");
-const callbacks_lua =
-    \\callbacks = { _groups = {}, _next = 1 }
-    \\function callbacks:add(name, fn)
-    \\  assert(type(name) == "string", "callback name must be a string")
-    \\  assert(type(fn) == "function", "callback must be a function")
-    \\  local id = self._next
-    \\  self._next = id + 1
-    \\  local group = self._groups[name]
-    \\  if not group then group = {}; self._groups[name] = group end
-    \\  group[id] = fn
-    \\  return id
-    \\end
-    \\function callbacks:oneshot(name, fn)
-    \\  local id
-    \\  id = self:add(name, function(...)
-    \\    self:remove(id)
-    \\    return fn(...)
-    \\  end)
-    \\  return id
-    \\end
-    \\function callbacks:remove(id)
-    \\  for _, group in pairs(self._groups) do group[id] = nil end
-    \\end
-    \\function callbacks:dispatch(name, ...)
-    \\  local group = self._groups[name]
-    \\  if not group then return end
-    \\  local ids = {}
-    \\  for id in pairs(group) do ids[#ids + 1] = id end
-    \\  table.sort(ids)
-    \\  for _, id in ipairs(ids) do
-    \\    local fn = group[id]
-    \\    if fn then
-    \\      local ok, err = pcall(fn, ...)
-    \\      if not ok then print("Lua callback error: " .. tostring(err)) end
-    \\    end
-    \\  end
-    \\end
-    \\function __miyu_frame_hook()
-    \\  callbacks:dispatch("frame")
-    \\  local f = on_frame
-    \\  if type(f) == "function" then f() end
-    \\end
-;
+const lua = @import("lua_c");
+const callbacks_lua = @embedFile("callbacks.lua");
 
 pub const Script = struct {
-    L: *c.lua_State,
+    state: *lua.lua_State,
     core: *Core,
     last_error: ?[]u8 = null,
 
     /// Creates a Lua state, opens the standard libraries and registers the
     /// `emu` table. The core is borrowed and must outlive the script.
     pub fn init(core: *Core) !Script {
-        const L = c.luaL_newstate() orelse return error.LuaInitFailed;
-        errdefer c.lua_close(L);
-        c.luaL_openlibs(L);
-        c.lua_pushlightuserdata(L, core);
-        c.lua_setfield(L, c.LUA_REGISTRYINDEX, "miyu.core");
-        var self: Script = .{ .L = L, .core = core };
+        const vm = lua.luaL_newstate() orelse return error.LuaInitFailed;
+        errdefer lua.lua_close(vm);
+        lua.luaL_openlibs(vm);
+        lua.lua_pushlightuserdata(vm, core);
+        lua.lua_setfield(vm, lua.LUA_REGISTRYINDEX, "miyu.core");
+        var self: Script = .{ .state = vm, .core = core };
         self.registerEmu();
         self.load(callbacks_lua, "=miyu_callbacks") catch {
             self.clearError();
@@ -75,7 +33,7 @@ pub const Script = struct {
 
     pub fn deinit(self: *Script) void {
         if (self.last_error) |message| std.heap.c_allocator.free(message);
-        c.lua_close(self.L);
+        lua.lua_close(self.state);
         self.* = undefined;
     }
 
@@ -92,12 +50,12 @@ pub const Script = struct {
     fn fail(self: *Script, base_top: c_int) error{LuaError} {
         self.clearError();
         var length: usize = 0;
-        if (c.lua_gettop(self.L) > base_top) {
-            if (c.lua_tolstring(self.L, -1, &length)) |text| {
+        if (lua.lua_gettop(self.state) > base_top) {
+            if (lua.lua_tolstring(self.state, -1, &length)) |text| {
                 self.last_error = std.heap.c_allocator.dupe(u8, text[0..length]) catch null;
             }
         }
-        c.lua_settop(self.L, base_top);
+        lua.lua_settop(self.state, base_top);
         return error.LuaError;
     }
 
@@ -105,12 +63,12 @@ pub const Script = struct {
     /// returned as `error.LuaError` with details in `lastError()`.
     pub fn load(self: *Script, source: []const u8, name: []const u8) !void {
         self.clearError();
-        const top = c.lua_gettop(self.L);
+        const top = lua.lua_gettop(self.state);
         _ = name;
-        const status = c.luaL_loadbufferx(self.L, source.ptr, source.len, null, null);
-        if (status != c.LUA_OK) return self.fail(top);
-        if (c.lua_pcallk(self.L, 0, 0, 0, 0, null) != c.LUA_OK) return self.fail(top);
-        c.lua_settop(self.L, top);
+        const status = lua.luaL_loadbufferx(self.state, source.ptr, source.len, null, null);
+        if (status != lua.LUA_OK) return self.fail(top);
+        if (lua.lua_pcallk(self.state, 0, 0, 0, 0, null) != lua.LUA_OK) return self.fail(top);
+        lua.lua_settop(self.state, top);
     }
 
     /// Dispatches the `frame` callbacks manager event and then calls the
@@ -118,18 +76,18 @@ pub const Script = struct {
     /// this after each `Core.runFrame`.
     pub fn frame(self: *Script) !void {
         self.clearError();
-        const top = c.lua_gettop(self.L);
-        _ = c.lua_getglobal(self.L, "__miyu_frame_hook");
-        if (c.lua_type(self.L, -1) != c.LUA_TFUNCTION) {
-            c.lua_settop(self.L, top);
+        const top = lua.lua_gettop(self.state);
+        _ = lua.lua_getglobal(self.state, "__miyu_frame_hook");
+        if (lua.lua_type(self.state, -1) != lua.LUA_TFUNCTION) {
+            lua.lua_settop(self.state, top);
             return;
         }
-        if (c.lua_pcallk(self.L, 0, 0, 0, 0, null) != c.LUA_OK) return self.fail(top);
-        c.lua_settop(self.L, top);
+        if (lua.lua_pcallk(self.state, 0, 0, 0, 0, null) != lua.LUA_OK) return self.fail(top);
+        lua.lua_settop(self.state, top);
     }
 
     fn registerEmu(self: *Script) void {
-        c.lua_createtable(self.L, 0, 10);
+        lua.lua_createtable(self.state, 0, 10);
         const functions = .{
             .{ "read8", luaRead8 },          .{ "read16", luaRead16 },             .{ "read32", luaRead32 },
             .{ "busRead8", luaRead8 },       .{ "busRead16", luaRead16 },          .{ "busRead32", luaRead32 },
@@ -144,10 +102,10 @@ pub const Script = struct {
             .{ "getGameCode", luaGameCode },
         };
         inline for (functions) |function| {
-            c.lua_pushcclosure(self.L, function[1], 0);
-            c.lua_setfield(self.L, -2, function[0]);
+            lua.lua_pushcclosure(self.state, function[1], 0);
+            lua.lua_setfield(self.state, -2, function[0]);
         }
-        c.lua_createtable(self.L, 0, 12);
+        lua.lua_createtable(self.state, 0, 12);
         const domains: []const script_memory.Domain = switch (self.core.*) {
             .gb => &script_memory.gb_domains,
             .gba => &script_memory.gba_domains,
@@ -156,13 +114,13 @@ pub const Script = struct {
             if (script_memory.info(self.core, id) == null) continue;
             self.pushDomain(id);
         }
-        c.lua_setfield(self.L, -2, "memory");
-        c.lua_setglobal(self.L, "emu");
+        lua.lua_setfield(self.state, -2, "memory");
+        lua.lua_setglobal(self.state, "emu");
     }
 
     fn pushDomain(self: *Script, id: script_memory.Domain) void {
-        const L = self.L;
-        c.lua_createtable(L, 0, 11);
+        const vm = self.state;
+        lua.lua_createtable(vm, 0, 11);
         const functions = .{
             .{ "read8", memRead8 },         .{ "read16", memRead16 }, .{ "read32", memRead32 },
             .{ "readRange", memReadRange }, .{ "write8", memWrite8 }, .{ "write16", memWrite16 },
@@ -170,105 +128,105 @@ pub const Script = struct {
             .{ "size", memSize },           .{ "name", memName },
         };
         inline for (functions) |function| {
-            c.lua_pushinteger(L, @intCast(@backingInt(id)));
-            c.lua_pushcclosure(L, function[1], 1);
-            c.lua_setfield(L, -2, function[0]);
+            lua.lua_pushinteger(vm, @intCast(@backingInt(id)));
+            lua.lua_pushcclosure(vm, function[1], 1);
+            lua.lua_setfield(vm, -2, function[0]);
         }
-        c.lua_setfield(L, -2, script_memory.keyName(id));
+        lua.lua_setfield(vm, -2, script_memory.tableKey(id));
     }
 
-    fn callbackCore(L: *c.lua_State) *Core {
-        _ = c.lua_getfield(L, c.LUA_REGISTRYINDEX, "miyu.core");
-        const pointer = c.lua_touserdata(L, -1).?;
-        c.lua_settop(L, -2);
+    fn callbackCore(vm: *lua.lua_State) *Core {
+        _ = lua.lua_getfield(vm, lua.LUA_REGISTRYINDEX, "miyu.core");
+        const pointer = lua.lua_touserdata(vm, -1).?;
+        lua.lua_settop(vm, -2);
         return @ptrCast(@alignCast(pointer));
     }
 
-    fn argBase(L: *c.lua_State) c_int {
-        return if (c.lua_type(L, 1) == c.LUA_TTABLE) 2 else 1;
+    fn argBase(vm: *lua.lua_State) c_int {
+        return if (lua.lua_type(vm, 1) == lua.LUA_TTABLE) 2 else 1;
     }
 
-    fn argAddress(L: *c.lua_State, base: c_int) u32 {
-        const value = c.lua_tointegerx(L, base, null);
+    fn argAddress(vm: *lua.lua_State, base: c_int) u32 {
+        const value = lua.lua_tointegerx(vm, base, null);
         return @truncate(@as(u64, @bitCast(value)));
     }
 
-    fn luaRead8(L: ?*c.lua_State) callconv(.c) c_int {
-        const state = L.?;
+    fn luaRead8(vm: ?*lua.lua_State) callconv(.c) c_int {
+        const state = vm.?;
         var debugger = Debugger.init(callbackCore(state));
-        c.lua_pushinteger(state, debugger.peek(argAddress(state, argBase(state))));
+        lua.lua_pushinteger(state, debugger.peek(argAddress(state, argBase(state))));
         return 1;
     }
 
-    fn readWide(state: *c.lua_State, comptime bytes: u8) c_int {
+    fn readWide(state: *lua.lua_State, comptime bytes: u8) c_int {
         var debugger = Debugger.init(callbackCore(state));
         const address = argAddress(state, argBase(state));
         var value: u32 = 0;
         for (0..bytes) |i| value |= @as(u32, debugger.peek(address +% @as(u32, @intCast(i)))) << @intCast(i * 8);
-        c.lua_pushinteger(state, value);
+        lua.lua_pushinteger(state, value);
         return 1;
     }
 
-    fn luaRead16(L: ?*c.lua_State) callconv(.c) c_int {
-        return readWide(L.?, 2);
+    fn luaRead16(vm: ?*lua.lua_State) callconv(.c) c_int {
+        return readWide(vm.?, 2);
     }
 
-    fn luaRead32(L: ?*c.lua_State) callconv(.c) c_int {
-        return readWide(L.?, 4);
+    fn luaRead32(vm: ?*lua.lua_State) callconv(.c) c_int {
+        return readWide(vm.?, 4);
     }
 
-    fn writeWide(state: *c.lua_State, comptime bytes: u8) c_int {
+    fn writeWide(state: *lua.lua_State, comptime bytes: u8) c_int {
         var debugger = Debugger.init(callbackCore(state));
         const base = argBase(state);
         const address = argAddress(state, base);
-        const value: u64 = @bitCast(c.lua_tointegerx(state, base + 1, null));
+        const value: u64 = @bitCast(lua.lua_tointegerx(state, base + 1, null));
         for (0..bytes) |i| debugger.poke(address +% @as(u32, @intCast(i)), @truncate(value >> @intCast(i * 8)));
         return 0;
     }
 
-    fn luaWrite8(L: ?*c.lua_State) callconv(.c) c_int {
-        return writeWide(L.?, 1);
+    fn luaWrite8(vm: ?*lua.lua_State) callconv(.c) c_int {
+        return writeWide(vm.?, 1);
     }
 
-    fn luaWrite16(L: ?*c.lua_State) callconv(.c) c_int {
-        return writeWide(L.?, 2);
+    fn luaWrite16(vm: ?*lua.lua_State) callconv(.c) c_int {
+        return writeWide(vm.?, 2);
     }
 
-    fn luaWrite32(L: ?*c.lua_State) callconv(.c) c_int {
-        return writeWide(L.?, 4);
+    fn luaWrite32(vm: ?*lua.lua_State) callconv(.c) c_int {
+        return writeWide(vm.?, 4);
     }
 
-    fn luaPc(L: ?*c.lua_State) callconv(.c) c_int {
-        const state = L.?;
+    fn luaPc(vm: ?*lua.lua_State) callconv(.c) c_int {
+        const state = vm.?;
         const core = callbackCore(state);
-        c.lua_pushinteger(state, core.pc());
+        lua.lua_pushinteger(state, core.pc());
         return 1;
     }
 
-    fn luaSetKeys(L: ?*c.lua_State) callconv(.c) c_int {
-        const state = L.?;
+    fn luaSetKeys(vm: ?*lua.lua_State) callconv(.c) c_int {
+        const state = vm.?;
         const core = callbackCore(state);
-        core.setKeys(@truncate(@as(u64, @bitCast(c.lua_tointegerx(state, argBase(state), null)))));
+        core.setKeys(@truncate(@as(u64, @bitCast(lua.lua_tointegerx(state, argBase(state), null)))));
         return 0;
     }
 
-    fn luaCycles(L: ?*c.lua_State) callconv(.c) c_int {
-        const state = L.?;
+    fn luaCycles(vm: ?*lua.lua_State) callconv(.c) c_int {
+        const state = vm.?;
         const core = callbackCore(state);
         const cycles: i64 = @intCast(switch (core.*) {
             inline else => |*machine| machine.cycles,
         });
-        c.lua_pushinteger(state, cycles);
+        lua.lua_pushinteger(state, cycles);
         return 1;
     }
 
-    fn luaReadRange(L: ?*c.lua_State) callconv(.c) c_int {
-        const state = L.?;
+    fn luaReadRange(vm: ?*lua.lua_State) callconv(.c) c_int {
+        const state = vm.?;
         const base = argBase(state);
         const address = argAddress(state, base);
-        const length_value = c.lua_tointegerx(state, base + 1, null);
+        const length_value = lua.lua_tointegerx(state, base + 1, null);
         if (length_value <= 0 or length_value > 16 * 1024 * 1024) {
-            _ = c.lua_pushlstring(state, "", 0);
+            _ = lua.lua_pushlstring(state, "", 0);
             return 1;
         }
         const length: usize = @intCast(length_value);
@@ -276,59 +234,59 @@ pub const Script = struct {
         defer std.heap.c_allocator.free(buffer);
         var debugger = Debugger.init(callbackCore(state));
         for (buffer, 0..) |*byte, i| byte.* = debugger.peek(address +% @as(u32, @intCast(i)));
-        _ = c.lua_pushlstring(state, buffer.ptr, length);
+        _ = lua.lua_pushlstring(state, buffer.ptr, length);
         return 1;
     }
 
-    fn luaRunFrame(L: ?*c.lua_State) callconv(.c) c_int {
-        const state = L.?;
+    fn luaRunFrame(vm: ?*lua.lua_State) callconv(.c) c_int {
+        const state = vm.?;
         _ = callbackCore(state).runFrame() catch return 0;
         return 0;
     }
 
-    fn luaStep(L: ?*c.lua_State) callconv(.c) c_int {
-        const state = L.?;
+    fn luaStep(vm: ?*lua.lua_State) callconv(.c) c_int {
+        const state = vm.?;
         _ = callbackCore(state).step() catch return 0;
         return 0;
     }
 
-    fn domainId(L: *c.lua_State) script_memory.Domain {
-        const raw = c.lua_tointegerx(L, c.LUA_REGISTRYINDEX - 1, null);
+    fn domainId(vm: *lua.lua_State) script_memory.Domain {
+        const raw = lua.lua_tointegerx(vm, lua.LUA_REGISTRYINDEX - 1, null);
         return @fromBackingInt(@intCast(@as(u8, @intCast(raw))));
     }
 
-    fn memRead8(L: ?*c.lua_State) callconv(.c) c_int {
-        const state = L.?;
+    fn memRead8(vm: ?*lua.lua_State) callconv(.c) c_int {
+        const state = vm.?;
         const value = script_memory.read8(callbackCore(state), domainId(state), argAddress(state, argBase(state)));
-        c.lua_pushinteger(state, value);
+        lua.lua_pushinteger(state, value);
         return 1;
     }
 
-    fn memReadWide(state: *c.lua_State, comptime bytes: u8) c_int {
+    fn memReadWide(state: *lua.lua_State, comptime bytes: u8) c_int {
         const id = domainId(state);
         const core = callbackCore(state);
         const address = argAddress(state, argBase(state));
         var value: u32 = 0;
         for (0..bytes) |i| value |= @as(u32, script_memory.read8(core, id, address +% @as(u32, @intCast(i)))) << @intCast(i * 8);
-        c.lua_pushinteger(state, value);
+        lua.lua_pushinteger(state, value);
         return 1;
     }
 
-    fn memRead16(L: ?*c.lua_State) callconv(.c) c_int {
-        return memReadWide(L.?, 2);
+    fn memRead16(vm: ?*lua.lua_State) callconv(.c) c_int {
+        return memReadWide(vm.?, 2);
     }
-    fn memRead32(L: ?*c.lua_State) callconv(.c) c_int {
-        return memReadWide(L.?, 4);
+    fn memRead32(vm: ?*lua.lua_State) callconv(.c) c_int {
+        return memReadWide(vm.?, 4);
     }
 
-    fn memReadRange(L: ?*c.lua_State) callconv(.c) c_int {
-        const state = L.?;
+    fn memReadRange(vm: ?*lua.lua_State) callconv(.c) c_int {
+        const state = vm.?;
         const id = domainId(state);
         const base = argBase(state);
         const address = argAddress(state, base);
-        const length_value = c.lua_tointegerx(state, base + 1, null);
+        const length_value = lua.lua_tointegerx(state, base + 1, null);
         if (length_value <= 0 or length_value > 16 * 1024 * 1024) {
-            _ = c.lua_pushlstring(state, "", 0);
+            _ = lua.lua_pushlstring(state, "", 0);
             return 1;
         }
         const length: usize = @intCast(length_value);
@@ -336,48 +294,48 @@ pub const Script = struct {
         defer std.heap.c_allocator.free(buffer);
         const core = callbackCore(state);
         for (buffer, 0..) |*byte, i| byte.* = script_memory.read8(core, id, address +% @as(u32, @intCast(i)));
-        _ = c.lua_pushlstring(state, buffer.ptr, length);
+        _ = lua.lua_pushlstring(state, buffer.ptr, length);
         return 1;
     }
 
-    fn memWriteWide(state: *c.lua_State, comptime bytes: u8) c_int {
+    fn memWriteWide(state: *lua.lua_State, comptime bytes: u8) c_int {
         const id = domainId(state);
         const core = callbackCore(state);
         const base = argBase(state);
         const address = argAddress(state, base);
-        const value: u64 = @bitCast(c.lua_tointegerx(state, base + 1, null));
+        const value: u64 = @bitCast(lua.lua_tointegerx(state, base + 1, null));
         for (0..bytes) |i| script_memory.write8(core, id, address +% @as(u32, @intCast(i)), @truncate(value >> @intCast(i * 8)));
         return 0;
     }
-    fn memWrite8(L: ?*c.lua_State) callconv(.c) c_int {
-        return memWriteWide(L.?, 1);
+    fn memWrite8(vm: ?*lua.lua_State) callconv(.c) c_int {
+        return memWriteWide(vm.?, 1);
     }
-    fn memWrite16(L: ?*c.lua_State) callconv(.c) c_int {
-        return memWriteWide(L.?, 2);
+    fn memWrite16(vm: ?*lua.lua_State) callconv(.c) c_int {
+        return memWriteWide(vm.?, 2);
     }
-    fn memWrite32(L: ?*c.lua_State) callconv(.c) c_int {
-        return memWriteWide(L.?, 4);
+    fn memWrite32(vm: ?*lua.lua_State) callconv(.c) c_int {
+        return memWriteWide(vm.?, 4);
     }
 
-    fn memInfo(state: *c.lua_State) ?script_memory.Info {
+    fn memInfo(state: *lua.lua_State) ?script_memory.Info {
         return script_memory.info(callbackCore(state), domainId(state));
     }
-    fn memBase(L: ?*c.lua_State) callconv(.c) c_int {
-        c.lua_pushinteger(L.?, (memInfo(L.?) orelse return 1).base);
+    fn memBase(vm: ?*lua.lua_State) callconv(.c) c_int {
+        lua.lua_pushinteger(vm.?, (memInfo(vm.?) orelse return 1).base);
         return 1;
     }
-    fn memBound(L: ?*c.lua_State) callconv(.c) c_int {
-        c.lua_pushinteger(L.?, (memInfo(L.?) orelse return 1).bound);
+    fn memBound(vm: ?*lua.lua_State) callconv(.c) c_int {
+        lua.lua_pushinteger(vm.?, (memInfo(vm.?) orelse return 1).bound);
         return 1;
     }
-    fn memSize(L: ?*c.lua_State) callconv(.c) c_int {
-        c.lua_pushinteger(L.?, (memInfo(L.?) orelse return 1).size);
+    fn memSize(vm: ?*lua.lua_State) callconv(.c) c_int {
+        lua.lua_pushinteger(vm.?, (memInfo(vm.?) orelse return 1).size);
         return 1;
     }
-    fn memName(L: ?*c.lua_State) callconv(.c) c_int {
-        const state = L.?;
+    fn memName(vm: ?*lua.lua_State) callconv(.c) c_int {
+        const state = vm.?;
         const name = (memInfo(state) orelse return 0).name;
-        _ = c.lua_pushlstring(state, name.ptr, name.len);
+        _ = lua.lua_pushlstring(state, name.ptr, name.len);
         return 1;
     }
 
@@ -388,41 +346,41 @@ pub const Script = struct {
         };
     }
 
-    fn luaPlatform(L: ?*c.lua_State) callconv(.c) c_int {
-        const state = L.?;
-        c.lua_pushinteger(state, if (callbackCore(state).* == .gba) 0 else 1);
+    fn luaPlatform(vm: ?*lua.lua_State) callconv(.c) c_int {
+        const state = vm.?;
+        lua.lua_pushinteger(state, if (callbackCore(state).* == .gba) 0 else 1);
         return 1;
     }
 
-    fn luaFrameCounter(L: ?*c.lua_State) callconv(.c) c_int {
-        const state = L.?;
+    fn luaFrameCounter(vm: ?*lua.lua_State) callconv(.c) c_int {
+        const state = vm.?;
         const core = callbackCore(state);
         const cycles = switch (core.*) {
             inline else => |*m| m.cycles,
         };
-        c.lua_pushinteger(state, @intCast(cycles / frameCycles(core)));
+        lua.lua_pushinteger(state, @intCast(cycles / frameCycles(core)));
         return 1;
     }
 
-    fn luaFrameCycles(L: ?*c.lua_State) callconv(.c) c_int {
-        const state = L.?;
-        c.lua_pushinteger(state, @intCast(frameCycles(callbackCore(state))));
+    fn luaFrameCycles(vm: ?*lua.lua_State) callconv(.c) c_int {
+        const state = vm.?;
+        lua.lua_pushinteger(state, @intCast(frameCycles(callbackCore(state))));
         return 1;
     }
 
-    fn luaFrequency(L: ?*c.lua_State) callconv(.c) c_int {
-        const state = L.?;
-        c.lua_pushinteger(state, if (callbackCore(state).* == .gba) 16777216 else 4194304);
+    fn luaFrequency(vm: ?*lua.lua_State) callconv(.c) c_int {
+        const state = vm.?;
+        lua.lua_pushinteger(state, if (callbackCore(state).* == .gba) 16777216 else 4194304);
         return 1;
     }
 
-    fn luaRomSize(L: ?*c.lua_State) callconv(.c) c_int {
-        const state = L.?;
+    fn luaRomSize(vm: ?*lua.lua_State) callconv(.c) c_int {
+        const state = vm.?;
         const size: u64 = switch (callbackCore(state).*) {
             .gb => |*m| m.bus.rom.len,
             .gba => |*m| m.bus.rom.len,
         };
-        c.lua_pushinteger(state, @intCast(size));
+        lua.lua_pushinteger(state, @intCast(size));
         return 1;
     }
 
@@ -462,70 +420,70 @@ pub const Script = struct {
         };
     }
 
-    fn pushBytes(state: *c.lua_State, bytes: []const u8) c_int {
-        _ = c.lua_pushlstring(state, bytes.ptr, bytes.len);
+    fn pushBytes(state: *lua.lua_State, bytes: []const u8) c_int {
+        _ = lua.lua_pushlstring(state, bytes.ptr, bytes.len);
         return 1;
     }
 
-    fn luaGameTitle(L: ?*c.lua_State) callconv(.c) c_int {
-        const state = L.?;
+    fn luaGameTitle(vm: ?*lua.lua_State) callconv(.c) c_int {
+        const state = vm.?;
         return pushBytes(state, gameTitle(callbackCore(state)));
     }
 
-    fn luaGameCode(L: ?*c.lua_State) callconv(.c) c_int {
-        const state = L.?;
+    fn luaGameCode(vm: ?*lua.lua_State) callconv(.c) c_int {
+        const state = vm.?;
         return pushBytes(state, gameCode(callbackCore(state)));
     }
 
-    fn luaGetKeys(L: ?*c.lua_State) callconv(.c) c_int {
-        const state = L.?;
-        c.lua_pushinteger(state, callbackCore(state).keys());
+    fn luaGetKeys(vm: ?*lua.lua_State) callconv(.c) c_int {
+        const state = vm.?;
+        lua.lua_pushinteger(state, callbackCore(state).keys());
         return 1;
     }
 
-    fn keyMask(state: *c.lua_State) u16 {
-        const value = c.lua_tointegerx(state, argBase(state), null);
+    fn keyMask(state: *lua.lua_State) u16 {
+        const value = lua.lua_tointegerx(state, argBase(state), null);
         return @truncate(@as(u64, @bitCast(value)));
     }
 
-    fn luaAddKeys(L: ?*c.lua_State) callconv(.c) c_int {
-        const state = L.?;
+    fn luaAddKeys(vm: ?*lua.lua_State) callconv(.c) c_int {
+        const state = vm.?;
         const core = callbackCore(state);
         core.setKeys((core.keys() | keyMask(state)) & 0x3ff);
         return 0;
     }
 
-    fn luaClearKeys(L: ?*c.lua_State) callconv(.c) c_int {
-        const state = L.?;
+    fn luaClearKeys(vm: ?*lua.lua_State) callconv(.c) c_int {
+        const state = vm.?;
         const core = callbackCore(state);
         core.setKeys(core.keys() & ~keyMask(state));
         return 0;
     }
 
-    fn keyBit(state: *c.lua_State) u16 {
-        const index = c.lua_tointegerx(state, argBase(state), null);
+    fn keyBit(state: *lua.lua_State) u16 {
+        const index = lua.lua_tointegerx(state, argBase(state), null);
         if (index < 0 or index >= 10) return 0;
         return @as(u16, 1) << @intCast(index);
     }
 
-    fn luaAddKey(L: ?*c.lua_State) callconv(.c) c_int {
-        const state = L.?;
+    fn luaAddKey(vm: ?*lua.lua_State) callconv(.c) c_int {
+        const state = vm.?;
         const core = callbackCore(state);
         core.setKeys((core.keys() | keyBit(state)) & 0x3ff);
         return 0;
     }
 
-    fn luaClearKey(L: ?*c.lua_State) callconv(.c) c_int {
-        const state = L.?;
+    fn luaClearKey(vm: ?*lua.lua_State) callconv(.c) c_int {
+        const state = vm.?;
         const core = callbackCore(state);
         core.setKeys(core.keys() & ~keyBit(state));
         return 0;
     }
 
-    fn luaGetKey(L: ?*c.lua_State) callconv(.c) c_int {
-        const state = L.?;
+    fn luaGetKey(vm: ?*lua.lua_State) callconv(.c) c_int {
+        const state = vm.?;
         const bit = keyBit(state);
-        c.lua_pushinteger(state, if (bit != 0 and callbackCore(state).keys() & bit != 0) 1 else 0);
+        lua.lua_pushinteger(state, if (bit != 0 and callbackCore(state).keys() & bit != 0) 1 else 0);
         return 1;
     }
 };
