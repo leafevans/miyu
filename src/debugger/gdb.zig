@@ -431,10 +431,9 @@ pub const GdbStub = struct {
                     return;
                 }
                 const kind = packet[1];
-                // Only Z0/Z1 (breakpoints) are implemented. Z2/Z3/Z4 watchpoint
-                // kinds are NOT advertised in qSupported and reply empty here;
-                // Debugger only offers change watchpoints, not read/access ones.
-                if (kind != '0' and kind != '1') {
+                // Z0/Z1 breakpoints plus Z2/Z3/Z4 write/read/access watchpoints.
+                // Other Z types stay unsupported and reply empty (RSP convention).
+                if (kind < '0' or kind > '4') {
                     try self.hexPayload(allocator, out, "");
                     return;
                 }
@@ -448,12 +447,54 @@ pub const GdbStub = struct {
                     try self.hexPayload(allocator, out, "E01");
                     return;
                 };
-                if (packet[0] == 'Z') {
-                    self.debugger.addBreakpoint(address) catch {
+                if (kind == '0' or kind == '1') {
+                    if (packet[0] == 'Z') {
+                        self.debugger.addBreakpoint(address) catch {
+                            try self.hexPayload(allocator, out, "E01");
+                            return;
+                        };
+                    } else _ = self.debugger.removeBreakpoint(address);
+                    try self.hexPayload(allocator, out, "OK");
+                    return;
+                }
+                // Watchpoint packets: Z2/Z3/Z4,addr,kind where kind is the byte
+                // length (1..32). Z2 = write, Z3 = read, Z4 = access.
+                const watch_kind: Debugger.WatchpointKind = switch (kind) {
+                    '2' => .write,
+                    '3' => .read,
+                    else => .access,
+                };
+                var length: ?u8 = null;
+                if (pos < packet.len) {
+                    if (packet[pos] != ',') {
+                        try self.hexPayload(allocator, out, "E01");
+                        return;
+                    }
+                    pos += 1;
+                    const raw_length = parseHex(packet, &pos) orelse {
                         try self.hexPayload(allocator, out, "E01");
                         return;
                     };
-                } else _ = self.debugger.removeBreakpoint(address);
+                    if (raw_length == 0 or raw_length > Debugger.max_watch_bytes or pos != packet.len) {
+                        try self.hexPayload(allocator, out, "E01");
+                        return;
+                    }
+                    length = @intCast(raw_length);
+                }
+                if (packet[0] == 'Z') {
+                    const len = length orelse {
+                        try self.hexPayload(allocator, out, "E01");
+                        return;
+                    };
+                    self.debugger.addWatchpointKind(address, len, watch_kind) catch {
+                        try self.hexPayload(allocator, out, "E01");
+                        return;
+                    };
+                } else {
+                    // Remove returns OK even when nothing matched, like z0/z1 and
+                    // like GDB expects for an absent watchpoint.
+                    _ = self.debugger.removeWatchpointAt(address, watch_kind);
+                }
                 try self.hexPayload(allocator, out, "OK");
             },
             'c' => self.running = true,
@@ -524,8 +565,37 @@ pub const GdbStub = struct {
         };
         if (stop.reason != .budget) {
             self.running = false;
-            try self.hexPayload(allocator, out, "S05");
+            if (stop.reason == .watchpoint) {
+                try self.watchStopReply(allocator, out, stop);
+            } else {
+                try self.hexPayload(allocator, out, "S05");
+            }
         }
+    }
+
+    /// Builds the RSP stop reply for a watchpoint: `T05watch:<addr>;` for
+    /// write watchpoints, `T05rwatch:<addr>;` for read and `T05awatch:<addr>;`
+    /// for access. Address is the 32-bit watchpoint address as eight lowercase
+    /// hex digits (for example `T05watch:02000000;`).
+    fn watchStopReply(self: *GdbStub, allocator: std.mem.Allocator, out: *std.ArrayList(u8), stop: Debugger.Stop) !void {
+        const address = stop.watch orelse 0;
+        const name: []const u8 = switch (stop.watch_kind orelse .write) {
+            .write => "watch:",
+            .read => "rwatch:",
+            .access => "awatch:",
+        };
+        out.clearRetainingCapacity();
+        try out.append(allocator, '$');
+        try out.appendSlice(allocator, "T05");
+        try out.appendSlice(allocator, name);
+        var shift: u5 = 28;
+        while (true) {
+            try out.append(allocator, hexChar(@truncate(address >> shift & 15)));
+            if (shift == 0) break;
+            shift -= 4;
+        }
+        try out.append(allocator, ';');
+        try self.finishFrame(allocator, out);
     }
 };
 
@@ -635,13 +705,51 @@ test "GDB qSupported/no-ack, vCont, X writes and memory map" {
     try stub.handle(testing.allocator, "m02000000,4", &out);
     try testing.expectEqualSlices(u8, "23247d2a", payloadOf(&out));
 
-    // Watchpoint kinds Z2-Z4 are unsupported and reply empty; Z0 still works.
+    // Watchpoint packets Z2/Z3/Z4 set and remove; other types stay unsupported.
     try stub.handle(testing.allocator, "Z2,02000000,4", &out);
-    try testing.expectEqual(@as(usize, 0), payloadOf(&out).len);
+    try testing.expectEqualSlices(u8, "OK", payloadOf(&out));
     try stub.handle(testing.allocator, "Z3,02000000,4", &out);
-    try testing.expectEqual(@as(usize, 0), payloadOf(&out).len);
+    try testing.expectEqualSlices(u8, "OK", payloadOf(&out));
     try stub.handle(testing.allocator, "Z4,02000000,4", &out);
+    try testing.expectEqualSlices(u8, "OK", payloadOf(&out));
+    try testing.expectEqual(@as(usize, 3), dbg.watchpointCount());
+    try testing.expectEqual(Debugger.WatchpointKind.write, dbg.watchpointAt(0).?.kind);
+    try testing.expectEqual(Debugger.WatchpointKind.read, dbg.watchpointAt(1).?.kind);
+    try testing.expectEqual(Debugger.WatchpointKind.access, dbg.watchpointAt(2).?.kind);
+    try stub.handle(testing.allocator, "z2,02000000,4", &out);
+    try testing.expectEqualSlices(u8, "OK", payloadOf(&out));
+    try stub.handle(testing.allocator, "z3,02000000,4", &out);
+    try testing.expectEqualSlices(u8, "OK", payloadOf(&out));
+    try stub.handle(testing.allocator, "z4,02000000,4", &out);
+    try testing.expectEqualSlices(u8, "OK", payloadOf(&out));
+    try testing.expectEqual(@as(usize, 0), dbg.watchpointCount());
+    // Removing an absent watchpoint still reports OK, like z0/z1.
+    try stub.handle(testing.allocator, "z2,02000000,4", &out);
+    try testing.expectEqualSlices(u8, "OK", payloadOf(&out));
+    // Invalid lengths, addresses and packet shapes are rejected without installing.
+    for ([_][]const u8{ "Z2,02000000,0", "Z2,02000000,21", "Z2,02000000", "Z2,02000000,4x", "Z2,ffffffff,4", "Z3,02000000,", "Z4,02000000,21" }) |bad| {
+        try stub.handle(testing.allocator, bad, &out);
+        try testing.expectEqualSlices(u8, "E01", payloadOf(&out));
+    }
+    try testing.expectEqual(@as(usize, 0), dbg.watchpointCount());
+    try stub.handle(testing.allocator, "Z5,02000000,4", &out);
     try testing.expectEqual(@as(usize, 0), payloadOf(&out).len);
+    // The 16-entry watchpoint limit surfaces as E01; removal frees slots.
+    for (0..Debugger.max_watchpoints) |i| {
+        var packet: [32]u8 = undefined;
+        const text = try std.fmt.bufPrint(&packet, "Z2,{x},4", .{@as(u32, 0x02000000) + @as(u32, @intCast(i))});
+        try stub.handle(testing.allocator, text, &out);
+        try testing.expectEqualSlices(u8, "OK", payloadOf(&out));
+    }
+    try stub.handle(testing.allocator, "Z2,02000020,4", &out);
+    try testing.expectEqualSlices(u8, "E01", payloadOf(&out));
+    for (0..Debugger.max_watchpoints) |i| {
+        var packet: [32]u8 = undefined;
+        const text = try std.fmt.bufPrint(&packet, "z2,{x},4", .{@as(u32, 0x02000000) + @as(u32, @intCast(i))});
+        try stub.handle(testing.allocator, text, &out);
+        try testing.expectEqualSlices(u8, "OK", payloadOf(&out));
+    }
+    try testing.expectEqual(@as(usize, 0), dbg.watchpointCount());
 
     // Memory map: chunked reads use m/l markers; whole map contains all regions.
     try stub.handle(testing.allocator, "qXfer:memory-map:read::0,20", &out);
@@ -669,6 +777,97 @@ test "GDB qSupported/no-ack, vCont, X writes and memory map" {
     try testing.expectEqualSlices(u8, "1", payloadOf(&out));
     try stub.handle(testing.allocator, "qOffsets", &out);
     try testing.expectEqual(@as(usize, 0), payloadOf(&out).len);
+}
+
+test "GDB Z2/Z3/Z4 watchpoint stop replies use watch/rwatch/awatch" {
+    const rom = [_]u8{
+        0x2a, 0x00, 0xa0, 0xe3, // mov r0, #42
+        0x02, 0x14, 0xa0, 0xe3, // mov r1, #0x02000000
+        0x00, 0x00, 0x81, 0xe5, // str r0, [r1]
+        0x00, 0x20, 0x91, 0xe5, // ldr r2, [r1]
+        0xfe, 0xff, 0xff, 0xea, // b .
+    };
+    const Core = @import("../core.zig").Core;
+    var core = try Core.init(.gba, &rom);
+    var dbg = Debugger.init(&core);
+    var stub = GdbStub.init(&dbg);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+
+    // Write watchpoint (Z2): stops on `str` with T05watch:<addr>;.
+    try stub.handle(testing.allocator, "Z2,02000000,4", &out);
+    try testing.expectEqualSlices(u8, "OK", payloadOf(&out));
+    try testing.expectEqual(@as(usize, 1), dbg.watchpointCount());
+    try testing.expectEqual(Debugger.WatchpointKind.write, dbg.watchpointAt(0).?.kind);
+    try stub.handle(testing.allocator, "c", &out);
+    try testing.expectEqual(@as(usize, 0), out.items.len);
+    try stub.poll(testing.allocator, &out, 100);
+    try testing.expectEqualSlices(u8, "T05watch:02000000;", payloadOf(&out));
+    try testing.expect(!stub.running);
+    try stub.handle(testing.allocator, "p0", &out);
+    try testing.expectEqualSlices(u8, "0000002a", payloadOf(&out));
+
+    // z2 removes the write watchpoint: continuing over the loop no longer stops.
+    try stub.handle(testing.allocator, "z2,02000000,4", &out);
+    try testing.expectEqualSlices(u8, "OK", payloadOf(&out));
+    try stub.handle(testing.allocator, "c", &out);
+    try stub.poll(testing.allocator, &out, 50);
+    try testing.expectEqual(@as(usize, 0), out.items.len);
+    try testing.expect(stub.running);
+    try stub.interrupt(testing.allocator, &out);
+    try testing.expectEqualSlices(u8, "S02", payloadOf(&out));
+
+    // Read watchpoint (Z3): the `str` does not stop; the `ldr` does.
+    core = try Core.init(.gba, &rom);
+    dbg = Debugger.init(&core);
+    stub = GdbStub.init(&dbg);
+    try stub.handle(testing.allocator, "Z3,02000000,4", &out);
+    try testing.expectEqualSlices(u8, "OK", payloadOf(&out));
+    try stub.handle(testing.allocator, "c", &out);
+    try stub.poll(testing.allocator, &out, 100);
+    try testing.expectEqualSlices(u8, "T05rwatch:02000000;", payloadOf(&out));
+    try testing.expect(dbg.watch_hit_kind.? == .read);
+
+    // Access watchpoint (Z4): the first access is the write.
+    core = try Core.init(.gba, &rom);
+    dbg = Debugger.init(&core);
+    stub = GdbStub.init(&dbg);
+    try stub.handle(testing.allocator, "Z4,02000000,4", &out);
+    try testing.expectEqualSlices(u8, "OK", payloadOf(&out));
+    try stub.handle(testing.allocator, "c", &out);
+    try stub.poll(testing.allocator, &out, 100);
+    try testing.expectEqualSlices(u8, "T05awatch:02000000;", payloadOf(&out));
+    try testing.expect(dbg.watch_hit_kind.? == .access);
+
+    // A watchpoint range in the middle of a word access reports the first
+    // touched byte, and addresses are lowercase hex without leading zeros.
+    core = try Core.init(.gba, &rom);
+    dbg = Debugger.init(&core);
+    stub = GdbStub.init(&dbg);
+    try stub.handle(testing.allocator, "Z2,02000002,2", &out);
+    try testing.expectEqualSlices(u8, "OK", payloadOf(&out));
+    try stub.handle(testing.allocator, "c", &out);
+    try stub.poll(testing.allocator, &out, 100);
+    try testing.expectEqualSlices(u8, "T05watch:02000002;", payloadOf(&out));
+
+    // z3 removes the read watchpoint: after the stop at `ldr`, continuing over
+    // the loop no longer stops. Removing it twice still returns OK.
+    core = try Core.init(.gba, &rom);
+    dbg = Debugger.init(&core);
+    stub = GdbStub.init(&dbg);
+    try stub.handle(testing.allocator, "Z3,02000000,4", &out);
+    try stub.handle(testing.allocator, "c", &out);
+    try stub.poll(testing.allocator, &out, 100);
+    try testing.expectEqualSlices(u8, "T05rwatch:02000000;", payloadOf(&out));
+    try stub.handle(testing.allocator, "z3,02000000,4", &out);
+    try testing.expectEqualSlices(u8, "OK", payloadOf(&out));
+    try stub.handle(testing.allocator, "z3,02000000,4", &out);
+    try testing.expectEqualSlices(u8, "OK", payloadOf(&out));
+    try stub.handle(testing.allocator, "c", &out);
+    try stub.poll(testing.allocator, &out, 50);
+    try testing.expectEqual(@as(usize, 0), out.items.len);
+    try testing.expect(stub.running);
+    try stub.interrupt(testing.allocator, &out);
 }
 
 const TestClient = struct {

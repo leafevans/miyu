@@ -3,6 +3,7 @@
 //! costs; `View` charges fetch/data waits to the CPU, `Batch` serves repeated
 //! fetches from live backing memory. Costs are CPU cycles.
 const std = @import("std");
+const hook = @import("../debugger/hook.zig");
 const Timing = @This();
 
 next: ?u32 = null,
@@ -386,11 +387,15 @@ pub fn View(comptime Bus: type) type {
         pub fn read8(self: *Self, addr: u32) u8 {
             self.noteIdleRead(addr);
             self.access(addr, 1, true);
-            if (addr < 0x02000000 or addr >= 0x10000000) {
-                if (self.protectedRead(u8, addr)) |value| return value;
-            }
-            if (addr >> 24 == 4) return @truncate(self.ioHalf(addr & ~@as(u32, 1)) >> @as(u4, if (addr & 1 == 0) 0 else 8));
-            return self.bus.read8(addr);
+            const value: u8 = blk: {
+                if (addr < 0x02000000 or addr >= 0x10000000) {
+                    if (self.protectedRead(u8, addr)) |v| break :blk v;
+                }
+                if (addr >> 24 == 4) break :blk @truncate(self.ioHalf(addr & ~@as(u32, 1)) >> @as(u4, if (addr & 1 == 0) 0 else 8));
+                break :blk self.bus.read8(addr);
+            };
+            hook.note(self.bus, addr, 1, false, value);
+            return value;
         }
 
         /// Writes one byte through the timed bus and charges the access.
@@ -400,17 +405,22 @@ pub fn View(comptime Bus: type) type {
             self.bus.dma.cpu_write = true;
             self.bus.write8(addr, value);
             self.bus.dma.cpu_write = false;
+            hook.note(self.bus, addr, 1, true, value);
         }
 
         /// Reads one halfword through the timed bus and charges the access.
         pub inline fn read16(self: *Self, addr: u32) u16 {
             self.noteIdleRead(addr);
             self.access(addr, 2, true);
-            if (addr < 0x02000000 or addr >= 0x10000000) {
-                if (self.protectedRead(u16, addr)) |value| return value;
-            }
-            if (addr >> 24 == 4) return self.ioHalf(addr & ~@as(u32, 1));
-            return self.bus.read16(addr);
+            const value: u16 = blk: {
+                if (addr < 0x02000000 or addr >= 0x10000000) {
+                    if (self.protectedRead(u16, addr)) |v| break :blk v;
+                }
+                if (addr >> 24 == 4) break :blk self.ioHalf(addr & ~@as(u32, 1));
+                break :blk self.bus.read16(addr);
+            };
+            hook.note(self.bus, addr, 2, false, value);
+            return value;
         }
 
         /// Writes one halfword through the timed bus and charges the access.
@@ -420,20 +430,25 @@ pub fn View(comptime Bus: type) type {
             self.bus.dma.cpu_write = true;
             self.bus.write16(addr, value);
             self.bus.dma.cpu_write = false;
+            hook.note(self.bus, addr, 2, true, value);
         }
 
         /// Reads one word through the timed bus and charges the access.
         pub inline fn read32(self: *Self, addr: u32) u32 {
             self.noteIdleRead(addr);
             self.access(addr, 4, true);
-            if (addr < 0x02000000 or addr >= 0x10000000) {
-                if (self.protectedRead(u32, addr)) |value| return value;
-            }
-            if (addr >> 24 == 4) {
-                const a = addr & ~@as(u32, 3);
-                return self.ioHalf(a) | (@as(u32, self.ioHalf(a + 2)) << 16);
-            }
-            return self.bus.read32(addr);
+            const value: u32 = blk: {
+                if (addr < 0x02000000 or addr >= 0x10000000) {
+                    if (self.protectedRead(u32, addr)) |v| break :blk v;
+                }
+                if (addr >> 24 == 4) {
+                    const a = addr & ~@as(u32, 3);
+                    break :blk self.ioHalf(a) | (@as(u32, self.ioHalf(a + 2)) << 16);
+                }
+                break :blk self.bus.read32(addr);
+            };
+            hook.note(self.bus, addr, 4, false, value);
+            return value;
         }
 
         /// Writes one word through the timed bus and charges the access.
@@ -443,6 +458,7 @@ pub fn View(comptime Bus: type) type {
             self.bus.dma.cpu_write = true;
             self.bus.write32(addr, value);
             self.bus.dma.cpu_write = false;
+            hook.note(self.bus, addr, 4, true, value);
         }
     };
 }

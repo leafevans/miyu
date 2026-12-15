@@ -3,6 +3,7 @@
 //! lifetime; work RAM, cart RAM and I/O state are owned. Timing is in CPU
 //! T-cycles; video and HDMA in base-clock dots.
 const std = @import("std");
+const hook = @import("debugger/hook.zig");
 const Self = @This();
 const maps = @import("cartridge/mappers.zig");
 const unl = @import("cartridge/unlicensed.zig");
@@ -709,7 +710,11 @@ pub const Timed = struct {
     /// Reads through the bus after an idle cycle, landing the access at M-cycle end.
     pub fn read(t: *Timed, addr: u16) u8 {
         t.idle();
-        return t.irq_bus.read(addr);
+        const value = t.irq_bus.read(addr);
+        // Also called for instruction-stream fetches; the debugger filters
+        // those by comparing this address with the CPU's live PC.
+        hook.note(t.irq_bus, addr, 1, false, value);
+        return value;
     }
 
     /// Writes through the bus after an idle cycle; TAC writes instead straddle the
@@ -720,11 +725,13 @@ pub const Timed = struct {
             t.irq_bus.tick(3);
             t.irq_bus.write(addr, value);
             t.irq_bus.tick(1);
+            hook.note(t.irq_bus, addr, 1, true, value);
             t.elapsed += 4;
             return;
         }
         t.idle();
         t.irq_bus.write(addr, value);
+        hook.note(t.irq_bus, addr, 1, true, value);
     }
 
     /// Forwards STOP to the bus so it can model the speed switch or halt.
