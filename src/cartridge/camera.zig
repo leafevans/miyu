@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Game Boy Camera register file. The host supplies a 112x128 luminance frame
-//! instead of a device handle; a capture expands it into 2-bit tiles in
-//! cartridge RAM and leaves the rest of the album untouched.
+//! instead of a device handle; a capture expands it into 2-bit tiles in cart
+//! RAM, leaving the rest of the album untouched.
 const Self = @This();
 
 /// A host-provided exposure: 112 rows of 128 samples, 0 black to 255 white.
@@ -12,10 +12,10 @@ registers: [54]u8 = @splat(0),
 /// Optional host frame; capture does nothing while this is null.
 image: ?Image = null,
 
-/// Applies a write to the 0xA000-0xA07F register window and captures the host
-/// frame when bit 0 of register 0 is set. The frame becomes the 0xE00 tile bytes
-/// at offset 0x100 of `ram`; registers outside 0x00-0x35 are ignored, register 0
-/// keeps only its two gain bits, and a capture needs `image` to be set.
+/// Applies a write to the 0xA000-0xA07F register window; a capture runs when
+/// bit 0 of register 0 is set. The frame becomes the 0xE00 tile bytes at offset
+/// 0x100 of `ram`. Registers outside 0x00-0x35 are ignored, register 0 keeps
+/// only its two gain bits, and a capture needs `image` set.
 pub fn write(self: *Self, addr: u16, value: u8, ram: *[0x20000]u8) void {
     const index = addr & 0x7f;
     if (index >= self.registers.len) return;

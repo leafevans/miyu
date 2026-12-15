@@ -8,25 +8,25 @@ const std = @import("std");
 pub const Kind = enum {
     /// Wisdom Tree: writes to 0x0000-0x3FFF select the bank pair by six address bits.
     wisdom_tree,
-    /// Sachen MMC1: 0x0100-0x01FF overlay that drops after 49 accesses.
+    /// Sachen MMC1: 0x0100-0x01FF overlay, dropped after 49 accesses.
     sachen_mmc1,
     /// Sachen MMC2: as MMC1, but the overlay only applies in the CGB lock state.
     sachen_mmc2,
-    /// Sintax: bank permutation latched at 0x5x10, XOR keys at 0x7020-0x705F.
+    /// Sintax: bank permutation latched at 0x5x10; XOR keys at 0x7020-0x705F.
     sintax,
     /// BBD: data bit permutation, plus bank permutation in some modes.
     bbd,
-    /// Hitek: data and bank permutations chosen by writes to 0x2001 and 0x2080.
+    /// Hitek: data/bank permutations chosen by writes to 0x2001 and 0x2080.
     hitek,
-    /// GGB81: data bit permutation only, with banks passing through.
+    /// GGB81: data bit permutation only; banks pass through.
     ggb81,
     /// Li Cheng: writes from 0x2101-0x2FFF are ignored.
     li_cheng,
-    /// PKJD: RAM banks 8 and up address a two-register arithmetic coprocessor.
+    /// PKJD: RAM banks 8+ address a two-register arithmetic coprocessor.
     pkjd,
-    /// NT old1: 5-bit bank numbers, with optional bank bit swapping.
+    /// NT old1: 5-bit bank numbers, optional bank bit swapping.
     nt_old1,
-    /// NT old2: 8-bit bank numbers, with optional bank bit swapping and rumble.
+    /// NT old2: 8-bit bank numbers, optional bank bit swapping and rumble.
     nt_old2,
     /// NT new: a write to 0x1400 splits 0x4000-0x7FFF into independent halves.
     nt_new,
@@ -43,9 +43,8 @@ pub fn ramSize(kind: Kind, header_size: usize) usize {
     };
 }
 
-/// Board family of `rom`, or null if no known unlicensed board matches. Images
-/// under 32 KiB aren't examined. Heuristic: Wisdom Tree string, known header
-/// CRCs, then Sachen logo bytes.
+/// Board family of `rom`, or null if none matches. Images under 32 KiB aren't
+/// examined. Heuristic: Wisdom Tree string, known header CRCs, Sachen logo bytes.
 pub fn detect(rom: []const u8) ?Kind {
     if (rom.len < 0x8000) return null;
     if (rom[0x14d] == 0xe7 and std.mem.allEqual(u8, rom[0xf0..0x100], 0) and
@@ -82,17 +81,17 @@ fn reorder(value: u8, order: Order) u8 {
     return result;
 }
 
-/// Latch state for one unlicensed board. Reads and writes borrow ROM and RAM for
-/// the duration of the call; the struct owns no memory.
+/// Latch state for one unlicensed board. Reads/writes borrow ROM and RAM per
+/// call; owns no memory.
 pub const Mapper = struct {
     kind: Kind,
     /// Bank mapped at 0x0000-0x3FFF; 0 when the board has no low-half register.
     fixed: u8 = 0,
-    /// 16 KiB bank mapped at 0x4000-0x7FFF; bit 8 extends Sintax bank numbers.
+    /// 16 KiB bank at 0x4000-0x7FFF; bit 8 extends Sintax bank numbers.
     bank: u16 = 1,
-    /// Cartridge RAM bank selected at 0xA000-0xBFFF, or a PKJD coprocessor bank.
+    /// Cart RAM bank at 0xA000-0xBFFF, or a PKJD coprocessor bank.
     ram_bank: u8 = 0,
-    /// RAM enable latch, normally set by writing 0x0A to 0x0000-0x1FFF.
+    /// RAM enable latch, normally set by 0x0A to 0x0000-0x1FFF.
     ram_enabled: bool = false,
     /// Index into the board's bank permutation table.
     bank_mode: u4 = 0,
@@ -102,7 +101,7 @@ pub const Mapper = struct {
     raw_bank: u8 = 0,
     /// Sintax XOR keys, latched from 0x7020-0x705F.
     keys: [4]u8 = @splat(0),
-    /// First bank of the current window, set by the Sachen and NT bank registers.
+    /// First bank of the current window, set by Sachen/NT bank registers.
     base: u8 = 0,
     /// Bank mask applied to the low bits of `fixed` and `bank`.
     mask: u8 = 0,
@@ -112,19 +111,19 @@ pub const Mapper = struct {
     transitions: u8 = 0,
     /// PKJD coprocessor registers, selected by RAM banks 13 and 14.
     regs: [2]u8 = .{ 0, 0 },
-    /// True once the NT new board has split 0x4000-0x7FFF into two halves.
+    /// True once NT new has split 0x4000-0x7FFF into two halves.
     split: bool = false,
-    /// 8 KiB banks mapped into the lower and upper half after the split.
+    /// 8 KiB banks in the lower and upper half after the split.
     halves: [2]u16 = .{ 2, 3 },
     /// True when the NT board permutes bank-number bits.
     swapped: bool = false,
     /// True once a 0x5001 write sets bit 7, enabling the rumble motor.
     rumble_enabled: bool = false,
-    /// Current rumble motor state, mirrored to the bus after each write.
+    /// Current rumble state, mirrored to the bus after each write.
     rumble: bool = false,
 
-    /// Returns fresh latch state for `kind`. Hitek starts with data and bank mode
-    /// 7, Sintax with bank mode 15 (its pass-through row), everything else with 0.
+    /// Fresh latch state for `kind`. Hitek starts with data/bank mode 7, Sintax
+    /// with bank mode 15 (its pass-through row); others start at 0.
     pub fn init(kind: Kind) Mapper {
         return .{
             .kind = kind,
@@ -145,8 +144,7 @@ pub const Mapper = struct {
         }
         const mask: u16 = if (mmc2) 0x8700 else 0xff00;
         if (self.lock != .unlocked and addr & mask == 0x100) {
-            // The lock advances after 49 accesses through the 0x0100-0x01FF
-            // window: MMC2 first moves DMG to CGB, then any board unlocks.
+            // The lock advances after 49 accesses through the 0x0100-0x01FF window.
             self.transitions += 1;
             if (self.transitions == 49) {
                 self.lock = if (mmc2 and self.lock == .dmg) .cgb else .unlocked;
@@ -163,10 +161,9 @@ pub const Mapper = struct {
         return (@as(usize, self.ram_bank) * 0x2000 + (addr & 0x1fff)) % len;
     }
 
-    /// Returns the byte visible at `address`, after any address scrambling and
-    /// data permutation. Reads may advance the Sachen overlay lock, so a read is
-    /// not side-effect free. `rom` and `ram` are borrowed; `ram` may be empty,
-    /// and unmapped addresses read as 0xFF.
+    /// Byte visible at `address` after any address scrambling and data permutation.
+    /// Reads can advance the Sachen overlay lock, so they aren't side-effect free.
+    /// `rom`/`ram` borrowed; `ram` may be empty; unmapped reads give 0xFF.
     pub fn read(self: *Mapper, rom: []const u8, ram: []const u8, address: u16) u8 {
         const addr = switch (self.kind) {
             .sachen_mmc1, .sachen_mmc2 => self.sachenAddress(address),
@@ -224,8 +221,8 @@ pub const Mapper = struct {
 
     fn writeOld(self: *Mapper, addr: u16, value: u8) void {
         const old1 = self.kind == .nt_old1;
-        // Each NT board applies a different fixed permutation to the bank number,
-        // and it takes effect only while `swapped` is set.
+        // Each NT board applies a fixed bank-number permutation, active only
+        // while `swapped` is set.
         const order: Order = if (old1) .{ 0, 2, 1, 4, 3, 5, 6, 7 } else .{ 1, 2, 0, 3, 4, 5, 6, 7 };
         switch (addr >> 12) {
             0, 1 => self.ram_enabled = value & 15 == 10,
@@ -265,8 +262,7 @@ pub const Mapper = struct {
     }
 
     fn writePkjd(self: *Mapper, value: u8) void {
-        // Banks 13 and 14 are the data registers; bank 15 commands adjust or
-        // combine them.
+        // Banks 13/14 are data registers; bank 15 commands adjust or combine them.
         switch (self.ram_bank) {
             13, 14 => self.regs[self.ram_bank - 13] = value,
             15 => switch (value) {
@@ -282,8 +278,8 @@ pub const Mapper = struct {
     }
 
     /// Applies a write to the control window (0x0000-0x7FFF) or the RAM window
-    /// (0xA000-0xBFFF), updating the latches. `ram` is borrowed and may be empty.
-    /// The board's own registers are decoded before the shared MBC5 decoder runs.
+    /// (0xA000-0xBFFF), updating latches. `ram` is borrowed and may be empty.
+    /// Board-specific registers decode before the shared MBC5 decoder.
     pub fn write(self: *Mapper, ram: []u8, address: u16, value: u8) void {
         if (address >= 0xa000 and address < 0xc000) {
             if (!self.ram_enabled) return;
@@ -352,7 +348,7 @@ pub const Mapper = struct {
                 else => {},
             },
         }
-        // Special mode writes also reach the MBC5 register decoder.
+        // Special-mode writes also reach the MBC5 register decoder.
         switch (address >> 12) {
             0, 1 => if (data == 0 or data == 10) {
                 self.ram_enabled = data == 10;
