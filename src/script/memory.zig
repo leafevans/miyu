@@ -86,6 +86,9 @@ fn saveInfo(kind: @import("../gba/save.zig").Kind) ?Info {
         .flash128 => .{ .name = "Flash", .base = 0x0e000000, .bound = 0x0e010000, .size = 0x20000 },
         .eeprom512 => .{ .name = "EEPROM", .base = 0, .bound = 512, .size = 512 },
         .eeprom8k => .{ .name = "EEPROM", .base = 0, .bound = 8192, .size = 8192 },
+        // Pending autodetect has no visible save domain yet (mGBA exposes
+        // none until the first save-bus access picks a device).
+        .auto => null,
         .none => null,
     };
 }

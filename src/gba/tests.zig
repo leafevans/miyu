@@ -513,3 +513,214 @@ test "64 MiB bootleg multicart maps the selected bank after the settle delay" {
     try expect(@as(u8, 0x11), bus.read8(0x08001000));
     try expect(@as(usize, 0x2000000), bus.activeRom().len);
 }
+
+test "unmarked carts lazily detect SRAM and never promote on ROM reads" {
+    var rom: [0x200]u8 = @splat(0);
+    rom[0x10] = 0x5a;
+    var b = try init(&rom);
+    try expect(save.Kind.auto, b.save.kind);
+    try expect(@as(usize, 0x8000), b.save.bytes().len);
+    // Normal ROM reads, including through the 0x0D mirror, select nothing.
+    try expect(@as(u16, 0x5a), b.read16(0x08000010));
+    try expect(@as(u16, 0), b.read16(0x0d000000)); // open bus, not an EEPROM bit
+    try expect(save.Kind.auto, b.save.kind);
+    // First SRAM-window access selects 32 KiB SRAM.
+    try expect(@as(u8, 0xff), b.read8(0x0e001234));
+    try expect(save.Kind.sram, b.save.kind);
+    b.write8(0x0e008001, 0x42);
+    try expect(@as(u8, 0x42), b.read8(0x0e000001));
+    // A first ordinary write (even through the 0x0F mirror) also selects SRAM.
+    b = try init(&rom);
+    b.write8(0x0f000100, 0x77);
+    try expect(save.Kind.sram, b.save.kind);
+    try expect(@as(u8, 0x77), b.read8(0x0e000100));
+    // Library markers remain explicit.
+    @memcpy(rom[0..9], "SRAM_V110");
+    b = try init(&rom);
+    try expect(save.Kind.sram, b.save.kind);
+}
+
+test "unmarked carts lazily detect EEPROM from a 16-bit store and from DMA3" {
+    var rom: [0x200]u8 = @splat(0);
+    var b = try init(&rom);
+    try expect(save.Kind.auto, b.save.kind);
+    try std.testing.expect(b.save.isEeprom(0x0d000000) and !b.save.isSerial());
+    // CPU halfword store into the EEPROM window promotes, then clocks bits.
+    b.write16(0x0d000000, 1);
+    try expect(save.Kind.eeprom512, b.save.kind);
+    try expect(@as(usize, 512), b.save.bytes().len);
+    b.write16(0x0d000000, 0); // write opcode
+    const block: u32 = 3;
+    for (0..6) |i| b.write16(0x0d000000, @intCast((block >> @intCast(5 - i)) & 1));
+    const value: u64 = 0x0123456789abcdef;
+    for (0..64) |i| b.write16(0x0d000000, @intCast((value >> @intCast(63 - i)) & 1));
+    b.write16(0x0d000000, 0); // stop bit
+    try expect(value, std.mem.readInt(u64, b.save.data[24..][0..8], .big));
+    // A DMA3 transfer into the window promotes and keeps the 14-bit width.
+    b = try init(&rom);
+    b.write32(0x040000d4, 0x02000000);
+    b.write32(0x040000d8, 0x0d000000);
+    b.write32(0x040000dc, 0x80510051); // enable, 16-bit, fixed dest, count 81
+    try expect(save.Kind.eeprom8k, b.save.kind);
+    try expect(@as(u8, 14), b.save.address_bits);
+    b.tick(3);
+    while (b.dma.ready != 0) _ = b.dma.step(&b);
+    try expect(save.Kind.eeprom8k, b.save.kind);
+    try expect(@as(usize, 8192), b.save.bytes().len);
+}
+
+test "unmarked carts lazily detect Flash unlock and widen on bank 1" {
+    var rom: [0x200]u8 = @splat(0);
+    var b = try init(&rom);
+    try expect(save.Kind.auto, b.save.kind);
+    b.write8(0x0e005555, 0xaa);
+    try expect(save.Kind.flash64, b.save.kind);
+    try expect(@as(usize, 0x10000), b.save.bytes().len);
+    b.write8(0x0e002aaa, 0x55);
+    b.write8(0x0e005555, 0xa0);
+    b.write8(0x0e000100, 0x5a);
+    b.write8(0x0e005555, 0xaa);
+    b.write8(0x0e002aaa, 0x55);
+    b.write8(0x0e005555, 0xa0);
+    b.write8(0x0e000100, 0xa5);
+    try expect(@as(u8, 0x00), b.read8(0x0e000100));
+    // Selecting bank 1 on the 64 KiB part upgrades to 128 KiB flash.
+    b.write8(0x0e005555, 0xaa);
+    b.write8(0x0e002aaa, 0x55);
+    b.write8(0x0e005555, 0xb0);
+    b.write8(0x0e000000, 1);
+    try expect(save.Kind.flash128, b.save.kind);
+    try expect(@as(usize, 0x20000), b.save.bytes().len);
+    b.write8(0x0e005555, 0xaa);
+    b.write8(0x0e002aaa, 0x55);
+    b.write8(0x0e005555, 0xa0);
+    b.write8(0x0e000180, 0x11);
+    try expect(@as(u8, 0x11), b.read8(0x0e000180));
+    b.write8(0x0e005555, 0xaa);
+    b.write8(0x0e002aaa, 0x55);
+    b.write8(0x0e005555, 0xb0);
+    b.write8(0x0e000000, 0);
+    try expect(@as(u8, 0xff), b.read8(0x0e000180));
+}
+
+test "Pokemon hacks enable vbaBugCompat; ordinary titles do not" {
+    var rom: [0x200]u8 = @splat(0);
+    var b = try init(&rom);
+    try std.testing.expect(!b.vba_bug_compat);
+    try expect(save.Kind.auto, b.save.kind);
+    // An AXVE hack with an unknown CRC gets FLASH1M + RTC + VBA quirks even
+    // though the static table also lists retail AXVE.
+    @memcpy(rom[0xac..0xb0], "AXVE");
+    b = try init(&rom);
+    try std.testing.expect(b.vba_bug_compat and b.rtc.enabled);
+    try expect(save.Kind.flash128, b.save.kind);
+    // Stock FireRed title with an unknown CRC is a hack too.
+    @memset(rom[0xac..0xb0], 0);
+    @memcpy(rom[0x108..0x11c], "pokemon red version\x00");
+    b = try init(&rom);
+    try std.testing.expect(b.vba_bug_compat and b.rtc.enabled);
+    try expect(save.Kind.flash128, b.save.kind);
+    // Other titles and known non-Pokemon genres keep the hardware behavior.
+    @memset(rom[0x108..0x11c], 0);
+    @memcpy(rom[0xac..0xb0], "BPRE");
+    b = try init(&rom);
+    try std.testing.expect(!b.vba_bug_compat);
+    try expect(save.Kind.flash128, b.save.kind);
+}
+
+test "vbaBugCompat LZ77 stops at the declared length; stock carts overrun" {
+    const src = 0x02000000;
+    const dst = 0x02001000;
+    var hacked_rom: [0x200]u8 = @splat(0);
+    @memcpy(hacked_rom[0x108..0x11c], "pokemon red version\x00");
+    var stock_rom: [0x200]u8 = @splat(0);
+    var hack = try init(&hacked_rom);
+    var stock = try init(&stock_rom);
+    try std.testing.expect(hack.vba_bug_compat and !stock.vba_bug_compat);
+    // Header: signature 0x10, length 4. One literal 'A', then an 8-byte block
+    // at distance 1, which overruns the declared output by five bytes.
+    hack.write32(src, 0x00000410);
+    hack.write32(src + 4, 0x00504140);
+    stock.write32(src, 0x00000410);
+    stock.write32(src + 4, 0x00504140);
+    for (0..3) |i| {
+        hack.write32(dst + @as(u32, @intCast(i * 4)), 0xeeeeeeee);
+        stock.write32(dst + @as(u32, @intCast(i * 4)), 0xeeeeeeee);
+    }
+    var r = [4]u32{ src, dst, 0, 0 };
+    _ = try hack.swi(0x11, &r);
+    try expect(@as(u32, dst + 4), r[1]);
+    try expect(@as(u32, src + 8), r[0]);
+    try expect(@as(u32, 0), r[3]);
+    for (0..4) |i| try expect(@as(u8, 'A'), hack.read8(dst + @as(u32, @intCast(i))));
+    for (4..12) |i| try expect(@as(u8, 0xee), hack.read8(dst + @as(u32, @intCast(i))));
+    r = .{ src, dst, 0, 0 };
+    _ = try stock.swi(0x11, &r);
+    try expect(@as(u32, dst + 9), r[1]);
+    try expect(@as(u32, src + 8), r[0]);
+    for (0..9) |i| try expect(@as(u8, 'A'), stock.read8(dst + @as(u32, @intCast(i))));
+    for (9..12) |i| try expect(@as(u8, 0xee), stock.read8(dst + @as(u32, @intCast(i))));
+}
+
+test "vbaBugCompat GPIO latch: raw data bits and RTC SIO bypass direction" {
+    var hacked_rom: [0x200]u8 = @splat(0);
+    @memcpy(hacked_rom[0x108..0x11c], "pokemon red version\x00");
+    var hack = try init(&hacked_rom);
+    try std.testing.expect(hack.vba_bug_compat and hack.rtc.enabled);
+    // Drive only SCK and CS (bits 0 and 2); SIO (bit 1) stays an input. VBA
+    // bug compatibility still feeds the written bit 1 to the RTC.
+    hack.write16(0x080000c8, 1);
+    hack.write16(0x080000c6, 5);
+    hack.write16(0x080000c4, 5);
+    const cmd: u8 = 0x63; // read status
+    for (0..8) |i| {
+        const bit: u16 = @intCast((cmd >> @intCast(i)) & 1);
+        const pins: u16 = 4 | (bit << 1);
+        hack.write16(0x080000c4, pins);
+        hack.write16(0x080000c4, pins | 1);
+    }
+    var status: u8 = 0;
+    for (0..8) |i| {
+        hack.write16(0x080000c4, 4);
+        hack.write16(0x080000c4, 5);
+        if (hack.read16(0x080000c4) & 2 != 0) status |= @as(u8, 1) << @intCast(i);
+    }
+    try expect(@as(u8, 0x40), status);
+    // Without vbaBugCompat the same SIO writes are masked out: the command
+    // byte is 0x00 and no status reply is clocked.
+    var retail_rom: [0x200]u8 = @splat(0);
+    @memcpy(retail_rom[0xac..0xb0], "AXPJ");
+    var retail = try init(&retail_rom);
+    try std.testing.expect(!retail.vba_bug_compat and retail.rtc.enabled);
+    retail.write16(0x080000c8, 1);
+    retail.write16(0x080000c6, 5);
+    retail.write16(0x080000c4, 5);
+    for (0..8) |i| {
+        const bit: u16 = @intCast((cmd >> @intCast(i)) & 1);
+        const pins: u16 = 4 | (bit << 1);
+        retail.write16(0x080000c4, pins);
+        retail.write16(0x080000c4, pins | 1);
+    }
+    status = 0;
+    for (0..8) |i| {
+        retail.write16(0x080000c4, 4);
+        retail.write16(0x080000c4, 5);
+        if (retail.read16(0x080000c4) & 2 != 0) status |= @as(u8, 1) << @intCast(i);
+    }
+    try expect(@as(u8, 0xff), status);
+    // Other GPIO devices see the raw latch too: a data write reaches rumble
+    // even with direction 0, whereas a normal cart masks it out.
+    var raw_cart = try init(&hacked_rom);
+    raw_cart.rtc.enabled = false;
+    raw_cart.gpio.rumble = true;
+    raw_cart.write16(0x080000c6, 0);
+    raw_cart.write16(0x080000c4, 8);
+    try std.testing.expect(raw_cart.gpio.rumble_motor);
+    var normal_rom: [0x200]u8 = @splat(0);
+    @memcpy(normal_rom[0xac..0xb0], "RZWE");
+    var normal = try init(&normal_rom);
+    try std.testing.expect(!normal.vba_bug_compat and normal.gpio.rumble);
+    normal.write16(0x080000c6, 0);
+    normal.write16(0x080000c4, 8);
+    try std.testing.expect(!normal.gpio.rumble_motor);
+}

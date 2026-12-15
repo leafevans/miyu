@@ -1,13 +1,27 @@
 // SPDX-License-Identifier: MPL-2.0
-//! GBA BIOS decompression (SWI 0x10..0x18): BitUnPack, LZ77, run-length,
-//! Huffman and differential filters, writing through the bus. Synchronous and
-//! capped at 256 KiB; cycle counts are approximate.
-// Synchronous decoders stop before output would exceed EWRAM.
+//! GBA BIOS decompression (SWI 0x10..0x18): BitUnPack, LZ77, RLE, Huffman
+//! and differential filters. Synchronous, capped at 256 KiB; approximate cycles.
+// Decoders stop before output exceeds EWRAM.
 const limit = 256 * 1024;
 
 fn next(bus: anytype, src: *u32) u8 {
     defer src.* +%= 1;
     return bus.read8(src.*);
+}
+
+// mGBA's `vbaBugCompat` is a GBA bus field; synthetic test buses and BIOS-only
+// harnesses lack it, retaining hardware behavior.
+fn vbaBugCompat(bus: anytype) bool {
+    const T = @TypeOf(bus);
+    const B = switch (@typeInfo(T)) {
+        .pointer => |p| p.child,
+        else => T,
+    };
+    switch (@typeInfo(B)) {
+        .@"struct" => if (@hasField(B, "vba_bug_compat")) return bus.vba_bug_compat,
+        else => {},
+    }
+    return false;
 }
 
 // Destination cursor for byte/halfword BIOS variants; halfword mode buffers an
@@ -62,9 +76,13 @@ pub fn decode(bus: anytype, id: u8, regs: *[4]u32, cycles: *u32) void {
                 } else {
                     const hi: u32 = next(bus, &src);
                     const distance = ((hi & 15) << 8) + next(bus, &src) + 1;
-                    // A back-reference can't reach before this call's output.
+                    // Back-reference can't reach before this call's output.
                     if (distance > len - remaining) return;
-                    const count = @min(remaining, (hi >> 4) + 3);
+                    const block = (hi >> 4) + 3;
+                    // VBA/BIOS bug allows back-reference to exceed declared output length.
+                    // mGBA respects bound only in vbaBugCompat mode (Pokémon hacks); otherwise
+                    // copies whole block, overrunning destination like hardware.
+                    const count = if (vbaBugCompat(bus)) @min(remaining, block) else block;
                     cycles.* += count * @as(u32, if (out.half) 14 else 10);
                     for (0..count) |_| {
                         const addr = out.addr -% distance;
@@ -77,7 +95,7 @@ pub fn decode(bus: anytype, id: u8, regs: *[4]u32, cycles: *u32) void {
                             @truncate(bus.read16(addr & 0xfffffffe) >> @as(u4, @intCast((addr & 1) * 8)));
                         out.put(bus, byte);
                     }
-                    remaining -= count;
+                    remaining = if (remaining > block) remaining - block else 0;
                 }
                 flags <<= 1;
             }
@@ -131,10 +149,9 @@ fn unfilter(bus: anytype, regs: *[4]u32, start: u32, len: u32, id: u8, cycles: *
     regs[1] = out.addr;
 }
 
-// Huffman decode. Each node is one byte: bits 0..5 offset its children, bit 7
-// marks a left leaf and bit 6 a right leaf. Leaves hold 2/4/8-bit symbols packed
-// LSB-first into 32-bit words; depth 0 means 8, other depths rejected. The bit
-// budget caps a malformed tree at 8 Mbit so a bad stream can't stall.
+// Huffman decode. Each node is one byte: bits 0..5 child offset, bit 7 left leaf,
+// bit 6 right leaf. Leaves hold 2/4/8-bit symbols packed LSB-first into 32-bit words;
+// depth 0 means 8, others rejected. Bit budget caps malformed tree at 8 Mbit.
 fn huffman(bus: anytype, regs: *[4]u32, base: u32, len: u32, kind: u8, cycles: *u32) void {
     var width = kind & 15;
     if (width == 0) width = 8;
@@ -182,18 +199,16 @@ fn huffman(bus: anytype, regs: *[4]u32, base: u32, len: u32, kind: u8, cycles: *
 }
 
 /// BIOS SWI 0x10 (BitUnPack): expands `len` bytes of `from`-bit fields into
-/// `to`-bit fields, one 32-bit word at a time. `regs[2]` points at an 8-byte
-/// param block: source length, src/dst widths, then a bias added to nonzero
-/// fields (or all fields when its top bit is set). `cycles` gains approximate
-/// T-cycles; registers advance.
+/// `to`-bit fields, one 32-bit word at a time. `regs[2]` points to 8-byte param
+/// block: source length, src/dst widths, bias added to nonzero fields (or all
+/// if top bit set). `cycles` gains approximate T-cycles; registers advance.
 pub fn unpack(bus: anytype, regs: *[4]u32, cycles: *u32) void {
     const info = regs[2];
     const len: u32 = bus.read16(info);
     const from = bus.read8(info +% 2);
     const to = bus.read8(info +% 3);
     if (from == 0 or from > 8 or from & (from - 1) != 0) return;
-    // Any power-of-two to-width up to 32 is accepted, even narrower than the
-    // source; BitUnPack isn't widening-only.
+    // Any power-of-two to-width up to 32 accepted, even narrower than source.
     if (to == 0 or to > 32 or to & (to - 1) != 0 or len * to / from > limit) return;
     const fields: u32 = 8 / @as(u32, from);
     cycles.* += len * (fields + 1);

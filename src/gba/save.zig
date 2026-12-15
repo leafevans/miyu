@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: MPL-2.0
 //! GBA Game Pak save types: 32/64 KiB SRAM, 64/128 KiB flash with its unlock and
 //! erase state machine, and bit-serial 512 B/8 KiB EEPROM. The type is detected
-//! from library marker strings in the ROM; flash and EEPROM program delays are
-//! not modelled.
+//! from library marker strings in the ROM; unmarked cartridges stay in `.auto`
+//! and are promoted lazily from bus behaviour, like mGBA: a read or ordinary
+//! write in the SRAM window selects SRAM, a write to 0x0E005555 selects 64 KiB
+//! flash (upgraded to 128 KiB when bank 1 is selected), and an EEPROM-window
+//! write or DMA selects EEPROM. Flash and EEPROM program delays are not modelled.
 const std = @import("std");
 const Self = @This();
 
-/// Detected save type. `eeprom512` is provisional until `dmaCount` sees a
-/// transfer length selecting the 8 KiB part.
-pub const Kind = enum { none, sram, sram64, flash64, flash128, eeprom512, eeprom8k };
+/// Detected save type. `.auto` is the pending state of an unmarked cartridge
+/// (backed by 32 KiB SRAM until the first save-bus access promotes it).
+/// `eeprom512` is provisional until the first 14-bit command or a wide DMA
+/// transfer selects the 8 KiB part.
+pub const Kind = enum { none, sram, sram64, flash64, flash128, eeprom512, eeprom8k, auto };
 
 kind: Kind = .none,
 /// Backing store sized for the largest part (128 KiB flash); `bytes` exposes
@@ -53,8 +58,9 @@ fn detect(rom: []const u8) Kind {
     if (std.mem.find(u8, rom, "FLASH1M_V") != null) return .flash128;
     if (std.mem.find(u8, rom, "FLASH512_V") != null or std.mem.find(u8, rom, "FLASH_V") != null) return .flash64;
     if (std.mem.find(u8, rom, "EEPROM_V") != null) return .eeprom512;
-    // Anything else, including SRAM_V, SRAM_F_V and unmarked cartridges, is SRAM.
-    return .sram;
+    if (std.mem.find(u8, rom, "SRAM_V") != null or std.mem.find(u8, rom, "SRAM_F_V") != null) return .sram;
+    // No library marker: wait for a bus access to reveal the save device.
+    return .auto;
 }
 
 /// Returns this object's save region as a mutable slice: 32/64 KiB SRAM, 64 or
@@ -63,6 +69,9 @@ fn detect(rom: []const u8) Kind {
 pub fn bytes(self: *Self) []u8 {
     const len: usize = switch (self.kind) {
         .none => 0,
+        // Pending carts keep the historic 32 KiB SRAM backing so saveSize and
+        // writeSave stay valid before any save-bus access.
+        .auto => 0x8000,
         .sram => 0x8000,
         .sram64 => 0x10000,
         .flash64 => 0x10000,
@@ -80,6 +89,11 @@ pub fn bytes(self: *Self) []u8 {
 pub fn read(self: *Self, addr: u32) u8 {
     const offset = addr & 0xffff;
     switch (self.kind) {
+        .auto => {
+            // mGBA detects SRAM on the first SRAM-window read.
+            self.kind = .sram;
+            return self.data[offset & 0x7fff];
+        },
         .sram => return self.data[offset & 0x7fff],
         .sram64 => return self.data[offset],
         .flash64, .flash128 => {
@@ -100,6 +114,17 @@ pub fn read(self: *Self, addr: u32) u8 {
 pub fn write(self: *Self, addr: u32, v: u8) void {
     const offset = addr & 0xffff;
     switch (self.kind) {
+        .auto => {
+            // mGBA detects Flash only for a store to 0x0E005555; any other
+            // first store in the SRAM window selects 32 KiB SRAM.
+            if (addr == 0x0e005555) {
+                self.kind = .flash64;
+                self.writeFlash(0x5555, v);
+            } else {
+                self.kind = .sram;
+                self.data[offset & 0x7fff] = v;
+            }
+        },
         .sram => self.data[offset & 0x7fff] = v,
         .sram64 => self.data[offset] = v,
         .flash64, .flash128 => self.writeFlash(offset, v),
@@ -157,9 +182,12 @@ fn writeFlash(self: *Self, offset: usize, v: u8) void {
             }
         },
         .select => {
-            // 0xB0 selects a 64 KiB bank on the 128 KiB part; only cell 0 with
-            // value 0 or 1 is decoded.
-            if (self.kind == .flash128 and offset == 0 and v <= 1) self.bank = @as(usize, v) << 16;
+            // 0xB0 selects a 64 KiB bank; only cell 0 with value 0 or 1 is decoded.
+            // Selecting bank 1 on a 64 KiB part reveals the 128 KiB chip.
+            if (offset == 0 and v <= 1) {
+                if (v == 1 and self.kind == .flash64) self.kind = .flash128;
+                if (self.kind == .flash128) self.bank = @as(usize, v) << 16;
+            }
         },
         .program => unreachable,
     }
@@ -169,10 +197,16 @@ fn serial(self: *const Self) bool {
     return self.kind == .eeprom512 or self.kind == .eeprom8k;
 }
 
+/// True once EEPROM has been selected. `.auto` is not serial yet, even though
+/// its window is used to detect EEPROM DMA and 16-bit stores.
+pub fn isSerial(self: *const Self) bool {
+    return self.serial();
+}
+
 /// Returns whether `addr` hits the serial EEPROM window at 0x0D000000. ROMs
 /// above 16 MiB decode only the last 256 bytes of that window.
 pub fn isEeprom(self: *const Self, addr: u32) bool {
-    return self.serial() and addr >> 24 == 0x0d and (!self.large_rom or addr >= 0x0dffff00);
+    return (self.serial() or self.kind == .auto) and addr >> 24 == 0x0d and (!self.large_rom or addr >= 0x0dffff00);
 }
 
 /// Called once per DMA transfer to EEPROM (not per halfword): the length
@@ -181,6 +215,13 @@ pub fn isEeprom(self: *const Self, addr: u32) bool {
 /// before save serialization; 14-bit reads may still upgrade on high-block
 /// data. Other lengths are ignored, preserving a pending 68-bit reply.
 pub fn dmaCount(self: *Self, count: u32) void {
+    // mGBA detects EEPROM from any DMA3 transfer into the EEPROM window.
+    if (self.kind == .auto) {
+        self.kind = .eeprom512;
+        self.address_bits = 6;
+        self.input_bits = 0;
+        self.output_bits = 0;
+    }
     if (!self.serial()) return;
     switch (count) {
         9, 73 => {
@@ -202,6 +243,8 @@ pub fn dmaCount(self: *Self, count: u32) void {
 /// block address, then 64 data bits on a write, terminated by a 0 stop bit.
 /// A read reply is latched when the stop bit arrives.
 pub fn writeBit(self: *Self, v: u16) void {
+    // A 16-bit store into the EEPROM window promotes a pending cartridge.
+    if (self.kind == .auto) self.kind = .eeprom512;
     if (!self.serial()) return;
     const bit = v & 1;
     const header: u8 = 2 + self.address_bits;
@@ -248,14 +291,101 @@ pub fn readBit(self: *Self) u16 {
 
 const expect = std.testing.expect;
 
-test "SRAM markers and fallback mirror 32 KiB" {
-    for ([_][]const u8{ "SRAM_F_V103", "SRAM_V110", "unknown" }) |rom| {
+test "SRAM markers stay explicit and mirror 32 KiB" {
+    for ([_][]const u8{ "SRAM_F_V103", "SRAM_V110" }) |rom| {
         var save = init(rom);
         try expect(save.kind == .sram and save.bytes().len == 32768);
         save.write(0x0e008001, 0x42);
         try expect(save.read(1) == 0x42);
         try expect(!save.isEeprom(0x0dffffff));
     }
+}
+
+test "unmarked cartridges stay pending until the first save-bus access" {
+    var save = init("unknown");
+    try expect(save.kind == .auto and save.bytes().len == 32768);
+    try expect(!save.isSerial());
+    // A read in the SRAM window selects 32 KiB SRAM.
+    try expect(save.read(0x0e001234) == 0xff);
+    try expect(save.kind == .sram);
+    save.write(0x0e008001, 0x42);
+    try expect(save.read(1) == 0x42);
+    // An ordinary first write selects SRAM even through the 0x0F mirror.
+    save = init("unknown");
+    save.write(0x0f000001, 0x34);
+    try expect(save.kind == .sram and save.read(1) == 0x34);
+    // SRAM markers remain explicit and never enter the pending state.
+    for ([_][]const u8{ "SRAM_F_V103", "SRAM_V110" }) |rom| {
+        var marked = init(rom);
+        try expect(marked.kind == .sram);
+        marked.write(0x0e005555, 0xaa);
+        try expect(marked.kind == .sram);
+    }
+}
+
+test "unmarked cartridges detect EEPROM from a window write or DMA" {
+    // CPU 16-bit stores: only the first serial bit is needed to promote.
+    var save = init("unmarked homebrew");
+    try expect(save.kind == .auto and save.bytes().len == 32768);
+    try expect(save.isEeprom(0x0d000000) and !save.isEeprom(0x0cfffffe));
+    save.writeBit(1);
+    try expect(save.kind == .eeprom512 and save.bytes().len == 512);
+    try expect(save.isSerial());
+    save.writeBit(0); // write opcode
+    save.sendBits(3, 6); // block 3
+    const value: u64 = 0x0123456789abcdef;
+    save.sendBits(value, 64);
+    save.writeBit(0); // stop bit commits the block
+    try expect(std.mem.readInt(u64, save.data[24..][0..8], .big) == value);
+    // DMA: the transfer count selects the part width and promotes on the first beat.
+    save = init("unmarked homebrew");
+    save.dmaCount(9);
+    try expect(save.kind == .eeprom512 and save.address_bits == 6);
+    save.dmaCount(81);
+    try expect(save.kind == .eeprom8k and save.address_bits == 14);
+    // Large ROMs still narrow the window to its last 256 bytes.
+    save = init("unmarked homebrew");
+    save.large_rom = true;
+    try expect(!save.isEeprom(0x0dfffefe) and save.isEeprom(0x0dffff00));
+}
+
+test "unmarked cartridges detect Flash at 0x0E005555 and upgrade on bank 1" {
+    var save = init("unmarked homebrew");
+    try expect(save.kind == .auto);
+    save.write(0x0e005555, 0xaa);
+    try expect(save.kind == .flash64 and save.bytes().len == 0x10000);
+    save.write(0x0e002aaa, 0x55);
+    save.write(0x0e005555, 0xa0);
+    save.write(0x0e000123, 0x5a);
+    save.write(0x0e005555, 0xaa);
+    save.write(0x0e002aaa, 0x55);
+    save.write(0x0e005555, 0xa0);
+    save.write(0x0e000123, 0xa5);
+    try expect(save.read(0x0123) == 0x00); // programming only clears bits
+    // Selecting bank 0 does not widen a 64 KiB part.
+    save.write(0x0e005555, 0xaa);
+    save.write(0x0e002aaa, 0x55);
+    save.write(0x0e005555, 0xb0);
+    save.write(0x0e000000, 0);
+    try expect(save.kind == .flash64 and save.bank == 0);
+    // Bank 1 reveals the 128 KiB chip and maps the upper 64 KiB.
+    save.write(0x0e005555, 0xaa);
+    save.write(0x0e002aaa, 0x55);
+    save.write(0x0e005555, 0xb0);
+    save.write(0x0e000000, 1);
+    try expect(save.kind == .flash128 and save.bytes().len == 0x20000 and save.bank == 0x10000);
+    try expect(save.read(0x0123) == 0xff);
+    save.write(0x0e005555, 0xaa);
+    save.write(0x0e002aaa, 0x55);
+    save.write(0x0e005555, 0xa0);
+    save.write(0x0e000123, 0x34);
+    try expect(save.read(0x0123) == 0x34 and save.data[0x10123] == 0x34);
+    // Back to bank 0: the original lower-bank byte stays.
+    save.write(0x0e005555, 0xaa);
+    save.write(0x0e002aaa, 0x55);
+    save.write(0x0e005555, 0xb0);
+    save.write(0x0e000000, 0);
+    try expect(save.kind == .flash128 and save.bank == 0 and save.read(0x0123) == 0x00);
 }
 
 test "64 KiB SRAM uses the whole save window without mirroring" {

@@ -21,6 +21,10 @@ rom: []const u8,
 keypad: @import("gba/keypad.zig") = .{},
 firmware: ?[]const u8 = null,
 bios_prefetch: u32 = 0xe129f000, // Last BIOS fetch after boot.
+/// VBA bug compatibility (mGBA enables it for unknown Pokémon Gen III hacks):
+/// LZ77 streams may overrun their output length, and GPIO data writes latch
+/// raw pin bits regardless of the direction register.
+vba_bug_compat: bool = false,
 timing: Timing = .{},
 /// Scanline state: BG2/BG3 affine refs, layer enable pipeline, ref latches.
 affine: @import("gba/video.zig").Affine = .{},
@@ -75,6 +79,10 @@ pub fn init(rom: []const u8) !Self {
     bus.vfame = VFame.detect(rom);
     if (bus.vfame == null) bus.multicart = Multicart.detect(rom);
     const override = if (rom.len >= 0xb0) overrides.find(rom) else null;
+    // mGBA checks the Pokémon-hack heuristic before the static table, so a hack
+    // that keeps the Ruby game code (AXVE) still gets the hack fallback instead
+    // of the retail entry. Known retail CRCs return false and use the table.
+    const pokemon_hack = overrides.isPokemonHack(rom);
     if (override) |o| {
         bus.save.kind = switch (o.save) {
             .auto => bus.save.kind,
@@ -93,14 +101,15 @@ pub fn init(rom: []const u8) !Self {
         if (o.hardware.tilt) bus.gpio.tilt = true;
         if (o.hardware.rumble) bus.gpio.rumble = true;
     }
-    if (override == null) {
-        // mGBA's two table fallbacks: Classic NES Series IDs starting with F
-        // use 8 KiB EEPROM, and Gen III Pokémon hacks use 128 KiB Flash + RTC.
+    if (pokemon_hack) {
+        // Gen III Pokémon hacks use 128 KiB Flash + RTC and need VBA quirks.
+        bus.save.kind = .flash128;
+        bus.rtc.enabled = true;
+        bus.vba_bug_compat = true;
+    } else if (override == null) {
+        // mGBA's remaining table fallback: Classic NES Series IDs starting with
+        // F use 8 KiB EEPROM.
         if (rom.len >= 0xb0 and rom[0xac] == 'F') bus.save.kind = .eeprom8k;
-        if (overrides.isPokemonHack(rom)) {
-            bus.save.kind = .flash128;
-            bus.rtc.enabled = true;
-        }
     }
     const ereader_id = rom.len >= 0xb0 and (std.mem.eql(u8, rom[0xac..0xb0], "PEAJ") or
         std.mem.eql(u8, rom[0xac..0xb0], "PSAJ") or std.mem.eql(u8, rom[0xac..0xb0], "PSAE"));
@@ -222,7 +231,9 @@ inline fn linear(self: *const Self, comptime T: type, addr: u32) ?T {
         3 => self.iwram[a & 0x7fff ..][0..width],
         8...13 => blk: {
             if (a >= 0x080000c4 and a <= 0x080000c8 and self.hasGpio()) return null;
-            if (a >> 24 == 13 and self.save.isEeprom(a)) return null;
+            // A pending autodetect ROM still reads as ordinary ROM through the
+            // 0x0D mirror; only an active EEPROM decode intercepts the window.
+            if (a >> 24 == 13 and self.save.isEeprom(a) and self.save.isSerial()) return null;
             const offset = a & 0x1ffffff;
             if (self.multicart) |mc| {
                 if (offset + width > mc.active_size) return null;
@@ -245,14 +256,19 @@ pub inline fn read16(self: *Self, addr: u32) u16 {
         if (self.reader) |*reader| return reader.read(addr);
     }
     if (self.linear(u16, addr)) |value| return value;
-    if (addr >> 24 == 13 and self.save.isEeprom(addr)) {
+    if (addr >> 24 == 13 and self.save.isEeprom(addr) and self.save.isSerial()) {
         @branchHint(.unlikely);
         return self.save.readBit();
     }
     if (addr >= 0x080000c4 and addr <= 0x080000c9 and self.hasGpio()) {
         @branchHint(.unlikely);
         if (self.rtc.readable) switch (addr & 0xfe) {
-            0xc4 => return self.rtc.pins | ((self.gpio.read() | (if (self.rtc.enabled) self.rtc.sio else 0)) & ~self.rtc.direction),
+            0xc4 => return if (self.rtc.enabled)
+                // Under VBA bug compatibility the raw SIO bit may sit in
+                // `pins` even when it is an input; the RTC drives that pin.
+                (self.rtc.pins & self.rtc.direction) | ((self.gpio.read() | self.rtc.sio) & ~self.rtc.direction)
+            else
+                self.rtc.pins | (self.gpio.read() & ~self.rtc.direction),
             0xc6 => return self.rtc.direction,
             0xc8 => return 1,
             else => {},
@@ -539,7 +555,7 @@ pub inline fn read32(self: *Self, addr: u32) u32 {
     }
     if (addr >> 25 == 7) return @as(u32, self.read8(addr)) * 0x01010101;
     if (self.vfame != null) {
-        if (addr >> 24 >= 8 and addr >> 24 <= 13 and !(addr >> 24 == 13 and self.save.isEeprom(addr)) and
+        if (addr >> 24 >= 8 and addr >> 24 <= 13 and !(addr >> 24 == 13 and self.save.isEeprom(addr) and self.save.isSerial()) and
             (addr & 0x1fffffc) >= self.rom.len)
             return VFame.patternValue(addr, 32);
     }
@@ -671,6 +687,9 @@ fn writeByte(self: *Self, addr: u32, v: u8) void {
         6 => self.video_cache.vramWrite(&self.vram, self.videoOffset(addr) orelse return, v),
         7 => self.video_cache.store(&self.oam[addr & 0x3ff], v),
         14, 15 => if (self.gpio.tilt) self.gpio.tiltWrite(@truncate(addr), v) else if (self.vfame) |*vfame| {
+            // VFame carts use SRAM; a pending unmarked cart is promoted by the
+            // first protocol write rather than bypassing the board logic.
+            if (self.save.kind == .auto) self.save.kind = .sram;
             if (self.save.kind == .sram) vfame.writeSram(@truncate(addr), v, self.save.bytes()) else self.save.write(addr, v);
         } else {
             if (self.multicart) |*mc| if (self.save.kind == .sram) mc.writeSram(@truncate(addr), v);
@@ -715,13 +734,43 @@ pub inline fn write16(self: *Self, addr: u32, v: u16) void {
     }
     if (addr >= 0x080000c4 and addr <= 0x080000c9 and self.hasGpio()) {
         @branchHint(.unlikely);
-        if (self.rtc.enabled) self.rtc.write(addr & ~@as(u32, 1), v) else switch (addr & 0xfe) {
-            0xc4 => self.rtc.pins = @as(u8, @truncate(v)) & self.rtc.direction,
-            0xc6 => self.rtc.direction = @truncate(v & 15),
-            0xc8 => self.rtc.readable = v & 1 != 0,
+        const reg = addr & 0xfe;
+        const low: u8 = @truncate(v & 15);
+        if (self.vba_bug_compat) {
+            // VBA latched all four data bits without masking by direction, and
+            // its direction write did not re-run the pin logic; mGBA copies both
+            // for Pokémon hacks. For the RTC, SCK/CS still need direction bits,
+            // but the SIO data bit is visible from the raw written value.
+            if (self.rtc.enabled) {
+                switch (reg) {
+                    0xc4 => {
+                        const saved = self.rtc.direction;
+                        self.rtc.direction = saved | 2;
+                        self.rtc.write(addr & ~@as(u32, 1), low);
+                        self.rtc.direction = saved;
+                        self.gpio.write(self.rtc.pins);
+                    },
+                    0xc6 => self.rtc.direction = low,
+                    else => self.rtc.write(addr & ~@as(u32, 1), v),
+                }
+            } else switch (reg) {
+                0xc4 => {
+                    self.rtc.pins = low;
+                    self.gpio.write(low);
+                },
+                0xc6 => self.rtc.direction = low,
+                0xc8 => self.rtc.readable = low & 1 != 0,
+                else => {},
+            }
+            return;
+        }
+        if (self.rtc.enabled) self.rtc.write(addr & ~@as(u32, 1), v) else switch (reg) {
+            0xc4 => self.rtc.pins = low & self.rtc.direction,
+            0xc6 => self.rtc.direction = low,
+            0xc8 => self.rtc.readable = low & 1 != 0,
             else => {},
         }
-        if (addr & 0xfe == 0xc4) self.gpio.write(self.rtc.pins);
+        if (reg == 0xc4) self.gpio.write(self.rtc.pins);
         return;
     }
     if (addr >> 25 == 7) return self.writeByte(addr, @truncate(v >> @as(u4, if (addr & 1 == 0) 0 else 8)));

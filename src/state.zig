@@ -14,10 +14,11 @@ const GBVideo = @import("gb/video.zig");
 // live audio slots only (not borrowed images). Bump `version` on any field
 // order, width, enum tag or meaning change.
 //
-// v19 adds the host audio sample rate and its precomputed DMG high-pass
+// v20 adds the GBA vbaBugCompat flag and the Save.Kind.auto pending tag.
+// v19 added the host audio sample rate and its precomputed DMG high-pass
 // charge to the audio state. v18 added optional GBA Game Boy Player SIO state;
 // v17 added the optional Battle Chip Gate state; v16 added SGB2 tag 5 and flag.
-const version = 19;
+const version = 20;
 const header = 71;
 const Digest = [32]u8;
 
@@ -190,6 +191,7 @@ const gba_fields = [_][]const u8{
     "timer_offset",
     "sio",
     "dma",
+    "vba_bug_compat",
 };
 
 fn fields(io: anytype, ptr: anytype) !void {
@@ -401,7 +403,7 @@ test "snapshot restores SGB protocol, palette, attribute and sound state" {
     try std.testing.expectError(error.StateModelMismatch, decode(a, core, bytes));
 }
 
-test "host DMG tint is not part of the v19 snapshot wire" {
+test "host DMG tint is not part of the v20 snapshot wire" {
     const a = std.testing.allocator;
     var rom: [0x150]u8 = @splat(0);
     const core = try a.create(Core);
@@ -472,7 +474,7 @@ test "v17 snapshot round trips Battle Chip Gate SIO state" {
     try std.testing.expectEqual(@as(u16, 0xabcd), restored.battlechip.?.chip_id);
 }
 
-test "v19 snapshot round trips Game Boy Player state" {
+test "v20 snapshot round trips Game Boy Player state" {
     const a = std.testing.allocator;
     const rom = [_]u8{ 0, 0, 0, 0 };
     const core = try a.create(Core);
@@ -493,7 +495,7 @@ test "v19 snapshot round trips Game Boy Player state" {
     try std.testing.expect(core.rumble());
 }
 
-test "v19 snapshot round trips host audio sample rate" {
+test "v20 snapshot round trips host audio sample rate" {
     const a = std.testing.allocator;
     var rom: [0x150]u8 = @splat(0);
     var core = try Core.init(.gb, &rom);
@@ -503,4 +505,48 @@ test "v19 snapshot round trips host audio sample rate" {
     var restored = try Core.init(.gb, &rom);
     try decode(a, &restored, bytes);
     try std.testing.expectEqual(@as(u32, 24000), restored.audioSampleRate());
+}
+
+noinline fn initGbaTestCore(core: *Core, rom: []const u8) !void {
+    try core.initInto(.gba, rom, null);
+}
+
+test "v20 snapshot round trips pending auto save kind" {
+    const Save = @import("gba/save.zig");
+    const a = std.testing.allocator;
+    var rom: [0x200]u8 = @splat(0);
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    try initGbaTestCore(core, &rom);
+    try std.testing.expectEqual(Save.Kind.auto, core.gba.bus.save.kind);
+    try std.testing.expect(!core.gba.bus.vba_bug_compat);
+    const pending = try encode(a, core);
+    defer a.free(pending);
+    core.gba.bus.save.write(0x0e000000, 0x12);
+    try std.testing.expectEqual(Save.Kind.sram, core.gba.bus.save.kind);
+    const promoted = try encode(a, core);
+    defer a.free(promoted);
+    try initGbaTestCore(core, &rom);
+    try decode(a, core, pending);
+    try std.testing.expectEqual(Save.Kind.auto, core.gba.bus.save.kind);
+    try std.testing.expect(!core.gba.bus.vba_bug_compat);
+    try decode(a, core, promoted);
+    try std.testing.expectEqual(Save.Kind.sram, core.gba.bus.save.kind);
+}
+
+test "v20 snapshot round trips vbaBugCompat" {
+    const Save = @import("gba/save.zig");
+    const a = std.testing.allocator;
+    var rom: [0x200]u8 = @splat(0);
+    @memcpy(rom[0x108..0x11c], "pokemon red version\x00");
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    try initGbaTestCore(core, &rom);
+    try std.testing.expect(core.gba.bus.vba_bug_compat);
+    const hack = try encode(a, core);
+    defer a.free(hack);
+    core.gba.bus.vba_bug_compat = false;
+    try decode(a, core, hack);
+    try std.testing.expect(core.gba.bus.vba_bug_compat);
+    try std.testing.expectEqual(Save.Kind.flash128, core.gba.bus.save.kind);
 }
