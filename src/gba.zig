@@ -859,11 +859,10 @@ inline fn advance(self: *Self, cycles: u8) void {
         self.dma.trigger(self, .vblank);
     } else if (self.io[6] == 227) self.io[4] &= 0xfe;
 
-    // DMA3 video capture (NBA PPU::UpdateVideoTransferDMA): at the line start
-    // with VCOUNT 2..161 a latched capture requests a normal DMA3 transfer;
-    // the channel's three-cycle startup delay places the first beat after the
-    // line start. At VCOUNT 162 an active capture is stopped and the next
-    // frame's active bit is latched; a capture therefore lasts one frame only.
+    // DMA3 video capture: VCOUNT 2..161 requests one DMA3 transfer per line
+    // (the 3-cycle startup puts the first beat after line start). At VCOUNT 162
+    // an active capture stops and the next frame's latch is read; a capture
+    // lasts one frame only.
     if (self.io[6] == 162) {
         self.dma.endVideo(self);
     } else if (self.io[6] >= 2 and self.io[6] < 162 and self.dma.video_active) {

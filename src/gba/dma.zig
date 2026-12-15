@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
-//! GBA DMA channels 0-3. A channel takes the bus after a three-cycle startup,
-//! moves one unit per `step` and queues its completion IRQ until the final
-//! beat; lower channel numbers win arbitration. DMA cannot read BIOS, and
-//! EEPROM transfers update the save device's transfer count.
+//! GBA DMA channels 0-3: each takes the bus after a three-cycle startup, moves
+//! one unit per `step` and queues its completion IRQ until the final beat;
+//! lower channels win arbitration. DMA can't read BIOS, and EEPROM transfers
+//! update the save device's transfer count.
 const Dma = @This();
-/// Start condition selected by the channel's control register: an immediate
-/// write, VBlank, HBlank, a sound FIFO request, or DMA3 video capture.
+/// Start condition from the channel's control register: immediate write,
+/// VBlank, HBlank, sound FIFO request or DMA3 video capture.
 pub const Trigger = enum(u2) { immediate, vblank, hblank, special };
 
 const Channel = struct {
@@ -16,8 +16,8 @@ const Channel = struct {
     left: u32 = 0,
     control: u16 = 0,
     delay: u8 = 0,
-    /// Count captured when the channel was enabled. The first transfer after
-    /// enable uses this; later repeats reload from DMAxCNT_L.
+    /// Count captured at enable, used for the first transfer; repeats reload
+    /// from DMAxCNT_L.
     start_count: u32 = 0,
     first: bool = true,
 };
@@ -25,16 +25,16 @@ const Channel = struct {
 channels: [4]Channel = @splat(.{}),
 /// Bitmask of channels waiting for a startup delay or a bus beat.
 ready: u4 = 0,
-/// Channel that issued the previous beat, used to charge sequential waits.
+/// Channel of the previous beat, used to charge sequential waits.
 owner: ?u2 = null,
 /// IF bits of channels that finished in the current span, applied by `tick`.
 completion_irq: u16 = 0,
-/// True while the CPU executes from IWRAM and DMA advances in parallel. Beats
-/// then consume wall-clock time without adding to the CPU cycle count.
+/// True while the CPU runs from IWRAM and DMA advances in parallel; beats
+/// consume wall-clock time without adding to the CPU cycle count.
 overlap: bool = false,
 /// Wall cycles carried below the cost of the next concurrent beat.
 carry: u8 = 0,
-/// True while a CPU bus write is in flight; lets `configure` tell a CPU
+/// True while a CPU bus write is in flight, so `configure` can tell a CPU
 /// trigger from a host or event write.
 cpu_write: bool = false,
 /// Set when the CPU itself enabled the pending transfer; IWRAM execution then
@@ -44,12 +44,12 @@ cpu_started: bool = false,
 /// timing 3. While set, scanlines 2..161 request a normal DMA3 transfer; the
 /// next VCOUNT 162 stops an active capture and latches the following frame.
 video_active: bool = false,
-/// Value the last completed DMA beat drove on the data bus. An unmapped or
-/// open-bus read returns it for the instruction that follows the one during
-/// which the transfer was scheduled.
+/// Value the last completed DMA beat drove on the data bus; an unmapped or
+/// open-bus read returns it for the instruction after the one that scheduled
+/// the transfer.
 bus_value: u32 = 0,
-/// Fallthrough address of the instruction during which the last transfer was
-/// scheduled; the following sequential instruction is the open-bus window.
+/// Fallthrough address of the instruction that scheduled the last transfer;
+/// the following sequential instruction is the open-bus window.
 takeover_pc: u32 = 0,
 /// True once a transfer has been scheduled and `takeover_pc` is meaningful.
 takeover_valid: bool = false,
@@ -62,9 +62,9 @@ fn base(ch: u2) u32 {
     return 0x040000b0 + 12 * @as(u32, ch);
 }
 
-/// Applies a control-register write: reloads the channel's addresses from its
-/// IO registers and requests an immediate transfer when `enabled` is true.
-/// Disabling the channel drops pending work but keeps the address registers.
+/// Applies a control-register write: reloads addresses from IO and requests an
+/// immediate transfer when enabled. Disabling drops pending work but keeps the
+/// address registers.
 pub fn configure(self: *Dma, bus: anytype, ch: u2, enabled: bool) void {
     self.ready &= ~bit(ch);
     if (self.owner == ch) self.owner = null;
@@ -86,47 +86,47 @@ pub fn configure(self: *Dma, bus: anytype, ch: u2, enabled: bool) void {
     self.request(bus, ch, .immediate);
 }
 
-/// Requests `event` on every channel whose control register selects that start
-/// condition; channels that are already pending are left alone.
+/// Requests `event` on every channel selecting that start condition; channels
+/// already pending are left alone.
 pub fn trigger(self: *Dma, bus: anytype, event: Trigger) void {
     for (0..4) |i| self.request(bus, @intCast(i), event);
 }
 
-/// Requests a four-word, fixed-destination transfer on DMA1 or DMA2 when its
-/// destination matches the sound FIFO at `dest`. The sound unit requests it when
-/// its FIFO runs low on a timer overflow.
+/// Requests a four-word, fixed-destination transfer on DMA1/2 when its
+/// destination matches the sound FIFO at `dest`, issued by the sound unit on a
+/// timer overflow.
 pub fn requestFifo(self: *Dma, bus: anytype, dest: u32) void {
     for ([_]u2{ 1, 2 }) |ch| {
         if (self.channels[ch].dst == dest) self.request(bus, ch, .special);
     }
 }
 
-/// True when DMA3 is enabled with the video-capture timing (trigger 3), the
-/// condition NBA's `HasVideoDMA` checks when latching a new frame at VCOUNT 162.
+/// True when DMA3 is enabled with video-capture timing (trigger 3) — the check
+/// made when latching a frame at VCOUNT 162.
 pub fn hasVideo(_: *const Dma, bus: anytype) bool {
     const control = bus.read16(base(3) + 10);
     return control & 0x8000 != 0 and (control >> 12) & 3 == @backingInt(Trigger.special);
 }
 
-/// Requests one scanline of DMA3 video capture. Unlike the sound-FIFO special
-/// requests on channels 1/2, channel 3 uses its programmed count and width.
+/// Requests one scanline of DMA3 video capture, using channel 3's programmed
+/// count and width (unlike the FIFO specials on channels 1/2).
 pub fn triggerVideo(self: *Dma, bus: anytype) void {
     self.request(bus, 3, .special);
 }
 
-/// Stops DMA3 video capture the way NBA's `DisableVideoDMA` does: clear the
-/// enable bit and drop pending work/ownership, leaving SAD/DAD/CNT registers
-/// untouched so the game can observe or re-enable the channel.
+/// Stops DMA3 video capture: clear the enable bit, drop pending
+/// work/ownership, leave SAD/DAD/CNT so the game can observe or re-enable the
+/// channel.
 pub fn disableVideo(self: *Dma, bus: anytype) void {
     bus.io[0xdf] &= 0x7f;
     self.ready &= ~bit(3);
     if (self.owner == 3) self.owner = null;
 }
 
-/// VCOUNT 162 hook: stop the capture latched for the frame that just ended,
-/// then latch whether DMA3 is currently enabled for video capture. Disabling
-/// first means a capture runs for exactly one frame and is auto-cleared; the
-/// game has to enable DMA3 again after VCOUNT 162 for another frame.
+/// VCOUNT 162 hook: stop the capture latched for the frame just ended, then
+/// latch whether DMA3 is enabled for capture. Disabling first means a capture
+/// runs exactly one frame and auto-clears; the game must re-enable DMA3 after
+/// VCOUNT 162 for another frame.
 pub fn endVideo(self: *Dma, bus: anytype) void {
     if (self.video_active) self.disableVideo(bus);
     self.video_active = self.hasVideo(bus);

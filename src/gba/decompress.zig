@@ -181,19 +181,19 @@ fn huffman(bus: anytype, regs: *[4]u32, base: u32, len: u32, kind: u8, cycles: *
     regs[1] = dst;
 }
 
-/// Runs BIOS SWI 0x10 (BitUnPack): expands `len` bytes of `from`-bit fields
-/// into `to`-bit fields, one 32-bit output word at a time. `regs[2]` points at
-/// the 8-byte parameter block: source length, source and destination widths,
-/// then a bias added to nonzero fields, or to every field when its top bit is
-/// set. `cycles` gains approximate T-cycles and the registers are advanced.
+/// BIOS SWI 0x10 (BitUnPack): expands `len` bytes of `from`-bit fields into
+/// `to`-bit fields, one 32-bit word at a time. `regs[2]` points at an 8-byte
+/// param block: source length, src/dst widths, then a bias added to nonzero
+/// fields (or all fields when its top bit is set). `cycles` gains approximate
+/// T-cycles; registers advance.
 pub fn unpack(bus: anytype, regs: *[4]u32, cycles: *u32) void {
     const info = regs[2];
     const len: u32 = bus.read16(info);
     const from = bus.read8(info +% 2);
     const to = bus.read8(info +% 3);
     if (from == 0 or from > 8 or from & (from - 1) != 0) return;
-    // Any to-width from {1, 2, 4, 8, 16, 32} is accepted, including narrower
-    // fields than the source; BitUnPack is not limited to widening.
+    // Any power-of-two to-width up to 32 is accepted, even narrower than the
+    // source; BitUnPack isn't widening-only.
     if (to == 0 or to > 32 or to & (to - 1) != 0 or len * to / from > limit) return;
     const fields: u32 = 8 / @as(u32, from);
     cycles.* += len * (fields + 1);

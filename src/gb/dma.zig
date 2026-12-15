@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
-//! OAM DMA and CGB VRAM DMA (GDMA / HBlank HDMA) state machines.
+//! OAM DMA and CGB VRAM DMA (GDMA/HBlank HDMA) state machines.
 //!
-//! OAM DMA is counted in T-cycles inside the timer loop: a write to FF46 arms an
-//! eight-cycle delay during which the previous transfer (if any) still owns the
-//! bus, then the new 160-byte page is copied one byte every four T-cycles. HDMA
-//! runs in base-clock dots: a 16-byte block spans 32 dots (one byte every other
-//! dot), an HBlank-armed transfer starts a block on each mode 3 -> mode 0 edge,
-//! and GDMA keeps the CPU blocked between consecutive blocks.
+//! OAM DMA counts T-cycles: an FF46 write arms an 8-cycle delay (the previous
+//! transfer, if any, keeps the bus), then copies 160 bytes at one byte per 4
+//! T-cycles. HDMA runs in dots: a 16-byte block spans 32 dots, an HBlank-armed
+//! transfer starts a block per mode 3 -> mode 0 edge, and GDMA keeps the CPU
+//! blocked between blocks.
 
 /// OAM DMA and HDMA state owned by the GB bus.
 pub const Dma = struct {
