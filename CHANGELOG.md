@@ -32,6 +32,7 @@ Changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ### Fixed
 
+- Avoid copying the ~700 KiB `Core` union by value in snapshot decode; use an explicit byte copy so Debug tests (notably `features.rewind` on macOS arm64) do not spill a large temporary onto the test stack.
 - EEPROM save protection: a narrow 6-bit DMA command now re-identifies a provisional 512-byte part, so an invalid 8 KiB battery image for a 512-byte chip is rejected with `InvalidSaveSize` instead of being rewritten; `tools/test_battery.py` passes for Flash, EEPROM and MBC3.
 
 ### Changed

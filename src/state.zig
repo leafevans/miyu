@@ -79,7 +79,10 @@ pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void
 
     const next = try allocator.create(Core);
     defer allocator.destroy(next);
-    next.* = core.*; // Start from the live machine so borrowed image pointers survive.
+    // Copy the whole union as bytes: assigning a ~700 KiB Core by value can
+    // spill a temporary on the stack in debug builds (seen on macOS arm64).
+    // Starting from the live machine also keeps borrowed image pointers alive.
+    @memcpy(std.mem.asBytes(next), std.mem.asBytes(core));
     var reader: Reader = .{ .rest = data[header..end] };
     switch (next.*) {
         inline else => |*m| try fields(&reader, m),
@@ -115,7 +118,7 @@ pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void
         },
     }
     if (next.* == .gba) next.gba.bus.video_cache = .{};
-    core.* = next.*;
+    @memcpy(std.mem.asBytes(core), std.mem.asBytes(next));
 }
 
 // Wire helpers. `fields` below accepts either one, which keeps encoding and
