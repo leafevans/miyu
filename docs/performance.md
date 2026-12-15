@@ -86,11 +86,11 @@ That is an ~8.2% median improvement for a loop with one VRAM halfword store per 
 
 ## Idle-loop skip anchor (2026-12-15)
 
-Targeted synthetic workload: a Thumb loop that polls `VCOUNT` (`0x04000006`) continuously; 120 frames, ReleaseFast x86_64-windows build. Without an override: 0.264 s. With `[override.P0TS] idleLoop = 0x0800000A` forcing the loop start: 0.041 s (about 6.4× faster on this workload; single run, not a general game benchmark). The 3-frame PPM outputs with and without the override were byte-identical. Auto-detection deliberately does not skip this loop because it reads IO; the configured address forces it.
+Targeted synthetic workload: a Thumb loop that polls `VCOUNT` (`0x04000006`) continuously; 120 frames, ReleaseFast x86_64-windows build. Without an override: 0.264 s. With `[override.P0TS] idleLoop = 0x0800000A` forcing the loop start: 0.041 s (about 6.4× faster on this workload; single run, not a general game benchmark). The 3-frame PPM outputs with and without the override were byte-identical. That anchor predates polling-aware auto-detection; the current detector skips a register-stable VCOUNT polling loop by waking it at scanline boundaries (see the A/B below), while an explicit `idleLoop` still forces an arbitrary address.
 
 ## ROM workload anchors (2026-12-15)
 
-Current performance-pass baseline, measured with `zig build measure -Doptimize=ReleaseFast -- <model> <rom> <warmup> <frames>` on x86_64-windows (ReleaseFast, shared background load). Warm-up 60 frames then 600 measured frames (r94: 30 then 360); values are mean per-frame time, median of five alternating-order runs. These are public test ROMs and synthetic audio fixtures, not a commercial-game benchmark. The next step is profiling the largest gaps while keeping these anchors as regression targets.
+Pre-pass baseline (2026-12-15), measured with `zig build measure -Doptimize=ReleaseFast -- <model> <rom> <warmup> <frames>` on x86_64-windows (ReleaseFast, shared background load). Warm-up 60 frames then 600 measured frames (r94: 30 then 360); values are mean per-frame time, median of five alternating-order runs. These are public test ROMs and synthetic audio fixtures, not a commercial-game benchmark. The next step is profiling the largest gaps while keeping these anchors as regression targets.
 
 | Workload | Model | Mean ns/frame | Approx. frames/s |
 | --- | --- | ---: | ---: |
@@ -104,6 +104,20 @@ Current performance-pass baseline, measured with `zig build measure -Doptimize=R
 | GBC `cgb-acid2` | gbc | 444,295 | 2,251 |
 
 All are well above real-time; the pass targets headroom and throughput rather than playability. The blend, GB/GBC acid2 and r94-text workloads are the first profiling targets; 2D-wrap and audio already lead the internal comparison and are not scheduled for optimization.
+## Polling-idle and HALT-batching pass (2026-12-15)
+
+Controlled A/B on the same ROM workloads (ReleaseFast, x86_64-windows; five alternating-order runs; mean per-frame time, median reported). Baseline is the pre-pass tree; current is the polling-idle/HALT-batching change.
+
+| Workload | Before ns/frame | After ns/frame | Change |
+| --- | ---: | ---: | ---: |
+| GBA `blend/disabled-bg-semitrans-blend` | 1,473,657 | 68,367 | ~21× faster |
+| GB `dmg-acid2` | 447,194 | 150,039 | ~3.0× faster |
+| GBC `cgb-acid2` | 435,846 | 149,955 | ~2.9× faster |
+| GBA r94 startup (360 frames) | 709,248 | 758,777 | ~7% slower (follow-up) |
+| GBA `irq/keyirq` | 34,148 | 34,482 | ~1% (noise) |
+| GBA `obj/2d-wrap` | 32,286 | 32,177 | ~0% |
+
+The GBA blend visual fixture is dominated by a VCOUNT polling wait after the initial draw; the win comes from recognizing the polling loops and waking them at scanline boundaries (or on keypad input), not from changing PPU output. The GB acid2 win comes from allowing VBlank-only HALT batching when IE bit1 (STAT) is set but no STAT source is enabled in STAT. r94 startup is the one measured regression: its hot code is ordinary clear/copy loops and test timing loops, so probe overhead is the next target. Correctness in this tree: full core/aggregate tests, GBA suite 6,990/6,998, GBA cinema 3/3, GB suites unchanged and 3600-frame stability pass.
 ## Interpreting changes
 
 - Do not compare a single run under different background load; alternate base/optimized binaries and report medians and ranges.
