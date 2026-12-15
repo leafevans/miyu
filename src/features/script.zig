@@ -21,10 +21,7 @@ pub const Script = struct {
         c.lua_pushlightuserdata(L, core);
         c.lua_setfield(L, c.LUA_REGISTRYINDEX, "miyu.core");
         var self: Script = .{ .L = L, .core = core };
-        self.registerEmu() catch {
-            c.lua_close(L);
-            return error.LuaInitFailed;
-        };
+        self.registerEmu();
         return self;
     }
 
@@ -82,12 +79,13 @@ pub const Script = struct {
         c.lua_settop(self.L, top);
     }
 
-    fn registerEmu(self: *Script) !void {
+    fn registerEmu(self: *Script) void {
         c.lua_createtable(self.L, 0, 10);
         const functions = .{
-            .{ "read8", luaRead8 },   .{ "read16", luaRead16 },   .{ "read32", luaRead32 },
-            .{ "write8", luaWrite8 }, .{ "write16", luaWrite16 }, .{ "write32", luaWrite32 },
-            .{ "pc", luaPc },         .{ "setKeys", luaSetKeys }, .{ "cycles", luaCycles },
+            .{ "read8", luaRead8 },         .{ "read16", luaRead16 },     .{ "read32", luaRead32 },
+            .{ "write8", luaWrite8 },       .{ "write16", luaWrite16 },   .{ "write32", luaWrite32 },
+            .{ "pc", luaPc },               .{ "setKeys", luaSetKeys },   .{ "cycles", luaCycles },
+            .{ "readRange", luaReadRange }, .{ "runFrame", luaRunFrame }, .{ "step", luaStep },
         };
         inline for (functions) |function| {
             c.lua_pushcclosure(self.L, function[1], 0);
@@ -103,21 +101,25 @@ pub const Script = struct {
         return @ptrCast(@alignCast(pointer));
     }
 
-    fn argAddress(L: *c.lua_State) u32 {
-        const value = c.lua_tointegerx(L, 1, null);
+    fn argBase(L: *c.lua_State) c_int {
+        return if (c.lua_type(L, 1) == c.LUA_TTABLE) 2 else 1;
+    }
+
+    fn argAddress(L: *c.lua_State, base: c_int) u32 {
+        const value = c.lua_tointegerx(L, base, null);
         return @truncate(@as(u64, @bitCast(value)));
     }
 
     fn luaRead8(L: ?*c.lua_State) callconv(.c) c_int {
         const state = L.?;
         var debugger = Debugger.init(callbackCore(state));
-        c.lua_pushinteger(state, debugger.peek(argAddress(state)));
+        c.lua_pushinteger(state, debugger.peek(argAddress(state, argBase(state))));
         return 1;
     }
 
     fn readWide(state: *c.lua_State, comptime bytes: u8) c_int {
         var debugger = Debugger.init(callbackCore(state));
-        const address = argAddress(state);
+        const address = argAddress(state, argBase(state));
         var value: u32 = 0;
         for (0..bytes) |i| value |= @as(u32, debugger.peek(address +% @as(u32, @intCast(i)))) << @intCast(i * 8);
         c.lua_pushinteger(state, value);
@@ -134,8 +136,9 @@ pub const Script = struct {
 
     fn writeWide(state: *c.lua_State, comptime bytes: u8) c_int {
         var debugger = Debugger.init(callbackCore(state));
-        const address = argAddress(state);
-        const value: u64 = @bitCast(c.lua_tointegerx(state, 2, null));
+        const base = argBase(state);
+        const address = argAddress(state, base);
+        const value: u64 = @bitCast(c.lua_tointegerx(state, base + 1, null));
         for (0..bytes) |i| debugger.poke(address +% @as(u32, @intCast(i)), @truncate(value >> @intCast(i * 8)));
         return 0;
     }
@@ -162,7 +165,7 @@ pub const Script = struct {
     fn luaSetKeys(L: ?*c.lua_State) callconv(.c) c_int {
         const state = L.?;
         const core = callbackCore(state);
-        core.setKeys(@truncate(@as(u64, @bitCast(c.lua_tointegerx(state, 1, null)))));
+        core.setKeys(@truncate(@as(u64, @bitCast(c.lua_tointegerx(state, argBase(state), null)))));
         return 0;
     }
 
@@ -174,6 +177,36 @@ pub const Script = struct {
         });
         c.lua_pushinteger(state, cycles);
         return 1;
+    }
+
+    fn luaReadRange(L: ?*c.lua_State) callconv(.c) c_int {
+        const state = L.?;
+        const base = argBase(state);
+        const address = argAddress(state, base);
+        const length_value = c.lua_tointegerx(state, base + 1, null);
+        if (length_value <= 0 or length_value > 16 * 1024 * 1024) {
+            _ = c.lua_pushlstring(state, "", 0);
+            return 1;
+        }
+        const length: usize = @intCast(length_value);
+        const buffer = std.heap.c_allocator.alloc(u8, length) catch return 0;
+        defer std.heap.c_allocator.free(buffer);
+        var debugger = Debugger.init(callbackCore(state));
+        for (buffer, 0..) |*byte, i| byte.* = debugger.peek(address +% @as(u32, @intCast(i)));
+        _ = c.lua_pushlstring(state, buffer.ptr, length);
+        return 1;
+    }
+
+    fn luaRunFrame(L: ?*c.lua_State) callconv(.c) c_int {
+        const state = L.?;
+        _ = callbackCore(state).runFrame() catch return 0;
+        return 0;
+    }
+
+    fn luaStep(L: ?*c.lua_State) callconv(.c) c_int {
+        const state = L.?;
+        _ = callbackCore(state).step() catch return 0;
+        return 0;
     }
 };
 
@@ -213,4 +246,32 @@ test "Lua script errors keep a message and a later load recovers" {
     try script.load("emu.write8(0x02000000, 0x5a)", "ok");
     try testing.expectEqual(@as(u8, 0x5a), core.gba.bus.read8(0x02000000));
     try testing.expect(script.lastError() == null);
+}
+
+test "Lua emu methods support colon syntax, ranges and frame stepping" {
+    var rom: [0x150]u8 = @splat(0);
+    var core = try Core.init(.gb, &rom);
+    core.gb.bus.write(0xc000, 0x34);
+    core.gb.bus.write(0xc001, 0x12);
+    var script = try Script.init(&core);
+    defer script.deinit();
+    try script.load(
+        "local v = emu:read16(0xc000)\n" ++
+            "emu:write16(0xc002, v)\n" ++
+            "local r = emu:readRange(0xc000, 4)\n" ++
+            "emu:write8(0xc004, string.byte(r, 1))\n" ++
+            "emu:write8(0xc005, string.byte(r, 4))\n" ++
+            "emu:setKeys(0x10)\n",
+        "colon_chunk",
+    );
+    try testing.expectEqual(@as(u8, 0x34), core.gb.bus.read(0xc002));
+    try testing.expectEqual(@as(u8, 0x12), core.gb.bus.read(0xc003));
+    try testing.expectEqual(@as(u8, 0x34), core.gb.bus.read(0xc004));
+    try testing.expectEqual(@as(u8, 0x12), core.gb.bus.read(0xc005));
+    const before_frame = core.gb.cycles;
+    try script.load("emu:runFrame()", "frame_chunk");
+    try testing.expect(core.gb.cycles > before_frame);
+    const before_step = core.gb.cycles;
+    try script.load("emu:step()", "step_chunk");
+    try testing.expect(core.gb.cycles > before_step);
 }
