@@ -1,4 +1,4 @@
--- mGBA-style callback manager installed by src/script/host.zig.
+-- Miyu Lua callback manager installed by src/script/host.zig.
 -- The Zig host dispatches named events (`frame`, `reset`, `start`,
 -- `keysRead`, `rumble`, `savedataUpdated`, ...) and forwards callback
 -- arguments. Callbacks are kept in registration-order buckets and removed
@@ -56,8 +56,9 @@ function callbacks:dispatch(name, ...)
 end
 
 function __miyu_dispatch_event(name, ...)
-  callbacks:dispatch(name, ...)
+    callbacks:dispatch(name, ...)
 end
+
 function __miyu_frame_hook()
     callbacks:dispatch("frame")
     local f = on_frame

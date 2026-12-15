@@ -156,10 +156,10 @@ const pokemon_crcs = [_]u32{
     0xbb640df7, 0xdd88761c, 0x61641576, 0xaeac73e6, 0xf0815ee7,
 };
 
-/// True for Pokémon Gen III ROM hacks that mGBA recognizes by the stock
-/// FireRed/Emerald title or Ruby's ``AXVE`` code. Such hacks usually retain
-/// the stock save library while writing beyond 64 KiB, so mGBA selects
-/// 128 KiB Flash and the RTC even when the static table has no CRC entry.
+/// True for Pokémon Gen III ROM hacks recognized by stock FireRed/Emerald
+/// title or Ruby's ``AXVE`` code. Such hacks usually retain the stock save
+/// library while writing beyond 64 KiB, so Miyu selects 128 KiB Flash and
+/// RTC even when static table has no CRC entry.
 pub fn isPokemonHack(rom: []const u8) bool {
     if (rom.len < 0xb0 or rom.len < 0x11c) return false;
     const stock_title = std.mem.eql(u8, rom[0x108..0x11c], "pokemon red version\x00") or

@@ -2,8 +2,8 @@
 //! GBA Game Pak save types: 32/64 KiB SRAM, 64/128 KiB flash with its unlock and
 //! erase state machine, and bit-serial 512 B/8 KiB EEPROM. The type is detected
 //! from library marker strings in the ROM; unmarked cartridges stay in `.auto`
-//! and are promoted lazily from bus behaviour, like mGBA: a read or ordinary
-//! write in the SRAM window selects SRAM, a write to 0x0E005555 selects 64 KiB
+//! and are promoted lazily from bus behaviour: a read or ordinary write in the
+//! SRAM window selects SRAM, a write to 0x0E005555 selects 64 KiB
 //! flash (upgraded to 128 KiB when bank 1 is selected), and an EEPROM-window
 //! write or DMA selects EEPROM. Flash and EEPROM program delays are not modelled.
 const std = @import("std");
@@ -90,7 +90,7 @@ pub fn read(self: *Self, addr: u32) u8 {
     const offset = addr & 0xffff;
     switch (self.kind) {
         .auto => {
-            // mGBA detects SRAM on the first SRAM-window read.
+            // The first SRAM-window read selects SRAM.
             self.kind = .sram;
             return self.data[offset & 0x7fff];
         },
@@ -115,8 +115,8 @@ pub fn write(self: *Self, addr: u32, v: u8) void {
     const offset = addr & 0xffff;
     switch (self.kind) {
         .auto => {
-            // mGBA detects Flash only for a store to 0x0E005555; any other
-            // first store in the SRAM window selects 32 KiB SRAM.
+            // Flash is selected only for a store to 0x0E005555; any other first
+            // store in the SRAM window selects 32 KiB SRAM.
             if (addr == 0x0e005555) {
                 self.kind = .flash64;
                 self.writeFlash(0x5555, v);
@@ -215,7 +215,7 @@ pub fn isEeprom(self: *const Self, addr: u32) bool {
 /// before save serialization; 14-bit reads may still upgrade on high-block
 /// data. Other lengths are ignored, preserving a pending 68-bit reply.
 pub fn dmaCount(self: *Self, count: u32) void {
-    // mGBA detects EEPROM from any DMA3 transfer into the EEPROM window.
+    // Any DMA3 transfer into the EEPROM window selects EEPROM.
     if (self.kind == .auto) {
         self.kind = .eeprom512;
         self.address_bits = 6;

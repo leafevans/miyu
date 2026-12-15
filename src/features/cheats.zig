@@ -144,7 +144,7 @@ pub fn add(self: *Self, format: Format, text: []const u8) !void {
 
 /// Decodes one GBA VBA `AAAAAAAA:VV...` line (1, 2 or 4 value bytes). ROM
 /// addresses in 0x08000000..0x0DFFFFFF become static patches; other addresses
-/// go through the normal write path. Three-byte values are rejected like mGBA.
+/// go through the normal write path. Three-byte values are rejected.
 fn addVba(self: *Self, line: []const u8) !void {
     if (line.len < 11 or line[8] != ':') return error.InvalidCode;
     const address = try hex(line[0..8]);
@@ -166,7 +166,8 @@ fn addVba(self: *Self, line: []const u8) !void {
 /// Parses one undirected GBA code line. VBA lines (`AAAAAAAA:VV`) and
 /// CodeBreaker lines (four-digit operand) are recognized first; 32-bit lines
 /// use the previously selected/detected cipher format, or probe GameShark,
-/// Action Replay and both raw variants with mGBA's probability heuristic.
+/// Action Replay and both raw variants, scoring candidates with a probability
+/// heuristic.
 /// The first 32-bit decode locks the format for later lines of this set.
 pub fn addAuto(self: *Self, text: []const u8) !void {
     const line = std.mem.trim(u8, text, " \t\r\n");
@@ -226,8 +227,8 @@ fn isHexDigit(c: u8) bool {
     };
 }
 
-/// mGBA's `GBACheatAddressIsReal` heuristic: how plausible a decoded GBA
-/// address looks as a cheat target.
+/// Address heuristic: how plausible a decoded GBA address looks as a cheat
+/// target.
 fn addressScore(address: u32) i32 {
     const offset = address & 0x00ffffff;
     return switch (address >> 24) {
@@ -242,7 +243,7 @@ fn addressScore(address: u32) i32 {
     };
 }
 
-/// Port of mGBA's `GBACheatGameSharkProbability`.
+/// Scores a GameShark candidate; higher values are more plausible.
 fn gamesharkScore(op1: u32, op2: u32) i32 {
     if (op2 == 0x001dc0de) return 0x100;
     var p: i32 = 0;
@@ -290,7 +291,7 @@ fn gamesharkScore(op1: u32, op2: u32) i32 {
     return p;
 }
 
-/// Port of mGBA's `GBACheatProActionReplayProbability`.
+/// Scores a Pro Action Replay candidate; higher values are more plausible.
 fn actionReplayScore(op1: u32, op2: u32) i32 {
     if (op2 == 0x001dc0de) return 0x100;
     if (op1 == 0xdeadface and (op2 & 0xffff0000) == 0) return 0x100;

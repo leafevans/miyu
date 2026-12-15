@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: MPL-2.0
-//! mGBA-compatible per-title GBA overrides read from INI text.
+//! Miyu per-title GBA overrides read from an INI file ([override.XXXX]).
 //!
 //! Only `[override.XXXX]` sections, where `XXXX` is the four-byte game code
 //! at ROM offset 0xAC, are interpreted. Section and key names are matched
 //! case-insensitively, names and values are trimmed, blank lines and
 //! full-line `#`/`;` comments are skipped, and repeated keys or sections use
 //! the last value. Unknown sections, unknown keys and top-level settings are
-//! tolerated so an existing mGBA configuration file loads unchanged.
+//! tolerated so existing override files load unchanged.
 //!
 //! Recognized keys inside an override section:
 //! - `savetype`: SRAM, SRAM512, EEPROM, EEPROM512, FLASH512, FLASH1M, NONE or
 //!   AUTODETECT, mapped to `Core.SaveKind`.
-//! - `hardware`: decimal or `0x` hexadecimal mGBA hardware bitmask. RTC (1),
+//! - `hardware`: decimal or `0x` hexadecimal hardware bitmask. RTC (1),
 //!   RUMBLE (2), LIGHT_SENSOR (4), GYRO (8), TILT (16) and EREADER (128) are
 //!   applied. GB_PLAYER (32), GB_PLAYER_DETECTION (64) and undefined bits are
 //!   rejected with `error.UnsupportedHardware`, never approximated.
@@ -243,7 +243,7 @@ noinline fn parseSaveType(value: []const u8) !Core.SaveKind {
     return error.InvalidConfigValue;
 }
 
-// mGBA hardware mask bits.
+// Hardware mask bits.
 const hw_rtc: u32 = 1;
 const hw_rumble: u32 = 2;
 const hw_light_sensor: u32 = 4;
@@ -287,8 +287,8 @@ noinline fn parseU32(value: []const u8) !u32 {
     return std.fmt.parseInt(u32, value, 10) catch error.InvalidConfigValue;
 }
 
-// mGBA parses `idleLoop` as base 16 with an optional `0x` prefix. Miyu only
-// validates it (and reports it as ignored); it is never applied.
+// `idleLoop` is hexadecimal with an optional `0x` prefix. Miyu only validates
+// it (and reports it as ignored); it is never applied.
 noinline fn parseIdleLoop(value: []const u8) !u32 {
     if (value.len == 0) return error.InvalidConfigValue;
     var digits = value;
@@ -329,7 +329,7 @@ noinline fn newGba(allocator: std.mem.Allocator, rom: []const u8) !*Core {
     return core;
 }
 
-test "savetype maps every mGBA name case-insensitively and last value wins" {
+test "savetype maps every standard name case-insensitively and last value wins" {
     const a = testing.allocator;
     const cases = [_]struct { value: []const u8, kind: Core.SaveKind }{
         .{ .value = "SRAM", .kind = .sram },
@@ -673,7 +673,7 @@ test "unmatched codes, non-GBA cores and short ROMs are left untouched" {
 test "INI syntax tolerates comments, blank lines, CRLF, BOM, unknown settings and case" {
     const a = testing.allocator;
     const text =
-        "\xef\xbb\xbf# mGBA-style config\r\n" ++
+        "\xef\xbb\xbf# standard override INI\r\n" ++
         "; full-line comment\r\n" ++
         "\r\n" ++
         "globalSetting = 123\r\n" ++
@@ -730,7 +730,7 @@ test "malformed lines and invalid encoding are rejected" {
         "[override.BPRE] trailing\n",
         "[]\n",
         "[override.BPRE]\n= \n",
-        "[unknown]\nbareword\n",
+        "[unknown]\nnot_a_pair\n",
         "[override.BPRE]\nsavetype = SRAM\n[override.AAAA\n",
     };
     for (bad_lines) |text| {

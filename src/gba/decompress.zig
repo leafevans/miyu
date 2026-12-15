@@ -9,7 +9,7 @@ fn next(bus: anytype, src: *u32) u8 {
     return bus.read8(src.*);
 }
 
-// mGBA's `vbaBugCompat` is a GBA bus field; synthetic test buses and BIOS-only
+// `vbaBugCompat` is a GBA bus field; synthetic test buses and BIOS-only
 // harnesses lack it, retaining hardware behavior.
 fn vbaBugCompat(bus: anytype) bool {
     const T = @TypeOf(bus);
@@ -80,8 +80,8 @@ pub fn decode(bus: anytype, id: u8, regs: *[4]u32, cycles: *u32) void {
                     if (distance > len - remaining) return;
                     const block = (hi >> 4) + 3;
                     // VBA/BIOS bug allows back-reference to exceed declared output length.
-                    // mGBA respects bound only in vbaBugCompat mode (Pokémon hacks); otherwise
-                    // copies whole block, overrunning destination like hardware.
+                    // The bound is respected only in vbaBugCompat mode (Pokémon hacks);
+                    // otherwise the whole block is copied, overrunning destination like hardware.
                     const count = if (vbaBugCompat(bus)) @min(remaining, block) else block;
                     cycles.* += count * @as(u32, if (out.half) 14 else 10);
                     for (0..count) |_| {

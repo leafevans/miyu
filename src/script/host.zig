@@ -25,8 +25,7 @@ pub const Script = struct {
     script_dir: ?[]u8 = null,
 
     /// Callback payload value forwarded to `callbacks:dispatch` by
-    /// `dispatchArgs` (mGBA callback arguments are booleans, integers or
-    /// strings).
+    /// `dispatchArgs` (callback arguments are booleans, integers or strings).
     pub const ScriptArg = union(enum) {
         boolean: bool,
         integer: i64,
@@ -565,13 +564,13 @@ pub const Script = struct {
     }
 
     /// Loads a snapshot passed as a Lua string; returns true or false.
-    /// `flags` defaults to C.SAVESTATE.ALL & ~C.SAVESTATE.SAVEDATA (29), like
-    /// mGBA, so the current raw battery is kept unless SAVEDATA is set; RTC
-    /// state is taken from the snapshot unless the RTC bit is clear. With both
-    /// bits clear the current battery and RTC survive the load while CPU, RAM
-    /// and the rest come from the snapshot. `timestamp` is accepted for mGBA
-    /// API compatibility; preserved RTC state is copied exactly, so loading
-    /// never consults the wall clock (tests pass an explicit timestamp).
+    /// `flags` defaults to C.SAVESTATE.ALL & ~C.SAVESTATE.SAVEDATA (29), so the
+    /// current raw battery is kept unless SAVEDATA is set; RTC state is taken
+    /// from the snapshot unless the RTC bit is clear. With both bits clear the
+    /// current battery and RTC survive the load while CPU, RAM and the rest
+    /// come from the snapshot. `timestamp` is accepted for API compatibility;
+    /// preserved RTC state is copied exactly, so loading never consults the
+    /// wall clock (tests pass an explicit timestamp).
     fn luaLoadStateBuffer(vm_state: ?*lua.lua_State) callconv(.c) c_int {
         const vm = vm_state.?;
         const base = argBase(vm);
@@ -691,7 +690,7 @@ pub const Script = struct {
     }
 
     /// Resets the machine while preserving battery data, then dispatches the
-    /// `reset` callbacks-manager event (like mGBA's `_mScriptCoreAdapterReset`).
+    /// `reset` callbacks-manager event.
     /// The optional argument is the Unix timestamp used for RTC battery
     /// trailers (default 0). Returns false without dispatching when Core.reset
     /// fails; callback errors are contained by the callbacks manager's own
@@ -1085,7 +1084,7 @@ noinline fn restoreRawBattery(core: *Core, data: []const u8, kind: GbaSaveKind) 
     if (flash_size != 0) @memcpy(m.bus.flash orelse return error.MissingFlashBuffer, data[ram_size..]);
 }
 
-/// Applies the mGBA SAVESTATE flags around `Core.loadState`: a clear SAVEDATA
+/// Applies the SAVESTATE flags around `Core.loadState`: a clear SAVEDATA
 /// bit keeps the current raw battery bytes and a clear RTC bit keeps the
 /// current RTC state, while the snapshot still supplies CPU/RAM and the rest
 /// of the machine. Both clear keeps battery and RTC; both set restores
@@ -1480,7 +1479,7 @@ test "Lua reset restores GB post-boot state while keeping battery RAM" {
     try testing.expectEqual(@as(u8, 0x99), core.gb.bus.sram[0]);
 }
 
-test "Lua memory exposes 64K Flash saves through the mGBA sram domain" {
+test "Lua memory exposes 64K Flash saves through the sram domain" {
     var rom: [0x200]u8 = @splat(0);
     var core = try Core.init(.gba, &rom);
     core.gba.bus.save.kind = .flash64;
@@ -1514,7 +1513,7 @@ test "Lua memory exposes 64K Flash saves through the mGBA sram domain" {
     try testing.expectEqual(@as(u8, 0x12), core.gba.bus.save.data[3]);
 }
 
-test "Lua memory exposes 128K Flash with mGBA block metadata and banked window" {
+test "Lua memory exposes 128K Flash with block metadata and banked window" {
     var rom: [0x200]u8 = @splat(0);
     var core = try Core.init(.gba, &rom);
     core.gba.bus.save.kind = .flash128;
@@ -1541,7 +1540,7 @@ test "Lua memory exposes 128K Flash with mGBA block metadata and banked window" 
     try testing.expectEqual(@as(u8, 0x33), core.gba.bus.save.data[0x20]);
     try testing.expectEqual(@as(u8, 0x22), core.gba.bus.save.data[0x10000]);
     // The 128K part's upper bank is selected by command, and the domain view
-    // follows the banked 64K window just like mGBA's raw GBA view.
+    // follows the banked 64K window just like the raw GBA view.
     core.gba.bus.save.bank = 0x10000;
     try expectLua(
         &script,
@@ -1633,7 +1632,7 @@ test "Lua emu:reset dispatches reset callbacks after a successful reset" {
 
 test "Lua emu:reset skips reset callbacks when Core.reset fails" {
     var rom: [0x200]u8 = @splat(0);
-    @memcpy(rom[0..8], "SIIRTC_V"); // RTC cartridge: save image carries an mGBA 16-byte RTC trailer
+    @memcpy(rom[0..8], "SIIRTC_V"); // RTC cartridge: save image carries a 16-byte RTC trailer
     var core = try Core.init(.gba, &rom);
     core.gba.bus.rtc.clock[1] = 13; // invalid month makes RTC restore fail
     var script = try Script.init(&core);
@@ -1678,7 +1677,7 @@ test "Lua emu:reset contains errors raised by reset callbacks" {
     try testing.expectEqual(@as(u8, 0x12), core.gba.bus.ewram[0]);
 }
 
-test "Lua stdlib exposes mGBA C constants, system metadata and bitmask helpers" {
+test "Lua stdlib exposes C constants, system metadata and bitmask helpers" {
     var rom: [0x200]u8 = @splat(0);
     var core = try Core.init(.gba, &rom);
     var script = try Script.init(&core);
@@ -1724,7 +1723,7 @@ test "Lua stdlib exposes mGBA C constants, system metadata and bitmask helpers" 
     );
 }
 
-test "Lua util rectangles and sizes follow mGBA geometry semantics" {
+test "Lua util rectangles and sizes follow expected geometry semantics" {
     var rom: [0x200]u8 = @splat(0);
     var core = try Core.init(.gba, &rom);
     var script = try Script.init(&core);
@@ -1794,11 +1793,11 @@ test "Lua console shim prints through the expected streams and supports text buf
             "console.log('dot')\n" ++
             "console:warn('careful')\n" ++
             "console.warn('dot warn')\n" ++
-            "console:error('bad')\n" ++
+            "console:error('oops')\n" ++
             "console.error('dot err')\n" ++
             "print, io.stderr = saved_print, saved_stderr\n" ++
             "assert(table.concat(out) == 'hello\\ndot\\n')\n" ++
-            "assert(table.concat(err) == 'careful\\ndot warn\\nbad\\ndot err\\n')\n" ++
+            "assert(table.concat(err) == 'careful\\ndot warn\\noops\\ndot err\\n')\n" ++
             "local b = console:createBuffer('Party')\n" ++
             "assert(type(b) == 'table' and b:cols() == 80 and b:rows() == 24)\n" ++
             "assert(b:getX() == 0 and b:getY() == 0)\n" ++

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Cheat file ecosystem for GBA: mGBA `.cheats`, libretro `.cht` and EZ Flash
+//! Cheat file ecosystem for GBA: `.cheats` text format, libretro `.cht` and EZ Flash
 //! CHT. Files parse into a bounded named `Library` whose sets can be toggled;
 //! `loadInto` merges every enabled set into one existing `Cheats` for the
 //! single-set CLI path. GB cheat files, EZ Flash GBK-to-UTF-8 name conversion
@@ -12,10 +12,10 @@ const Core = @import("../core.zig").Core;
 pub const Cheats = cheats;
 pub const Format = cheats.Format;
 
-/// Maximum named sets accepted from one file (same cap as mGBA libretro).
+/// Maximum named sets accepted from one file (the libretro `.cht` cap).
 pub const max_sets = 1000;
 
-pub const Kind = enum { mgba, libretro, ezflash };
+pub const Kind = enum { text, libretro, ezflash };
 
 pub const Set = struct {
     /// Owned when non-empty; unnamed sets use a static empty slice.
@@ -27,7 +27,7 @@ pub const Set = struct {
 /// Counts for one parsed file or `loadInto` call. `codes` counts operations in
 /// enabled sets; `total_codes` counts every parsed operation.
 pub const Info = struct {
-    kind: Kind = .mgba,
+    kind: Kind = .text,
     sets: usize = 0,
     enabled_sets: usize = 0,
     codes: usize = 0,
@@ -35,11 +35,11 @@ pub const Info = struct {
 };
 
 /// Bounded collection of named, independently toggleable cheat sets. Each set
-/// owns a decoded `Cheats` snapshot with the cipher/state inherited from the
-/// sets before it, so enabling or disabling a set does not change decoding.
+/// owns a decoded `Cheats` snapshot with cipher/state inherited from preceding
+/// sets, so enabling or disabling a set does not change decoding.
 pub const Library = struct {
     allocator: std.mem.Allocator = std.heap.page_allocator,
-    kind: Kind = .mgba,
+    kind: Kind = .text,
     sets: []Set = &.{},
 
     pub fn init(allocator: std.mem.Allocator) Library {
@@ -138,7 +138,7 @@ pub fn parse(allocator: std.mem.Allocator, text: []const u8) !Library {
     var list: std.ArrayList(Set) = .empty;
     errdefer cleanupSets(allocator, &list);
     switch (lib.kind) {
-        .mgba => try parseMgba(allocator, &list, body),
+        .text => try parseText(allocator, &list, body),
         .libretro => try parseLibretro(allocator, &list, body),
         .ezflash => try parseEzFlash(allocator, &list, body),
     }
@@ -174,9 +174,9 @@ fn detectKind(text: []const u8) Kind {
         if (line[0] == '[') return .ezflash;
         if (std.mem.startsWith(u8, line, "cheats") and (line.len == 6 or line[6] == ' ' or line[6] == '\t' or line[6] == '=')) return .libretro;
         if (std.mem.startsWith(u8, line, "cheat") and line.len > 5 and (line[5] == '_' or std.ascii.isDigit(line[5]))) return .libretro;
-        return .mgba;
+        return .text;
     }
-    return .mgba;
+    return .text;
 }
 
 fn copyState(dst: *Cheats, src: *const Cheats) void {
@@ -212,7 +212,7 @@ fn newSet(
     return &list.items[list.items.len - 1];
 }
 
-fn parseMgba(allocator: std.mem.Allocator, list: *std.ArrayList(Set), text: []const u8) !void {
+fn parseText(allocator: std.mem.Allocator, list: *std.ArrayList(Set), text: []const u8) !void {
     var tokens = std.mem.tokenizeAny(u8, text, "\r\n");
     var override: ?Format = null;
     var next_disabled = false;
@@ -259,8 +259,8 @@ fn parseMgba(allocator: std.mem.Allocator, list: *std.ArrayList(Set), text: []co
 
 /// libretro `.cht`: `cheats = N` declares N unnamed sets; `cheatN_desc`,
 /// `cheatN_code` (+-joined) and `cheatN_enable` configure them. Code lines are
-/// added as they appear and cipher state is copied to all later sets, matching
-/// mGBA. Missing enables default to true (as in mGBA).
+/// added as they appear and cipher state is copied to all later sets. Missing
+/// enables default to true.
 fn parseLibretro(allocator: std.mem.Allocator, list: *std.ArrayList(Set), text: []const u8) !void {
     var tokens = std.mem.tokenizeAny(u8, text, "\r\n");
     var header = false;
@@ -367,9 +367,8 @@ fn parseBool(raw: []const u8) !bool {
 
 /// EZ Flash CHT: `[name]` sections followed by `ON=address,byte,...;...` or
 /// `OFF=...`. Addresses below 0x40000 map into EWRAM, others into IWRAM. `ON`
-/// entries start enabled (unlike mGBA, which leaves every EZ Flash set off);
-/// other prefixes are named `section: prefix` and start disabled. `[GameInfo]`
-/// ends the cheat list.
+/// entries start enabled; other prefixes are named `section: prefix` and start
+/// disabled. `[GameInfo]` ends the cheat list.
 fn parseEzFlash(allocator: std.mem.Allocator, list: *std.ArrayList(Set), text: []const u8) !void {
     var tokens = std.mem.tokenizeAny(u8, text, "\r\n");
     var section: []const u8 = "";
@@ -454,7 +453,7 @@ fn addEzCode(set: *Set, address: u32, value: u8) !void {
     try set.cheats.addAuto(&buf);
 }
 
-test "mGBA .cheats sets, directives, disabled, VBA and raw" {
+test "text .cheats sets, directives, disabled, VBA and raw" {
     const text =
         "!GSAv1 raw\n" ++
         "# Infinite money\n" ++
@@ -477,7 +476,7 @@ test "mGBA .cheats sets, directives, disabled, VBA and raw" {
     var lib = Library.init(std.testing.allocator);
     defer lib.deinit();
     _ = try lib.load(text);
-    try std.testing.expectEqual(Kind.mgba, lib.kind);
+    try std.testing.expectEqual(Kind.text, lib.kind);
     const info = lib.info();
     try std.testing.expectEqual(@as(usize, 5), info.sets);
     try std.testing.expectEqual(@as(usize, 4), info.enabled_sets);
@@ -676,7 +675,7 @@ test "EZ Flash CHT malformed input fails clearly" {
     try std.testing.expectError(error.InvalidValue, lib.load("[Name]\nON=02000000,1FF\n"));
 }
 
-test "mGBA .cheats malformed and unsupported input fails clearly" {
+test "text .cheats malformed and unsupported input fails clearly" {
     var lib = Library.init(std.testing.allocator);
     defer lib.deinit();
     try std.testing.expectError(error.UnsupportedDirective, lib.load("!Nope\n# x\n02000000 12345678\n"));
@@ -697,7 +696,7 @@ test "loadInto merges enabled sets and keeps old Cheats on failure" {
     try std.testing.expectError(error.InvalidCode, loadIntoAlloc(std.testing.allocator, &set, "# bad\nnonsense\n"));
     try std.testing.expectEqual(@as(usize, 1), set.len);
     const info = try loadIntoAlloc(std.testing.allocator, &set, text);
-    try std.testing.expectEqual(Kind.mgba, info.kind);
+    try std.testing.expectEqual(Kind.text, info.kind);
     try std.testing.expectEqual(@as(usize, 2), info.sets);
     try std.testing.expectEqual(@as(usize, 1), info.enabled_sets);
     try std.testing.expectEqual(@as(usize, 1), info.codes);
@@ -727,7 +726,7 @@ test "GBA VBA format: load, widths, IO, ROM patches and invalid 3-byte values" {
     try std.testing.expectEqual(@as(u8, 0xAB), bus.read8(0x03000000));
     try std.testing.expectEqual(@as(u32, 0x11223344), bus.read32(0x02000004));
     try std.testing.expectEqual(@as(u16, 0x1234), bus.read16(0x04000000));
-    // Three-byte VBA values are rejected by mGBA as well.
+    // Three-byte VBA values are rejected as well.
     try std.testing.expectError(error.InvalidCode, set.load(.vba, "02000000:112233"));
     var rom: [12]u8 = @splat(0);
     try set.load(.vba, "08000000:CAFE\n08000004:11223344\n0A000008:99");

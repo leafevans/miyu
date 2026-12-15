@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: MPL-2.0
--- mGBA-compatible standard library shim installed by src/script/host.zig.
+-- Miyu Lua standard library shim installed by src/script/host.zig.
 -- Provides the exported C constants, system metadata, util helpers and a
 -- lightweight console shim; `storage` lives in storage.lua. Canvas/image/
 -- input/socket/debugger objects are intentionally not implemented here.
@@ -64,7 +64,7 @@ end
 util = {}
 
 -- Compile a list of bit indices into a bitmask, ignoring values that are not
--- integers in 0..63. Mirrors mGBA's mScriptMakeBitmask.
+-- integers in 0..63.
 function util.makeBitmask(bits)
     local mask = 0
     if type(bits) ~= "table" then
@@ -106,7 +106,7 @@ function util.expandBitmask(mask)
     return out
 end
 
--- C-style division/remainder (truncate toward zero), matching mGBA's integer
+-- C-style division/remainder (truncate toward zero), used by the integer
 -- geometry math in the negative cases.
 local function cdiv(a, b)
     local q = a // b
@@ -218,7 +218,7 @@ function console:error(...)
     stderr_print(console_message(self, ...))
 end
 
--- Minimal in-memory mGBA TextBuffer: 80x24 by default, lines are arrays of
+-- Minimal in-memory TextBuffer: 80x24 by default, lines are arrays of
 -- UTF-8 characters, and the cursor uses 0-based columns/rows. Rows scroll off
 -- the top when the cursor moves past the configured height.
 local TextBuffer = {}

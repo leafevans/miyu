@@ -128,8 +128,8 @@ inline fn mulCycles(multiplier: u32, signed: bool, long: bool, accumulate: bool)
 }
 
 // ARM7TDMI's Booth multiplier: with early termination, C is the final adder
-// carry, not a property of the result. Ported from NanoBoyAdvance's
-// MultiplyCarry.
+// carry, not a property of the result. It is set only when the decoded
+// multiplier still needs all four multiplier bytes.
 inline fn mulFull(multiplier: u32, signed: bool) bool {
     const bits = if (signed and multiplier & N != 0) ~multiplier else multiplier;
     return bits > 0xffffff;
