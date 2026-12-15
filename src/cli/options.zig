@@ -20,6 +20,7 @@ pub const Options = struct {
     state_in: ?[]const u8 = null,
     state_out: ?[]const u8 = null,
     kind: ?miyu.Core.SaveKind = null,
+    save_format: miyu.RtcSaveFormat = .mgba,
     rtc_time: ?i64 = null,
     tilt: ?[2]u16 = null,
     gyro: ?u16 = null,
@@ -28,8 +29,10 @@ pub const Options = struct {
     wav_path: ?[]const u8 = null,
     avi_path: ?[]const u8 = null,
     script_path: ?[]const u8 = null,
+    cheats_path: ?[]const u8 = null,
+    gdb_port: ?u16 = null,
 
-    pub const usage = "miyu [--bios FILE] [--patch FILE] [--card FILE] [--mapper TYPE] [--import-save FILE] [--export-save FILE.sps|FILE.gsv] [--input FRAME:KEYS,...] [--save FILE] [--state-in FILE] [--state-out FILE] [--save-kind TYPE] [--rtc-time UNIX] [--tilt X,Y] [--gyro RATE] [--solar LEVEL] [--palette NAME] [--wav FILE] [--avi FILE] [--script FILE] gb|gbc|gbc_auto|sgb|sgb2|gba ROM [frames] [output.ppm]\n";
+    pub const usage = "miyu [--bios FILE] [--patch FILE] [--card FILE] [--mapper TYPE] [--import-save FILE] [--export-save FILE.sps|FILE.gsv] [--input FRAME:KEYS,...] [--save FILE] [--save-format mgba|miyu] [--state-in FILE] [--state-out FILE] [--save-kind TYPE] [--rtc-time UNIX] [--tilt X,Y] [--gyro RATE] [--solar LEVEL] [--palette NAME] [--wav FILE] [--avi FILE] [--script FILE] [--cheats FILE] [--gdb PORT] gb|gbc|gbc_auto|sgb|sgb2|gba ROM [frames] [output.ppm]\n";
 
     /// Parse `args` (including argv[0]) and validate model/path constraints.
     pub fn parse(args: []const []const u8) !Options {
@@ -61,6 +64,8 @@ pub const Options = struct {
                 opts.state_out = value;
             } else if (std.mem.eql(u8, option, "--save-kind")) {
                 opts.kind = std.meta.stringToEnum(miyu.Core.SaveKind, value) orelse return error.InvalidSaveKind;
+            } else if (std.mem.eql(u8, option, "--save-format")) {
+                opts.save_format = std.meta.stringToEnum(miyu.RtcSaveFormat, value) orelse return error.InvalidSaveFormat;
             } else if (std.mem.eql(u8, option, "--rtc-time")) {
                 opts.rtc_time = std.fmt.parseInt(i64, value, 10) catch return error.InvalidRtcTime;
             } else if (std.mem.eql(u8, option, "--tilt")) {
@@ -81,6 +86,11 @@ pub const Options = struct {
                 opts.avi_path = value;
             } else if (std.mem.eql(u8, option, "--script")) {
                 opts.script_path = value;
+            } else if (std.mem.eql(u8, option, "--cheats")) {
+                opts.cheats_path = value;
+            } else if (std.mem.eql(u8, option, "--gdb")) {
+                opts.gdb_port = std.fmt.parseInt(u16, value, 10) catch return error.InvalidGdbPort;
+                if (opts.gdb_port.? == 0) return error.InvalidGdbPort;
             } else return error.InvalidArguments;
             i += 2;
         }
@@ -102,10 +112,12 @@ pub const Options = struct {
             opts.tilt != null or opts.gyro != null or opts.solar != null or opts.rtc_time != null;
         if (gba_only and opts.model != .gba) return error.ExpectedGba;
         if (opts.palette != null and opts.model == .gba) return error.ExpectedGameBoy;
+        if (opts.gdb_port != null and opts.model != .gba) return error.GdbRequiresGba;
+        if (opts.cheats_path != null and opts.model != .gba) return error.CheatsRequireGba;
         if (opts.imported != null and (opts.state_in != null or opts.save_path != null)) return error.ConflictingSaveSources;
         if (opts.state_in != null and opts.save_path != null) return error.ConflictingSaveSources;
         const outputs = [_]?[]const u8{ opts.output, opts.state_out, opts.save_path, opts.exported, opts.wav_path, opts.avi_path };
-        const sources = [_]?[]const u8{ opts.rom_path, opts.bios_path, opts.patch_path, opts.imported, opts.card, opts.script_path };
+        const sources = [_]?[]const u8{ opts.rom_path, opts.bios_path, opts.patch_path, opts.imported, opts.card, opts.script_path, opts.cheats_path };
         for (outputs, 0..) |maybe, n| {
             const dest = maybe orelse continue;
             for (sources) |source_path| {
@@ -163,4 +175,27 @@ test "parse --script and reject conflicting input/output paths" {
     try std.testing.expectEqualStrings("hook.lua", opts.script_path.?);
     const conflict = [_][]const u8{ "miyu", "--script", "out.ppm", "gb", "rom.gb", "1", "out.ppm" };
     try std.testing.expectError(error.ConflictingPaths, Options.parse(&conflict));
+}
+
+test "parse --cheats and --gdb, rejecting bad ports and GB targets" {
+    const args = [_][]const u8{ "miyu", "--cheats", "codes.cheats", "--gdb", "2345", "gba", "rom.gba" };
+    const opts = try Options.parse(&args);
+    try std.testing.expectEqualStrings("codes.cheats", opts.cheats_path.?);
+    try expect(2345, opts.gdb_port.?);
+    const zero = [_][]const u8{ "miyu", "--gdb", "0", "gba", "rom.gba" };
+    try std.testing.expectError(error.InvalidGdbPort, Options.parse(&zero));
+    const gb = [_][]const u8{ "miyu", "--gdb", "2345", "gb", "rom.gb" };
+    try std.testing.expectError(error.GdbRequiresGba, Options.parse(&gb));
+}
+
+test "parse --save-format and reject unknown formats" {
+    const legacy = [_][]const u8{ "miyu", "--save-format", "miyu", "gb", "rom.gb" };
+    try expect(miyu.RtcSaveFormat.miyu, (try Options.parse(&legacy)).save_format);
+    const bad = [_][]const u8{ "miyu", "--save-format", "vba", "gb", "rom.gb" };
+    try std.testing.expectError(error.InvalidSaveFormat, Options.parse(&bad));
+}
+
+test "cheat files require GBA" {
+    const gb = [_][]const u8{ "miyu", "--cheats", "codes.cheats", "gb", "rom.gb" };
+    try std.testing.expectError(error.CheatsRequireGba, Options.parse(&gb));
 }

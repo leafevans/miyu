@@ -35,6 +35,9 @@ pub fn main(init: std.process.Init) !void {
     const wav_path = opts.wav_path;
     const avi_path = opts.avi_path;
     const script_path = opts.script_path;
+    const save_format = opts.save_format;
+    const cheats_path = opts.cheats_path;
+    const gdb_port = opts.gdb_port;
     const replay = input != null;
     const cwd = std.Io.Dir.cwd();
     const source = try cwd.readFileAlloc(init.io, opts.rom_path, arena, .limited(64 * 1024 * 1024 + 1));
@@ -105,6 +108,29 @@ pub fn main(init: std.process.Init) !void {
             return err;
         };
     }
+    var cheats: miyu.Cheats = .{};
+    if (cheats_path) |path| {
+        const cheat_source = try cwd.readFileAlloc(init.io, path, arena, .limited(4 * 1024 * 1024));
+        _ = miyu.CheatFiles.loadIntoAlloc(arena, &cheats, cheat_source) catch |err| {
+            std.debug.print("Cheat file error: {s}\n", .{@errorName(err)});
+            return err;
+        };
+    }
+    if (gdb_port) |port| {
+        var server = try miyu.Gdb.Server.init(arena, init.io, port);
+        defer server.deinit();
+        std.debug.print("GDB server listening on 127.0.0.1:{d}\n", .{server.port()});
+        try server.accept();
+        var debugger = miyu.Debugger.init(core);
+        var stub = miyu.Gdb.GdbStub.init(&debugger);
+        while (true) {
+            switch (try server.pump(&stub, 200_000)) {
+                .disconnected => break,
+                .paused, .idle => std.Io.sleep(init.io, .fromMilliseconds(1), .awake) catch {},
+                .running => {},
+            }
+        }
+    }
     var wav_recorder: ?miyu.WavRecorder = null;
     if (wav_path != null) wav_recorder = miyu.WavRecorder.init(arena);
     var avi_recorder: ?miyu.AviRecorder = null;
@@ -120,12 +146,12 @@ pub fn main(init: std.process.Init) !void {
             if (at >= count) break;
             // Cinema samples input at the preceding VBlank, before line zero.
             if (model == .gba and at != 0) {
+                cheats.apply(core);
                 const cycle = origin + @as(u64, at - 1) * 280896 + 160 * 1232;
                 while (core.gba.cycles < cycle) _ = try core.step();
                 try captureAudio(core, &wav_recorder);
             } else for (next..at) |_| {
-                _ = try core.runFrame();
-                try captureFrame(core, &avi_recorder, &wav_recorder, &script);
+                try stepFrame(core, &cheats, &avi_recorder, &wav_recorder, &script);
             }
             core.setKeys(try std.fmt.parseInt(u16, event[sep + 1 ..], 16));
             next = at;
@@ -133,12 +159,10 @@ pub fn main(init: std.process.Init) !void {
     }
     if (replay and model == .gba) {
         while (core.gba.cycles < origin + @as(u64, count) * 280896) {
-            _ = try core.runFrame();
-            try captureFrame(core, &avi_recorder, &wav_recorder, &script);
+            try stepFrame(core, &cheats, &avi_recorder, &wav_recorder, &script);
         }
     } else for (next..count) |_| {
-        _ = try core.runFrame();
-        try captureFrame(core, &avi_recorder, &wav_recorder, &script);
+        try stepFrame(core, &cheats, &avi_recorder, &wav_recorder, &script);
     }
     if (wav_recorder) |*recorder| {
         try captureAudio(core, &wav_recorder);
@@ -154,7 +178,7 @@ pub fn main(init: std.process.Init) !void {
         const encoded = try miyu.SharkPort.encode(arena, format, rom, core.gba.bus.save.bytes());
         try persistence.writeAtomic(init.io, path, encoded);
     }
-    if (save_path) |path| try persistence.save(init.io, arena, core, path, loaded_size, host_now);
+    if (save_path) |path| try persistence.save(init.io, arena, core, path, loaded_size, host_now, save_format);
     if (state_out) |path| {
         const data = try core.saveState(arena);
         defer arena.free(data);
@@ -169,6 +193,12 @@ pub fn main(init: std.process.Init) !void {
         frame.rgb24(data[header.len..end]);
         try cwd.writeFile(init.io, .{ .sub_path = path, .data = data[0..end] });
     }
+}
+
+fn stepFrame(core: *miyu.Core, cheats: *const miyu.Cheats, video: *?miyu.AviRecorder, audio: *?miyu.WavRecorder, script: *?miyu.Script) !void {
+    cheats.apply(core);
+    _ = try core.runFrame();
+    try captureFrame(core, video, audio, script);
 }
 
 fn captureFrame(core: *miyu.Core, video: *?miyu.AviRecorder, audio: *?miyu.WavRecorder, script: *?miyu.Script) !void {
