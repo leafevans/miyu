@@ -66,6 +66,8 @@ pub const WavRecorder = @import("features/wav.zig").WavRecorder;
 pub const AviRecorder = @import("features/avi.zig").AviRecorder;
 /// Transport-agnostic GDB Remote Serial Protocol stub and frame codec.
 pub const Gdb = @import("features/gdb.zig");
+/// Optional Lua 5.4 scripting host with emulator memory and frame hooks.
+pub const Script = @import("features/script.zig").Script;
 /// Sample rate of Miyu's PCM output and WAV recordings.
 pub const wavSampleRate = @import("features/wav.zig").sample_rate;
 /// Cheat code parsing and per-frame application.
@@ -91,6 +93,7 @@ test {
     _ = WavRecorder;
     _ = AviRecorder;
     _ = Gdb;
+    _ = Script;
     _ = Cheats;
     _ = Devices;
     _ = GbaOverrides;
