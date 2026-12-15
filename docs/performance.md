@@ -2,7 +2,7 @@
 
 [Miyu](../README.md)
 
-This page records reproducible workload anchors for the emulation core. Run benchmarks with `-Doptimize=ReleaseFast`; a debug build is only useful for correctness. The headline table below is a historical snapshot from before snapshot v14–v20; re-run the benchmarks for current numbers rather than quoting its byte sizes or timings as present-day results.
+This page records reproducible Miyu-internal workload anchors for the emulation core. The former cross-emulator comparison baselines and their scripts were removed in the Phase 1 cleanup; only Miyu-internal anchors remain here. Run benchmarks with `-Doptimize=ReleaseFast`; a debug build is only useful for correctness. The headline table below is a historical snapshot from before snapshot v14–v20; re-run the benchmarks for current numbers rather than quoting its byte sizes or timings as present-day results.
 
 ```sh
 zig build bench -Doptimize=ReleaseFast
@@ -82,7 +82,7 @@ The GB/GBC wins are robust (non-overlapping ranges, 14–15/15 rounds): short bu
 | base | 484,345 ns | 476,733–496,315 ns |
 | optimized | 444,641 ns | 441,940–450,805 ns |
 
-That is an ~8.2% median improvement for a loop with one VRAM halfword store per iteration. Correctness at the time of this A/B: unit tests, GBA BGR555 cinema 3/3 and GBA Suite 6,986/6,998; the current GBA Suite result is 6,990/6,998, see [verification](verification.md).
+That is an ~8.2% median improvement for a loop with one VRAM halfword store per iteration. Correctness at the time of this A/B: unit tests, GBA BGR555 image regression 3/3 and GBA suite 6,986/6,998; the latest GBA suite result available at the time of writing is 6,990/6,998, see [verification](verification.md).
 
 ## Interpreting changes
 

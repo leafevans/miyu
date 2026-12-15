@@ -38,7 +38,7 @@ Miyu is split into a hardware layer, host-facing features, and thin command-line
 - Every module opens with a `//!` summary: what it models, ownership, key invariants, and approximations that affect observable behavior.
 - Public declarations have `///` comments in complete sentences. Explain units, side effects, valid ranges, ownership, and error conditions.
 - Inline comments explain why, hardware quirks, and upstream references; do not repeat what the next line obviously does.
-- Keep provenance in module/CHANGELOG docs where it helps verification. Comments should describe current behavior rather than promise parity with another implementation.
+- Keep provenance in module/CHANGELOG docs where it helps verification. Comments should describe current behavior rather than restate reference behavior.
 - Tests use behavior sentences (`"Lua memory domains expose GBA raw ranges and metadata"`), not implementation or bug numbers.
 
 ## Adding a feature
@@ -46,5 +46,5 @@ Miyu is split into a hardware layer, host-facing features, and thin command-line
 1. Put pure hardware behavior under the matching machine directory and add a regression test beside it (or in `src/tests/` if it spans machines).
 2. Add host-facing APIs to `root.zig` only after the hardware layer is independent.
 3. Bump the explicit snapshot version in `src/state.zig` when a persistent field changes the wire layout; add a round-trip test and keep old-version rejection explicit.
-4. Document user-visible behavior in `README.md`/`README.zh-CN.md`, `CHANGELOG.md`, and `docs/verification*.md` when verification counts or coverage change.
+4. Document user-visible behavior in `README.md`/`README.zh-CN.md`, `CHANGELOG.md`, and `docs/verification.md` when verification counts or coverage change.
 5. Keep third-party code under `vendor/` unchanged and update `THIRD_PARTY_NOTICES.md`.
