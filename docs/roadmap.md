@@ -2,7 +2,7 @@
 
 [Miyu](../README.md) · [Verification and formats](verification.md) · [Architecture](architecture.md)
 
-This page lists work Miyu has not finished yet, ordered by Miyu-first priorities: performance headroom first, then correctness and trust, user-facing workflows, ecosystem and integration. **The current focus is the Performance optimization section.** It replaces the former parity gap report; the implemented surface is summarised in the [README](../README.md), and formats and verification details live in [verification.md](verification.md). Nothing here is a dated release promise, and gaps are not framed against other emulators.
+This page lists work Miyu has not finished yet, ordered by Miyu-first priorities: performance headroom first, then correctness and trust, user-facing workflows, ecosystem and integration. **The current focus is finishing Debugger P1 and developer tooling; performance results and the remaining r94 follow-up are tracked in the Performance section.** It replaces the former parity gap report; the implemented surface is summarised in the [README](../README.md), and formats and verification details live in [verification.md](verification.md). Nothing here is a dated release promise, and gaps are not framed against other emulators.
 
 ## Priorities at a glance
 
@@ -54,13 +54,13 @@ This page lists work Miyu has not finished yet, ordered by Miyu-first priorities
 
 ## Debugger
 
-**Implemented now:** in-process 32 address breakpoints, 16 change-only watchpoints, tracing, partial disassembly, ELF32 symbols, and a loopback TCP GDB server (`--gdb PORT`) with target XML, `g`/`G`/`p`/`P`, `m`/`M`, binary `X` writes, `Z0`/`Z1`, `vCont`, memory map, no-ack mode and Ctrl-C.
+**Implemented now:** 32 address breakpoints with optional conditions, 16 write/read/access watchpoints (1–32 bytes; register/`value`/`address` conditions), a 256-entry access log, `next`/`finish`, heuristic stack traces, ARM/Thumb/SM83 disassembly, ELF32/ELF64 and `.sym` symbols, tracing, and a loopback TCP GDB server (`--gdb PORT`) with target XML, `g`/`G`/`p`/`P`, `m`/`M`, binary `X` writes, `Z0`–`Z4`, `watch`/`rwatch`/`awatch` stops, `vCont`, memory map, no-ack mode and Ctrl-C.
 
 **Next, in order:**
 
-1. An interactive CLI debugger, `finish`/`next`, and stack traces.
-2. Read/write/access watchpoints, GDB `Z2`–`Z4` (currently unsupported and not advertised), conditional breakpoints and an access logger.
-3. Full ARM/Thumb/SM83 disassembly, `.sym` symbols, ELF64 and reverse execution.
+1. An interactive CLI debugger and reverse execution.
+2. Replace the heuristic stack scan with DWARF/CFI unwinding where useful; extend watchpoint coverage to DMA/PPU reads if a concrete need appears.
+3. More condition operators (arithmetic, memory dereference) and GDB-side condition/agent-expression support.
 
 ## Lua scripting
 
