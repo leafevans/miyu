@@ -19,6 +19,23 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    // Optional scripting host: vendored Lua 5.4.8 core/library for `Script`.
+    const lua_sources = [_][]const u8{
+        "vendor/lua/lapi.c", "vendor/lua/lauxlib.c", "vendor/lua/lbaselib.c",
+        "vendor/lua/lcode.c", "vendor/lua/lcorolib.c", "vendor/lua/lctype.c",
+        "vendor/lua/ldblib.c", "vendor/lua/ldebug.c", "vendor/lua/ldo.c",
+        "vendor/lua/ldump.c", "vendor/lua/lfunc.c", "vendor/lua/lgc.c",
+        "vendor/lua/linit.c", "vendor/lua/liolib.c", "vendor/lua/llex.c",
+        "vendor/lua/lmathlib.c", "vendor/lua/lmem.c", "vendor/lua/loadlib.c",
+        "vendor/lua/lobject.c", "vendor/lua/lopcodes.c", "vendor/lua/loslib.c",
+        "vendor/lua/lparser.c", "vendor/lua/lstate.c", "vendor/lua/lstring.c",
+        "vendor/lua/lstrlib.c", "vendor/lua/ltable.c", "vendor/lua/ltablib.c",
+        "vendor/lua/ltm.c", "vendor/lua/lundump.c", "vendor/lua/lutf8lib.c",
+        "vendor/lua/lvm.c", "vendor/lua/lzio.c",
+    };
+    core.addCSourceFiles(.{ .files = &lua_sources, .flags = &.{"-std=c99"} });
+    core.addIncludePath(b.path("vendor/lua"));
+    core.link_libc = true;
     const commands = .{
         .{ "run", "main", "Run a ROM headlessly" },
         .{ "bench", "bench", "Measure synthetic frame workloads" },
