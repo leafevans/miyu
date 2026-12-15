@@ -13,11 +13,11 @@ Miyu is split into a hardware layer, host-facing features, and thin command-line
 | `src/cartridge/` | Cartridge mappers and devices shared by GB/GBA (camera, RTC/clock mappers, MBC7, printer, GPIO sensors). |
 | `src/cpu/` | SM83 and ARM7TDMI interpreters. |
 | `src/audio.zig` | Shared PSG/Direct Sound mixing and the stereo PCM ring (runtime-configurable 8,000–192,000 Hz, default 48 kHz). |
-| `src/debugger/` | Register/step debugger, ELF symbols, and the GDB RSP stub. |
+| `src/debugger/` | Register/step debugger, ELF symbols, GDB RSP stub (`gdb.zig`) and loopback TCP server (`gdb_server.zig`). |
 | `src/media/` | WAV audio and uncompressed AVI video recorders. |
-| `src/script/` | Optional Lua 5.4 host (`host.zig`), raw memory domains (`memory.zig`), embedded callback shim (`callbacks.lua`), and the translated C-header shim (`lua_c.h`). |
-| `src/features/` | Stateful host features built on `Core`: sessions, slots, rewind, cheats, input, link/multiplayer, search. |
-| `src/format/`, `src/state.zig` | File formats (patches, save exchange) and the versioned snapshot wire format. |
+| `src/script/` | Optional Lua 5.4 host (`host.zig`), raw memory domains (`memory.zig`), embedded Lua preludes (`callbacks.lua`, `stdlib.lua`), and the translated C-header shim (`lua_c.h`). |
+| `src/features/` | Stateful host features built on `Core`: sessions, slots, rewind, cheats and cheat-file parsers (`cheat_files.zig`), input, link/multiplayer, search. |
+| `src/format/`, `src/state.zig` | File formats (patches, save exchange), the versioned snapshot wire format, and RTC battery trailer layouts in `gba/rtc.zig`/`gb/rtc.zig`. |
 | `src/cli/` | Headless argument parsing, persistence helpers, regression/benchmark runners. |
 | `src/tests/` | Cross-module regression tests that need the public package entry. |
 | `vendor/lua/` | Unmodified official Lua 5.4.8 sources used only by the `miyu` module, never by `miyu-core`. |
@@ -28,7 +28,7 @@ Miyu is split into a hardware layer, host-facing features, and thin command-line
 2. `gb.zig` and `gba.zig` own mutable hardware state. Pure hardware helpers live beside them; snapshot field names are explicit in `state.zig`.
 3. Features borrow a `*Core`; they do not hide a second copy of machine state. A feature that needs persistent state owns it in its own struct and documents how it is reset.
 4. `media/` consumes public output (`Frame`, `drainAudio` samples) and has no dependency on CLI or Lua. `debugger/` reads machine state via `Core`/`Debugger` and never reaches into unrelated feature modules.
-5. `script/host.zig` is the only Lua-aware Zig module. It reads/writes through `script/memory.zig` and `debugger/debug.zig`; `callbacks.lua` contains only the callback manager and frame hook, embedded with `@embedFile`.
+5. `script/host.zig` is the only Lua-aware Zig module. It reads/writes through `script/memory.zig` and `debugger/debug.zig`; `callbacks.lua` and `stdlib.lua` hold the callback manager/frame hook and the `C`/`system`/`util`/`console` prelude, embedded with `@embedFile`.
 6. `root.zig` is the only public re-export surface. CLI code may import `miyu` but library code must import sibling files directly.
 
 ## Naming and comments
