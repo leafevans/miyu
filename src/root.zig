@@ -69,7 +69,7 @@ pub const Debugger = @import("debugger/debug.zig");
 pub const Link = @import("features/link.zig");
 /// Side-effect-free value search and candidate refinement for cheat discovery.
 pub const Search = @import("features/search.zig");
-/// Minimal ELF32 symbol table reader for debugger trace names.
+/// ELF32/ELF64 and `.sym` text symbol readers for debugger trace names.
 pub const Symbols = @import("debugger/symbols.zig");
 /// 48 kHz stereo i16 PCM recorder with canonical WAV encoding.
 pub const WavRecorder = @import("media/wav.zig").WavRecorder;
