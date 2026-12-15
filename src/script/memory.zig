@@ -36,7 +36,9 @@ pub const Info = struct {
 
 /// GB domains in table order exposed through `emu.memory`.
 pub const gb_domains = [_]Domain{ .mem, .cart0, .vram, .sram, .wram, .oam, .io, .hram };
-/// GBA domains in table order; save domains are filtered by `info`.
+/// GBA domains in table order; save domains are filtered by `info`. `sram` is
+/// the mGBA name for both SRAM and Flash saves (short name "Flash" for the
+/// latter); `flash` is kept as a Miyu alias for Flash carts.
 pub const gba_domains = [_]Domain{ .mem, .bios, .wram, .iwram, .io, .palette, .vram, .oam, .cart0, .cart1, .cart2, .sram, .flash, .eeprom };
 
 /// Returns the null-terminated Lua field name for `id`.
@@ -78,7 +80,10 @@ fn saveInfo(kind: @import("../gba/save.zig").Kind) ?Info {
         .sram => .{ .name = "SRAM", .base = 0x0e000000, .bound = 0x0e008000, .size = 0x8000 },
         .sram64 => .{ .name = "SRAM", .base = 0x0e000000, .bound = 0x0e010000, .size = 0x10000 },
         .flash64 => .{ .name = "Flash", .base = 0x0e000000, .bound = 0x0e010000, .size = 0x10000 },
-        .flash128 => .{ .name = "Flash", .base = 0x0e000000, .bound = 0x0e020000, .size = 0x20000 },
+        // mGBA's Flash 1M block has a 64 KiB mapped window (`end = base +
+        // 0x10000`) and a 128 KiB total size; the upper bank is selected with
+        // the 0xB0 command. Domain offsets wrap on the mapped window.
+        .flash128 => .{ .name = "Flash", .base = 0x0e000000, .bound = 0x0e010000, .size = 0x20000 },
         .eeprom512 => .{ .name = "EEPROM", .base = 0, .bound = 512, .size = 512 },
         .eeprom8k => .{ .name = "EEPROM", .base = 0, .bound = 8192, .size = 8192 },
         .none => null,
@@ -100,11 +105,16 @@ fn gbaDomainInfo(m: anytype, id: Domain) ?Info {
         .cart2 => .{ .name = "ROM WS2", .base = 0x0c000000, .bound = 0x0e000000, .size = @intCast(m.bus.activeRom().len) },
         .sram, .flash, .eeprom => blk: {
             const save_info = saveInfo(m.bus.save.kind) orelse break :blk null;
-            const is_eeprom = id == .eeprom;
-            const is_flash = id == .flash;
-            if (is_eeprom != (m.bus.save.kind == .eeprom512 or m.bus.save.kind == .eeprom8k)) break :blk null;
-            if (is_flash and m.bus.save.kind != .flash64 and m.bus.save.kind != .flash128) break :blk null;
-            if (!is_eeprom and !is_flash and m.bus.save.kind != .sram and m.bus.save.kind != .sram64) break :blk null;
+            const kind = m.bus.save.kind;
+            switch (id) {
+                // mGBA exposes GBA Flash saves under the `sram` key with short
+                // name "Flash" (internal name `sram` in both Flash block
+                // tables). Keep accepting it for SRAM saves too.
+                .sram => if (kind != .sram and kind != .sram64 and kind != .flash64 and kind != .flash128) break :blk null,
+                .flash => if (kind != .flash64 and kind != .flash128) break :blk null,
+                .eeprom => if (kind != .eeprom512 and kind != .eeprom8k) break :blk null,
+                else => unreachable,
+            }
             break :blk save_info;
         },
         else => null,
@@ -153,7 +163,10 @@ pub fn read8(core: *Core, id: Domain, offset: u32) u8 {
             .iwram => m.bus.iwram[offset % 0x8000],
             .sram, .flash, .eeprom => blk: {
                 const bytes = m.bus.save.data[0..@intCast(inf.size)];
-                const norm = if (id == .eeprom) offset % inf.size else windowOffset(inf, offset);
+                // Flash 128K exposes the currently banked 64 KiB window like
+                // mGBA's raw view; other saves map straight onto their bytes.
+                const bank: u32 = if (id != .eeprom and m.bus.save.kind == .flash128) @intCast(m.bus.save.bank) else 0;
+                const norm = if (id == .eeprom) offset % inf.size else bank + windowOffset(inf, offset);
                 break :blk if (norm < bytes.len) bytes[norm] else 0xff;
             },
             else => Debugger.init(core).peek(inf.base +% windowOffset(inf, offset)),
@@ -186,7 +199,8 @@ pub fn write8(core: *Core, id: Domain, offset: u32, value: u8) void {
             .iwram => m.bus.iwram[offset % 0x8000] = value,
             .sram, .flash, .eeprom => {
                 const bytes = m.bus.save.data[0..@intCast(inf.size)];
-                const norm = if (id == .eeprom) offset % inf.size else windowOffset(inf, offset);
+                const bank: u32 = if (id != .eeprom and m.bus.save.kind == .flash128) @intCast(m.bus.save.bank) else 0;
+                const norm = if (id == .eeprom) offset % inf.size else bank + windowOffset(inf, offset);
                 if (norm < bytes.len) bytes[norm] = value;
             },
             else => pokeByte(core, inf.base +% windowOffset(inf, offset), value),

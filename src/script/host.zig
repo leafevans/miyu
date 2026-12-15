@@ -8,6 +8,7 @@ const script_memory = @import("memory.zig");
 /// Translated from vendor/lua headers by build.zig (`addTranslateC`).
 const lua = @import("lua_c");
 const callbacks_lua = @embedFile("callbacks.lua");
+const stdlib_lua = @embedFile("stdlib.lua");
 
 pub const Script = struct {
     state: *lua.lua_State,
@@ -25,6 +26,10 @@ pub const Script = struct {
         var self: Script = .{ .state = vm, .core = core };
         self.registerEmu();
         self.load(callbacks_lua, "=miyu_callbacks") catch {
+            self.clearError();
+            return error.LuaInitFailed;
+        };
+        self.load(stdlib_lua, "=miyu_stdlib") catch {
             self.clearError();
             return error.LuaInitFailed;
         };
@@ -72,8 +77,8 @@ pub const Script = struct {
     }
 
     /// Resets the emulated machine and then dispatches the `reset` callback
-    /// event. This is the host-facing companion to `emu:reset()`, which
-    /// deliberately does not invoke callbacks itself.
+    /// event. This is the host-facing equivalent of `emu:reset()`, which also
+    /// dispatches `reset` after a successful reset.
     pub fn reset(self: *Script, now: i64) !void {
         try self.core.reset(std.heap.c_allocator, now);
         try self.dispatch("reset");
@@ -112,19 +117,20 @@ pub const Script = struct {
     fn registerEmu(self: *Script) void {
         lua.lua_createtable(self.state, 0, 10);
         const functions = .{
-            .{ "read8", luaRead8 },                 .{ "read16", luaRead16 },                   .{ "read32", luaRead32 },
-            .{ "busRead8", luaRead8 },              .{ "busRead16", luaRead16 },                .{ "busRead32", luaRead32 },
-            .{ "write8", luaWrite8 },               .{ "write16", luaWrite16 },                 .{ "write32", luaWrite32 },
-            .{ "busWrite8", luaWrite8 },            .{ "busWrite16", luaWrite16 },              .{ "busWrite32", luaWrite32 },
-            .{ "pc", luaPc },                       .{ "setKeys", luaSetKeys },                 .{ "cycles", luaCycles },
-            .{ "addKeys", luaAddKeys },             .{ "clearKeys", luaClearKeys },             .{ "addKey", luaAddKey },
-            .{ "clearKey", luaClearKey },           .{ "getKey", luaGetKey },                   .{ "getKeys", luaGetKeys },
-            .{ "readRange", luaReadRange },         .{ "runFrame", luaRunFrame },               .{ "step", luaStep },
-            .{ "platform", luaPlatform },           .{ "frameCounter", luaFrameCounter },       .{ "frameCycles", luaFrameCycles },
-            .{ "frequency", luaFrequency },         .{ "romSize", luaRomSize },                 .{ "getGameTitle", luaGameTitle },
-            .{ "getGameCode", luaGameCode },        .{ "saveStateBuffer", luaSaveStateBuffer }, .{ "loadStateBuffer", luaLoadStateBuffer },
-            .{ "getSaveData", luaGetSaveData },     .{ "setSaveData", luaSetSaveData },         .{ "readRegister", luaReadRegister },
-            .{ "writeRegister", luaWriteRegister }, .{ "checksum", luaChecksum },               .{ "reset", luaReset },
+            .{ "read8", luaRead8 },                     .{ "read16", luaRead16 },                   .{ "read32", luaRead32 },
+            .{ "busRead8", luaRead8 },                  .{ "busRead16", luaRead16 },                .{ "busRead32", luaRead32 },
+            .{ "write8", luaWrite8 },                   .{ "write16", luaWrite16 },                 .{ "write32", luaWrite32 },
+            .{ "busWrite8", luaWrite8 },                .{ "busWrite16", luaWrite16 },              .{ "busWrite32", luaWrite32 },
+            .{ "pc", luaPc },                           .{ "setKeys", luaSetKeys },                 .{ "cycles", luaCycles },
+            .{ "addKeys", luaAddKeys },                 .{ "clearKeys", luaClearKeys },             .{ "addKey", luaAddKey },
+            .{ "clearKey", luaClearKey },               .{ "getKey", luaGetKey },                   .{ "getKeys", luaGetKeys },
+            .{ "readRange", luaReadRange },             .{ "runFrame", luaRunFrame },               .{ "step", luaStep },
+            .{ "platform", luaPlatform },               .{ "frameCounter", luaFrameCounter },       .{ "frameCycles", luaFrameCycles },
+            .{ "currentFrame", luaFrameCounter },       .{ "currentCycle", luaCycles },             .{ "frequency", luaFrequency },
+            .{ "romSize", luaRomSize },                 .{ "getGameTitle", luaGameTitle },          .{ "getGameCode", luaGameCode },
+            .{ "saveStateBuffer", luaSaveStateBuffer }, .{ "loadStateBuffer", luaLoadStateBuffer }, .{ "getSaveData", luaGetSaveData },
+            .{ "setSaveData", luaSetSaveData },         .{ "readRegister", luaReadRegister },       .{ "writeRegister", luaWriteRegister },
+            .{ "checksum", luaChecksum },               .{ "reset", luaReset },
         };
         inline for (functions) |function| {
             lua.lua_pushcclosure(self.state, function[1], 0);
@@ -489,15 +495,32 @@ pub const Script = struct {
         return 1;
     }
 
-    /// Resets the machine while preserving battery data. The optional argument
-    /// is the Unix timestamp used for RTC battery trailers (default 0).
-    /// `emu:reset` does not invoke the reset callbacks; use Script.reset or
-    /// Script.dispatch from the host when a callback is wanted.
+    /// Resets the machine while preserving battery data, then dispatches the
+    /// `reset` callbacks-manager event (like mGBA's `_mScriptCoreAdapterReset`).
+    /// The optional argument is the Unix timestamp used for RTC battery
+    /// trailers (default 0). Returns false without dispatching when Core.reset
+    /// fails; callback errors are contained by the callbacks manager's own
+    /// protected dispatch (they are reported and do not abort the reset).
     fn luaReset(vm_state: ?*lua.lua_State) callconv(.c) c_int {
         const vm = vm_state.?;
         const now: i64 = @intCast(lua.lua_tointegerx(vm, argBase(vm), null));
         const ok = blk: {
             callbackCore(vm).reset(std.heap.c_allocator, now) catch break :blk false;
+            Dispatch: {
+                const top = lua.lua_gettop(vm);
+                _ = lua.lua_getglobal(vm, "__miyu_dispatch_event");
+                if (lua.lua_type(vm, -1) != lua.LUA_TFUNCTION) {
+                    lua.lua_settop(vm, top);
+                    break :Dispatch;
+                }
+                _ = lua.lua_pushlstring(vm, "reset", 5);
+                if (lua.lua_pcallk(vm, 1, 0, 0, 0, null) != lua.LUA_OK) {
+                    // Never leave the error object on the stack: return false.
+                    lua.lua_settop(vm, top);
+                    break :blk false;
+                }
+                lua.lua_settop(vm, top);
+            }
             break :blk true;
         };
         lua.lua_pushboolean(vm, @intFromBool(ok));
@@ -654,6 +677,15 @@ pub const Script = struct {
 };
 
 const testing = std.testing;
+
+/// Runs a test chunk and prints the captured Lua error on failure so assertion
+/// failures identify the offending chunk and line.
+fn expectLua(script: *Script, source: []const u8, name: []const u8) !void {
+    script.load(source, name) catch |err| {
+        std.debug.print("Lua chunk '{s}' failed: {s}\n", .{ name, script.lastError() orelse @errorName(err) });
+        return err;
+    };
+}
 
 test "Lua script reads and writes emulator memory and runs a frame callback" {
     var rom: [0x150]u8 = @splat(0);
@@ -1002,4 +1034,390 @@ test "Lua reset restores GB post-boot state while keeping battery RAM" {
     );
     try testing.expectEqual(@as(u16, 0x100), core.gb.cpu.pc);
     try testing.expectEqual(@as(u8, 0x99), core.gb.bus.sram[0]);
+}
+
+test "Lua memory exposes 64K Flash saves through the mGBA sram domain" {
+    var rom: [0x200]u8 = @splat(0);
+    var core = try Core.init(.gba, &rom);
+    core.gba.bus.save.kind = .flash64;
+    core.gba.bus.save.data[0] = 0x99;
+    var script = try Script.init(&core);
+    defer script.deinit();
+    try expectLua(
+        &script,
+        "assert(emu.memory.sram ~= nil and emu.memory.flash ~= nil)\n" ++
+            "for _, d in ipairs({emu.memory.sram, emu.memory.flash}) do\n" ++
+            "  assert(d:name() == 'Flash')\n" ++
+            "  assert(d:base() == 0x0e000000)\n" ++
+            "  assert(d:bound() == 0x0e010000)\n" ++
+            "  assert(d:size() == 0x10000)\n" ++
+            "end\n" ++
+            "assert(emu.memory.eeprom == nil)\n" ++
+            "assert(emu.memory.sram:read8(0) == 0x99)\n" ++
+            "emu.memory.sram:write8(1, 0x5a)\n" ++
+            "assert(emu.memory.flash:read8(1) == 0x5a)\n" ++
+            "emu.memory.flash:write16(2, 0x1234)\n" ++
+            "assert(emu.memory.sram:read16(2) == 0x1234)\n" ++
+            "assert(emu.memory.sram:readRange(0, 4) == string.char(0x99, 0x5a, 0x34, 0x12))\n" ++
+            "emu.memory.sram:write8(0x10000, 0x77)\n" ++
+            "assert(emu.memory.sram:read8(0) == 0x77)\n" ++
+            "assert(emu.memory.sram:read8(0x10001) == 0x5a)\n",
+        "flash64_sram_alias",
+    );
+    try testing.expectEqual(@as(u8, 0x77), core.gba.bus.save.data[0]);
+    try testing.expectEqual(@as(u8, 0x5a), core.gba.bus.save.data[1]);
+    try testing.expectEqual(@as(u8, 0x34), core.gba.bus.save.data[2]);
+    try testing.expectEqual(@as(u8, 0x12), core.gba.bus.save.data[3]);
+}
+
+test "Lua memory exposes 128K Flash with mGBA block metadata and banked window" {
+    var rom: [0x200]u8 = @splat(0);
+    var core = try Core.init(.gba, &rom);
+    core.gba.bus.save.kind = .flash128;
+    core.gba.bus.save.data[0] = 0x11;
+    core.gba.bus.save.data[0x10000] = 0x22;
+    var script = try Script.init(&core);
+    defer script.deinit();
+    try expectLua(
+        &script,
+        "assert(emu.memory.sram ~= nil and emu.memory.flash ~= nil)\n" ++
+            "for _, d in ipairs({emu.memory.sram, emu.memory.flash}) do\n" ++
+            "  assert(d:name() == 'Flash')\n" ++
+            "  assert(d:base() == 0x0e000000)\n" ++
+            "  assert(d:bound() == 0x0e010000)\n" ++
+            "  assert(d:size() == 0x20000)\n" ++
+            "end\n" ++
+            "assert(emu.memory.sram:read8(0) == 0x11)\n" ++
+            "assert(emu.memory.sram:read8(0x10000) == 0x11)\n" ++
+            "emu.memory.sram:write8(0x20, 0x33)\n" ++
+            "assert(emu.memory.flash:read8(0x20) == 0x33)\n" ++
+            "assert(emu.memory.flash:read8(0x10020) == 0x33)\n",
+        "flash128_sram_alias",
+    );
+    try testing.expectEqual(@as(u8, 0x33), core.gba.bus.save.data[0x20]);
+    try testing.expectEqual(@as(u8, 0x22), core.gba.bus.save.data[0x10000]);
+    // The 128K part's upper bank is selected by command, and the domain view
+    // follows the banked 64K window just like mGBA's raw GBA view.
+    core.gba.bus.save.bank = 0x10000;
+    try expectLua(
+        &script,
+        "assert(emu.memory.sram:read8(0) == 0x22)\n" ++
+            "assert(emu.memory.flash:read8(0) == 0x22)\n" ++
+            "emu.memory.sram:write8(1, 0x44)\n" ++
+            "assert(emu.memory.sram:read8(1) == 0x44)\n" ++
+            "assert(emu.memory.sram:read8(0x10001) == 0x44)\n",
+        "flash128_bank",
+    );
+    try testing.expectEqual(@as(u8, 0x44), core.gba.bus.save.data[0x10001]);
+    try testing.expectEqual(@as(u8, 0xff), core.gba.bus.save.data[1]);
+}
+
+test "Lua memory withholds sram for EEPROM and empty saves and keeps SRAM naming" {
+    var rom: [0x200]u8 = @splat(0);
+    var core = try Core.init(.gba, &rom);
+    {
+        core.gba.bus.save.kind = .sram;
+        core.gba.bus.save.data[0] = 0x99;
+        var script = try Script.init(&core);
+        defer script.deinit();
+        try expectLua(
+            &script,
+            "assert(emu.memory.sram ~= nil and emu.memory.flash == nil and emu.memory.eeprom == nil)\n" ++
+                "assert(emu.memory.sram:name() == 'SRAM' and emu.memory.sram:base() == 0x0e000000)\n" ++
+                "assert(emu.memory.sram:bound() == 0x0e008000 and emu.memory.sram:size() == 0x8000)\n" ++
+                "assert(emu.memory.sram:read8(0) == 0x99)\n",
+            "sram_only",
+        );
+    }
+    {
+        core.gba.bus.save.kind = .eeprom512;
+        core.gba.bus.save.data[0] = 0x66;
+        core.gba.bus.save.data[1] = 0xff;
+        var script = try Script.init(&core);
+        defer script.deinit();
+        try expectLua(
+            &script,
+            "assert(emu.memory.sram == nil and emu.memory.flash == nil)\n" ++
+                "assert(emu.memory.eeprom ~= nil and emu.memory.eeprom:name() == 'EEPROM')\n" ++
+                "assert(emu.memory.eeprom:base() == 0 and emu.memory.eeprom:size() == 512)\n" ++
+                "assert(emu.memory.eeprom:read8(0) == 0x66)\n" ++
+                "emu.memory.eeprom:write8(1, 0x5a)\n" ++
+                "assert(emu.memory.eeprom:read8(1) == 0x5a)\n" ++
+                "assert(emu.memory.eeprom:read8(512) == 0x66)\n",
+            "eeprom_no_sram",
+        );
+        try testing.expectEqual(@as(u8, 0x5a), core.gba.bus.save.data[1]);
+    }
+    {
+        core.gba.bus.save.kind = .none;
+        var script = try Script.init(&core);
+        defer script.deinit();
+        try expectLua(
+            &script,
+            "assert(emu.memory.sram == nil and emu.memory.flash == nil and emu.memory.eeprom == nil)\n",
+            "no_save_domains",
+        );
+    }
+}
+
+test "Lua emu:reset dispatches reset callbacks after a successful reset" {
+    var rom: [0x200]u8 = @splat(0);
+    var core = try Core.init(.gba, &rom);
+    core.gba.bus.ewram[0] = 0x55;
+    core.gba.cpu.r[0] = 0x1234;
+    var script = try Script.init(&core);
+    defer script.deinit();
+    try expectLua(
+        &script,
+        "local n = 0\n" ++
+            "callbacks:add('reset', function() n = n + 1; emu:write8(0x02000000, 0x40 + n) end)\n" ++
+            "callbacks:oneshot('reset', function() emu:write8(0x02000001, 0x77) end)\n" ++
+            "assert(emu:reset(1700000000) == true)\n" ++
+            "assert(n == 1)\n" ++
+            "assert(emu:read8(0x02000000) == 0x41 and emu:read8(0x02000001) == 0x77)\n" ++
+            "assert(emu:pc() == 0x08000000)\n" ++
+            "assert(emu:reset(1700000000) == true)\n" ++
+            "assert(n == 2)\n" ++
+            "assert(emu:read8(0x02000000) == 0x42)\n" ++
+            "assert(emu:read8(0x02000001) == 0x00)\n",
+        "reset_dispatch",
+    );
+    try testing.expectEqual(@as(u8, 0x42), core.gba.bus.ewram[0]);
+    try testing.expectEqual(@as(u8, 0), core.gba.bus.ewram[1]);
+    try testing.expectEqual(@as(u32, 0x08000000), core.pc());
+}
+
+test "Lua emu:reset skips reset callbacks when Core.reset fails" {
+    var rom: [0x200]u8 = @splat(0);
+    @memcpy(rom[0..8], "SIIRTC_V"); // RTC cartridge: save image carries a 24-byte RTC trailer
+    var core = try Core.init(.gba, &rom);
+    core.gba.bus.rtc.clock[1] = 13; // invalid month makes RTC restore fail
+    var script = try Script.init(&core);
+    defer script.deinit();
+    try expectLua(
+        &script,
+        "n = 0\n" ++
+            "callbacks:add('reset', function() n = n + 1 end)\n" ++
+            "assert(emu:reset(1700000000) == false)\n" ++
+            "assert(n == 0)\n",
+        "reset_failure",
+    );
+    // The host helper propagates the error and also does not dispatch.
+    try testing.expectError(error.InvalidRtc, script.reset(1700000000));
+    try expectLua(&script, "assert(n == 0)", "reset_failure_after_host");
+}
+
+test "Lua emu:reset contains errors raised by reset callbacks" {
+    var rom: [0x200]u8 = @splat(0);
+    var core = try Core.init(.gba, &rom);
+    var script = try Script.init(&core);
+    defer script.deinit();
+    try expectLua(
+        &script,
+        "local calls, after = 0, false\n" ++
+            "callbacks:add('reset', function() calls = calls + 1; error('reset boom') end)\n" ++
+            "local saved_print = print\n" ++
+            "local errors = {}\n" ++
+            "print = function(msg) errors[#errors + 1] = tostring(msg) end\n" ++
+            "local ok = emu:reset(1700000000)\n" ++
+            "print = saved_print\n" ++
+            "assert(ok == true and calls == 1)\n" ++
+            "assert(#errors == 1 and string.find(errors[1], 'reset boom', 1, true) ~= nil)\n" ++
+            "callbacks:add('reset', function() after = true end)\n" ++
+            "assert(emu:reset(1700000000) == true)\n" ++
+            "assert(calls == 2 and after == true)\n" ++
+            "emu:write8(0x02000000, 0x12)\n" ++
+            "assert(emu:read8(0x02000000) == 0x12)\n",
+        "reset_callback_error",
+    );
+    try testing.expectEqual(@as(u8, 0x12), core.gba.bus.ewram[0]);
+}
+
+test "Lua stdlib exposes mGBA C constants, system metadata and bitmask helpers" {
+    var rom: [0x200]u8 = @splat(0);
+    var core = try Core.init(.gba, &rom);
+    var script = try Script.init(&core);
+    defer script.deinit();
+    try expectLua(
+        &script,
+        "assert(C and C.PLATFORM and C.CHECKSUM and C.SAVESTATE and C.GBA_KEY and C.GB_KEY)\n" ++
+            "assert(C.PLATFORM.NONE == -1 and C.PLATFORM.GBA == 0 and C.PLATFORM.GB == 1)\n" ++
+            "assert(C.CHECKSUM.CRC32 == 0 and C.CHECKSUM.MD5 == 1 and C.CHECKSUM.SHA1 == 2)\n" ++
+            "assert(C.SAVESTATE.SCREENSHOT == 1 and C.SAVESTATE.SAVEDATA == 2 and C.SAVESTATE.CHEATS == 4)\n" ++
+            "assert(C.SAVESTATE.RTC == 8 and C.SAVESTATE.METADATA == 16 and C.SAVESTATE.ALL == 31)\n" ++
+            "for name, value in pairs({A=0, B=1, SELECT=2, START=3, RIGHT=4, LEFT=5, UP=6, DOWN=7, R=8, L=9}) do\n" ++
+            "  assert(C.GBA_KEY[name] == value, name)\n" ++
+            "end\n" ++
+            "for name, value in pairs({A=0, B=1, SELECT=2, START=3, RIGHT=4, LEFT=5, UP=6, DOWN=7}) do\n" ++
+            "  assert(C.GB_KEY[name] == value, name)\n" ++
+            "end\n" ++
+            "assert(C.GBA_KEY.R == 8 and C.GBA_KEY.L == 9 and C.GB_KEY.DOWN == 7)\n" ++
+            "assert(system.version == '0.0.0' and system.program == 'Miyu')\n" ++
+            "assert(system.branch == '' and system.commit == '' and system.revision == -1)\n" ++
+            "assert(util and util.makeBitmask and util.expandBitmask and util.newRectangle and util.newSize)\n" ++
+            "assert(util.makeBitmask{0} == 1)\n" ++
+            "assert(util.makeBitmask{1} == 2)\n" ++
+            "assert(util.makeBitmask{0, 1} == 3)\n" ++
+            "assert(util.makeBitmask{1, 1} == 2)\n" ++
+            "assert(util.makeBitmask{} == 0)\n" ++
+            "assert(util.makeBitmask{63} == math.mininteger)\n" ++
+            "assert(util.makeBitmask{64} == 0 and util.makeBitmask{-1} == 0)\n" ++
+            "assert(util.makeBitmask{'2', 1.5, 'x', 4} == 20)\n" ++
+            "assert(#util.expandBitmask(0) == 0)\n" ++
+            "assert(util.expandBitmask(1)[1] == 0 and #util.expandBitmask(1) == 1)\n" ++
+            "assert(util.expandBitmask(2)[1] == 1 and #util.expandBitmask(2) == 1)\n" ++
+            "assert(#util.expandBitmask(3) == 2 and #util.expandBitmask(6) == 2)\n" ++
+            "assert(#util.expandBitmask(7) == 3 and #util.expandBitmask(11) == 3 and #util.expandBitmask(15) == 4)\n" ++
+            "local bits = util.expandBitmask(util.makeBitmask{0, 2, 62})\n" ++
+            "assert(#bits == 3 and bits[1] == 0 and bits[2] == 2 and bits[3] == 62)\n" ++
+            "assert(util.expandBitmask(math.mininteger)[1] == 63 and #util.expandBitmask(math.mininteger) == 1)\n" ++
+            "emu:addKey(C.GBA_KEY.START)\n" ++
+            "assert(emu:getKeys() == 8 and emu:getKey(C.GBA_KEY.START) == 1)\n" ++
+            "emu:clearKey(C.GBA_KEY.START)\n" ++
+            "assert(emu:getKeys() == 0)\n",
+        "c_constants",
+    );
+}
+
+test "Lua util rectangles and sizes follow mGBA geometry semantics" {
+    var rom: [0x200]u8 = @splat(0);
+    var core = try Core.init(.gba, &rom);
+    var script = try Script.init(&core);
+    defer script.deinit();
+    try expectLua(
+        &script,
+        "local testRect = util.newRectangle(1, 2, 3, 4)\n" ++
+            "assert(testRect.x == 1 and testRect.y == 2 and testRect.width == 3 and testRect.height == 4)\n" ++
+            "testRect.x = 10; testRect.y = 11; testRect.width = 20; testRect.height = 21\n" ++
+            "local newRect = util.newRectangle(5, 6, 10, 11)\n" ++
+            "assert(newRect.x == 5 and newRect.y == 6 and newRect.width == 10 and newRect.height == 11)\n" ++
+            "local testRect2 = testRect:copy()\n" ++
+            "assert(testRect2 ~= testRect and testRect2.x == 10 and testRect2.y == 11)\n" ++
+            "assert(testRect2.width == 20 and testRect2.height == 21)\n" ++
+            "assert(testRect2:intersection(newRect) == true)\n" ++
+            "assert(testRect2.x == 10 and testRect2.y == 11 and testRect2.width == 5 and testRect2.height == 6)\n" ++
+            "testRect2:union(testRect)\n" ++
+            "assert(testRect2.x == 10 and testRect2.y == 11 and testRect2.width == 20 and testRect2.height == 21)\n" ++
+            "assert(testRect.x == 10 and testRect.width == 20)\n" ++
+            "local testSize = testRect:size()\n" ++
+            "assert(testSize.width == testRect.width and testSize.height == testRect.height)\n" ++
+            "assert(testSize:copy() ~= testSize and testSize:copy().width == 20 and testSize:copy().height == 21)\n" ++
+            "local s = util.newSize(5, 6)\n" ++
+            "assert(s.width == 5 and s.height == 6)\n" ++
+            "s.width = 3; s.height = 4\n" ++
+            "local s2 = s:copy()\n" ++
+            "assert(s2.width == 3 and s2.height == 4 and s2 ~= s and s.width == 3)\n" ++
+            "local a = util.newRectangle(0, 0, 5, 5)\n" ++
+            "local b = util.newRectangle(10, 10, 5, 5)\n" ++
+            "assert(a:intersection(b) == false)\n" ++
+            "assert(a.x == 0 and a.y == 0 and a.width == 5 and a.height == 5)\n" ++
+            "assert(a:intersection(util.newRectangle(5, 0, 5, 5)) == false)\n" ++
+            "assert(a:intersection(a) == true and a.width == 5)\n" ++
+            "local u = util.newRectangle(-1, -1, 1, 1)\n" ++
+            "u:union(util.newRectangle(0, 0, 1, 1))\n" ++
+            "assert(u.x == -1 and u.y == -1 and u.width == 2 and u.height == 2)\n" ++
+            "local outer = util.newRectangle(10, 20, 100, 50)\n" ++
+            "local inner = util.newRectangle(0, 0, 20, 10)\n" ++
+            "outer:center(inner)\n" ++
+            "assert(inner.x == 50 and inner.y == 40 and outer.x == 10 and outer.width == 100)\n" ++
+            "local odd = util.newRectangle(0, 0, 5, 5)\n" ++
+            "local small = util.newRectangle(0, 0, 2, 2)\n" ++
+            "odd:center(small)\n" ++
+            "assert(small.x == 1 and small.y == 1)\n" ++
+            "local neg = util.newRectangle(0, 0, 2, 2)\n" ++
+            "local big = util.newRectangle(0, 0, 5, 5)\n" ++
+            "neg:center(big)\n" ++
+            "assert(big.x == -1 and big.y == -1)\n" ++
+            "assert(util.newRectangle(0, 0, 1, 1):union(util.newRectangle(1, 1, 1, 1)) == nil)\n",
+        "util_geometry",
+    );
+}
+
+test "Lua console shim prints through the expected streams and supports text buffers" {
+    var rom: [0x200]u8 = @splat(0);
+    var core = try Core.init(.gba, &rom);
+    var script = try Script.init(&core);
+    defer script.deinit();
+    try expectLua(
+        &script,
+        "assert(console and console.log and console.warn and console.error and console.createBuffer)\n" ++
+            "local saved_print, saved_stderr = print, io.stderr\n" ++
+            "local out, err = {}, {}\n" ++
+            "print = function(...) local a = {}; for i = 1, select('#', ...) do a[i] = tostring((select(i, ...))) end; out[#out + 1] = table.concat(a, '\\t') .. '\\n' end\n" ++
+            "io.stderr = { write = function(self, s) err[#err + 1] = s end, flush = function() end }\n" ++
+            "console:log('hello')\n" ++
+            "console.log('dot')\n" ++
+            "console:warn('careful')\n" ++
+            "console.warn('dot warn')\n" ++
+            "console:error('bad')\n" ++
+            "console.error('dot err')\n" ++
+            "print, io.stderr = saved_print, saved_stderr\n" ++
+            "assert(table.concat(out) == 'hello\\ndot\\n')\n" ++
+            "assert(table.concat(err) == 'careful\\ndot warn\\nbad\\ndot err\\n')\n" ++
+            "local b = console:createBuffer('Party')\n" ++
+            "assert(type(b) == 'table' and b:cols() == 80 and b:rows() == 24)\n" ++
+            "assert(b:getX() == 0 and b:getY() == 0)\n" ++
+            "b:clear(); b:setSize(5, 2)\n" ++
+            "assert(b:cols() == 5 and b:rows() == 2)\n" ++
+            "b:print('ab\\ncd')\n" ++
+            "local function row(buf, i) return table.concat(buf._lines[i] or {}) end\n" ++
+            "assert(row(b, 1) == 'ab' and row(b, 2) == 'cd')\n" ++
+            "assert(b:getX() == 2 and b:getY() == 1)\n" ++
+            "b:clear(); assert(b:getX() == 0 and b:getY() == 0 and #b._lines == 0)\n" ++
+            "b:setSize(4, 3)\n" ++
+            "b:print('abcdef')\n" ++
+            "assert(row(b, 1) == 'abcd' and row(b, 2) == 'ef' and b:getX() == 2 and b:getY() == 1)\n" ++
+            "b:clear(); b:moveCursor(2, 1); b:print('Z')\n" ++
+            "assert(row(b, 1) == '' and row(b, 2) == '  Z' and b:getX() == 3 and b:getY() == 1)\n" ++
+            "b:clear(); b:moveCursor(3, 0); b:advance(1)\n" ++
+            "assert(b:getX() == 0 and b:getY() == 1)\n" ++
+            "b:advance(-1)\n" ++
+            "assert(b:getX() == 3 and b:getY() == 0)\n" ++
+            "b:clear(); b:print('aa\\nbb\\ncc\\ndd')\n" ++
+            "assert(row(b, 1) == 'bb' and row(b, 2) == 'cc' and row(b, 3) == 'dd')\n" ++
+            "assert(b:getX() == 2 and b:getY() == 2)\n" ++
+            "b:setName('Renamed'); assert(b._name == 'Renamed')\n" ++
+            "b:clear(); b:setSize(80, 24); b:print(string.format('%-10s (Lv%3i %10s): %3i/%3i\\n', 'PIKACHU', 5, 'Pikachu', 20, 25))\n" ++
+            "assert(b:getY() == 1 and b:getX() == 0)\n" ++
+            "local utf = console:createBuffer('UTF')\n" ++
+            "utf:setSize(10, 2); utf:print('\\195\\169!')\n" ++
+            "assert(utf:getX() == 2 and row(utf, 1) == '\\195\\169!')\n" ++
+            "local dotbuf = console.createBuffer('Dot')\n" ++
+            "assert(type(dotbuf) == 'table' and dotbuf:cols() == 80)\n",
+        "console_shim",
+    );
+}
+
+test "Lua emu currentCycle and currentFrame alias the existing counters" {
+    var gba_rom: [0x200]u8 = @splat(0);
+    // Keep the CPU in cartridge ROM for the whole frame: an all-zero short
+    // image would run off the end and make runFrame return an error early.
+    std.mem.writeInt(u32, gba_rom[0..4], 0xEAFFFFFE, .little); // b .
+    var gba_core = try Core.init(.gba, &gba_rom);
+    var gba_script = try Script.init(&gba_core);
+    defer gba_script.deinit();
+    try expectLua(
+        &gba_script,
+        "local c0 = emu:currentCycle()\n" ++
+            "assert(c0 == emu:cycles() and emu.currentCycle() == c0)\n" ++
+            "assert(emu:currentFrame() == 0 and emu:frameCounter() == 0)\n" ++
+            "emu:runFrame()\n" ++
+            "assert(emu:currentFrame() == 1 and emu:frameCounter() == 1)\n" ++
+            "assert(emu:currentCycle() == emu:cycles() and emu:currentCycle() > c0)\n" ++
+            "assert(emu:currentCycle() >= emu:frameCycles())\n",
+        "gba_aliases",
+    );
+    var gb_rom: [0x150]u8 = @splat(0);
+    var gb_core = try Core.init(.gb, &gb_rom);
+    var gb_script = try Script.init(&gb_core);
+    defer gb_script.deinit();
+    try expectLua(
+        &gb_script,
+        "local c0 = emu:currentCycle()\n" ++
+            "assert(emu:currentFrame() == 0)\n" ++
+            "emu:runFrame()\n" ++
+            "assert(emu:currentFrame() == 1 and emu:frameCounter() == 1)\n" ++
+            "assert(emu:currentCycle() == emu:cycles() and emu:currentCycle() > c0)\n",
+        "gb_aliases",
+    );
 }
