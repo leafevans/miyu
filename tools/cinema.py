@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MPL-2.0
-"""Compare external mGBA Cinema GBA ROM tests against their PNG baselines."""
+"""Compare GBA test ROM cases against their PNG baseline frames."""
 
 import argparse
 import configparser
