@@ -6,15 +6,15 @@
 const std = @import("std");
 
 pub const Idle = struct {
-    /// Sentinel for "no explicit loop address" (spans 32-bit PC space).
+    /// Sentinel for "no explicit loop addr" (spans 32-bit PC space).
     pub const none: u32 = 0xffffffff;
-    /// Maximum auto-detected loops remembered at once (for example an outer
-    /// VBlank wait and an inner scanline wait in the same polling routine).
+    /// Max auto-detected loops remembered at once (e.g. an outer
+    /// VBlank wait + inner scanline wait in one polling routine).
     pub const max_loops = 4;
 
-    /// Host/config-supplied address; `none` enables automatic detection.
+    /// Host/config-supplied addr; `none` enables auto-detection.
     override_addr: u32 = none,
-    /// Primary idle address (explicit or first detected); `none` = not armed.
+    /// Primary idle addr (explicit or first detected); `none` = not armed.
     loop_addr: u32 = none,
     /// Additional auto-detected loops in the same code region.
     extra_loops: [max_loops - 1]u32 = @splat(none),
@@ -26,37 +26,41 @@ pub const Idle = struct {
     /// Diagnostic halt-decision count (not snapshot state).
     halts: u64 = 0,
 
-    // Auto-detection: observe one iteration from a backward branch target.
-    // A clean iteration (general regs unchanged, no side-effect accesses) arms the loop.
+    // Auto-detect: watch one iteration from a backward branch target. Clean
+    // iteration (GP regs unchanged, no side-effect accesses) arms the loop.
     probe_active: bool = false,
     probe_started: bool = false,
     probe_start: u32 = 0,
     probe_steps: u16 = 0,
     probe_dirty: bool = false,
     probe_regs: [16]u32 = @splat(0),
-    /// Latest failed probe target (visible to diagnostics/tests) plus a small
-    /// direct-mapped cache so hot ordinary loops are not re-probed every time
-    /// another loop runs between iterations. O(1) lookup keeps the backward-
-    /// branch fast path cheap for probe-heavy code such as the test harness.
+    /// Last failed probe target (visible to diagnostics/tests) plus a small
+    /// direct-mapped cache so hot ordinary loops aren't re-probed when another
+    /// loop runs between iterations. O(1) lookup keeps the backward-branch fast
+    /// path cheap for probe-heavy code (e.g. test harness).
     failed_addr: u32 = none,
     failed_slots: [32]u32 = @splat(none),
     failed_count: u32 = 0,
-    /// Volatile IO registers read by the current probe / the armed loops.
-    /// VCOUNT polling wakes at each scanline boundary; KEYINPUT polling wakes
-    /// when the host changes keys. All other IO reads still veto detection.
+    /// Volatile IO regs read by current probe / armed loops. VCOUNT poll wakes
+    /// per scanline; KEYINPUT poll wakes on host key change. All other IO reads
+    /// still veto detection.
     probe_vcount: bool = false,
     probe_keypad: bool = false,
     poll_vcount: bool = false,
     poll_keypad: bool = false,
-    /// True while the CPU is halted specifically because idle-loop detection
-    /// (not a guest HALT) parked it. Volatile-poll wakes clear this.
+    /// True while the CPU is halted by idle-loop detection (not guest HALT).
+    /// Volatile-poll wakes clear this.
     waiting: bool = false,
-    /// A volatile read can differ across a probe iteration (scanline/key edge);
-    /// allow a couple of retries, then remember the target as failed.
+    /// Volatile read may differ across a probe iteration (scanline/key edge);
+    /// allow a few retries, then mark target failed.
     probe_retries: u8 = 0,
     retry_addr: u32 = none,
 
     const max_probe_steps: u16 = 64;
+    /// Auto-probe is optional host optimization. If many backward-branch
+    /// candidates fail before the first hit, stop probing until
+    /// reset/reconfigure rather than tax code dominated by ordinary loops.
+    pub const max_failed_without_hit: u32 = 16;
 
     /// Installs a configured loop address, or clears it (`null`) to re-enable
     /// auto-detection. Transient detection state is discarded.
@@ -113,6 +117,12 @@ pub const Idle = struct {
         return false;
     }
 
+    /// True when auto-probe exhausts its failure budget without an idle-loop hit.
+    /// Explicit/armed loops are never quiesced.
+    pub fn isQuiesced(self: *const Idle) bool {
+        return self.override_addr == none and self.loop_addr == none and self.failed_count >= max_failed_without_hit;
+    }
+
     fn addLoop(self: *Idle, addr: u32, vcount: bool, keypad: bool) bool {
         if (self.isArmed(addr)) {
             self.poll_vcount = self.poll_vcount or vcount;
@@ -152,9 +162,9 @@ pub const Idle = struct {
         if (!self.probe_active or !self.probe_started) return;
         const region = addr >> 24;
         if (region == 2 or region == 3 or (region >= 8 and region <= 13)) return;
-        // A polling loop may wait on the scanline counter or the keypad. Both
-        // have explicit wake sources; skipping their body is safe only while no
-        // other volatile IO or write is part of the loop.
+        // A polling loop may wait on the scanline counter or keypad. Both have
+        // explicit wake sources; skipping their body is safe only while no other
+        // volatile IO or write is in the loop.
         if (addr == 0x04000006 or addr == 0x04000007) {
             self.probe_vcount = true;
             return;
@@ -271,9 +281,9 @@ pub const Idle = struct {
         return self.waiting and self.poll_keypad;
     }
 
-    /// Called after an instruction at `pc` moves the CPU to `next_pc`. A
-    /// backward branch opens a probe at its target; an unexpected branch inside
-    /// a probe aborts it.
+    /// Called after the instruction at `pc` moves CPU to `next_pc`. A backward
+    /// branch opens a probe at its target; an unexpected branch within a probe
+    /// aborts it.
     pub fn after(self: *Idle, pc: u32, next_pc: u32) void {
         if (self.probe_active) {
             if (!self.probe_started) return;
@@ -290,6 +300,7 @@ pub const Idle = struct {
         }
         if (self.override_addr != none) return;
         if (next_pc > pc) return;
+        if (self.isQuiesced()) return;
         if (self.isArmed(next_pc)) return;
         if (self.isFailed(next_pc)) return;
         if (next_pc != self.retry_addr) self.probe_retries = 0;
@@ -406,4 +417,33 @@ test "idle probe does not retry volatile loops forever" {
     }
     try std.testing.expectEqual(@as(u32, loop), idle.failed_addr);
     try std.testing.expectEqual(Idle.none, idle.loop_addr);
+}
+
+test "auto-probe quiesces after its failure budget and reset restores it" {
+    var idle: Idle = .{};
+    var regs: [16]u32 = @splat(0);
+    for (0..Idle.max_failed_without_hit) |i| {
+        const loop: u32 = 0x08000100 + @as(u32, @intCast(i)) * 0x20;
+        idle.after(loop + 6, loop);
+        _ = idle.before(loop, &regs);
+        idle.noteWrite();
+        idle.after(loop, loop + 2);
+        idle.after(loop + 2, loop);
+        _ = idle.before(loop, &regs);
+    }
+    try std.testing.expect(idle.isQuiesced());
+    // A fresh backward branch no longer opens a probe.
+    idle.after(0x08002006, 0x08002000);
+    try std.testing.expect(!idle.probe_active);
+    // Reset clears the budget and allows detection again.
+    idle.afterReset();
+    try std.testing.expect(!idle.isQuiesced());
+    const loop: u32 = 0x0800000c;
+    idle.after(0x08000012, loop);
+    _ = idle.before(loop, &regs);
+    idle.noteRead(0x03000000);
+    idle.after(loop, loop + 2);
+    idle.after(loop + 2, loop);
+    try std.testing.expectEqual(Action.halt, idle.before(loop, &regs));
+    try std.testing.expectEqual(@as(u32, loop), idle.loop_addr);
 }
