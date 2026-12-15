@@ -22,7 +22,7 @@ zig build regress -Doptimize=ReleaseFast -- .zig-cache/mgba/cinema/gb/acid
 python tools/cinema.py .zig-cache/mgba/cinema/gba --bgr555
 ```
 
-本地最新结果：`test-core` 238/238，ReleaseFast `test` 335/335；GBA BGR555 cinema 3/3；电池协议脚本（Flash/EEPROM/MBC3）通过。Mooneye 99 通过、14 不支持（SGB/MGB/AGB/DMG0/CGB0 机型变体与视觉测试）；SGB 启动 ROM `boot_regs-sgb`、`boot_hwio-S` 与 `boot_div-S` 在 `--model sgb` 下通过（SGB2 启动状态由 `--model sgb2` 建模；硬件专属音频/联机差异未单独验证）。acceptance 66 通过、9 不支持。Blargg 40 通过、1 失败（`dmg_sound/10`，mGBA 也 xfail）、0 超时。SameSuite 12 通过、62 失败、5 不支持。GBA Suite r94 6,986/6,998，排除视频项（NanoBoyAdvance 6,915/7,002；Timer count-up 935/936；Misc 5/12）。即时存档 v18 与旧版不兼容，电池存档不变。性能锚点、音频快速路径 A/B 与 VRAM halfword A/B 结果见 [performance.md](performance.md)。
+本地最新结果：`test-core` 238/238，ReleaseFast `test` 339/339；GBA BGR555 cinema 3/3；电池协议脚本（Flash/EEPROM/MBC3）通过。Mooneye 99 通过、14 不支持（SGB/MGB/AGB/DMG0/CGB0 机型变体与视觉测试）；SGB 启动 ROM `boot_regs-sgb`、`boot_hwio-S` 与 `boot_div-S` 在 `--model sgb` 下通过（SGB2 启动状态由 `--model sgb2` 建模；硬件专属音频/联机差异未单独验证）。acceptance 66 通过、9 不支持。Blargg 40 通过、1 失败（`dmg_sound/10`，mGBA 也 xfail）、0 超时。SameSuite 12 通过、62 失败、5 不支持。GBA Suite r94 6,986/6,998，排除视频项（NanoBoyAdvance 6,915/7,002；Timer count-up 935/936；Misc 5/12）。即时存档 v18 与旧版不兼容，电池存档不变。性能锚点、音频快速路径 A/B 与 VRAM halfword A/B 结果见 [performance.md](performance.md)。
 
 ## 卡带与状态格式
 
@@ -46,7 +46,7 @@ python tools/cinema.py .zig-cache/mgba/cinema/gba --bgr555
 
 GBA Battle Chip Gate 系列通过 `Core.attachBattleChipGate(.battlechip | .progress | .beast_link | .beast_link_us)` 连接。外设按 mGBA 的 sync/resync、unknown、data、ID、end 状态机回复 SIOMLT_SEND 多人模式传输，并使用按波特率索引的单设备传输周期。Gate 状态位于 SIO 状态中并随 v18 快照往返保存。本地多人联机与 gate 互斥；当 `sio.linked` 置位时 gate 被忽略。
 
-Game Boy Player 通过 `Core.attachGameBoyPlayer()` 显式连接、`detachGameBoyPlayer()` 移除。它在 normal-32 模式使用 mGBA 的 13 项回复表，每帧开始重置回复游标，按 mGBA 的 `writeSIOCNT` 掩码处理 SIOCNT，并把较晚的 `0x22` 启动命令解释为震动状态，`Core.rumble()` 会与卡带震动做或运算。每帧开始时 Miyu 也执行 mGBA 的屏幕 Logo 检测：128 字节调色板必须等于 GBP Logo 调色板，且 VRAM[0x4000..0x8000] 的 MurmurHash3-32 必须等于 0xEEDA6963；匹配时若本地联机、gate 或显式 GBP 均不存在则自动连接 GBP。`miyu.dmgPaletteByName` 接受 `Grayscale`、`DMG Green`、`GB Pocket`、`GB Light`，CLI 对应 `--palette`。CGB 调色板 RAM 与 SGB 调色板数据包优先。色调是宿主显示选项，按设计不写入快照。`miyu.Gdb` 为 GBA ARM 目标提供与传输无关的 GDB RSP stub：带校验的帧编解码、target XML、`g/G/p/P` 寄存器、经 `Debugger.peek`/`poke` 的 `m/M` 内存访问、`Z0/Z1` 断点、`s` 单步以及轮询式 `c` 继续。`GdbStub.handle` 接收不含 `# 验证与格式说明
+Game Boy Player 通过 `Core.attachGameBoyPlayer()` 显式连接、`detachGameBoyPlayer()` 移除。它在 normal-32 模式使用 mGBA 的 13 项回复表，每帧开始重置回复游标，按 mGBA 的 `writeSIOCNT` 掩码处理 SIOCNT，并把较晚的 `0x22` 启动命令解释为震动状态，`Core.rumble()` 会与卡带震动做或运算。每帧开始时 Miyu 也执行 mGBA 的屏幕 Logo 检测：128 字节调色板必须等于 GBP Logo 调色板，且 VRAM[0x4000..0x8000] 的 MurmurHash3-32 必须等于 0xEEDA6963；匹配时若本地联机、gate 或显式 GBP 均不存在则自动连接 GBP。`miyu.dmgPaletteByName` 接受 `Grayscale`、`DMG Green`、`GB Pocket`、`GB Light`，CLI 对应 `--palette`。CGB 调色板 RAM 与 SGB 调色板数据包优先。色调是宿主显示选项，按设计不写入快照。`miyu.Script` 托管内置 Lua 5.4.8（因 Zig 0.17 移除 `@cImport`，改用 `addTranslateC` 生成 `lua_c` 模块）。`Script.load` 执行受保护代码块，`Script.frame` 调用全局 `on_frame`，`lastError()` 返回 Lua 错误。`emu` 表支持点号与方法调用：字节/半字/字内存访问、范围读取、`pc`、`cycles`、`setKeys`、`runFrame` 与 `step`。CLI `--script FILE` 在运行前加载脚本，每个完成帧后调用 `on_frame`；测试覆盖内存访问、回调、错误和帧步进。mGBA 的反射式脚本对象模型与 LuaJIT 兼容尚未实现。`miyu.Gdb` 为 GBA ARM 目标提供与传输无关的 GDB RSP stub：带校验的帧编解码、target XML、`g/G/p/P` 寄存器、经 `Debugger.peek`/`poke` 的 `m/M` 内存访问、`Z0/Z1` 断点、`s` 单步以及轮询式 `c` 继续。`GdbStub.handle` 接收不含 `# 验证与格式说明
 
 [Miyu](../README.zh-CN.md)
 

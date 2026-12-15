@@ -30,6 +30,7 @@ Tests need no external ROM. The second command exports frame 30. By default Miyu
 | `--palette NAME` | Tint DMG output: `Grayscale`, `DMG Green`, `GB Pocket` or `GB Light`. |
 | `--wav FILE` | Record the emulated 48 kHz stereo PCM to a 16-bit WAV file. |
 | `--avi FILE` | Record completed frames as uncompressed 24-bit BGR AVI at 60 fps. |
+| `--script FILE` | Run a Lua 5.4 script; its global `on_frame` is called after every completed frame. |
 
 Use a separate save per cartridge. A snapshot requires the same ROM, firmware and model. Do not combine `--state-in` with `--save`.
 
@@ -50,6 +51,7 @@ Choose one package module: `miyu-core` for emulation and snapshots, or `miyu` fo
 - The `miyu` module's `Search` finds byte, halfword or word values in raw console RAM without touching MMIO or save devices, and refines candidates by changed/increased/decreased relationships.
 - `Symbols.load(allocator, elf)` reads ELF32 symbol names for `Debugger.setSymbols`; trace snapshots then include the symbol covering the next PC.
 - `Gdb.GdbStub` handles GBA ARM GDB RSP payloads (`qSupported`, target XML, registers, memory, breakpoints, step and polled continue); `Gdb.decodeFrame`/`encodeFrame` provide the `$...#xx` framing.
+- `Script.init(core)` opens the vendored Lua 5.4.8 runtime; `load(source, name)` executes a chunk, `frame()` calls global `on_frame` if present, `lastError()` returns captured Lua errors and `deinit()` closes the state. The `emu` table offers `read8/read16/read32`, `readRange`, `write8/write16/write32`, `pc`, `cycles`, `setKeys`, `runFrame` and `step`; both `emu.read8(addr)` and `emu:read8(addr)` work. Lua scripting is not mGBA's LuaJIT engine or object model: memory domains, GUI/canvas, sockets and debugger scripting objects are not implemented yet.
 
 ## Compatibility
 

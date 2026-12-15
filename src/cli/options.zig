@@ -27,8 +27,9 @@ pub const Options = struct {
     palette: ?miyu.DmgPalette = null,
     wav_path: ?[]const u8 = null,
     avi_path: ?[]const u8 = null,
+    script_path: ?[]const u8 = null,
 
-    pub const usage = "miyu [--bios FILE] [--patch FILE] [--card FILE] [--mapper TYPE] [--import-save FILE] [--export-save FILE.sps|FILE.gsv] [--input FRAME:KEYS,...] [--save FILE] [--state-in FILE] [--state-out FILE] [--save-kind TYPE] [--rtc-time UNIX] [--tilt X,Y] [--gyro RATE] [--solar LEVEL] [--palette NAME] [--wav FILE] [--avi FILE] gb|gbc|gbc_auto|sgb|sgb2|gba ROM [frames] [output.ppm]\n";
+    pub const usage = "miyu [--bios FILE] [--patch FILE] [--card FILE] [--mapper TYPE] [--import-save FILE] [--export-save FILE.sps|FILE.gsv] [--input FRAME:KEYS,...] [--save FILE] [--state-in FILE] [--state-out FILE] [--save-kind TYPE] [--rtc-time UNIX] [--tilt X,Y] [--gyro RATE] [--solar LEVEL] [--palette NAME] [--wav FILE] [--avi FILE] [--script FILE] gb|gbc|gbc_auto|sgb|sgb2|gba ROM [frames] [output.ppm]\n";
 
     /// Parse `args` (including argv[0]) and validate model/path constraints.
     pub fn parse(args: []const []const u8) !Options {
@@ -78,6 +79,8 @@ pub const Options = struct {
                 opts.wav_path = value;
             } else if (std.mem.eql(u8, option, "--avi")) {
                 opts.avi_path = value;
+            } else if (std.mem.eql(u8, option, "--script")) {
+                opts.script_path = value;
             } else return error.InvalidArguments;
             i += 2;
         }
@@ -102,7 +105,7 @@ pub const Options = struct {
         if (opts.imported != null and (opts.state_in != null or opts.save_path != null)) return error.ConflictingSaveSources;
         if (opts.state_in != null and opts.save_path != null) return error.ConflictingSaveSources;
         const outputs = [_]?[]const u8{ opts.output, opts.state_out, opts.save_path, opts.exported, opts.wav_path, opts.avi_path };
-        const sources = [_]?[]const u8{ opts.rom_path, opts.bios_path, opts.patch_path, opts.imported, opts.card };
+        const sources = [_]?[]const u8{ opts.rom_path, opts.bios_path, opts.patch_path, opts.imported, opts.card, opts.script_path };
         for (outputs, 0..) |maybe, n| {
             const dest = maybe orelse continue;
             for (sources) |source_path| {
@@ -152,4 +155,12 @@ test "parse defaults and rejects conflicts or GBA-only flags on GB" {
     try std.testing.expectError(error.ExpectedGba, Options.parse(&gb_rtc));
     const bad_tilt = [_][]const u8{ "miyu", "--tilt", "1", "gba", "rom.gba" };
     try std.testing.expectError(error.InvalidTilt, Options.parse(&bad_tilt));
+}
+
+test "parse --script and reject conflicting input/output paths" {
+    const args = [_][]const u8{ "miyu", "--script", "hook.lua", "gb", "rom.gb" };
+    const opts = try Options.parse(&args);
+    try std.testing.expectEqualStrings("hook.lua", opts.script_path.?);
+    const conflict = [_][]const u8{ "miyu", "--script", "out.ppm", "gb", "rom.gb", "1", "out.ppm" };
+    try std.testing.expectError(error.ConflictingPaths, Options.parse(&conflict));
 }

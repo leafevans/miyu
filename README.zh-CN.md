@@ -30,6 +30,7 @@ zig build run -Doptimize=ReleaseFast -- gbc game.gbc 30 frame.ppm
 | `--palette NAME` | 给 DMG 画面着色：`Grayscale`、`DMG Green`、`GB Pocket` 或 `GB Light`。 |
 | `--wav FILE` | 将模拟出的 48 kHz 双声道 PCM 录成 16-bit WAV 文件。 |
 | `--avi FILE` | 将完成的帧录成 60 fps 的未压缩 24-bit BGR AVI。 |
+| `--script FILE` | 运行 Lua 5.4 脚本；每个完成帧后调用全局 `on_frame`。 |
 
 每份卡带使用独立存档。恢复快照需要相同的 ROM、固件和机型。`--state-in` 与 `--save` 不能同时使用。
 
@@ -50,6 +51,7 @@ zig build run -Doptimize=ReleaseFast -- gbc game.gbc 30 frame.ppm
 - `miyu` 模块的 `Search` 可在原始主机 RAM 中搜索字节、半字或字，不触碰 MMIO 或存档设备，并可按候选值的变化、增大或减小进行二次筛选。
 - `Symbols.load(allocator, elf)` 读取 ELF32 符号名，配合 `Debugger.setSymbols` 后，trace 快照会附带覆盖下一个 PC 的符号名。
 - `Gdb.GdbStub` 处理 GBA ARM 的 GDB RSP payload（`qSupported`、target XML、寄存器、内存、断点、单步与轮询式继续）；`Gdb.decodeFrame`/`encodeFrame` 负责 `$...#xx` 帧格式。
+- `Script.init(core)` 打开内置 Lua 5.4.8 运行时；`load(source, name)` 执行代码块，`frame()` 调用全局 `on_frame`，`lastError()` 返回 Lua 错误，`deinit()` 关闭状态。`emu` 表提供 `read8/read16/read32`、`readRange`、`write8/write16/write32`、`pc`、`cycles`、`setKeys`、`runFrame` 与 `step`；`emu.read8(addr)` 和 `emu:read8(addr)` 两种调用都支持。目前并非 mGBA 的 LuaJIT 引擎或对象模型：memory domain、GUI/canvas、socket 与调试器脚本对象尚未实现。
 
 ## 兼容性
 

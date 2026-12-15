@@ -34,6 +34,7 @@ pub fn main(init: std.process.Init) !void {
     const palette = opts.palette;
     const wav_path = opts.wav_path;
     const avi_path = opts.avi_path;
+    const script_path = opts.script_path;
     const replay = input != null;
     const cwd = std.Io.Dir.cwd();
     const source = try cwd.readFileAlloc(init.io, opts.rom_path, arena, .limited(64 * 1024 * 1024 + 1));
@@ -94,6 +95,16 @@ pub fn main(init: std.process.Init) !void {
         const reader = if (core.gba.bus.reader) |*device| device else return error.ExpectedEReader;
         if (!reader.queueCard(try cwd.readFileAlloc(init.io, path, arena, .limited(5457)))) return error.InvalidCard;
     }
+    var script: ?miyu.Script = null;
+    defer if (script) |*s| s.deinit();
+    if (script_path) |path| {
+        const script_source = try cwd.readFileAlloc(init.io, path, arena, .limited(4 * 1024 * 1024));
+        script = try miyu.Script.init(core);
+        script.?.load(script_source, path) catch |err| {
+            std.debug.print("Script error: {s}\n", .{script.?.lastError() orelse @errorName(err)});
+            return err;
+        };
+    }
     var wav_recorder: ?miyu.WavRecorder = null;
     if (wav_path != null) wav_recorder = miyu.WavRecorder.init(arena);
     var avi_recorder: ?miyu.AviRecorder = null;
@@ -114,7 +125,7 @@ pub fn main(init: std.process.Init) !void {
                 try captureAudio(core, &wav_recorder);
             } else for (next..at) |_| {
                 _ = try core.runFrame();
-                try captureFrame(core, &avi_recorder, &wav_recorder);
+                try captureFrame(core, &avi_recorder, &wav_recorder, &script);
             }
             core.setKeys(try std.fmt.parseInt(u16, event[sep + 1 ..], 16));
             next = at;
@@ -123,11 +134,11 @@ pub fn main(init: std.process.Init) !void {
     if (replay and model == .gba) {
         while (core.gba.cycles < origin + @as(u64, count) * 280896) {
             _ = try core.runFrame();
-            try captureFrame(core, &avi_recorder, &wav_recorder);
+            try captureFrame(core, &avi_recorder, &wav_recorder, &script);
         }
     } else for (next..count) |_| {
         _ = try core.runFrame();
-        try captureFrame(core, &avi_recorder, &wav_recorder);
+        try captureFrame(core, &avi_recorder, &wav_recorder, &script);
     }
     if (wav_recorder) |*recorder| {
         try captureAudio(core, &wav_recorder);
@@ -160,9 +171,13 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
-fn captureFrame(core: *miyu.Core, video: *?miyu.AviRecorder, audio: *?miyu.WavRecorder) !void {
+fn captureFrame(core: *miyu.Core, video: *?miyu.AviRecorder, audio: *?miyu.WavRecorder, script: *?miyu.Script) !void {
     if (video.*) |*recorder| try recorder.append(core.frame());
     try captureAudio(core, audio);
+    if (script.*) |*host| host.frame() catch |err| {
+        std.debug.print("Script error: {s}\n", .{host.lastError() orelse @errorName(err)});
+        return err;
+    };
 }
 
 fn captureAudio(core: *miyu.Core, recorder: *?miyu.WavRecorder) !void {
