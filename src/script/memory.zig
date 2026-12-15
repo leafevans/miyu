@@ -24,7 +24,7 @@ pub const Domain = enum(u8) {
 };
 
 pub const Info = struct {
-    /// mGBA-compatible short display name (for example "EWRAM" or "VRAM").
+    /// Short display name (for example "EWRAM" or "VRAM").
     name: []const u8,
     /// First address visible through the domain.
     base: u32,

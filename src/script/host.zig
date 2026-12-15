@@ -72,8 +72,8 @@ pub const Script = struct {
     }
 
     /// Resets the emulated machine and then dispatches the `reset` callback
-    /// event. This is the host-facing companion to `emu:reset()`, which matches
-    /// mGBA by not invoking callbacks itself.
+    /// event. This is the host-facing companion to `emu:reset()`, which
+    /// deliberately does not invoke callbacks itself.
     pub fn reset(self: *Script, now: i64) !void {
         try self.core.reset(std.heap.c_allocator, now);
         try self.dispatch("reset");
@@ -490,8 +490,8 @@ pub const Script = struct {
     }
 
     /// Resets the machine while preserving battery data. The optional argument
-    /// is the Unix timestamp used for RTC battery trailers (default 0). Like
-    /// mGBA, emu:reset does not invoke the reset callbacks; use Script.reset or
+    /// is the Unix timestamp used for RTC battery trailers (default 0).
+    /// `emu:reset` does not invoke the reset callbacks; use Script.reset or
     /// Script.dispatch from the host when a callback is wanted.
     fn luaReset(vm_state: ?*lua.lua_State) callconv(.c) c_int {
         const vm = vm_state.?;

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Unlicensed and bootleg GB cartridge mappers. Detection is heuristic, based on
-//! header checksums and logo bytes, so an image with a damaged or missing header
-//! needs an explicit override; ROM and RAM stay owned by the caller.
+//! Unlicensed and bootleg GB cartridge mappers. Detection is heuristic (header
+//! checksums and logo bytes), so a damaged or missing header needs an explicit
+//! override. ROM and RAM stay owned by the caller.
 const std = @import("std");
 
 /// Board families emulated by `Mapper`.
@@ -32,8 +32,8 @@ pub const Kind = enum {
     nt_new,
 };
 
-/// Returns the cartridge RAM size in bytes for `kind`. Returns zero for boards
-/// with no save RAM and never less than 0x2000 for the NT old multicarts.
+/// Cartridge RAM size in bytes for `kind`: zero for boards with no save RAM,
+/// and never less than 0x2000 for the NT old multicarts.
 pub fn ramSize(kind: Kind, header_size: usize) usize {
     return switch (kind) {
         .wisdom_tree, .sachen_mmc1, .sachen_mmc2 => 0,
@@ -43,9 +43,9 @@ pub fn ramSize(kind: Kind, header_size: usize) usize {
     };
 }
 
-/// Returns the board family of `rom`, or null when no known unlicensed board
-/// matches. Images shorter than 32 KiB are not examined. Detection is heuristic:
-/// the Wisdom Tree string, then known header CRCs, then the Sachen logo bytes.
+/// Board family of `rom`, or null if no known unlicensed board matches. Images
+/// under 32 KiB aren't examined. Heuristic: Wisdom Tree string, known header
+/// CRCs, then Sachen logo bytes.
 pub fn detect(rom: []const u8) ?Kind {
     if (rom.len < 0x8000) return null;
     if (rom[0x14d] == 0xe7 and std.mem.allEqual(u8, rom[0xf0..0x100], 0) and
@@ -71,8 +71,7 @@ pub fn detect(rom: []const u8) ?Kind {
     return null;
 }
 
-// Each output bit i comes from input bit order[i]. Unused mode numbers map to an
-// identity row, so they pass the value through unchanged.
+// Output bit i comes from input bit order[i]; unused modes map to identity.
 const Order = [8]u3;
 // Pass-through permutation for modes without bit scrambling.
 const identity: Order = .{ 0, 1, 2, 3, 4, 5, 6, 7 };

@@ -417,9 +417,8 @@ pub const Printer = struct {
         return true;
     }
 
-    /// Returns the shade of the last completed page at (`x`, `y`), which is 160
-    /// pixels wide. Shade 0 is white and 3 is black; positions outside the page
-    /// read 0.
+    /// Shade of the last completed page at (`x`, `y`) for a 160-pixel-wide page:
+    /// 0 is white, 3 is black; out-of-page positions read 0.
     pub fn pixel(self: *const Printer, x: usize, y: usize) u2 {
         if (x >= 160 or y >= self.height) return 0;
         const i = (y / 8 * 20 + x / 8) * 16 + y % 8 * 2;
