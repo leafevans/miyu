@@ -189,11 +189,9 @@ pub fn write(self: *Self, offset: u16, v: u8) void {
     }
 }
 
-/// Applies `count` overflows of timer 0 or 1: each FIFO routed to that timer
-/// consumes one byte per overflow, and the returned two-bit mask (bit 0 FIFO
-/// A, bit 1 FIFO B) marks each FIFO that requested a DMA refill. The DMA
-/// request fires when fewer than four unread words remain, checked before
-/// loading the word for the current overflow.
+/// Applies `count` timer 0/1 overflows: each FIFO routed to that timer consumes
+/// one byte per overflow, and the returned mask (bit 0 A, bit 1 B) marks FIFOs
+/// requesting a DMA refill — fired when fewer than four unread words remain.
 pub fn overflow(self: *Self, timer: usize, count: u32) u2 {
     if (!self.enabled or timer > 1 or count == 0) return 0;
     var requests: u2 = 0;
@@ -209,8 +207,8 @@ pub fn overflow(self: *Self, timer: usize, count: u32) u2 {
     return requests;
 }
 
-// Sums both FIFOs into signed stereo at the 48 kHz sample rate; the volume bits
-// select 50% or 100% per channel and the routing nibble enables the outputs.
+// Sums both FIFOs into signed stereo; volume bits pick 50%/100% per channel and
+// the routing nibble enables the outputs.
 inline fn mix(self: *const Self) [2]i32 {
     var stereo: [2]i32 = .{ 0, 0 };
     if (!self.enabled) return stereo;
@@ -225,18 +223,18 @@ inline fn mix(self: *const Self) [2]i32 {
     return stereo;
 }
 
-/// Advances the audio clock by `cycles` GBA CPU cycles and emits one 48 kHz
-/// stereo frame per sample boundary. Four CPU cycles form one PSG dot, and the
-/// remainder below four is carried in `phase` for the next call.
+/// Advances the audio clock by `cycles` GBA CPU cycles, emitting one 48 kHz
+/// stereo frame per sample boundary. Four CPU cycles make one PSG dot; the
+/// remainder below four is carried in `phase`.
 pub inline fn tick(self: *Self, cycles: u8) void {
     const total = @as(u16, cycles) + self.phase;
     self.phase = @truncate(total);
     if (total < 4) return;
     const dots = total >> 2;
     // With SOUNDCNT_X clear the PSG is powered down and mix() always returns
-    // zeros: advance time and queue silent frames without running the voices,
-    // mixer or SOUNDBIAS path. enabled mirrors psg.powered (both start false
-    // and are written together on every SOUNDCNT_X write).
+    // zeros: advance time and queue silent frames without running voices,
+    // mixer or SOUNDBIAS. `enabled` mirrors psg.powered (both start false and
+    // are written together on every SOUNDCNT_X write).
     if (!self.enabled and !self.psg.powered) {
         self.psg.tickSilentGba(dots);
         return;
@@ -251,8 +249,7 @@ pub inline fn tick(self: *Self, cycles: u8) void {
     self.psg.tickWithGba(dots, pcm[0], pcm[1], &self.dac);
 }
 
-/// Copies queued 48 kHz stereo frames into the caller-owned `out` slice and
-/// returns the number written, oldest first.
+/// Copies queued 48 kHz stereo frames into `out` (oldest first); returns count.
 pub fn drain(self: *Self, out: [][2]i16) usize {
     return self.psg.drain(out);
 }

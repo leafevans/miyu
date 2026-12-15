@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
-//! GBA BIOS decompression services (SWI 0x10..0x18): BitUnPack, LZ77,
-//! run-length, Huffman and the differential filters, writing through the bus.
-//! Decoding is synchronous and capped at 256 KiB, and the cycle counts are
-//! approximate.
-// Synchronous decoders stop before the output would exceed EWRAM.
+//! GBA BIOS decompression (SWI 0x10..0x18): BitUnPack, LZ77, run-length,
+//! Huffman and differential filters, writing through the bus. Synchronous and
+//! capped at 256 KiB; cycle counts are approximate.
+// Synchronous decoders stop before output would exceed EWRAM.
 const limit = 256 * 1024;
 
 fn next(bus: anytype, src: *u32) u8 {
@@ -11,13 +10,13 @@ fn next(bus: anytype, src: *u32) u8 {
     return bus.read8(src.*);
 }
 
-// Destination cursor for the byte and halfword BIOS variants; halfword output
-// buffers an odd low byte so a back-reference can read it back in place.
+// Destination cursor for byte/halfword BIOS variants; halfword mode buffers an
+// odd low byte so a back-reference can read it back in place.
 const Output = struct {
     addr: u32,
-    // Writes go out as halfwords rather than bytes.
+    // Writes as halfwords rather than bytes.
     half: bool,
-    // Low byte waiting for its partner in halfword mode.
+    // Low byte awaiting its partner in halfword mode.
     low: u8 = 0,
 
     fn put(self: *Output, bus: anytype, byte: u8) void {
@@ -33,10 +32,10 @@ const Output = struct {
 };
 
 /// Runs the BIOS block-decompression services: LZ77 (0x11/0x12), Huffman
-/// (0x13), run-length (0x14/0x15) and the differential filters (0x16..0x18). `regs`
-/// holds the ARM register file; the 32-bit header at `regs[0]` supplies the
-/// output size in its top 24 bits and `regs[1]` is the destination address.
-/// Both are advanced past the data and `cycles` gains approximate T-cycles.
+/// (0x13), run-length (0x14/0x15) and differential filters (0x16..0x18).
+/// `regs` is the ARM register file; the header at `regs[0]` carries output size
+/// in its top 24 bits and `regs[1]` is the destination. Both advance past the
+/// data; `cycles` gains approximate T-cycles.
 pub fn decode(bus: anytype, id: u8, regs: *[4]u32, cycles: *u32) void {
     const base = regs[0] & 0xfffffffc;
     const header = bus.read32(base);
@@ -63,14 +62,13 @@ pub fn decode(bus: anytype, id: u8, regs: *[4]u32, cycles: *u32) void {
                 } else {
                     const hi: u32 = next(bus, &src);
                     const distance = ((hi & 15) << 8) + next(bus, &src) + 1;
-                    // A back-reference may not reach before the start of this
-                    // call's output.
+                    // A back-reference can't reach before this call's output.
                     if (distance > len - remaining) return;
                     const count = @min(remaining, (hi >> 4) + 3);
                     cycles.* += count * @as(u32, if (out.half) 14 else 10);
                     for (0..count) |_| {
                         const addr = out.addr -% distance;
-                        // A distance-one run can reference the buffered low byte.
+                        // A distance-one run may reference the buffered low byte.
                         const byte: u8 = if (!out.half)
                             bus.read8(addr)
                         else if (distance == 1 and out.addr & 1 != 0)
@@ -103,9 +101,9 @@ pub fn decode(bus: anytype, id: u8, regs: *[4]u32, cycles: *u32) void {
     regs[1] = out.addr;
 }
 
-// Differential filters 0x16..0x18: the output is a running sum of the input.
-// 0x16 and 0x17 accumulate bytes and 0x18 halfwords, and the halfword variants
-// reject an odd byte count.
+// Differential filters 0x16..0x18: output is a running sum of the input.
+// 0x16/0x17 accumulate bytes, 0x18 halfwords; halfword variants reject odd
+// byte counts.
 fn unfilter(bus: anytype, regs: *[4]u32, start: u32, len: u32, id: u8, cycles: *u32) void {
     var src = start;
     var out: Output = .{ .addr = regs[1], .half = id != 0x16 };
@@ -133,11 +131,10 @@ fn unfilter(bus: anytype, regs: *[4]u32, start: u32, len: u32, id: u8, cycles: *
     regs[1] = out.addr;
 }
 
-// Huffman decode. Each tree node is one byte: bits 0..5 offset its children,
-// bit 7 marks a left leaf and bit 6 a right leaf. Leaves hold 2-, 4- or
-// 8-bit symbols packed least significant first into 32-bit words; a zero
-// depth byte means 8 and other depths are rejected. The bit budget bounds a
-// malformed tree to 8 Mbit of input so a bad stream cannot stall.
+// Huffman decode. Each node is one byte: bits 0..5 offset its children, bit 7
+// marks a left leaf and bit 6 a right leaf. Leaves hold 2/4/8-bit symbols packed
+// LSB-first into 32-bit words; depth 0 means 8, other depths rejected. The bit
+// budget caps a malformed tree at 8 Mbit so a bad stream can't stall.
 fn huffman(bus: anytype, regs: *[4]u32, base: u32, len: u32, kind: u8, cycles: *u32) void {
     var width = kind & 15;
     if (width == 0) width = 8;
