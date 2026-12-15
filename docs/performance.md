@@ -110,14 +110,14 @@ Controlled A/B on the same ROM workloads (ReleaseFast, x86_64-windows; five alte
 
 | Workload | Before ns/frame | After ns/frame | Change |
 | --- | ---: | ---: | ---: |
-| GBA `blend/disabled-bg-semitrans-blend` | 1,473,657 | 68,367 | ~21× faster |
+| GBA `blend/disabled-bg-semitrans-blend` | 1,332,086 | 66,937 | ~20× faster |
 | GB `dmg-acid2` | 447,194 | 150,039 | ~3.0× faster |
 | GBC `cgb-acid2` | 435,846 | 149,955 | ~2.9× faster |
-| GBA r94 startup (360 frames) | 709,248 | 758,777 | ~7% slower (follow-up) |
-| GBA `irq/keyirq` | 34,148 | 34,482 | ~1% (noise) |
-| GBA `obj/2d-wrap` | 32,286 | 32,177 | ~0% |
+| GBA r94 startup (360 frames) | 679,492 | 710,795 | ~5% slower (follow-up) |
+| GBA `irq/keyirq` | 33,287 | 33,138 | ~0% |
+| GBA `obj/2d-wrap` | 31,509 | 31,156 | ~0% |
 
-The GBA blend visual fixture is dominated by a VCOUNT polling wait after the initial draw; the win comes from recognizing the polling loops and waking them at scanline boundaries (or on keypad input), not from changing PPU output. The GB acid2 win comes from allowing VBlank-only HALT batching when IE bit1 (STAT) is set but no STAT source is enabled in STAT. r94 startup is the one measured regression: its hot code is ordinary clear/copy loops and test timing loops, so probe overhead is the next target. Correctness in this tree: full core/aggregate tests, GBA suite 6,990/6,998, GBA cinema 3/3, GB suites unchanged and 3600-frame stability pass.
+The GBA blend visual fixture is dominated by a VCOUNT polling wait after the initial draw; the win comes from recognizing the polling loops and waking them at scanline boundaries (or on keypad input), not from changing PPU output. The GB acid2 win comes from allowing VBlank-only HALT batching when IE bit1 (STAT) is set but no STAT source is enabled in STAT. r94 startup is the one measured regression: its hot code is ordinary clear/copy loops and test timing loops. Replacing the linear failed-target cache scan with an O(1) direct-mapped cache cut that overhead from roughly 7% to 5%; further probe reduction remains the next target. Correctness in this tree: full core/aggregate tests, GBA suite 6,990/6,998, GBA cinema 3/3, GB suites unchanged and 3600-frame stability pass.
 ## Interpreting changes
 
 - Do not compare a single run under different background load; alternate base/optimized binaries and report medians and ranges.
