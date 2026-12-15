@@ -9,46 +9,84 @@ zig build bench -Doptimize=ReleaseFast
 zig build measure -Doptimize=ReleaseFast -- gba game.gba 60 600
 ```
 
-## Host and baseline
+## Host and noise
 
-Measured on `x86_64-windows` with Zig 0.17.1 `fast` mode, 60 frames per sample and 5 samples per anchor. The host was shared and its load varied (6–34%), so CV was 14–26% and min–max nearly 2×. Treat the numbers as order-of-magnitude anchors and use alternating A/B runs for regression decisions.
+Measured on `x86_64-windows` with Zig 0.17.1 `fast` mode, 60 frames per sample and 5 samples per anchor. The host has shared background load; earlier 7-run baselines showed CV of 6–27% and min–max nearly 2×. Treat single-run numbers as order-of-magnitude anchors. For optimization claims use alternating base/optimized binaries, report medians and ranges, and keep the same bench program on both sides.
 
-| Anchor | Median ns/frame | Range (7 independent runs) |
-| --- | ---: | ---: |
-| `gb` synthetic loop | 954,013 | 554,666–1,064,868 |
-| `gbc` synthetic loop | 928,236 | 623,318–1,026,805 |
-| `gbc_auto` synthetic loop | 855,953 | 618,420–1,122,760 |
-| `gba` synthetic mode-3 loop | 643,233 | 495,423–823,785 |
-| `gb HALT` scalar stepping | 678,918 | 606,768–910,060 |
-| `gb HALT` batched `runFrame` | 103,373 | 86,620–173,190 |
+## Current anchors
 
-Structure sizes: `GB/GBC=270568`, `GBA=726984`, `Core=726992` bytes.
+Final tree after audio fast paths, SGB and the VRAM halfword merge (one representative `zig build bench -Doptimize=ReleaseFast` run, internal median of 5 samples):
 
-The benchmark now also reports `gba frame + audio drain` so the cost of draining the 48 kHz ring can be compared with raw frame execution. `gb HALT batched` versus `scalar` measures scheduler/run-frame overhead when the CPU is idle.
+| Anchor | Typical time |
+| --- | ---: |
+| `gb` synthetic frame | 444,436 ns/frame |
+| `gbc` synthetic frame | 453,056 ns/frame |
+| `gbc_auto` synthetic frame | 456,415 ns/frame |
+| `sgb` synthetic frame (256×224 border output) | 527,510 ns/frame |
+| `gba` synthetic mode-3 frame | 440,903 ns/frame |
+| `gba` frame + audio drain | 438,373 ns/frame |
+| `gb` APU 4 channels + audio drain | 402,920 ns/frame |
+| `gba` PSG + FIFO active + audio drain | 1,408,980 ns/frame |
+| `gba` DMA3 VBlank repeat | 241,380 ns/frame |
+| `gb HALT` scalar stepping | 404,486 ns/frame |
+| `gb HALT` batched `runFrame` | 93,313 ns/frame |
+| `gb` snapshot save | 372,125 ns, 429,133 B |
+| `gb` snapshot load | 461,262 ns |
+| `gba` snapshot save | 388,962 ns, 621,443 B |
+| `gba` snapshot load | 599,225 ns |
+
+Structure sizes: `GB/GBC=443,456`, `GBA=726,984`, `Core=726,992` bytes. The Game Boy size and GB snapshot grew from the v12 baseline (`270,568` bytes / `256,248` B snapshot) because SGB state lives inline in the GB video block (256×224 frame, CHR/map/palette RAM, attribute files and SGB sound state). SGB is currently opt-in via `Model.sgb`, but the inline state is part of every Game Boy value and snapshot. A future size optimization could move the SGB-only buffers behind a bounded pool or an SGB-specific state overlay; that would require another snapshot version.
+
+Snapshot save timing includes the caller-owned buffer allocation and BLAKE3; load includes the temporary core allocation and validation. Loads are slower than saves, and a save+load pair is roughly 0.7–1.0 ms (~4–6% of a 60 Hz frame budget).
 
 ## What the anchors cover
 
 - synthetic GB/GBC instruction loop (CPU + timer + video + audio clock)
-- synthetic GBA ARM loop with a mode-3 VRAM halfword store (CPU + PPU + video-cache invalidation)
-- GBA frame plus stereo PCM drain
+- synthetic SGB frame (same loop with SGB border/palette output enabled)
+- synthetic GBA ARM loop with a mode-3 VRAM halfword store
+- GBA frame plus stereo 48 kHz PCM drain
+- GB APU with all four channels active plus drain
+- GBA PSG and both Direct Sound FIFOs active via timers plus drain
+- GBA DMA3 VBlank repeat transfer (1 KiB per VBlank)
 - GB HALT stepping through `step` versus batched `runFrame`
+- GB/GBA snapshot save/load latency and serialized size
 - core/machine byte sizes and build mode
 
-External anchors such as `tools/measure` additionally report per-ROM frame time, PCM RMS/peak and an RGB555 digest; see [verification](verification.md). Planned anchors: GB/GBA APU-heavy ROMs, DMA/timer/cascade workloads, snapshot encode/decode latency and fixed real-ROM hashes.
+`tools/measure` additionally reports per-ROM frame time, PCM RMS/peak and an RGB555 digest for external ROMs; see [verification](verification.md).
 
-## A/B example: GBA VRAM halfword write cache
+## Controlled A/B: audio fast paths
 
-`Gba.write16` previously split a normal VRAM halfword into two byte stores, so each write ran cache-page invalidation twice. The merged path (`VideoCache.vramWriteHalf`) writes both bytes and invalidates the shared 1 KiB page once. Base and optimized bench binaries were run alternately for 7 rounds on the same host; both used the current anchor program.
+Base and optimized sources differed only in `src/audio.zig` and `src/gba/audio.zig`; both ran the same frozen bench program and were alternated AB/BA for 15 rounds. Median ns/frame:
+
+| Anchor | Base | Optimized | Change | Optimized wins |
+| --- | ---: | ---: | ---: | ---: |
+| `gb` synthetic | 550,113 | 441,630 | **−19.7%** | 15/15 |
+| `gbc` synthetic | 539,045 | 453,381 | **−15.9%** | 15/15 |
+| `gbc_auto` synthetic | 544,118 | 451,311 | **−17.1%** | 15/15 |
+| `gb` APU 4ch + drain | 478,421 | 396,578 | **−17.1%** | 12/15 |
+| `gb HALT` scalar | 468,096 | 383,473 | **−18.1%** | 14/15 |
+| `gba` synthetic | 495,581 | 485,928 | −2.0% | 10/15 |
+| `gba` frame + audio drain | 496,820 | 481,658 | −3.1% | 9/15 |
+| `gba` PSG+FIFO + drain | 1,502,278 | 1,492,073 | −0.7% | 7/15 |
+| `gba` DMA3 VBlank repeat | 266,406 | 260,166 | −2.3% | 8/15 |
+| `gb HALT` batched | 95,798 | 95,493 | −0.3% | 9/15 |
+
+The GB/GBC wins are robust (non-overlapping ranges, 14–15/15 rounds): short bus ticks that stay inside a sample/period only accumulate `now/sample_phase/frame_cycles`, and inactive voices with no square wrap pending skip the settling loop. GBA disabled-audio and silent paths are within noise (≈−1–3%); audio-heavy GBA workloads are neutral because the full PSG/FIFO work dominates. Correctness: 45/45 GBA audio differential probe outputs byte-identical between base and new; Blargg sound remains 23/24 (`dmg_sound/10` known xfail); audio unit tests pass in Debug and ReleaseFast.
+
+## Controlled A/B: GBA VRAM halfword cache
+
+`Gba.write16` previously split a normal VRAM halfword into two byte stores, invalidating the cache page twice. The merged path (`VideoCache.vramWriteHalf`) writes both bytes and invalidates the shared 1 KiB page once. Seven alternating rounds:
 
 | GBA synthetic frame | Median | Range |
 | --- | ---: | ---: |
 | base | 484,345 ns | 476,733–496,315 ns |
 | optimized | 444,641 ns | 441,940–450,805 ns |
 
-That is an ~8.2% median improvement for a workload with one VRAM halfword store per loop iteration. Correctness was checked with `zig build test-core`, `zig build test -Doptimize=ReleaseFast`, the GBA BGR555 cinema set (3/3) and GBA Suite (6,986/6,998).
+That is an ~8.2% median improvement for a loop with one VRAM halfword store per iteration. Correctness: unit tests, GBA BGR555 cinema 3/3 and GBA Suite 6,986/6,998.
 
 ## Interpreting changes
 
 - Do not compare a single run under different background load; alternate base/optimized binaries and report medians and ranges.
-- Keep correctness checks in the same change: full unit tests, GBA BGR555 cinema and GBA Suite for core changes.
-- Cold-path `@branchHint(.unlikely)` annotations were added for cartridge/E-Reader device branches; they are not expected to move the synthetic anchors measurably and serve as code-generation intent.
+- Keep correctness checks in the same change: full unit tests, GBA BGR555 cinema and GBA Suite for core changes; Blargg sound for APU changes.
+- Cold-path `@branchHint(.unlikely)` annotations mark cartridge/E-Reader device branches; they are code-generation intent, not a measured win.
+- The SGB inline state tradeoff is intentional for now: it keeps `Core` allocation-free and snapshots self-contained. Revisit it together with a snapshot version bump if Game Boy memory footprint becomes a frontend concern.

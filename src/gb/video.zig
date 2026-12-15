@@ -4,6 +4,7 @@
 //! `tick` advances base-clock dots and returns pending VBlank and STAT IRQ bits.
 const Self = @This();
 const std = @import("std");
+const Sgb = @import("sgb.zig").Sgb;
 const expect = std.testing.expect;
 
 cgb: bool = false,
@@ -61,6 +62,9 @@ fifo: [8]u8 = @splat(0),
 fifo_left: u8 = 0,
 /// CGB attribute byte of the tile currently in the FIFO.
 fifo_attr: u8 = 0,
+/// Super Game Boy state and its 256x224 border/window framebuffer. Inert
+/// unless `sgb.enabled` is set by Model.sgb; non-SGB machines never read it.
+sgb: Sgb = .{},
 /// Index into `sprites` of the next OBJ whose fetch interrupts the BG fetcher.
 next_sprite: u8 = 0,
 /// Map position of the previous OBJ fetch, for the same-tile fetch penalty.
@@ -253,6 +257,7 @@ pub fn tick(s: *Self, cycles: u8) u8 {
                 s.line = 0;
                 s.window_y = 0;
                 s.wy_match = false;
+                if (s.sgb.enabled) s.sgb.finishFrame();
             }
             s.mode = if (s.line < 144) 2 else 1;
         }
@@ -298,6 +303,17 @@ fn color(s: *const Self, obj: bool, attr: u8, id: u8) u16 {
     const gray = [_]u16{ 0x7fff, 0x56b5, 0x294a, 0 };
     const reg = if (obj) s.obp[(attr >> 4) & 1] else s.bgp;
     return gray[(reg >> @intCast(id * 2)) & 3];
+}
+
+/// SGB window colour for a palette-mapped DMG colour index (0..3): the 8x8
+/// tile's 2-bit attribute selects one of the four SGB BG palettes.
+fn sgbColor(s: *const Self, x: u8, idx: u8) u16 {
+    const tile_col: usize = x >> 3;
+    const row: usize = @as(usize, s.line) >> 3;
+    const attr = s.sgb.attributes[(tile_col >> 2) + 5 * row];
+    const shift: u3 = @intCast(6 - 2 * (tile_col & 3));
+    const pal: usize = (attr >> shift) & 3;
+    return s.sgb.paletteColor(pal, idx);
 }
 
 // Expands the bits of one plane into the low bit of each FIFO byte.
@@ -371,7 +387,27 @@ fn transfer(s: *Self, budget: u8) u8 {
     const start = @as(usize, s.line) * 160 + s.x;
     for (0..span) |i| {
         const bg = if (enabled) s.fifo[s.fifo_left - 1 - i] else 0;
-        s.pixels[start + i] = s.compose(s.x + @as(u8, @intCast(i)), bg, enabled);
+        const win_x = s.x + @as(u8, @intCast(i));
+        const px = s.compose(win_x, bg, enabled);
+        if (s.sgb.enabled) {
+            // The 2-bit DMG colour index feeds both the SGB palette lookup
+            // and the 4 KiB VRAM transfers captured at frame end.
+            s.sgb.screen_indices[start + i] = px.index & 3;
+            const gx: usize = 48 + @as(usize, win_x);
+            const gy: usize = 40 + @as(usize, s.line);
+            var out = px.color;
+            switch (s.sgb.render_mode) {
+                0 => if (s.sgb.borderPixelAt(gx, gy)) |border| {
+                    out = border;
+                },
+                1 => continue, // frozen: keep the previous picture
+                2 => out = 0, // blank black
+                3 => out = s.sgb.palette[0], // blank colour 0
+                else => {},
+            }
+            s.sgb.frame[gy * 256 + gx] = out;
+            s.pixels[start + i] = out;
+        } else s.pixels[start + i] = px.color;
     }
     s.fifo_left -= span;
     s.x += span;
@@ -379,8 +415,17 @@ fn transfer(s: *Self, budget: u8) u8 {
     return span;
 }
 
-fn compose(s: *const Self, x: u8, bg: u8, enabled: bool) u16 {
-    const background: u16 = if (enabled) s.color(false, s.fifo_attr, bg) else 0x7fff;
+const Pixel = struct { color: u16, index: u8 };
+
+fn compose(s: *const Self, x: u8, bg: u8, enabled: bool) Pixel {
+    var background: u16 = 0x7fff;
+    var index: u8 = 0;
+    if (enabled) {
+        if (s.sgb.enabled) {
+            index = (s.bgp >> @intCast(bg * 2)) & 3;
+            background = s.sgbColor(x, index);
+        } else background = s.color(false, s.fifo_attr, bg);
+    }
     var pixel = background;
     var best: u8 = 255;
     if (s.lcdc & 2 != 0) {
@@ -397,14 +442,16 @@ fn compose(s: *const Self, x: u8, bg: u8, enabled: bool) u16 {
             const id = s.sample(tile, flags, dx, dy);
             if (id == 0) continue;
             best = i;
-            if (bg == 0 or s.lcdc & 1 == 0 or (flags | s.fifo_attr) & 0x80 == 0)
-                pixel = s.color(true, flags, id)
-            else
-                pixel = background;
+            if (bg == 0 or s.lcdc & 1 == 0 or (flags | s.fifo_attr) & 0x80 == 0) {
+                if (s.sgb.enabled) {
+                    index = (s.obp[(flags >> 4) & 1] >> @intCast(id * 2)) & 3;
+                    pixel = s.sgbColor(x, index);
+                } else pixel = s.color(true, flags, id);
+            } else pixel = background;
             if (!s.cgb) break;
         }
     }
-    return pixel;
+    return .{ .color = pixel, .index = index };
 }
 
 test "FIFO plane expansion agrees with scalar sampling at each fine scroll" {

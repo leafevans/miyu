@@ -454,3 +454,247 @@ test "RAM-capable cartridge type with zero RAM size keeps an 8 KiB bank" {
     bus = try init(&rom, false);
     try expect(bus.ram_size == 0);
 }
+
+fn sgbSend(bus: *GB, packet: *const [16]u8) void {
+    bus.write(0xff00, 0x00); // both P14/P15 low: reset the receiver
+    bus.write(0xff00, 0x30);
+    for (0..128) |i| {
+        const bit = (packet[i >> 3] >> @intCast(i & 7)) & 1;
+        bus.write(0xff00, if (bit != 0) 0x10 else 0x20);
+        bus.write(0xff00, 0x30);
+    }
+    bus.write(0xff00, 0x20); // stop bit: P14 low, P15 high, completes the packet
+    bus.write(0xff00, 0x30); // return both lines high (idle)
+}
+
+fn sgbRunFrames(bus: *GB, count: usize) void {
+    for (0..count) |_| {
+        var left: usize = 70224;
+        while (left >= 4) : (left -= 4) bus.tick(4);
+    }
+}
+
+fn sgbPutColor(p: *[16]u8, off: usize, color: u16) void {
+    p[off] = @truncate(color);
+    p[off + 1] = @truncate(color >> 8);
+}
+
+// Fills the whole 160x144 background with a single DMG colour (0..3).
+fn sgbFillScreen(bus: *GB, color: u8) void {
+    const v = &bus.video.vram[0];
+    for (0..8) |row| {
+        v[row * 2] = if (color & 1 != 0) 0xff else 0;
+        v[row * 2 + 1] = if (color & 2 != 0) 0xff else 0;
+    }
+    for (0x1800..0x1c00) |i| v[i] = 0; // map 0x9800 -> tile 0 everywhere
+}
+
+test "SGB JOYP protocol and MLT_REQ controller selection" {
+    var rom: [0x8000]u8 = @splat(0);
+    const bus = try std.testing.allocator.create(GB);
+    defer std.testing.allocator.destroy(bus);
+    bus.* = try GB.initWithModes(&rom, false, false, true, null);
+    try expect(bus.video.sgb.enabled);
+    try expect(bus.read(0xff00) == 0xff); // both lines high: controller 1 reads $xF
+    var p: [16]u8 = @splat(0);
+    p[0] = (17 << 3) | 1; // MLT_REQ
+    p[1] = 3; // four players
+    sgbSend(bus, &p);
+    try expect(bus.video.sgb.controllers == 3 and bus.video.sgb.current_controller == 0);
+    try expect(bus.read(0xff00) == 0xff);
+    // A P15 low->high transition advances the selected controller.
+    bus.write(0xff00, 0x10);
+    bus.write(0xff00, 0x30);
+    try expect(bus.video.sgb.current_controller == 1);
+    try expect(bus.read(0xff00) == 0xfe); // player 2
+    bus.write(0xff00, 0x10);
+    bus.write(0xff00, 0x30);
+    try expect(bus.read(0xff00) == 0xfd); // player 3
+    bus.write(0xff00, 0x10);
+    bus.write(0xff00, 0x30);
+    try expect(bus.read(0xff00) == 0xfc); // player 4
+    bus.write(0xff00, 0x10);
+    bus.write(0xff00, 0x30);
+    try expect(bus.read(0xff00) == 0xff); // wrapped back to player 1
+    // Host buttons are only visible for controller 1.
+    bus.setKeys(0x10); // Right
+    bus.write(0xff00, 0x20); // P14 low selects the directional keys
+    try expect(bus.read(0xff00) & 1 == 0);
+    // Two-player mode selects between players 1 and 2 only.
+    p[1] = 1;
+    sgbSend(bus, &p);
+    try expect(bus.video.sgb.controllers == 1);
+    const before = bus.video.sgb.current_controller;
+    bus.write(0xff00, 0x10);
+    bus.write(0xff00, 0x30);
+    const after = (before + 1) & 1;
+    try expect(bus.video.sgb.current_controller == after);
+    try expect(bus.read(0xff00) == 0xff ^ after);
+}
+
+test "SGB palette, attribute and MASK_EN pixels" {
+    var rom: [0x8000]u8 = @splat(0);
+    const bus = try std.testing.allocator.create(GB);
+    defer std.testing.allocator.destroy(bus);
+    bus.* = try GB.initWithModes(&rom, false, false, true, null);
+    sgbFillScreen(bus, 3);
+    bus.video.write(0xff47, 0xe4); // BGP identity: DMG colour == tile index
+    var p: [16]u8 = @splat(0);
+    p[0] = 0x01; // PAL01
+    sgbPutColor(&p, 1, 0x001f);
+    sgbPutColor(&p, 3, 0x03e0);
+    sgbPutColor(&p, 5, 0x7c00);
+    sgbPutColor(&p, 7, 0x7fff);
+    sgbPutColor(&p, 9, 0x1111);
+    sgbPutColor(&p, 11, 0x2222);
+    sgbPutColor(&p, 13, 0x3333);
+    sgbSend(bus, &p);
+    sgbRunFrames(bus, 1);
+    const sgb = &bus.video.sgb;
+    try expect(sgb.frame[40 * 256 + 48] == 0x7fff); // palette 0 colour 3
+    try expect(sgb.frame[0] == 0x514a); // default border top-left pixel
+    // ATTR_CHR: tile (0,0) -> palette 1.
+    p = @splat(0);
+    p[0] = (7 << 3) | 1;
+    p[1] = 0;
+    p[2] = 0;
+    p[3] = 1;
+    p[4] = 0;
+    p[5] = 0;
+    p[6] = 0x40;
+    sgbSend(bus, &p);
+    sgbRunFrames(bus, 1);
+    try expect(sgb.frame[40 * 256 + 48] == 0x3333); // palette 1 colour 3
+    // MASK_EN 2: Game Boy window blank black, border stays.
+    p = @splat(0);
+    p[0] = (23 << 3) | 1;
+    p[1] = 2;
+    sgbSend(bus, &p);
+    sgbRunFrames(bus, 1);
+    try expect(sgb.frame[40 * 256 + 48] == 0 and sgb.frame[41 * 256 + 49] == 0);
+    try expect(sgb.frame[0] == 0x514a);
+    // MASK_EN 3: blank with SGB palette 0 colour 0.
+    p[1] = 3;
+    sgbSend(bus, &p);
+    sgbRunFrames(bus, 1);
+    try expect(sgb.frame[40 * 256 + 48] == 0x001f);
+    // MASK_EN 0: display resumes with the current attributes.
+    p[1] = 0;
+    sgbSend(bus, &p);
+    sgbRunFrames(bus, 1);
+    try expect(sgb.frame[40 * 256 + 48] == 0x3333);
+    // MASK_EN 1 freezes the picture while VRAM keeps changing.
+    p[1] = 1;
+    sgbSend(bus, &p);
+    sgbRunFrames(bus, 1);
+    sgbFillScreen(bus, 0);
+    sgbRunFrames(bus, 1);
+    try expect(sgb.frame[40 * 256 + 48] == 0x3333);
+    try expect(sgb.screen_indices[0] == 0); // indices still track the screen
+    p[1] = 0;
+    sgbSend(bus, &p);
+    sgbRunFrames(bus, 1);
+    try expect(sgb.frame[40 * 256 + 48] == 0x001f); // palette 1 colour 0 = palette 0 colour 0
+    // A non-transparent border tile over the window covers the GB pixels.
+    const map_off = (6 + 5 * 32) * 2; // center tile (6,5) above window (0,0)
+    sgb.map_ram[map_off] = 0x01;
+    sgb.map_ram[map_off + 1] = 0x10; // tile 1, palette 4 (non-zero pixels)
+    sgbRunFrames(bus, 1);
+    try expect(sgb.frame[40 * 256 + 48] == 0x514a);
+}
+
+test "SGB CHR_TRN and PCT_TRN capture the displayed screen" {
+    var rom: [0x8000]u8 = @splat(0);
+    const bus = try std.testing.allocator.create(GB);
+    defer std.testing.allocator.destroy(bus);
+    bus.* = try GB.initWithModes(&rom, false, false, true, null);
+    const v = &bus.video.vram[0];
+    for (0..0x1000) |i| v[i] = @truncate((i * 37 + 11) & 0xff);
+    for (0..18) |row| {
+        for (0..20) |col| v[0x1800 + row * 32 + col] = @truncate((row * 20 + col) & 0xff);
+    }
+    bus.video.write(0xff47, 0xe4);
+    sgbRunFrames(bus, 1);
+    var p: [16]u8 = @splat(0);
+    p[0] = (19 << 3) | 1; // CHR_TRN, single packet
+    p[1] = 1; // tiles $80-$FF -> second half of char RAM
+    sgbSend(bus, &p);
+    try expect(bus.video.sgb.transfer_active);
+    sgbRunFrames(bus, 5);
+    try expect(!bus.video.sgb.transfer_active);
+    try expect(std.mem.eql(u8, bus.video.sgb.char_ram[0x1000..0x2000], v[0..0x1000]));
+    // Second pattern displayed on the screen, then PCT_TRN copies it to map RAM.
+    for (0..0x1000) |i| v[i] = @truncate((i * 7 + 3) & 0xff);
+    sgbRunFrames(bus, 1);
+    p = @splat(0);
+    p[0] = (20 << 3) | 1; // PCT_TRN
+    sgbSend(bus, &p);
+    sgbRunFrames(bus, 5);
+    try expect(std.mem.eql(u8, bus.video.sgb.map_ram[0..0x1000], v[0..0x1000]));
+}
+
+test "SGB DATA_SND, DATA_TRN, SOU_TRN, JUMP and control commands" {
+    var rom: [0x8000]u8 = @splat(0);
+    const bus = try std.testing.allocator.create(GB);
+    defer std.testing.allocator.destroy(bus);
+    bus.* = try GB.initWithModes(&rom, false, false, true, null);
+    const sgb = &bus.video.sgb;
+    var p: [16]u8 = @splat(0);
+    // DATA_SND into bank 0 0x1800-0x1FFF.
+    p[0] = (15 << 3) | 1;
+    p[1] = 0x10;
+    p[2] = 0x18;
+    p[3] = 0x00;
+    p[4] = 3;
+    p[5] = 0x12;
+    p[6] = 0x34;
+    p[7] = 0x56;
+    sgbSend(bus, &p);
+    try expect(sgb.data_snd_count == 1 and sgb.data_snd_addr == 0x1810 and sgb.data_snd_len == 3);
+    try expect(sgb.snes_wram[0x10] == 0x12 and sgb.snes_wram[0x11] == 0x34 and sgb.snes_wram[0x12] == 0x56);
+    // JUMP records the SNES PC and NMI handler.
+    p = @splat(0);
+    p[0] = (18 << 3) | 1;
+    p[1] = 0x34;
+    p[2] = 0x12;
+    p[3] = 0x00;
+    p[4] = 0x78;
+    p[5] = 0x56;
+    p[6] = 0x7f;
+    sgbSend(bus, &p);
+    try expect(sgb.jump_valid and sgb.jump_pc == 0x001234 and sgb.jump_nmi == 0x7f5678);
+    // Control/feature commands are accepted and recorded.
+    p = @splat(0);
+    p[0] = (12 << 3) | 1;
+    p[1] = 1;
+    sgbSend(bus, &p); // ATRC_EN
+    p[0] = (13 << 3) | 1;
+    p[1] = 1;
+    sgbSend(bus, &p); // TEST_EN
+    p[0] = (14 << 3) | 1;
+    p[1] = 5;
+    sgbSend(bus, &p); // ICON_EN
+    p[0] = (25 << 3) | 1;
+    p[1] = 1;
+    sgbSend(bus, &p); // PAL_PRI
+    try expect(sgb.attraction_disabled and sgb.test_speed == 1 and sgb.icon_disabled == 5 and sgb.pal_priority);
+    // DATA_TRN and SOU_TRN capture a screen filled with colour index 2.
+    sgbFillScreen(bus, 2);
+    bus.video.write(0xff47, 0xe4);
+    sgbRunFrames(bus, 1);
+    p = @splat(0);
+    p[0] = (16 << 3) | 1; // DATA_TRN
+    p[1] = 0x00;
+    p[2] = 0x20;
+    p[3] = 0x7f;
+    sgbSend(bus, &p);
+    sgbRunFrames(bus, 5);
+    try expect(sgb.data_trn_valid and sgb.data_trn_count == 1 and sgb.data_trn_addr == 0x7f2000);
+    try expect(sgb.data_trn[0] == 0x00 and sgb.data_trn[1] == 0xff);
+    p = @splat(0);
+    p[0] = (9 << 3) | 1; // SOU_TRN
+    sgbSend(bus, &p);
+    sgbRunFrames(bus, 5);
+    try expect(sgb.sound.transfers == 1);
+    try expect(sgb.sound.apu_data[0] == 0x00 and sgb.sound.apu_data[1] == 0xff);
+}

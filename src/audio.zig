@@ -607,9 +607,46 @@ pub fn pcm(self: *Self, second: bool) u8 {
         (self.voices[0].sample & 0x0f) | ((self.voices[1].sample & 0x0f) << 4);
 }
 
+/// True when settling all four voices (run(0x1F, gba)) cannot change any
+/// state: every voice is inactive and neither square channel is inside the
+/// long-idle window where runSquare normalizes an inactive channel's phase.
+/// Wave and noise channels return immediately when inactive, and an inactive
+/// square only runs on the wrap term, so this is an exact no-op test.
+inline fn voicesIdle(self: *const Self, now: u32) bool {
+    inline for (self.voices) |voice| {
+        if (voice.active) return false;
+    }
+    return !squareWrapDue(self.voices[0], now) and !squareWrapDue(self.voices[1], now);
+}
+
+/// runSquare settles an inactive channel whose elapsed time is a large positive
+/// signed value (between 0x40000000 and 0x80000000 half-dots).
+inline fn squareWrapDue(voice: Voice, now: u32) bool {
+    return @as(i32, @bitCast(now -% voice.last_update)) > 0x40000000;
+}
+
 /// Advances audio state by `units` half-dots. In automatic mode (GBA and
 /// standalone tests) the frame sequencer is clocked every 8192 dots here.
 fn tickUnits(self: *Self, units: u32, left: i32, right: i32, gba: ?*Gba, mix_samples: bool) void {
+    // Fast path: when the span cannot cross a 48 kHz sample boundary (or, in
+    // automatic mode, a frame-sequencer boundary), the loop below would only
+    // add elapsed time to the phase accumulators. This skips the per-tick
+    // integer division and boundary bookkeeping for short ticks.
+    const advance: u64 = @as(u64, units) * sample_rate;
+    if (self.external_frame) {
+        if (@as(u64, self.sample_phase) + advance < clock_units) {
+            self.now +%= units;
+            self.sample_phase += @intCast(advance);
+            return;
+        }
+    } else if (@as(u64, self.sample_phase) + advance < clock_units and
+        self.frame_cycles + units < frame_units)
+    {
+        self.now +%= units;
+        self.sample_phase += @intCast(advance);
+        self.frame_cycles += units;
+        return;
+    }
     var remaining = units;
     while (remaining != 0) {
         const to_sample = (clock_units - self.sample_phase + sample_rate - 1) / sample_rate;
@@ -627,7 +664,9 @@ fn tickUnits(self: *Self, units: u32, left: i32, right: i32, gba: ?*Gba, mix_sam
         if (self.sample_phase >= clock_units) {
             self.sample_phase -= clock_units;
             if (mix_samples) {
-                if (self.powered) self.run(0x1F, gba);
+                // All four voices are silent in the common bench/idle case;
+                // run(0x1F) would only repeat the active/wrap checks.
+                if (self.powered and !self.voicesIdle(self.now)) self.run(0x1F, gba);
                 self.mix(left, right, gba);
             }
         }
@@ -727,6 +766,11 @@ inline fn mix(self: *Self, left: i32, right: i32, gba: ?*const Gba) void {
             r = right;
         }
     }
+    self.pushSample(l, r);
+}
+
+/// Queues one stereo frame, evicting the oldest frame when the ring is full.
+inline fn pushSample(self: *Self, l: i32, r: i32) void {
     self.samples[(self.head + self.count) % capacity] = .{
         @intCast(std.math.clamp(l, -32768, 32767)),
         @intCast(std.math.clamp(r, -32768, 32767)),
@@ -758,12 +802,59 @@ pub inline fn tickWithGba(self: *Self, cycles: u16, left: i32, right: i32, gba: 
 /// `cycles` dots. GBA keeps channel state (and wave-bank swaps) live here too.
 pub inline fn tickNoSample(self: *Self, cycles: u16, gba: ?*Gba) void {
     self.tickUnits(@as(u32, cycles) * 2, 0, 0, gba, false);
-    if (gba != null and self.powered) self.run(0x1F, gba);
+    // Only the GBA passes a DAC here. While every voice is idle and no square
+    // channel needs its long-idle wrap settlement, the settle call is a no-op;
+    // skip it (and the four channel checks) on this per-event path.
+    if (gba != null and self.powered and !self.voicesIdle(self.now)) self.run(0x1F, gba);
+}
+
+/// Ticks a powered-down GBA PSG in silence. Since the master enable is off,
+/// every mixed sample is guaranteed zero, so this mirrors `tickUnits(...,
+/// mix_samples = true)`'s auto-clock bookkeeping (absolute time, 48 kHz sample
+/// phase, frame counter) and queues zero frames, skipping voices, mixer and
+/// SOUNDBIAS conversion. Frame boundaries only reset the counter, matching
+/// `frameEdgeGba`.
+pub fn tickSilentGba(self: *Self, cycles: u16) void {
+    var remaining: u32 = @as(u32, cycles) * 2;
+    const advance: u64 = @as(u64, remaining) * sample_rate;
+    if (@as(u64, self.sample_phase) + advance < clock_units and
+        self.frame_cycles + remaining < frame_units)
+    {
+        self.now +%= remaining;
+        self.sample_phase += @intCast(advance);
+        self.frame_cycles += remaining;
+        return;
+    }
+    while (remaining != 0) {
+        const to_sample = (clock_units - self.sample_phase + sample_rate - 1) / sample_rate;
+        const to_frame = frame_units - self.frame_cycles;
+        const step = @min(remaining, @min(to_sample, to_frame));
+        self.now +%= step;
+        self.sample_phase += step * sample_rate;
+        self.frame_cycles += step;
+        remaining -= step;
+        if (self.sample_phase >= clock_units) {
+            self.sample_phase -= clock_units;
+            self.pushSample(0, 0);
+        }
+        if (self.frame_cycles == frame_units) self.frame_cycles = 0;
+    }
 }
 
 /// Advances the PSG by an exact number of half-dots from the GB bus, which
 /// splits a tick around DIV falling edges so the frame sequencer stays aligned.
-pub fn tickUnitsGb(self: *Self, units: u16) void {
+pub inline fn tickUnitsGb(self: *Self, units: u16) void {
+    // GB bus fast path: the bus clocks the frame sequencer itself, so only a
+    // 48 kHz sample boundary can interrupt the span. u32 is enough here:
+    // units <= 65535 and units * 48000 + clock_units fits in 32 bits.
+    if (self.external_frame) {
+        const advance: u32 = @as(u32, units) * sample_rate;
+        if (self.sample_phase + advance < clock_units) {
+            self.now +%= @as(u32, units);
+            self.sample_phase += advance;
+            return;
+        }
+    }
     self.tickUnits(units, 0, 0, null, true);
 }
 

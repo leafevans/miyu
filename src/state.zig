@@ -10,17 +10,16 @@ const Audio = @import("audio.zig");
 const GB = @import("gb.zig");
 const GBA = @import("gba.zig");
 
-// Wire layout: MIYU | version (LE16) | model | ROM and firmware digests (zero
-// when absent) | machine fields | BLAKE3 of every preceding byte. Version 12
-// hashes only live audio slots and leaves borrowed images out. Bump `version`
-// whenever a field order, width, enum tag or meaning changes.
-// Version 12 stores the GB timer, serial, DMA and RTC peripheral state under
-// their `src/gb/` modules, the GBA Direct Sound FIFO as an 8x32-bit word ring
-// with prefetched internal sample/remaining state, the DMA3 video-capture
-// latch, DMA takeover open-bus state (bus value, takeover PC and CPU
-// fallthrough), the EEPROM command address width, and keeps the v9 model tag
-// (`cgb_hw` separates CGB DMG compatibility mode from DMG hardware).
-const version = 12;
+// Wire layout: MIYU | version (LE16) | model | ROM/firmware digests (zero if
+// absent) | machine fields | BLAKE3 of all preceding bytes. Version 13 hashes
+// live audio slots only, excluding borrowed images. Bump `version` on any
+// field order, width, enum tag or meaning change.
+//
+// v13 additions: GB timer/serial/DMA/RTC state, GBA Direct Sound FIFO ring +
+// prefetch, DMA3 video-capture latch, DMA takeover open-bus, EEPROM command
+// address width, and full SGB state (`video.sgb`). Model tag 4 = SGB; v9 tags
+// still cover DMG, CGB and CGB DMG-compat.
+const version = 13;
 const header = 71;
 const Digest = [32]u8;
 
@@ -33,8 +32,8 @@ fn digest(bytes: []const u8) Digest {
 fn model(core: *const Core) u8 {
     return switch (core.*) {
         // 0: DMG hardware, 1: CGB hardware in CGB mode, 3: CGB hardware in
-        // DMG compatibility mode, 2: GBA.
-        .gb => |*m| if (!m.bus.cgb_hw) 0 else if (m.bus.video.cgb) 1 else 3,
+        // DMG compatibility mode, 4: SGB (DMG hardware plus ICD2), 2: GBA.
+        .gb => |*m| if (m.bus.video.sgb.enabled) 4 else if (!m.bus.cgb_hw) 0 else if (m.bus.video.cgb) 1 else 3,
         .gba => 2,
     };
 }
@@ -65,11 +64,11 @@ pub fn encode(allocator: std.mem.Allocator, core: *const Core) ![]u8 {
     return out.toOwnedSlice(allocator);
 }
 
-/// Restore a snapshot written by `encode` for the same version, model, ROM and
-/// firmware. The payload is decoded into a scratch machine first, so `core`
-/// keeps its previous state on any failure. Returns `error.InvalidState`,
-/// `error.UnsupportedStateVersion`, `error.StateModelMismatch`,
-/// `error.StateImageMismatch` or `error.OutOfMemory`.
+/// Restores a snapshot from `encode` (same version, model, ROM and firmware).
+/// Decodes into a scratch machine first, leaving `core` untouched on failure.
+/// Fails with `error.InvalidState`, `error.UnsupportedStateVersion`,
+/// `error.StateModelMismatch`, `error.StateImageMismatch` or
+/// `error.OutOfMemory`.
 pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void {
     if (data.len < header + 32 or !std.mem.eql(u8, data[0..4], "MIYU")) return error.InvalidState;
     if (std.mem.readInt(u16, data[4..6], .little) != version) return error.UnsupportedStateVersion;
@@ -93,6 +92,11 @@ pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void
                 v.cgb != core.gb.bus.video.cgb or v.cgb_hw != core.gb.bus.video.cgb_hw or
                 m.bus.cgb_hw != core.gb.bus.cgb_hw or v.bank > 1 or v.count > v.sprites.len or
                 v.line >= 154 or v.dot >= 456 or v.mode > 3) return error.InvalidState;
+            const sg = &v.sgb;
+            if (sg.enabled != core.gb.bus.video.sgb.enabled or sg.render_mode > 3 or
+                sg.transfer_frames > 5 or sg.buffer_index > 7 or sg.bit < -1 or sg.bit > 129 or
+                sg.controllers > 3 or sg.current_controller > 3 or sg.command_header >> 3 > 25)
+                return error.InvalidState;
             for (v.sprites[0..v.count]) |offset| if (offset >= v.oam.len or offset % 4 != 0) return error.InvalidState;
         },
         .gba => |*m| {
@@ -263,7 +267,7 @@ test "snapshot round trips all models and wrapped audio" {
     const rom: [512]u8 = @splat(0);
     const core = try a.create(Core);
     defer a.destroy(core);
-    for ([_]@import("core.zig").Model{ .gb, .gbc, .gbc_auto, .gba }) |kind| {
+    for ([_]@import("core.zig").Model{ .gb, .gbc, .gbc_auto, .sgb, .gba }) |kind| {
         core.* = try Core.init(kind, &rom);
         _ = try core.step();
         const audio = switch (core.*) {
@@ -317,13 +321,15 @@ test "snapshot validates identity and restores boot mapping with borrowed images
     try std.testing.expectError(error.StateImageMismatch, decode(a, core, bytes));
     core.* = try Core.init(.gbc, &rom);
     try std.testing.expectError(error.StateModelMismatch, decode(a, core, bytes));
+    core.* = try Core.init(.sgb, &rom);
+    try std.testing.expectError(error.StateModelMismatch, decode(a, core, bytes));
 }
 
 test "snapshot rejects unsupported, damaged and incomplete payloads atomically" {
     const a = std.testing.allocator;
     const core = try a.create(Core);
     defer a.destroy(core);
-    core.* = try Core.init(.gba, &.{ 0, 0, 0, 0 });
+    try core.initInto(.gba, &.{ 0, 0, 0, 0 }, null);
     core.gba.bus.pending = .{ .src = 0, .dst = 4, .remaining = 3, .width = 2, .fast = false, .fill = 42 };
     core.gba.bus.affine.next[1][1] = -7;
     const bytes = try encode(a, core);
@@ -343,4 +349,51 @@ test "snapshot rejects unsupported, damaged and incomplete payloads atomically" 
     bytes[end..][0..32].* = digest(bytes[0..end]);
     try std.testing.expectError(error.InvalidState, decode(a, core, bytes[0 .. end + 32]));
     try std.testing.expectEqual(123, core.gba.cpu.r[0]);
+}
+
+test "snapshot restores SGB protocol, palette, attribute and sound state" {
+    const a = std.testing.allocator;
+    var rom: [0x8000]u8 = @splat(0);
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    core.* = try Core.init(.sgb, &rom);
+    const sgb = &core.gb.bus.video.sgb;
+    sgb.palette[0] = 0x1234;
+    sgb.attributes[0] = 0xab;
+    sgb.attribute_files[90] = 0xcd;
+    sgb.map_ram[0x801] = 0xef;
+    sgb.char_ram[0x123] = 0x45;
+    sgb.render_mode = 2;
+    sgb.command_header = (7 << 3) | 1;
+    sgb.buffer_index = 2;
+    sgb.screen_indices[5] = 3;
+    sgb.sound.effect_a = 0x17;
+    sgb.sound.fade = 10;
+    sgb.sound.a_level = 7;
+    sgb.sound.apu_jump = 0x0400;
+    sgb.data_snd_len = 5;
+    sgb.jump_pc = 0x001234;
+    const bytes = try encode(a, core);
+    defer a.free(bytes);
+    core.* = try Core.init(.sgb, &rom);
+    try decode(a, core, bytes);
+    const restored = &core.gb.bus.video.sgb;
+    try std.testing.expectEqual(@as(u16, 0x1234), restored.palette[0]);
+    try std.testing.expectEqual(@as(u8, 0xab), restored.attributes[0]);
+    try std.testing.expectEqual(@as(u8, 0xcd), restored.attribute_files[90]);
+    try std.testing.expectEqual(@as(u8, 0xef), restored.map_ram[0x801]);
+    try std.testing.expectEqual(@as(u8, 0x45), restored.char_ram[0x123]);
+    try std.testing.expectEqual(@as(u8, 2), restored.render_mode);
+    try std.testing.expectEqual(@as(u8, (7 << 3) | 1), restored.command_header);
+    try std.testing.expectEqual(@as(u8, 2), restored.buffer_index);
+    try std.testing.expectEqual(@as(u8, 3), restored.screen_indices[5]);
+    try std.testing.expectEqual(@as(u8, 0x17), restored.sound.effect_a);
+    try std.testing.expectEqual(@as(u8, 10), restored.sound.fade);
+    try std.testing.expectEqual(@as(u8, 7), restored.sound.a_level);
+    try std.testing.expectEqual(@as(u16, 0x0400), restored.sound.apu_jump);
+    try std.testing.expectEqual(@as(u8, 5), restored.data_snd_len);
+    try std.testing.expectEqual(@as(u32, 0x001234), restored.jump_pc);
+    // SGB snapshots are tagged separately and do not load into plain DMG.
+    core.* = try Core.init(.gb, &rom);
+    try std.testing.expectError(error.StateModelMismatch, decode(a, core, bytes));
 }

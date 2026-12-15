@@ -44,6 +44,12 @@ pub fn initModel(cgb_hw: bool, cgb_mode: bool) Cpu {
     return .{ .a = 0x11, .f = Z, .bc = 0, .de = 0x0008, .hl = 0x007c };
 }
 
+/// Returns a CPU in the Super Game Boy post-boot register state left by the
+/// SGB boot ROM: A=01 F=00 BC=0014 DE=0000 HL=C060.
+pub fn initSgb() Cpu {
+    return .{ .a = 0x01, .f = 0, .bc = 0x0014, .de = 0, .hl = 0xc060 };
+}
+
 fn pair(self: *Cpu, p: u2) *u16 {
     return switch (p) {
         0 => &self.bc,

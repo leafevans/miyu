@@ -8,25 +8,27 @@ const std = @import("std");
 /// Cartridge mapper override for boards with a missing or wrong header.
 pub const MapperKind = @import("cartridge/unlicensed.zig").Kind;
 
-/// Machine model selected at construction: `gb` boots DMG hardware, `gbc`
-/// boots CGB hardware in CGB mode regardless of the cartridge header, and
-/// `gbc_auto` boots CGB hardware that runs in CGB mode only when the cartridge
-/// header requests it (a DMG-only cartridge gets DMG compatibility mode).
-/// `gba` selects the Game Boy Advance.
-pub const Model = enum { gb, gbc, gbc_auto, gba };
+/// Machine model chosen at construction. `gb`: DMG hardware. `gbc`: CGB
+/// hardware forced into CGB mode, ignoring the cartridge header. `gbc_auto`:
+/// CGB hardware that enters CGB mode only if the cartridge header asks for it
+/// (a DMG-only cart gets DMG compatibility mode). `sgb`: DMG plus the Super
+/// Game Boy ICD2 (JOYP protocol, SGB palettes/attributes/border, 256x224
+/// frames). `gba`: Game Boy Advance.
+pub const Model = enum { gb, gbc, gbc_auto, sgb, gba };
 
 /// Validate firmware for `model`. Returns true when the MD5 matches a known
 /// dump; custom images are accepted when the size is correct, and any other
 /// length returns `error.InvalidBiosSize`.
 pub fn knownFirmware(model: Model, bytes: []const u8) !bool {
     const size: usize = switch (model) {
-        .gb => 256,
+        .gb, .sgb => 256,
         .gbc, .gbc_auto => 2304,
         .gba => 16384,
     };
     if (bytes.len != size) return error.InvalidBiosSize;
     const expected = switch (model) {
         .gb => "32fbbd84168d3482956eb3c5051637f5",
+        .sgb => "d574d4f9c12f305074798f54c091a8b4",
         .gbc, .gbc_auto => "dbfce9db9deaa2567f6a84fde55f9680",
         .gba => "a860e8c0b6d573d191e4ec7db1b1e4f6",
     };
@@ -104,18 +106,18 @@ pub const Core = union(enum) {
     gb: GameBoy,
     gba: Advance,
 
-    /// CGB hardware capability and effective mode for a model and cartridge.
-    /// `gbc_auto` inspects the CGB flag in the cartridge header (bit 7 of
-    /// 0x143); a DMG-only cartridge leaves the CGB hardware in DMG
-    /// compatibility mode. Short ROMs fall through to `error.InvalidRom`
-    /// when the bus is created.
-    const Modes = struct { cgb_hw: bool, cgb_mode: bool };
+    /// Effective hardware capabilities for a model and cartridge. `gbc_auto`
+    /// reads the CGB flag at 0x143 (bit 7); a DMG-only cart leaves CGB hardware in
+    /// DMG compatibility mode. Short ROMs surface as `error.InvalidRom` when the
+    /// bus is created.
+    const Modes = struct { cgb_hw: bool, cgb_mode: bool, sgb: bool };
     fn modes(model: Model, rom: []const u8) Modes {
         return switch (model) {
-            .gb => .{ .cgb_hw = false, .cgb_mode = false },
-            .gbc => .{ .cgb_hw = true, .cgb_mode = true },
-            .gbc_auto => .{ .cgb_hw = true, .cgb_mode = rom.len >= 0x150 and rom[0x143] & 0x80 != 0 },
-            .gba => .{ .cgb_hw = false, .cgb_mode = false },
+            .gb => .{ .cgb_hw = false, .cgb_mode = false, .sgb = false },
+            .gbc => .{ .cgb_hw = true, .cgb_mode = true, .sgb = false },
+            .gbc_auto => .{ .cgb_hw = true, .cgb_mode = rom.len >= 0x150 and rom[0x143] & 0x80 != 0, .sgb = false },
+            .sgb => .{ .cgb_hw = false, .cgb_mode = false, .sgb = true },
+            .gba => .{ .cgb_hw = false, .cgb_mode = false, .sgb = false },
         };
     }
 
@@ -134,7 +136,7 @@ pub const Core = union(enum) {
         if (model == .gba and mapper != null) return error.InvalidMapper;
         const m = modes(model, rom);
         return switch (model) {
-            .gb, .gbc, .gbc_auto => .{ .gb = .{ .cpu = .initModel(m.cgb_hw, m.cgb_mode), .bus = try .initWithModes(rom, m.cgb_hw, m.cgb_mode, mapper) } },
+            .gb, .gbc, .gbc_auto, .sgb => .{ .gb = .{ .cpu = if (m.sgb) .initSgb() else .initModel(m.cgb_hw, m.cgb_mode), .bus = try .initWithModes(rom, m.cgb_hw, m.cgb_mode, m.sgb, mapper) } },
             .gba => .{ .gba = .{ .cpu = .{}, .bus = try .init(rom) } },
         };
     }
@@ -145,10 +147,10 @@ pub const Core = union(enum) {
     pub noinline fn initInto(self: *Core, model: Model, rom: []const u8, mapper: ?MapperKind) !void {
         if (model == .gba and mapper != null) return error.InvalidMapper;
         switch (model) {
-            .gb, .gbc, .gbc_auto => {
+            .gb, .gbc, .gbc_auto, .sgb => {
                 const m = modes(model, rom);
-                self.* = .{ .gb = .{ .cpu = .initModel(m.cgb_hw, m.cgb_mode), .bus = undefined } };
-                self.gb.bus = try .initWithModes(rom, m.cgb_hw, m.cgb_mode, mapper);
+                self.* = .{ .gb = .{ .cpu = if (m.sgb) .initSgb() else .initModel(m.cgb_hw, m.cgb_mode), .bus = undefined } };
+                self.gb.bus = try .initWithModes(rom, m.cgb_hw, m.cgb_mode, m.sgb, mapper);
             },
             .gba => {
                 self.* = .{ .gba = .{ .cpu = .{}, .bus = undefined } };
@@ -232,7 +234,10 @@ pub const Core = union(enum) {
     /// its contents change on every step.
     pub fn frame(self: *const Core) Frame {
         return switch (self.*) {
-            .gb => |*m| .{ .width = 160, .height = 144, .pixels = &m.bus.video.pixels },
+            .gb => |*m| if (m.bus.video.sgb.enabled)
+                .{ .width = 256, .height = 224, .pixels = &m.bus.video.sgb.frame }
+            else
+                .{ .width = 160, .height = 144, .pixels = &m.bus.video.pixels },
             .gba => |*m| .{ .width = 240, .height = 160, .pixels = &m.bus.pixels },
         };
     }
@@ -511,4 +516,35 @@ test "host RTC time persists in the battery trailer and fast-forwards" {
     var gb_rom: [0x8000]u8 = @splat(0);
     core.* = try .init(.gb, &gb_rom);
     try std.testing.expectError(error.RtcUnavailable, core.setRtcTime(1_700_000_000));
+}
+
+test "sgb model reports a 256x224 frame with border and centered window" {
+    const a = std.testing.allocator;
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    var rom: [0x8000]u8 = @splat(0);
+    core.* = try .init(.gb, &rom);
+    try std.testing.expect(core.frame().width == 160 and core.frame().height == 144);
+    core.* = try .init(.sgb, &rom);
+    const frame = core.frame();
+    try std.testing.expectEqual(@as(u16, 256), frame.width);
+    try std.testing.expectEqual(@as(u16, 224), frame.height);
+    try std.testing.expectEqual(@as(usize, 256 * 224), frame.pixels.len);
+    // SGB post-boot registers, DIV, JOYP and NR52 (boot ROM leaves NR52=0xF0).
+    try std.testing.expectEqual(@as(u8, 0x01), core.gb.cpu.a);
+    try std.testing.expectEqual(@as(u8, 0x00), core.gb.cpu.f);
+    try std.testing.expectEqual(@as(u16, 0x0014), core.gb.cpu.bc);
+    try std.testing.expectEqual(@as(u16, 0x0000), core.gb.cpu.de);
+    try std.testing.expectEqual(@as(u16, 0xc060), core.gb.cpu.hl);
+    try std.testing.expectEqual(@as(u8, 0xd8), core.gb.bus.read(0xff04));
+    try std.testing.expectEqual(@as(u8, 0xff), core.gb.bus.read(0xff00));
+    try std.testing.expectEqual(@as(u8, 0xf0), core.gb.bus.read(0xff26));
+    _ = try core.runFrame();
+    const after = core.frame();
+    try std.testing.expect(after.pixels[0] == 0x514a); // default border corner
+    try std.testing.expect(after.pixels[40 * 256 + 48] == 0x7fff); // centered GB window
+    // Non-SGB frames are unchanged.
+    core.* = try .init(.gb, &rom);
+    try std.testing.expect(core.frame().width == 160 and core.frame().height == 144);
+    try std.testing.expectEqual(@as(usize, 160 * 144), core.frame().pixels.len);
 }

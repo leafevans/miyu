@@ -6,9 +6,10 @@ Changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ### Added
 
+- Add Super Game Boy (`Model.sgb`, CLI `sgb`): DMG hardware with ICD2 JOYP P14/P15 packet protocol, MLT_REQ controllers, PAL/ATTR/CHR/PCT/MASK/MLT/SOUND/SOU_TRN/DATA_SND/DATA_TRN/JUMP command handling, SGB palette and per-tile attribute rendering, default 256×224 border, SOUND/SOU_TRN envelope state, 256×224 frames, `--model sgb` suite support and snapshot v13 (model tag 4). SGB2/S-APU PCM mixing is not modelled.
 - Expose host peripheral APIs: `Core.setTilt`, `setGyro`, `setSolar`, `setRtcTime` and `rumble`; the CLI adds `--rtc-time`, `--tilt`, `--gyro` and `--solar`. RTC battery trailers now take an explicit host `now` for persistence/fast-forward; host sensor values are included in snapshots.
 - Expose `miyu-core` for embedding without session features. Keep the existing `miyu` API and CLI.
-- Add special GB mappers, e-Reader, local four-player transfers, UART, JoyBus, expanded cheats and SPS/XPS/GSV exchange. Snapshot v12 replaces v7.
+- Add special GB mappers, e-Reader, local four-player transfers, UART, JoyBus, expanded cheats and SPS/XPS/GSV exchange. Snapshot v13 replaces v7.
 - Add session controls, rewind, movies, slots, ROM patches, cheats, debugging, local link and cartridge devices. Snapshot v6 adds peripheral state.
 - Add Blargg and Mooneye test runners, ARM edge cases and GBA BIOS affine and decompression services.
 - Add versioned save states with cartridge and firmware identity checks and deterministic replay tests.
@@ -32,8 +33,9 @@ Changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 ### Changed
 
 - Finish the GB core P0: add `Model.gbc_auto` CGB hardware with DMG-compatibility boot state, early VBlank OAM STAT, unused CGB I/O masks and an 8 KiB fallback for RAM-capable boards with a zero RAM-size byte. Mooneye reaches 99 passed/14 unsupported; Blargg reaches 40 passed/1 failed/0 timeouts.
-- Refactor the project layout: the GB bus is a small `src/gb.zig` facade over `src/gb/{timer,serial,dma,rtc,io,tests}.zig`; GBA e-Reader and dot code live under `src/gba/`, and ROM patch/save-exchange formats under `src/format/`. Snapshot v12 stores the nested GB peripheral state, the GBA Direct Sound FIFO ring, DMA3 video-capture latch and EEPROM address width, and uses the v9 model tags for DMG hardware, CGB mode and CGB DMG compatibility.
+- Refactor the project layout: the GB bus is a small `src/gb.zig` facade over `src/gb/{timer,serial,dma,rtc,io,tests}.zig`; GBA e-Reader and dot code live under `src/gba/`, and ROM patch/save-exchange formats under `src/format/`. Snapshot v13 stores the nested GB peripheral state, SGB state, the GBA Direct Sound FIFO ring, DMA3 video-capture latch and EEPROM address width, and uses the v9 model tags for DMG hardware, CGB mode and CGB DMG compatibility plus tag 4 for SGB.
 - Align GBA audio with the mGBA reference: unipolar PSG levels with the 768-per-unit gain/volume scaling, SOUNDBIAS DAC clamp and ×48 output, 8×32-bit Direct Sound FIFO rings with internal-word prefetch, empty-FIFO silence, full-ring overwrite, DMA request threshold and byte/halfword writes through the IO latch. A 45-case differential probe matches mGBA steady-state values.
+- Optimize audio tick paths: GB/GBC sample/GB-bus fast paths skip division and voice settling when the span stays inside a sample/frame boundary, and GBA skips voice/mixer work while SOUNDCNT_X is off or all voices are idle. Controlled 15-round A/B: GB/GBC synthetic frames −16–20%, GB APU 4-channel −17%; GBA audio-heavy workloads within noise. Extend `bench` with APU, PSG+FIFO, DMA3 and snapshot anchors.
 - Add DMA3 video capture: VCOUNT 162 frame latch, per-scanline requests on VCOUNT 2..161 after the three-cycle startup, normal DMA source/destination/count modes, and auto-clear at VCOUNT 162 after one frame. EEPROM commands now derive their 6/14-bit address width from the DMA transfer length, and high-block reads or writes upgrade a provisional 512-byte part to 8 KiB while preserving the existing bytes.
 - Expose the last DMA data-bus value on open bus for the instruction following a takeover, matching mGBA's `dmaPC`/`gba->bus` rule; GBA Suite Misc rises to 5/12 and the total to 6,986/6,998.
 - Rework the GB/GBC APU around half-dot timestamps: lazy channel settlement, a DIV-driven frame sequencer, NRx2 zombie and sweep rules, wave-RAM windows, DMG wave corruption and CGB PCM readback. Blargg sound reaches 23/24.

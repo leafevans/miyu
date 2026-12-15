@@ -240,6 +240,14 @@ pub inline fn tick(self: *Self, cycles: u8) void {
     self.phase = @truncate(total);
     if (total < 4) return;
     const dots = total >> 2;
+    // With SOUNDCNT_X clear the PSG is powered down and mix() always returns
+    // zeros: advance time and queue silent frames without running the voices,
+    // mixer or SOUNDBIAS path. enabled mirrors psg.powered (both start false
+    // and are written together on every SOUNDCNT_X write).
+    if (!self.enabled and !self.psg.powered) {
+        self.psg.tickSilentGba(dots);
+        return;
+    }
     if (!self.psg.sampleDue(dots)) {
         self.psg.tickNoSample(dots, &self.dac);
         return;

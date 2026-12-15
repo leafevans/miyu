@@ -13,7 +13,7 @@ zig build test -Doptimize=ReleaseFast
 ## Module boundaries
 
 - `src/core.zig`, `src/state.zig` and `src/root.zig` are the public machine API, snapshot format and package exports.
-- `src/gb.zig` is the GB/GBC bus facade; its peripheral state lives in `src/gb/` (`timer`, `serial`, `dma`, `io`, `rtc`, `video`) and its bus tests in `src/gb/tests.zig`. `src/gba.zig` is the GBA bus facade; its hardware blocks live in `src/gba/`, with bus/PPU regression tests in `src/gba/tests.zig`.
+- `src/gb.zig` is the GB/GBC bus facade; its peripheral state lives in `src/gb/` (`timer`, `serial`, `dma`, `io`, `rtc`, `video`, `sgb`) and its bus tests in `src/gb/tests.zig`. `src/gba.zig` is the GBA bus facade; its hardware blocks live in `src/gba/`, with bus/PPU regression tests in `src/gba/tests.zig`.
 - `src/cpu/` holds the SM83 and ARM7TDMI cores. `src/audio.zig` is the shared PSG/APU engine used by the GB APU and GBA PSG/Direct Sound.
 - `src/cartridge/` holds cartridge mappers and devices (camera, clock mapper, GBC MBC7, Printer, shared GBA GPIO). `src/format/` holds file formats: ROM patches and battery-save exchange containers.
 - `src/features/` contains host-facing features, `src/cli/` argument parsing (`options.zig`), runners and benchmark anchors (`bench.zig`), and `src/tests/` cross-module regression tests.

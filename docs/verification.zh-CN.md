@@ -22,7 +22,7 @@ zig build regress -Doptimize=ReleaseFast -- .zig-cache/mgba/cinema/gb/acid
 python tools/cinema.py .zig-cache/mgba/cinema/gba --bgr555
 ```
 
-本地最新结果：`test-core` 195/195，ReleaseFast `test` 280/280；GBA BGR555 cinema 3/3。Mooneye 99 通过、14 不支持（SGB/MGB/AGB/DMG0/CGB0 机型变体与视觉测试）；acceptance 66 通过、9 不支持。Blargg 40 通过、1 失败（`dmg_sound/10`，mGBA 也 xfail）、0 超时。SameSuite 12 通过、62 失败、5 不支持。GBA Suite r94 6,986/6,998，排除视频项（NanoBoyAdvance 6,915/7,002；Timer count-up 935/936；Misc 5/12）。即时存档 v12 与旧版不兼容，电池存档不变。性能锚点与 VRAM halfword A/B 结果见 [performance.md](performance.md)。
+本地最新结果：`test-core` 208/208，ReleaseFast `test` 293/293；GBA BGR555 cinema 3/3。Mooneye 99 通过、14 不支持（SGB/MGB/AGB/DMG0/CGB0 机型变体与视觉测试）；SGB 启动 ROM `boot_regs-sgb`、`boot_hwio-S` 与 `boot_div-S` 在 `--model sgb` 下通过（未建模 SGB2）。acceptance 66 通过、9 不支持。Blargg 40 通过、1 失败（`dmg_sound/10`，mGBA 也 xfail）、0 超时。SameSuite 12 通过、62 失败、5 不支持。GBA Suite r94 6,986/6,998，排除视频项（NanoBoyAdvance 6,915/7,002；Timer count-up 935/936；Misc 5/12）。即时存档 v13 与旧版不兼容，电池存档不变。性能锚点、音频快速路径 A/B 与 VRAM halfword A/B 结果见 [performance.md](performance.md)。
 
 ## 卡带与状态格式
 
@@ -34,13 +34,17 @@ python tools/cinema.py .zig-cache/mgba/cinema/gba --bgr555
 
 普通存档为原始 RAM。MBC3 时钟和带 SIIRTC 标记的卡带分别追加 20 和 24 字节的 Miyu 时钟数据，不是即时存档。`saveSize`、`loadSave` 和 `writeSave` 由调用方提供缓冲与 Unix 秒数。Flash 和 EEPROM 暂不模拟写入忙周期。
 
-`Core.saveState` 返回调用者拥有的缓冲，`Core.loadState` 在临时机器中校验后恢复。版本 12 按小端逐字段保存，包含有效音频队列，不嵌入 ROM 或固件；GB 外设状态嵌套在 `timer`、`serial`、`dma`、`rtc` 下，GBA Direct Sound FIFO 是带内部预取样本状态的 8×32 位字环，DMA3 视频捕获锁存、DMA 接管 open-bus 状态与 EEPROM 命令地址宽度随 GBA 总线保存，机型标签区分 DMG 硬件、CGB 模式和 CGB 硬件运行 DMG 兼容模式。恢复需匹配机型、ROM、固件及格式版本。仅加载可信文件；BLAKE3 校验不等于来源认证。`--state-in` 不能和 `--save` 同用。
+`Core.saveState` 返回调用者拥有的缓冲，`Core.loadState` 在临时机器中校验后恢复。版本 13 按小端逐字段保存，包含有效音频队列，不嵌入 ROM 或固件；GB 外设状态嵌套在 `timer`、`serial`、`dma`、`rtc` 下，GBA Direct Sound FIFO 是带内部预取样本状态的 8×32 位字环，DMA3 视频捕获锁存、DMA 接管 open-bus 状态与 EEPROM 命令地址宽度随 GBA 总线保存，机型标签区分 DMG 硬件、CGB 模式、CGB 硬件运行 DMG 兼容模式、SGB（tag 4）与 GBA。SGB 快照还包含 ICD2 接收器、调色板/属性文件、CHR/map/system palette RAM、256×224 画面、screen indices 与 SOUND/SOU_TRN 包络状态。恢复需匹配机型、ROM、固件及格式版本。仅加载可信文件；BLAKE3 校验不等于来源认证。`--state-in` 不能和 `--save` 同用。
 
 ## 会话与外设
 
 `Session.init(allocator, core, budget)` 借用核心，回退预算以字节计，0 表示关闭。`tick(keys)` 按 0.25、0.5、1、2 或 4 倍速推进；`paused` 暂停，`step(keys)` 单帧，`back()` 回退。
 
-`Core` 的宿主外设接口：`setTilt(x, y)` 更新 GBA 倾斜读数（由卡带寄存器窗口锁存），`setGyro(rate)` 更新原始陀螺计数，`setSolar(level)` 设置 0..255 光阈值，`rumble()` 轮询 GBA GPIO 或 GB MBC5/非官方板的当前震动电机状态。`setRtcTime(unix_seconds)` 从 Unix 秒载入 GBA SIIRTC 日历（2000–2099）；`writeSave(out, now)` / `loadSave(data, now)` 用宿主时钟保存电池 trailer 并在关机期间快进 RTC。快照 v12 已包含 GPIO 传感器状态与 RTC 日历。CLI 提供 `--rtc-time`、`--tilt`、`--gyro`、`--solar`；显式 `--rtc-time` 会初始化全新 RTC，并作为存档读写的 `now`。同一次运行中，宿主传感器值会覆盖快照恢复的值。
+`Core` 的宿主外设接口：`setTilt(x, y)` 更新 GBA 倾斜读数（由卡带寄存器窗口锁存），`setGyro(rate)` 更新原始陀螺计数，`setSolar(level)` 设置 0..255 光阈值，`rumble()` 轮询 GBA GPIO 或 GB MBC5/非官方板的当前震动电机状态。`setRtcTime(unix_seconds)` 从 Unix 秒载入 GBA SIIRTC 日历（2000–2099）；`writeSave(out, now)` / `loadSave(data, now)` 用宿主时钟保存电池 trailer 并在关机期间快进 RTC。快照 v13 已包含 GPIO 传感器状态与 RTC 日历。CLI 提供 `--rtc-time`、`--tilt`、`--gyro`、`--solar`；显式 `--rtc-time` 会初始化全新 RTC，并作为存档读写的 `now`。同一次运行中，宿主传感器值会覆盖快照恢复的值。
+
+## Super Game Boy
+
+`Model.sgb`（CLI：`sgb`）在 DMG 硬件上启用 Super Game Boy ICD2。JOYP P14/P15 跳变拼装 128-bit 数据包；`MLT_REQ` 选择 1/2/4 人控制器，双线拉高读取 JOYP 返回控制器 ID（$xF..$xC）。已实现命令：PAL01/PAL23/PAL03/PAL12/PAL_SET、ATTR_TRN/ATTR_SET/ATTR_BLK/ATTR_LIN/ATTR_DIV/ATTR_CHR、CHR_TRN、PCT_TRN、MASK_EN、DATA_SND、DATA_TRN、SOUND、SOU_TRN、MLT_REQ、JUMP，以及 ATRC_EN/TEST_EN/ICON_EN/PAL_PRI/OBJ_TRN 控制状态。SGB 画面为 256×224 BGR555：160×144 GB 窗口居中于 (48, 40)，由 SGB 调色板/属性着色；默认边框由 CHR/map RAM 渲染。CHR/PCT/ATTR/DATA/PAL/SOU 传输按文档延迟两帧捕获当前 2-bit 屏幕。`tools/suite.py --model sgb` 可运行 SGB-only ROM。已知限制：未建模 SGB2；`SOUND`/`SOU_TRN` 更新包络与 S-APU 程序状态但不混入 PCM；DATA_SND/DATA_TRN/JUMP 与 SNES 控制标志仅为可观察状态。
 
 - `Session` 需调用 `deinit()`。`mode` 可选 `live`、`record`、`playback`。`Input.Movie` 只记录输入，请从相同初始状态回放。`input.combos` 和 `turbo_mask` 配置组合键与连发。
 - `save(1..9)` 和 `restore(slot)` 管理手动槽。`autosave_interval` 按帧写入槽 0。`Slots` 提供缩略图与导入导出；持久化由宿主负责。回退预算不含序列化临时缓冲。

@@ -10,7 +10,8 @@ const core = @import("core.zig");
 /// Runtime machine union; construct it with `Core.init` or `Core.boot`.
 pub const Core = core.Core;
 /// Hardware model passed at construction: `gb`, `gbc`, `gbc_auto` (CGB
-/// hardware that follows the cartridge header's CGB flag) or `gba`.
+/// hardware that follows the cartridge header's CGB flag), `sgb` (DMG
+/// hardware plus the Super Game Boy ICD2) or `gba`.
 pub const Model = core.Model;
 /// Borrowed pixels and dimensions of one displayed frame.
 pub const Frame = core.Frame;

@@ -124,14 +124,15 @@ pub fn init(rom: []const u8, cgb: bool) !Self {
 /// Creates a bus for `rom`, forcing `override` as the unlicensed mapper when set.
 /// Borrows `rom` for the lifetime of the bus and returns the same errors as `init`.
 pub fn initWithMapper(rom: []const u8, cgb: bool, override: ?unl.Kind) !Self {
-    return initWithModes(rom, cgb, cgb, override);
+    return initWithModes(rom, cgb, cgb, false, override);
 }
 
 /// Creates a bus for a CGB that may be in DMG compatibility mode. `cgb_hw`
 /// enables CGB hardware registers; `cgb_mode` selects CGB mode for the PPU,
 /// APU, register writes, speed switch and post-boot register values. A
 /// DMG-only cartridge on CGB hardware uses `cgb_hw = true, cgb_mode = false`.
-pub fn initWithModes(rom: []const u8, cgb_hw: bool, cgb_mode: bool, override: ?unl.Kind) !Self {
+/// `sgb` keeps the DMG hardware but enables the Super Game Boy ICD2 on JOYP.
+pub fn initWithModes(rom: []const u8, cgb_hw: bool, cgb_mode: bool, sgb: bool, override: ?unl.Kind) !Self {
     if (rom.len < 0x150) return error.InvalidRom;
     const cart = maps.header(rom);
     const kind = override orelse if (cart.len == rom.len) unl.detect(rom) else null;
@@ -162,6 +163,7 @@ pub fn initWithModes(rom: []const u8, cgb_hw: bool, cgb_mode: bool, override: ?u
     if (self.ram_size == 0 and typeHasRam(cart[0x147])) self.ram_size = 0x2000;
     self.video.cgb = cgb_mode;
     self.video.cgb_hw = cgb_hw;
+    if (sgb) self.video.sgb.init();
     switch (mapper) {
         .camera => self.ram_size = 0x20000,
         .mbc2 => self.ram_size = 512,
@@ -183,8 +185,16 @@ pub fn initWithModes(rom: []const u8, cgb_hw: bool, cgb_mode: bool, override: ?u
     // channel 1 remains enabled with NR11=0x80/NR12=0xF3, so NR52 reads 0xF1.
     self.audio.regs[1] = 0x80;
     self.audio.regs[2] = 0xf3;
-    self.audio.voices[0].active = true;
+    // The SGB boot ROM leaves NR52=0xF0 (no channels active); DMG/CGB keep
+    // channel 1 enabled so NR52 reads 0xF1.
+    if (!sgb) self.audio.voices[0].active = true;
     hw.initPostBoot(&self, cgb_hw, cgb_mode);
+    if (sgb) {
+        // SGB boot ROM post-boot JOYP (both lines high) and DIV phase: the
+        // first read after 33 NOPs sees 0xD9 (mooneye boot_div-S).
+        self.io[0] = 0x30;
+        self.timer.divider = 0xd85c;
+    }
     return self;
 }
 
@@ -340,6 +350,20 @@ fn workRam(self: *Self, addr: u16) *u8 {
 }
 
 fn joypad(self: *Self) u8 {
+    if (self.video.sgb.enabled) {
+        // SGB JOYP: both lines high returns the current controller id ($xF,
+        // $xE, $xD, $xC) instead of the button state; only controller 1 has
+        // host button data.
+        const joyp = self.io[0] & 0x30;
+        var keys: u8 = if (self.video.sgb.current_controller != 0) 0 else self.keys;
+        switch (joyp) {
+            0x30 => keys = self.video.sgb.current_controller,
+            0x20 => keys >>= 4,
+            0x10 => {},
+            else => keys |= keys >> 4,
+        }
+        return (0xcf | joyp) ^ (keys & 0xf);
+    }
     var result = self.io[0] | 0xcf;
     if (result & 0x20 == 0) result &= ~(self.keys & 15);
     if (result & 0x10 == 0) result &= ~(self.keys >> 4);
@@ -432,7 +456,11 @@ pub fn write(self: *Self, addr: u16, v: u8) void {
         },
         0xa000...0xbfff => _ = self.cartRam(addr, v),
         0xc000...0xfdff => self.workRam(addr).* = v,
-        0xff00 => self.updateKeys(self.keys, v),
+        0xff00 => {
+            self.updateKeys(self.keys, v);
+            // P14/P15 double as the SGB ICD2 packet lines.
+            if (self.video.sgb.enabled) self.video.sgb.joypWrite((v >> 4) & 3);
+        },
         0xff02 => self.serial.write(self, v),
         0xff04...0xff07 => self.timer.write(self, addr, v),
         0xff46 => self.dma.writeOam(self, v),
