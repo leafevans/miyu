@@ -71,6 +71,14 @@ pub const Script = struct {
         lua.lua_settop(self.state, top);
     }
 
+    /// Resets the emulated machine and then dispatches the `reset` callback
+    /// event. This is the host-facing companion to `emu:reset()`, which matches
+    /// mGBA by not invoking callbacks itself.
+    pub fn reset(self: *Script, now: i64) !void {
+        try self.core.reset(std.heap.c_allocator, now);
+        try self.dispatch("reset");
+    }
+
     /// Dispatches a named callbacks-manager event to Lua callbacks. Hosts can
     /// use this for events they observe (for example `reset` after resetting
     /// the Core); `frame()` remains the convenience frame hook.
@@ -116,7 +124,7 @@ pub const Script = struct {
             .{ "frequency", luaFrequency },         .{ "romSize", luaRomSize },                 .{ "getGameTitle", luaGameTitle },
             .{ "getGameCode", luaGameCode },        .{ "saveStateBuffer", luaSaveStateBuffer }, .{ "loadStateBuffer", luaLoadStateBuffer },
             .{ "getSaveData", luaGetSaveData },     .{ "setSaveData", luaSetSaveData },         .{ "readRegister", luaReadRegister },
-            .{ "writeRegister", luaWriteRegister }, .{ "checksum", luaChecksum },
+            .{ "writeRegister", luaWriteRegister }, .{ "checksum", luaChecksum },               .{ "reset", luaReset },
         };
         inline for (functions) |function| {
             lua.lua_pushcclosure(self.state, function[1], 0);
@@ -478,6 +486,21 @@ pub const Script = struct {
             },
             else => lua.lua_pushnil(vm),
         }
+        return 1;
+    }
+
+    /// Resets the machine while preserving battery data. The optional argument
+    /// is the Unix timestamp used for RTC battery trailers (default 0). Like
+    /// mGBA, emu:reset does not invoke the reset callbacks; use Script.reset or
+    /// Script.dispatch from the host when a callback is wanted.
+    fn luaReset(vm_state: ?*lua.lua_State) callconv(.c) c_int {
+        const vm = vm_state.?;
+        const now: i64 = @intCast(lua.lua_tointegerx(vm, argBase(vm), null));
+        const ok = blk: {
+            callbackCore(vm).reset(std.heap.c_allocator, now) catch break :blk false;
+            break :blk true;
+        };
+        lua.lua_pushboolean(vm, @intFromBool(ok));
         return 1;
     }
 
@@ -936,4 +959,47 @@ test "Lua checksum supports CRC32, MD5 and SHA1" {
             "assert(emu:checksum(3) == nil)\n",
         "checksums",
     );
+}
+
+test "Lua reset clears GBA working state, keeps SRAM and dispatches host event" {
+    var rom: [0x200]u8 = @splat(0);
+    var core = try Core.init(.gba, &rom);
+    core.gba.bus.save.kind = .sram;
+    core.gba.bus.save.data[0] = 0x99;
+    core.gba.bus.ewram[0] = 0x55;
+    core.gba.cpu.r[0] = 0x1234;
+    var script = try Script.init(&core);
+    defer script.deinit();
+    try script.load(
+        "assert(emu:reset(1700000000) == true)\n" ++
+            "assert(emu:pc() == 0x08000000)\n" ++
+            "assert(emu:read8(0x02000000) == 0)\n" ++
+            "assert(string.byte(emu:getSaveData(1700000000), 1) == 0x99)\n" ++
+            "callbacks:add('reset', function() emu:write8(0x02000000, 0x42) end)\n",
+        "gba_reset",
+    );
+    try testing.expectEqual(@as(u8, 0), core.gba.bus.ewram[0]);
+    try script.reset(1700000000);
+    try testing.expectEqual(@as(u8, 0x42), core.gba.bus.ewram[0]);
+    try testing.expectEqual(@as(u32, 0x08000000), core.pc());
+}
+
+test "Lua reset restores GB post-boot state while keeping battery RAM" {
+    var rom: [0x150]u8 = @splat(0);
+    rom[0x147] = 0x03; // MBC1+RAM so the fresh reset keeps a battery window
+    var core = try Core.init(.gb, &rom);
+    core.gb.bus.sram[0] = 0x99;
+    core.gb.bus.wram[0] = 0x55;
+    core.gb.cpu.pc = 0x123;
+    var script = try Script.init(&core);
+    defer script.deinit();
+    try script.load(
+        "assert(emu:reset(1700000000) == true)\n" ++
+            "assert(emu:pc() == 0x100)\n" ++
+            "assert(emu:read8(0xc000) == 0)\n" ++
+            "assert(emu.memory.sram:read8(0) == 0x99)\n",
+        "gb_reset",
+    );
+    try testing.expectEqual(@as(u16, 0x100), core.gb.cpu.pc);
+    try testing.expectEqual(@as(u8, 0x99), core.gb.bus.sram[0]);
 }

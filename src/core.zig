@@ -317,6 +317,70 @@ pub const Core = union(enum) {
         }
     }
 
+    /// Resets the machine to its post-boot CPU/peripheral state while keeping
+    /// the inserted ROM, battery data, RTC–device state and attached serial
+    /// accessories. `now` is the Unix time used while snapshotting/restoring
+    /// RTC battery trailers. A loaded firmware restarts from its boot entry.
+    pub fn reset(self: *Core, allocator: std.mem.Allocator, now: i64) !void {
+        const save_size = self.saveSize();
+        const save = try allocator.alloc(u8, save_size);
+        defer allocator.free(save);
+        try self.writeSave(save, now);
+        switch (self.*) {
+            .gb => |*m| {
+                const rom = m.bus.rom;
+                const cgb_hw = m.bus.cgb_hw;
+                const cgb_mode = m.bus.video.cgb;
+                const sgb = m.bus.video.sgb.enabled;
+                const sgb2 = m.bus.sgb2;
+                const firmware = m.bus.firmware;
+                const flash = m.bus.flash;
+                var fresh = try @import("gb.zig").initWithModes(rom, cgb_hw, cgb_mode, sgb, sgb2, null);
+                fresh.flash = flash;
+                self.* = .{ .gb = .{
+                    .cpu = if (sgb2) @import("cpu/sm83.zig").initSgb2() else if (sgb) @import("cpu/sm83.zig").initSgb() else @import("cpu/sm83.zig").initModel(cgb_hw, cgb_mode),
+                    .bus = fresh,
+                } };
+                if (firmware) |image| {
+                    const gb = &self.gb;
+                    gb.bus.boot = image;
+                    gb.bus.firmware = image;
+                    gb.bus.video.write(0xff40, 0);
+                    gb.bus.io[15] = 0;
+                    gb.bus.timer.divider = 0;
+                    gb.cpu = .{ .pc = 0, .sp = 0, .a = 0, .f = 0, .bc = 0, .de = 0, .hl = 0, .cgb_mode = gb.bus.video.cgb };
+                }
+                try self.loadSave(save, now);
+            },
+            .gba => |*m| {
+                const rom = m.bus.rom;
+                const save_kind = m.bus.save.kind;
+                const gpio = m.bus.gpio;
+                const rtc = m.bus.rtc;
+                const gbp = m.bus.sio.gbp;
+                const gate = m.bus.sio.battlechip;
+                const firmware = m.bus.firmware;
+                var fresh = try @import("gba.zig").init(rom);
+                fresh.save.kind = save_kind;
+                fresh.gpio = gpio;
+                fresh.rtc = rtc;
+                fresh.sio.gbp = gbp;
+                fresh.sio.battlechip = gate;
+                if (firmware) |image| {
+                    fresh.firmware = image;
+                    fresh.io[0x300] = 0;
+                }
+                self.* = .{ .gba = .{ .cpu = .{}, .bus = fresh } };
+                if (firmware != null) {
+                    self.gba.cpu.r = @splat(0);
+                    self.gba.cpu.banks = @splat(@splat(0));
+                    self.gba.cpu.cpsr = 0xd3;
+                }
+                try self.loadSave(save, now);
+            },
+        }
+    }
+
     /// Set the GBA tilt sensor's 12-bit X/Y readings (centred at 0x3a0); the cart
     /// latches them into its register window. No-op on GB/GBC.
     pub fn setTilt(self: *Core, x: u16, y: u16) void {
