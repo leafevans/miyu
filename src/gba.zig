@@ -36,6 +36,9 @@ dot: u16 = 0,
 /// instruction (see `Timing.View.openBus`).
 cpu_fallthrough: u32 = 0,
 halted: bool = false,
+/// Idle-loop policy and transient probe state. Host timing state, not serialized
+/// into guest snapshots.
+idle: @import("gba/idle.zig").Idle = .{},
 stopped: bool = false,
 /// Cycles left before an interrupt already pending in IF is delivered.
 irq_delay: u8 = 7,
@@ -368,17 +371,24 @@ fn runInstructions(self: *Self, cpu: anytype, cycles: *u64, batch: *Timing.Batch
     batch.barrier = false;
     var view: Timing.View(Self) = .{ .bus = self, .batch = batch };
     while (true) {
+        if (self.idle.before(cpu.r[15], &cpu.r) == .halt) {
+            batch.sync(self);
+            self.halted = true;
+            break;
+        }
         view.beginInstruction();
+        const pc = cpu.r[15];
         const elapsed = self.executeCpu(cpu, &view, thumb) catch |err| {
             batch.sync(self);
             return err;
         };
         cycles.* +%= elapsed;
+        self.idle.after(pc, cpu.r[15]);
         const due = elapsed - view.synced;
         const span = @as(u16, batch.pending) + due;
         if (batch.barrier or single or self.timing.debt != 0 or (cpu.cpsr & 0x20 != 0) != thumb or span >= deadline) {
-            // No MMIO or pending IRQ: the deadline already accounts for every
-            // peripheral edge. Only an instruction overrun needs another lookup.
+            // No MMIO/IRQ: deadline already covers every peripheral edge, so
+            // only an instruction overrun needs another lookup.
             if (!single and !batch.barrier and span >= deadline) {
                 self.advance(deadline);
                 if (span > deadline) self.tick(@intCast(span - deadline));

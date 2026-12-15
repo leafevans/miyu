@@ -66,7 +66,7 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print("Config error: {s}\n", .{@errorName(err)});
             return err;
         };
-        if (applied.idle_loop_ignored) std.debug.print("Config: idleLoop parsed but not applied (no idle-loop skip)\n", .{});
+        _ = applied;
     }
     if (kind) |k| try core.setSaveKind(k);
     const host_now = rtc_time orelse std.Io.Clock.real.now(init.io).toSeconds();
@@ -98,9 +98,8 @@ pub fn main(init: std.process.Init) !void {
         }
         std.debug.print("Boot: pc=0x{x} cycles={d}\n", .{ core.pc(), elapsed });
     }
-    // Live host sensors override initial or restored values. A fresh RTC starts
-    // from the host wall clock (or --rtc-time for deterministic runs); an
-    // existing battery trailer or snapshot keeps its persisted calendar.
+    // Live host sensors override initial/restored values. Fresh RTC starts from
+    // host wall clock (or --rtc-time); an existing battery trailer/snapshot keeps its persisted calendar.
     if (tilt) |xy| core.setTilt(xy[0], xy[1]);
     if (gyro) |rate| core.setGyro(rate);
     if (solar) |light| core.setSolar(light);

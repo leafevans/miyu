@@ -464,8 +464,10 @@ pub const Core = union(enum) {
         const gbp = m.bus.sio.gbp;
         const gate = m.bus.sio.battlechip;
         const firmware = m.bus.firmware;
+        const idle_override = m.bus.idle.override_addr;
         m.cpu = .{};
         try m.bus.initInto(rom);
+        m.bus.idle.configure(if (idle_override == @import("gba/idle.zig").Idle.none) null else idle_override);
         m.bus.save.kind = save_kind;
         m.bus.gpio = gpio;
         m.bus.rtc = rtc;
@@ -479,6 +481,15 @@ pub const Core = union(enum) {
             m.cpu.r = @splat(0);
             m.cpu.banks = @splat(@splat(0));
             m.cpu.cpsr = 0xd3;
+        }
+    }
+
+    /// Sets the GBA idle-loop address override. `null` clears it and re-enables
+    /// auto-detection; an explicit address disables auto-detection. No-op on GB/GBC.
+    pub fn setIdleLoop(self: *Core, address: ?u32) void {
+        switch (self.*) {
+            .gb => {},
+            .gba => |*m| m.bus.idle.configure(address),
         }
     }
 
@@ -515,7 +526,7 @@ pub const Core = union(enum) {
         try self.gba.bus.rtc.setUnix(unix_seconds);
     }
 
-    /// Current rumble motor level (GBA cartridge GPIO, or GB MBC5/unlicensed motor).
+    /// Current rumble motor level (GBA GPIO, or GB MBC5/unlicensed motor).
     /// Poll after stepping or per frame.
     pub fn rumble(self: *const Core) bool {
         return switch (self.*) {

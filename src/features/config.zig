@@ -16,9 +16,9 @@
 //!   applied. GB_PLAYER (32), GB_PLAYER_DETECTION (64) and undefined bits are
 //!   rejected with `error.UnsupportedHardware`, never approximated.
 //!   `HW_NO_OVERRIDE` (0x8000) suppresses hardware replacement entirely.
-//! - `idleLoop`: hexadecimal address. Miyu has no idle-loop skipping, so the
-//!   value is validated, never applied, and reported through
-//!   `ApplyResult.idle_loop_ignored` instead of being silently dropped.
+//! - `idleLoop`: hexadecimal address applied as the GBA idle-loop override; an
+//!   explicit address disables automatic loop detection (`0xFFFFFFFF` leaves
+//!   automatic detection on). Reported through `ApplyResult.idle_loop_applied`.
 //!
 //! `Config.parse` owns its small override table and does not borrow the input
 //! text. `applyGba` sets a save type before the first step (and before
@@ -38,21 +38,20 @@ pub const Config = struct {
     allocator: std.mem.Allocator,
     overrides: []Override,
 
-    /// Result of `applyGba`: what configuration selected for running cartridge.
+    /// Result of `applyGba`: what configuration was selected for the cartridge.
     /// All fields are defaults when no override matched.
     pub const ApplyResult = struct {
-        /// True when section for ROM's game code supplied at least one recognized directive.
+        /// True when the ROM's game-code section supplied ≥1 recognized directive.
         matched: bool = false,
-        /// `savetype` from matched section; null when key absent or AUTODETECT not written.
-        /// Absent key leaves detected save kind alone (including eReader default).
+        /// `savetype` from the matched section; null if key absent or AUTODETECT.
+        /// Absent key leaves the detected save kind alone (incl. eReader default).
         save_kind: ?Core.SaveKind = null,
-        /// Hardware replacement from matched section; null when `hardware` key absent or
-        /// carried `HW_NO_OVERRIDE` (0x8000), leaving core's existing flags untouched.
-        /// `hardware = 0` is present and non-null, clearing every hardware flag.
+        /// Hardware replacement from the matched section; null if `hardware` absent
+        /// or = HW_NO_OVERRIDE (0x8000), leaving existing flags untouched.
+        /// `hardware = 0` is present and non-null, clearing every flag.
         hardware_override: ?overrides.Hardware = null,
-        /// True when matched section contained an `idleLoop`. Miyu has no idle-loop skip,
-        /// so value is deliberately not applied.
-        idle_loop_ignored: bool = false,
+        /// True when the matched section had an `idleLoop`, applied to GBA idle-loop policy.
+        idle_loop_applied: bool = false,
     };
 
     /// Alias so callers can spell save type as `Config.SaveKind`.
@@ -60,14 +59,13 @@ pub const Config = struct {
     /// Alias so callers can spell hardware mask as `Config.Hardware`.
     pub const Hardware = overrides.Hardware;
 
-    /// Parses `text` into owned override table. `text` borrowed only for duration
-    /// of call and may be freed afterwards.
+    /// Parses `text` into an owned override table. `text` is borrowed only for
+    /// the call and may be freed afterwards.
     ///
-    /// Errors: `error.InvalidConfigEncoding` for non-UTF-8 input (leading UTF-8 BOM
-    /// accepted), `error.InvalidConfigLine` for structurally malformed line,
-    /// `error.InvalidConfigValue` for recognized key with malformed value, and
-    /// `error.UnsupportedHardware` for hardware bits Miyu cannot represent. Nothing
-    /// leaked on error.
+    /// Errors: `InvalidConfigEncoding` (non-UTF-8; a leading BOM is accepted),
+    /// `InvalidConfigLine` (malformed line), `InvalidConfigValue` (recognized key,
+    /// bad value), `UnsupportedHardware` (hardware bits Miyu can't represent).
+    /// Nothing leaked on error.
     pub noinline fn parse(allocator: std.mem.Allocator, text: []const u8) !Config {
         if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidConfigEncoding;
         const body = if (std.mem.startsWith(u8, text, "\xef\xbb\xbf")) text[3..] else text;
@@ -144,20 +142,17 @@ pub const Config = struct {
 /// `Config.ApplyResult`.
 pub const ApplyResult = Config.ApplyResult;
 
-/// Applies override for GBA cartridge's game code, read from
-/// `core.gba.bus.rom[0xAC..0xB0]`.
+/// Applies a GBA game-code override (code read from `core.gba.bus.rom[0xAC..0xB0]`).
 ///
-/// Non-GBA cores, ROMs too short for game code and codes without an override
-/// section are left completely untouched (`matched == false`). For a match,
-/// explicit `savetype` is set first through `Core.setSaveKind`, so it must be
-/// applied before first step; late call returns `error.InvalidSaveOverride`
-/// without changing hardware. Present `hardware` key replaces every cartridge
-/// hardware flag (`rtc.enabled`, `gpio.solar`, `gpio.gyro`, `gpio.tilt`,
-/// `gpio.rumble` and `reader`) with exactly selected supported bits. EREADER
-/// creates fresh reader and calibrates save; without explicit `savetype` that
-/// also selects eReader default of 128 KiB flash. `hardware = 0` clears all
-/// flags, `hardware = 0x8000` is no replacement at all, absent key leaves
-/// existing flags untouched. `idleLoop` is never applied.
+/// Non-GBA cores, ROMs too short, and codes with no override section are left
+/// untouched (`matched == false`). On a match:
+///  - `savetype` is applied via `Core.setSaveKind` — must run before the first
+///    step; a late call returns `error.InvalidSaveOverride` without touching hardware.
+///  - `hardware` replaces all cartridge flags (`rtc.enabled`, `gpio.solar/gyro/tilt/rumble`,
+///    `reader`) with the selected bits. EREADER makes a fresh reader and calibrates
+///    save (defaulting to 128 KiB flash if no `savetype`). `0` clears all flags,
+///    `0x8000` means no replacement, absent key leaves flags as-is.
+///  - `idleLoop` sets the GBA idle-loop address override (explicit address disables auto-detection).
 pub noinline fn applyGba(config: *const Config, core: *Core) !ApplyResult {
     return applyGbaInner(config, core);
 }
@@ -172,10 +167,10 @@ noinline fn applyGbaInner(config: *const Config, core: *Core) !ApplyResult {
         .matched = true,
         .save_kind = entry.save_kind,
         .hardware_override = entry.hardware,
-        .idle_loop_ignored = entry.idle_loop != null,
+        .idle_loop_applied = entry.idle_loop != null,
     };
-    // Set save type first: Core.setSaveKind rejects late calls, and we want
-    // hardware untouched when it does.
+    // Save type first: setSaveKind rejects late calls, and we want hardware
+    // untouched if it fails.
     if (entry.save_kind) |kind| try core.setSaveKind(kind);
     if (entry.hardware) |hw| {
         bus.rtc.enabled = hw.rtc;
@@ -185,16 +180,15 @@ noinline fn applyGbaInner(config: *const Config, core: *Core) !ApplyResult {
         bus.gpio.rumble = hw.rumble;
         if (hw.ereader) {
             bus.reader = .{};
-            // gba.zig selects 128 KiB flash for eReader carts unless user
-            // explicitly chose another save type.
+            // Default eReader carts to 128 KiB flash unless save type was set.
             if (entry.save_kind == null) bus.save.kind = .flash128;
             EReader.calibrate(bus.save.bytes());
         } else {
-            // Hardware replacement without EREADER must not leave previously
-            // detected reader active.
+            // Non-EREADER replacement must not leave a detected reader active.
             bus.reader = null;
         }
     }
+    if (entry.idle_loop) |addr| bus.idle.configure(addr);
     return result;
 }
 
@@ -205,9 +199,8 @@ noinline fn findOverride(config: *const Config, code: []const u8) ?*const Overri
     return null;
 }
 
-// One merged `[override.XXXX]` record. Only sections that supplied at least
-// one recognized directive create a record; unknown-only sections do not
-// count as a match.
+// One merged `[override.XXXX]` record. A record is created only for sections
+// supplying ≥1 recognized directive; unknown-only sections don't match.
 const Override = struct {
     code: [4]u8,
     save_kind: ?Core.SaveKind = null,
@@ -287,8 +280,8 @@ noinline fn parseU32(value: []const u8) !u32 {
     return std.fmt.parseInt(u32, value, 10) catch error.InvalidConfigValue;
 }
 
-// `idleLoop` is hexadecimal with an optional `0x` prefix. Miyu only validates
-// it (and reports it as ignored); it is never applied.
+// `idleLoop` is hexadecimal with an optional `0x` prefix and is applied as the
+// GBA idle-loop address override.
 noinline fn parseIdleLoop(value: []const u8) !u32 {
     if (value.len == 0) return error.InvalidConfigValue;
     var digits = value;
@@ -322,8 +315,7 @@ fn makeRom(code: []const u8) [0xb0]u8 {
 noinline fn newGba(allocator: std.mem.Allocator, rom: []const u8) !*Core {
     const core = try allocator.create(Core);
     errdefer allocator.destroy(core);
-    // Initialize in place: a Core temporary would be nearly a megabyte of
-    // test stack, which overflows the test runner's stack.
+    // Init in place: a Core temporary would put ~1 MB on the test stack, overflowing the runner.
     core.* = undefined;
     try core.initInto(.gba, rom, null);
     return core;
@@ -432,7 +424,7 @@ test "applyGba sets savetype and replaces hardware flags before the first step" 
     try testing.expectEqual(Core.SaveKind.sram, result.save_kind.?);
     try testing.expect(result.hardware_override != null);
     try expectHardware(.{ .rumble = true }, result.hardware_override.?);
-    try testing.expect(!result.idle_loop_ignored);
+    try testing.expect(!result.idle_loop_applied);
     try testing.expectEqual(Core.SaveKind.sram, core.gba.bus.save.kind);
     try testing.expectEqual(@as(usize, 0x8000), core.gba.bus.save.bytes().len);
     try testing.expect(!core.gba.bus.rtc.enabled);
@@ -644,7 +636,7 @@ test "unmatched codes, non-GBA cores and short ROMs are left untouched" {
     try testing.expect(!result.matched);
     try testing.expect(result.save_kind == null);
     try testing.expect(result.hardware_override == null);
-    try testing.expect(!result.idle_loop_ignored);
+    try testing.expect(!result.idle_loop_applied);
     try testing.expectEqual(Core.SaveKind.flash128, core.gba.bus.save.kind);
     try testing.expect(!core.gba.bus.rtc.enabled);
     try testing.expect(!core.gba.bus.gpio.rumble);
@@ -705,7 +697,7 @@ test "INI syntax tolerates comments, blank lines, CRLF, BOM, unknown settings an
     try testing.expectEqual(Core.SaveKind.flash128, result.save_kind.?);
     try testing.expect(result.hardware_override != null);
     try expectHardware(.{ .rtc = true }, result.hardware_override.?);
-    try testing.expect(!result.idle_loop_ignored);
+    try testing.expect(!result.idle_loop_applied);
     try testing.expectEqual(Core.SaveKind.flash128, core.gba.bus.save.kind);
     try testing.expect(core.gba.bus.rtc.enabled);
     try testing.expect(!core.gba.bus.gpio.rumble);
@@ -776,22 +768,30 @@ test "save overrides are refused after the first step, before hardware changes" 
     try testing.expectEqual(Core.SaveKind.sram, core.gba.bus.save.kind);
 }
 
-test "idleLoop is parsed, never applied, and reported as ignored" {
+test "idleLoop is parsed, applied as the GBA idle override, and reported" {
     const a = testing.allocator;
     var rom = makeRom("BPRE");
     const core = try newGba(a, &rom);
     defer a.destroy(core);
-    for ([_][]const u8{ "0x80008C6", "80008C6", "0X080008C6", "0x0", "0" }) |value| {
+    for ([_]struct { []const u8, u32 }{
+        .{ "0x80008C6", 0x080008C6 },
+        .{ "80008C6", 0x080008C6 },
+        .{ "0X080008C6", 0x080008C6 },
+        .{ "0x0", 0 },
+        .{ "0", 0 },
+    }) |case| {
         var buffer: [128]u8 = undefined;
-        const text = try std.fmt.bufPrint(&buffer, "[override.BPRE]\nidleLoop = {s}\n", .{value});
+        const text = try std.fmt.bufPrint(&buffer, "[override.BPRE]\nidleLoop = {s}\n", .{case[0]});
         var config = try Config.parse(a, text);
         defer config.deinit();
         const result = try config.applyGba(core);
         try testing.expect(result.matched);
-        try testing.expect(result.idle_loop_ignored);
+        try testing.expect(result.idle_loop_applied);
         try testing.expect(result.save_kind == null);
         try testing.expect(result.hardware_override == null);
-        // Nothing else changes: save kind and hardware stay as detected.
+        // The idle address override is installed; other hardware stays as detected.
+        try testing.expectEqual(case[1], core.gba.bus.idle.override_addr);
+        try testing.expectEqual(case[1], core.gba.bus.idle.loop_addr);
         try testing.expectEqual(Core.SaveKind.flash128, core.gba.bus.save.kind);
         try testing.expect(!core.gba.bus.rtc.enabled);
         try testing.expect(!core.gba.bus.gpio.rumble);
@@ -807,7 +807,7 @@ test "idleLoop is parsed, never applied, and reported as ignored" {
     defer other.deinit();
     const other_result = try other.applyGba(core);
     try testing.expect(!other_result.matched);
-    try testing.expect(!other_result.idle_loop_ignored);
+    try testing.expect(!other_result.idle_loop_applied);
 }
 
 test "repeated override sections merge and later values win" {

@@ -130,6 +130,9 @@ pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void
             }
             if (reader.rest.len != 0) return error.InvalidState;
             b.video_cache = .{};
+            // Idle-loop state is host timing policy, not guest state: drop transient
+            // probes/detected loops on restore, but keep config.
+            m.bus.idle.afterReset();
         },
     }
     @memcpy(std.mem.asBytes(core), std.mem.asBytes(next));
@@ -253,7 +256,7 @@ fn fields(io: anytype, ptr: anytype) !void {
         },
         .@"struct" => |s| {
             if (T == GBA) {
-                if (s.field_names.len != gba_fields.len + 3) @compileError("Review GBA snapshot fields");
+                if (s.field_names.len != gba_fields.len + 4) @compileError("Review GBA snapshot fields");
                 inline for (gba_fields) |name| try fields(io, &@field(ptr.*, name));
                 return;
             }

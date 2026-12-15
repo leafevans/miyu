@@ -575,3 +575,93 @@ test "GBA RTC EEPROM 512 images upgrade to 8 KiB with the standard trailer" {
     try std.testing.expectError(error.InvalidRtc, core.loadSave(bad[0..image.len], 1_700_003_600));
     try expect(core.gba.bus.save.kind == .eeprom512 and core.gba.bus.save.bytes().len == 512);
 }
+
+fn putThumb(rom: []u8, offset: usize, opcode: u16) void {
+    std.mem.writeInt(u16, rom[offset..][0..2], opcode, .little);
+}
+
+fn putArm(rom: []u8, offset: usize, opcode: u32) void {
+    std.mem.writeInt(u32, rom[offset..][0..4], opcode, .little);
+}
+
+// Entry stub: ARM add r0, pc, #1; bx r0 -> Thumb code at 0x08000008.
+fn putThumbEntry(rom: []u8) void {
+    putArm(rom, 0x00, 0xE28F0001);
+    putArm(rom, 0x04, 0xE12FFF10);
+}
+
+test "GBA idle-loop auto-detects a stable RAM polling loop and halts" {
+    const a = std.testing.allocator;
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    var rom: [0x200]u8 = @splat(0);
+    putThumbEntry(&rom);
+    // Thumb: ldr r0, [pc, #8] -> r0 = 0x03000000 at 0x14
+    // ldr r1, [r0]; cmp r1, #0; beq 0x0A; b 0x0A
+    putThumb(&rom, 0x08, 0x4802);
+    putThumb(&rom, 0x0A, 0x6801);
+    putThumb(&rom, 0x0C, 0x2900);
+    putThumb(&rom, 0x0E, 0xD0FC);
+    putThumb(&rom, 0x10, 0xE7FB);
+    std.mem.writeInt(u32, rom[0x14..][0..4], 0x03000000, .little);
+    try core.initInto(.gba, &rom, null);
+    _ = try core.runFrame();
+    try std.testing.expectEqual(@as(u32, 0x0800000A), core.gba.bus.idle.loop_addr);
+    try std.testing.expect(core.gba.bus.idle.halts > 0);
+    try std.testing.expect(core.gba.bus.halted);
+}
+
+test "GBA explicit idleLoop override halts and survives reset" {
+    const a = std.testing.allocator;
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    var rom: [0x200]u8 = @splat(0);
+    putThumbEntry(&rom);
+    putThumb(&rom, 0x08, 0xE7FE); // b .
+    try core.initInto(.gba, &rom, null);
+    core.setIdleLoop(0x08000008);
+    _ = try core.runFrame();
+    try std.testing.expectEqual(@as(u32, 0x08000008), core.gba.bus.idle.override_addr);
+    try std.testing.expect(core.gba.bus.idle.halts > 0);
+    try std.testing.expect(core.gba.bus.halted);
+    try core.reset(a, 0);
+    try std.testing.expectEqual(@as(u32, 0x08000008), core.gba.bus.idle.override_addr);
+    try std.testing.expectEqual(@as(u32, 0x08000008), core.gba.bus.idle.loop_addr);
+    try std.testing.expectEqual(@as(u64, 0), core.gba.bus.idle.halts);
+    _ = try core.runFrame();
+    try std.testing.expect(core.gba.bus.idle.halts > 0);
+}
+
+test "GBA idle detection rejects IO polling and changing-register loops" {
+    const a = std.testing.allocator;
+    // Thumb IO read loop: ldr r0,=0x04000006; ldrh r1,[r0]; b 0x0A
+    {
+        const core = try a.create(Core);
+        defer a.destroy(core);
+        var rom: [0x200]u8 = @splat(0);
+        putThumbEntry(&rom);
+        putThumb(&rom, 0x08, 0x4802);
+        putThumb(&rom, 0x0A, 0x8801);
+        putThumb(&rom, 0x0C, 0xE7FD);
+        std.mem.writeInt(u32, rom[0x14..][0..4], 0x04000006, .little);
+        try core.initInto(.gba, &rom, null);
+        _ = try core.runFrame();
+        try std.testing.expectEqual(@as(u32, 0xffffffff), core.gba.bus.idle.loop_addr);
+        try std.testing.expectEqual(@as(u64, 0), core.gba.bus.idle.halts);
+        try std.testing.expect(!core.gba.bus.halted);
+    }
+    // Thumb register-changing loop: subs r0,#1; bne 0x08.
+    {
+        const core = try a.create(Core);
+        defer a.destroy(core);
+        var rom: [0x200]u8 = @splat(0);
+        putThumbEntry(&rom);
+        putThumb(&rom, 0x08, 0x3801);
+        putThumb(&rom, 0x0A, 0xD1FD);
+        try core.initInto(.gba, &rom, null);
+        _ = try core.runFrame();
+        try std.testing.expectEqual(@as(u32, 0xffffffff), core.gba.bus.idle.loop_addr);
+        try std.testing.expectEqual(@as(u64, 0), core.gba.bus.idle.halts);
+        try std.testing.expect(!core.gba.bus.halted);
+    }
+}

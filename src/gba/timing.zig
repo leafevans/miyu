@@ -182,6 +182,14 @@ pub fn View(comptime Bus: type) type {
             self.synced = 0;
         }
 
+        inline fn noteIdleRead(self: *Self, addr: u32) void {
+            if (comptime @hasField(@TypeOf(self.bus.*), "idle")) self.bus.idle.noteRead(addr);
+        }
+
+        inline fn noteIdleWrite(self: *Self) void {
+            if (comptime @hasField(@TypeOf(self.bus.*), "idle")) self.bus.idle.noteWrite();
+        }
+
         /// Fetches an instruction of type `T` from `addr` and charges its bus cost.
         /// A `Batch` mapping serves most fetches; IO returns the internal
         /// register value even for write-only lanes because DMA needs it.
@@ -296,6 +304,7 @@ pub fn View(comptime Bus: type) type {
         /// the `bios.service` body and the return-address refill. `regs` is r0-r3
         /// in/out. Returns the capped cycle count.
         pub fn swi(self: *Self, id: u8, regs: *[4]u32) !u8 {
+            self.noteIdleWrite();
             if (self.batch) |batch| batch.sync(self.bus);
             const t = &self.bus.timing;
             const resume_pc = self.fallthrough;
@@ -315,6 +324,7 @@ pub fn View(comptime Bus: type) type {
         /// ROM/EWRAM entry point instead of returning, so no ordinary return
         /// refill is charged.
         pub fn swiWithCpu(self: *Self, cpu: anytype, id: u8) !u8 {
+            self.noteIdleWrite();
             if (id != 0x00) return self.swi(id, cpu.r[0..4]);
             if (self.batch) |batch| batch.sync(self.bus);
             const total = try self.bus.swiWithCpu(cpu, id);
@@ -374,6 +384,7 @@ pub fn View(comptime Bus: type) type {
         /// Reads one byte through the timed bus and charges the access. A BIOS
         /// read below 0x4000 returns the protected fetch value, not firmware.
         pub fn read8(self: *Self, addr: u32) u8 {
+            self.noteIdleRead(addr);
             self.access(addr, 1, true);
             if (addr < 0x02000000 or addr >= 0x10000000) {
                 if (self.protectedRead(u8, addr)) |value| return value;
@@ -384,6 +395,7 @@ pub fn View(comptime Bus: type) type {
 
         /// Writes one byte through the timed bus and charges the access.
         pub fn write8(self: *Self, addr: u32, value: u8) void {
+            self.noteIdleWrite();
             self.access(addr, 1, false);
             self.bus.dma.cpu_write = true;
             self.bus.write8(addr, value);
@@ -392,6 +404,7 @@ pub fn View(comptime Bus: type) type {
 
         /// Reads one halfword through the timed bus and charges the access.
         pub inline fn read16(self: *Self, addr: u32) u16 {
+            self.noteIdleRead(addr);
             self.access(addr, 2, true);
             if (addr < 0x02000000 or addr >= 0x10000000) {
                 if (self.protectedRead(u16, addr)) |value| return value;
@@ -402,6 +415,7 @@ pub fn View(comptime Bus: type) type {
 
         /// Writes one halfword through the timed bus and charges the access.
         pub inline fn write16(self: *Self, addr: u32, value: u16) void {
+            self.noteIdleWrite();
             self.access(addr, 2, false);
             self.bus.dma.cpu_write = true;
             self.bus.write16(addr, value);
@@ -410,6 +424,7 @@ pub fn View(comptime Bus: type) type {
 
         /// Reads one word through the timed bus and charges the access.
         pub inline fn read32(self: *Self, addr: u32) u32 {
+            self.noteIdleRead(addr);
             self.access(addr, 4, true);
             if (addr < 0x02000000 or addr >= 0x10000000) {
                 if (self.protectedRead(u32, addr)) |value| return value;
@@ -423,6 +438,7 @@ pub fn View(comptime Bus: type) type {
 
         /// Writes one word through the timed bus and charges the access.
         pub inline fn write32(self: *Self, addr: u32, value: u32) void {
+            self.noteIdleWrite();
             self.access(addr, 4, false);
             self.bus.dma.cpu_write = true;
             self.bus.write32(addr, value);
