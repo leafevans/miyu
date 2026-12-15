@@ -242,9 +242,8 @@ pub const Mbc7 = struct {
         self.address = @truncate(self.shift);
         self.phase = .idle;
         self.bits = 16;
-        // The top two bits are the opcode and the rest an eight-bit address;
-        // the ranges below only test the opcode, and A7 is dropped when the word
-        // address is truncated to seven bits.
+        // Top two bits are the opcode, rest an 8-bit address; ranges below test
+        // only the opcode, and A7 is dropped when truncated to seven bits.
         switch (self.shift >> 6) {
             0 => self.writable = false,
             1 => self.phase = .fill,
@@ -268,17 +267,15 @@ pub const Mbc7 = struct {
 };
 
 /// The Game Boy Printer: a serial device on the 0xff01 shift register that
-/// parses the 0x88/0x33 framed packets, decompresses their tile data and
-/// renders 160-pixel pages that host code reads back through `pixel`. All
-/// buffers are fixed size, so nothing is allocated.
+/// parses 0x88/0x33 framed packets, decompresses tile data and renders
+/// 160-pixel pages read back via `pixel`. Fixed-size buffers; nothing allocated.
 pub const Printer = struct {
     /// Set by the host when a printer is attached to the link port.
     enabled: bool = false,
-    /// Status byte of the last reply: bit 0 flags a checksum error and bit 4 a
-    /// packet that could not run. The value reads 6 then 4 while a page prints,
-    /// and 8 while a full image waits.
+    /// Status byte of the last reply: bit 0 checksum error, bit 4 failed packet.
+    /// Reads 6 then 4 while printing, and 8 while a full image waits.
     status: u8 = 0,
-    /// Number of pages printed since power-on.
+    /// Pages printed since power-on.
     pages: u32 = 0,
     /// Height in pixels of the last printed page: one tile row per 320 bytes.
     height: u8 = 0,
@@ -294,14 +291,14 @@ pub const Printer = struct {
     packet: [640]u8 = @splat(0),
     /// Bytes of tile data staged in `tiles` since the last print.
     used: usize = 0,
-    /// Staged page: 20 by 18 tiles of 16 bytes each, 2 bits per pixel.
+    /// Staged page: 20x18 tiles of 16 bytes each, 2 bits per pixel.
     tiles: [20 * 18 * 16]u8 = @splat(0),
     /// Last completed page, copied from `tiles` by a print command.
     page: [20 * 18 * 16]u8 = @splat(0),
 
-    /// Feeds one serial byte received from the Game Boy and returns the byte to
-    /// shift back: 0x81 once a packet is acknowledged and the status on the
-    /// following transfer. Call once per completed transfer while connected.
+    /// Feeds one serial byte from the Game Boy and returns the byte to shift back:
+    /// 0x81 on packet acknowledgement, then the status on the next transfer.
+    /// Call once per completed transfer while connected.
     pub fn transfer(self: *Printer, out: u8) u8 {
         switch (self.phase) {
             .sync => if (out == 0x88) {
@@ -364,7 +361,7 @@ pub const Printer = struct {
     }
 
     // Runs a validated packet: 1 initialises, 2 prints the staged page, 4
-    // appends tile data and 0x0f is a status poll.
+    // appends tile data, 0x0f is a status poll.
     fn execute(self: *Printer) bool {
         if (self.length > self.packet.len or self.compression > 1) return false;
         if (self.command != 4 and self.compression != 0) return false;
