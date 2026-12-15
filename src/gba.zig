@@ -21,7 +21,7 @@ rom: []const u8,
 keypad: @import("gba/keypad.zig") = .{},
 firmware: ?[]const u8 = null,
 bios_prefetch: u32 = 0xe129f000, // Last BIOS fetch after boot.
-/// VBA bug compatibility (mGBA enables it for unknown Pokémon Gen III hacks):
+/// VBA bug compatibility (enabled for unknown Pokémon Gen III hacks):
 /// LZ77 streams may overrun their output length, and GPIO data writes latch
 /// raw pin bits regardless of the direction register.
 vba_bug_compat: bool = false,
@@ -95,7 +95,7 @@ pub noinline fn initInto(self: *Self, rom: []const u8) !void {
     self.vfame = VFame.detect(rom);
     if (self.vfame == null) self.multicart = Multicart.detect(rom);
     const override = if (rom.len >= 0xb0) overrides.find(rom) else null;
-    // mGBA checks the Pokémon-hack heuristic before the static table, so a hack
+    // The Pokémon-hack heuristic runs before the static table, so a hack
     // that keeps the Ruby game code (AXVE) still gets the hack fallback instead
     // of the retail entry. Known retail CRCs return false and use the table.
     const pokemon_hack = overrides.isPokemonHack(rom);
@@ -106,7 +106,7 @@ pub noinline fn initInto(self: *Self, rom: []const u8) !void {
             .sram => .sram,
             .flash64 => .flash64,
             .flash128 => .flash128,
-            // mGBA's GBA_SAVEDATA_EEPROM is the 8 KiB part. Do not leave
+            // The EEPROM part is 8 KiB. Do not leave
             // these titles on the provisional 512 B kind: a game that never
             // touches a high block would otherwise keep a 512 B battery.
             .eeprom8k => .eeprom8k,
@@ -123,7 +123,7 @@ pub noinline fn initInto(self: *Self, rom: []const u8) !void {
         self.rtc.enabled = true;
         self.vba_bug_compat = true;
     } else if (override == null) {
-        // mGBA's remaining table fallback: Classic NES Series IDs starting with
+        // Remaining table fallback: Classic NES Series IDs starting with
         // F use 8 KiB EEPROM.
         if (rom.len >= 0xb0 and rom[0xac] == 'F') self.save.kind = .eeprom8k;
     }
@@ -356,15 +356,15 @@ pub fn runUntil(self: *Self, cpu: anytype, cycles: *u64, budget: u64) !void {
         if (self.multicart != null) batch = .{};
         const single = self.irq_delay != 7 or self.irqPending() or self.wait_mask != null or self.dma.ready != 0 or self.multicart != null;
         if (cpu.cpsr & 0x20 != 0) {
-            try self.runBatch(cpu, cycles, &batch, deadline, single, true);
+            try self.runInstructions(cpu, cycles, &batch, deadline, single, true);
         } else {
-            try self.runBatch(cpu, cycles, &batch, deadline, single, false);
+            try self.runInstructions(cpu, cycles, &batch, deadline, single, false);
         }
     }
 }
 
 // A mode switch ends the specialized loop before the next instruction fetch.
-fn runBatch(self: *Self, cpu: anytype, cycles: *u64, batch: *Timing.Batch, deadline: u8, single: bool, comptime thumb: bool) !void {
+fn runInstructions(self: *Self, cpu: anytype, cycles: *u64, batch: *Timing.Batch, deadline: u8, single: bool, comptime thumb: bool) !void {
     batch.barrier = false;
     var view: Timing.View(Self) = .{ .bus = self, .batch = batch };
     while (true) {
@@ -752,8 +752,8 @@ pub inline fn write16(self: *Self, addr: u32, v: u16) void {
         const low: u8 = @truncate(v & 15);
         if (self.vba_bug_compat) {
             // VBA latched all four data bits without masking by direction, and
-            // its direction write did not re-run the pin logic; mGBA copies both
-            // for Pokémon hacks. For the RTC, SCK/CS still need direction bits,
+            // its direction write did not re-run the pin logic; both quirks are
+            // reproduced for Pokémon hacks. For the RTC, SCK/CS still need direction bits,
             // but the SIO data bit is visible from the raw written value.
             if (self.rtc.enabled) {
                 switch (reg) {

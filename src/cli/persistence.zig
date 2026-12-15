@@ -23,14 +23,14 @@ pub fn load(io: std.Io, arena: std.mem.Allocator, core: *miyu.Core, path: []cons
 // Unmarked GBA carts start in the lazy `.auto` state. When an existing battery
 // image is loaded before the game touches a save register, its length is the
 // only clue; adopt the matching chip so the file can be restored (and rewritten
-// in the selected trailer format). Ambiguous 64 KiB images pick Flash64; pass
+// with the standard trailer). Ambiguous 64 KiB images pick Flash64; pass
 // --save-kind sram64 for a 64 KiB SRAM cart.
 fn inferUnmarkedSaveKind(core: *miyu.Core, data_len: usize) void {
     switch (core.*) {
         .gb => {},
         .gba => |*m| {
             if (m.bus.save.kind != .auto) return;
-            const rtc_sizes = [_]usize{ 0, if (m.bus.rtc.enabled) 16 else 0, if (m.bus.rtc.enabled) 24 else 0 };
+            const rtc_sizes = [_]usize{ 0, if (m.bus.rtc.enabled) 16 else 0 };
             const candidates = [_]struct { len: usize, kind: @TypeOf(m.bus.save.kind) }{
                 .{ .len = 512, .kind = .eeprom512 },
                 .{ .len = 8192, .kind = .eeprom8k },
@@ -50,21 +50,19 @@ fn inferUnmarkedSaveKind(core: *miyu.Core, data_len: usize) void {
     }
 }
 
-/// Replace the battery image at `path`. `loaded_size` guards against a save type
-/// that changed after the original file was read; a mismatch fails before the
-/// file is touched.
-pub fn save(io: std.Io, arena: std.mem.Allocator, core: *miyu.Core, path: []const u8, loaded_size: ?usize, now: i64, format: miyu.RtcSaveFormat) !void {
-    const size = core.saveSizeFor(format);
-    // A later DMA probe can contradict the size inferred from the original save.
-    // A legacy RTC trailer may be rewritten as an mGBA trailer (or vice versa),
-    // so either known clock-trailer size is acceptable as the loaded size.
+/// Replace battery image at `path`. `loaded_size` guards against save type
+/// that changed after original file was read; mismatch fails before file touched.
+pub fn save(io: std.Io, arena: std.mem.Allocator, core: *miyu.Core, path: []const u8, loaded_size: ?usize, now: i64) !void {
+    const size = core.saveSize();
+    // Later DMA probe can contradict size inferred from original save.
+    // Only standard image size accepted for size guard.
     if (loaded_size) |original| {
-        if (original != core.saveSizeFor(.mgba) and original != core.saveSizeFor(.miyu)) return error.InvalidSaveSize;
+        if (original != core.saveSize()) return error.InvalidSaveSize;
     }
     if (size == 0) return;
     const data = try arena.alloc(u8, size);
     defer arena.free(data);
-    try core.writeSaveFormat(data, now, format);
+    try core.writeSave(data, now);
     try writeAtomic(io, path, data);
 }
 

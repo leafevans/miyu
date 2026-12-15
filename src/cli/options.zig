@@ -20,7 +20,6 @@ pub const Options = struct {
     state_in: ?[]const u8 = null,
     state_out: ?[]const u8 = null,
     kind: ?miyu.Core.SaveKind = null,
-    save_format: miyu.RtcSaveFormat = .mgba,
     rtc_time: ?i64 = null,
     tilt: ?[2]u16 = null,
     gyro: ?u16 = null,
@@ -33,7 +32,7 @@ pub const Options = struct {
     gdb_port: ?u16 = null,
     config_path: ?[]const u8 = null,
 
-    pub const usage = "miyu [--bios FILE] [--patch FILE] [--card FILE] [--mapper TYPE] [--import-save FILE] [--export-save FILE.sps|FILE.gsv] [--input FRAME:KEYS,...] [--save FILE] [--save-format mgba|miyu] [--state-in FILE] [--state-out FILE] [--save-kind TYPE] [--rtc-time UNIX] [--tilt X,Y] [--gyro RATE] [--solar LEVEL] [--palette NAME] [--wav FILE] [--avi FILE] [--script FILE] [--cheats FILE] [--gdb PORT] [--config FILE] gb|gbc|gbc_auto|sgb|sgb2|gba ROM [frames] [output.ppm]\n";
+    pub const usage = "miyu [--bios FILE] [--patch FILE] [--card FILE] [--mapper TYPE] [--import-save FILE] [--export-save FILE.sps|FILE.gsv] [--input FRAME:KEYS,...] [--save FILE] [--state-in FILE] [--state-out FILE] [--save-kind TYPE] [--rtc-time UNIX] [--tilt X,Y] [--gyro RATE] [--solar LEVEL] [--palette NAME] [--wav FILE] [--avi FILE] [--script FILE] [--cheats FILE] [--gdb PORT] [--config FILE] gb|gbc|gbc_auto|sgb|sgb2|gba ROM [frames] [output.ppm]\n";
 
     /// Parse `args` (including argv[0]) and validate model/path constraints.
     pub fn parse(args: []const []const u8) !Options {
@@ -65,8 +64,6 @@ pub const Options = struct {
                 opts.state_out = value;
             } else if (std.mem.eql(u8, option, "--save-kind")) {
                 opts.kind = std.meta.stringToEnum(miyu.Core.SaveKind, value) orelse return error.InvalidSaveKind;
-            } else if (std.mem.eql(u8, option, "--save-format")) {
-                opts.save_format = std.meta.stringToEnum(miyu.RtcSaveFormat, value) orelse return error.InvalidSaveFormat;
             } else if (std.mem.eql(u8, option, "--rtc-time")) {
                 opts.rtc_time = std.fmt.parseInt(i64, value, 10) catch return error.InvalidRtcTime;
             } else if (std.mem.eql(u8, option, "--tilt")) {
@@ -190,13 +187,6 @@ test "parse --cheats and --gdb, rejecting bad ports and GB targets" {
     try std.testing.expectError(error.InvalidGdbPort, Options.parse(&zero));
     const gb = [_][]const u8{ "miyu", "--gdb", "2345", "gb", "rom.gb" };
     try std.testing.expectError(error.GdbRequiresGba, Options.parse(&gb));
-}
-
-test "parse --save-format and reject unknown formats" {
-    const legacy = [_][]const u8{ "miyu", "--save-format", "miyu", "gb", "rom.gb" };
-    try expect(miyu.RtcSaveFormat.miyu, (try Options.parse(&legacy)).save_format);
-    const bad = [_][]const u8{ "miyu", "--save-format", "vba", "gb", "rom.gb" };
-    try std.testing.expectError(error.InvalidSaveFormat, Options.parse(&bad));
 }
 
 test "cheat files require GBA" {

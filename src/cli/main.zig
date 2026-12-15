@@ -35,7 +35,6 @@ pub fn main(init: std.process.Init) !void {
     const wav_path = opts.wav_path;
     const avi_path = opts.avi_path;
     const script_path = opts.script_path;
-    const save_format = opts.save_format;
     const cheats_path = opts.cheats_path;
     const gdb_port = opts.gdb_port;
     const config_path = opts.config_path;
@@ -192,7 +191,7 @@ pub fn main(init: std.process.Init) !void {
         const encoded = try miyu.SharkPort.encode(arena, format, rom, core.gba.bus.save.bytes());
         try persistence.writeAtomic(init.io, path, encoded);
     }
-    if (save_path) |path| try persistence.save(init.io, arena, core, path, loaded_size, host_now, save_format);
+    if (save_path) |path| try persistence.save(init.io, arena, core, path, loaded_size, host_now);
     if (state_out) |path| {
         const data = try core.saveState(arena);
         defer arena.free(data);

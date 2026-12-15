@@ -15,16 +15,11 @@ const ctrl_reg = 0x080000c8;
 // CPU cycles per second at 16.777216 MHz.
 const hz = 1 << 24;
 
-/// mGBA-compatible battery trailer bytes: seven BCD calendar fields, control
-/// register and u64 LE Unix time of last update.
-pub const mgba_save_size: usize = 16;
-/// Legacy Miyu trailer bytes: magic, status, seven binary date fields,
-/// sub-second fraction and Unix timestamp.
-pub const miyu_save_size: usize = 24;
-/// Default trailer size written by `save` and expected by `Core.saveSize`.
-pub const save_size: usize = mgba_save_size;
-/// Selects trailer layout written by `saveFormat`.
-pub const SaveFormat = enum { mgba, miyu };
+/// Battery trailer bytes: seven BCD calendar fields, control register and
+/// u64 LE Unix time of last update.
+pub const trailer_size: usize = 16;
+/// Trailer size written by `save` and expected by `Core.saveSize`.
+pub const save_size: usize = trailer_size;
 
 /// Set when ROM contains SIIRTC_V marker.
 enabled: bool = false,
@@ -267,58 +262,26 @@ fn advance(self: *Self, seconds: u64) void {
     c[2] = @intCast(day);
 }
 
-/// Writes battery-backed state into caller-owned `out` buffer using default
-/// (mGBA-compatible) layout.
+/// Writes battery-backed state into caller-owned `out` buffer, which must hold
+/// `trailer_size` bytes: seven BCD clock fields (24-hour), control register
+/// and `now` as last-latch timestamp. Protocol state not saved.
 pub fn save(self: *const Self, out: []u8, now: i64) void {
-    self.saveFormat(out, now, .mgba);
+    for (self.clock, 0..) |n, i| out[i] = bcd(n);
+    out[7] = self.status;
+    std.mem.writeInt(u64, out[8..16], @intCast(@max(now, 0)), .little);
 }
 
-/// Writes trailer in selected layout; `out` must hold `mgba_save_size` bytes
-/// for `.mgba` or `miyu_save_size` for `.miyu`. mGBA trailers hold seven BCD
-/// clock fields (24-hour), control register and `now` as last-latch timestamp.
-/// Legacy Miyu trailers hold "RTC1" magic, status, binary fields, fraction and
-/// signed `now`. Protocol state not saved.
-pub fn saveFormat(self: *const Self, out: []u8, now: i64, format: SaveFormat) void {
-    switch (format) {
-        .mgba => {
-            for (self.clock, 0..) |n, i| out[i] = bcd(n);
-            out[7] = self.status;
-            std.mem.writeInt(u64, out[8..16], @intCast(@max(now, 0)), .little);
-        },
-        .miyu => {
-            @memcpy(out[0..4], "RTC1");
-            out[4] = self.status;
-            @memcpy(out[5..12], &self.clock);
-            std.mem.writeInt(u32, out[12..16], self.fraction, .little);
-            std.mem.writeInt(i64, out[16..24], now, .little);
-        },
-    }
-}
-
-/// Restores trailer in either layout and fast-forwards clock from saved
-/// timestamp to `now`. Ignores backward timestamps. mGBA trailers honor control
-/// register unless it's 0x01 filler (older FlashGBX), keeping current status.
-/// Sub-second fraction resets to zero. Returns `error.InvalidRtc` for bad length,
-/// magic, fraction or out-of-range date, leaving clock untouched.
+/// Restores a `trailer_size`-byte trailer and fast-forwards the clock from the
+/// saved timestamp to `now`. Ignores backward timestamps. The control register
+/// is honored unless it is 0x01 filler (older FlashGBX), which keeps the
+/// current status. Sub-second fraction resets to zero. Returns
+/// `error.InvalidRtc` for a bad length or out-of-range field, leaving the clock
+/// untouched.
 pub fn load(self: *Self, data: []const u8, now: i64) !void {
-    if (data.len == mgba_save_size) return self.loadMgba(data, now);
-    if (data.len == miyu_save_size) return self.loadMiyu(data, now);
-    return error.InvalidRtc;
-}
-
-fn loadMiyu(self: *Self, data: []const u8, now: i64) !void {
-    if (!std.mem.eql(u8, data[0..4], "RTC1")) return error.InvalidRtc;
-    const fraction = std.mem.readInt(u32, data[12..16], .little);
-    if (fraction >= hz or !valid(data[5..12].*)) return error.InvalidRtc;
-    const saved = std.mem.readInt(i64, data[16..24], .little);
-    self.* = .{ .enabled = self.enabled, .clock = data[5..12].*, .status = data[4], .fraction = fraction };
-    if (now > saved) self.advance(@intCast(@as(i128, now) - saved));
-}
-
-fn loadMgba(self: *Self, data: []const u8, now: i64) !void {
+    if (data.len != trailer_size) return error.InvalidRtc;
     const control = data[7];
     // Older FlashGBX sets the control byte to 0x01 instead of the control flag;
-    // since bit 0 is invalid on hardware, mGBA treats it as filler.
+    // since bit 0 is invalid on hardware, it is treated as filler.
     const status: u8 = if (control != 1) control else self.status;
     var c: [7]u8 = undefined;
     for (data[0..7], 0..) |raw, i| {
@@ -443,25 +406,7 @@ test "status reset, PM, invalid BCD and aborted writes" {
     for ([_]u8{ 0x13, 0x30, 0x45 }) |v| try std.testing.expectEqual(v, receive(&rtc));
 }
 
-test "legacy Miyu trailer preserves fractions, handles time rollback and rejects corruption" {
-    var rtc: Self = .{ .enabled = true, .clock = .{ 99, 12, 31, 4, 23, 59, 59 }, .fraction = 42 };
-    var data: [miyu_save_size]u8 = undefined;
-    rtc.saveFormat(&data, 100, .miyu);
-    try std.testing.expectEqualSlices(u8, "RTC1", data[0..4]);
-    try rtc.load(&data, 101);
-    try std.testing.expectEqual([7]u8{ 0, 1, 1, 5, 0, 0, 0 }, rtc.clock);
-    try std.testing.expectEqual(42, rtc.fraction);
-    try rtc.load(&data, 90);
-    try std.testing.expectEqual(99, rtc.clock[0]);
-    try std.testing.expectError(error.InvalidRtc, rtc.load(data[0..10], 100));
-    data[6] = 13;
-    try std.testing.expectError(error.InvalidRtc, rtc.load(&data, 110));
-    try std.testing.expectEqual(12, rtc.clock[1]);
-    data[0] = 'X';
-    try std.testing.expectError(error.InvalidRtc, rtc.load(&data, 110));
-}
-
-test "mGBA trailer loads BCD time, control and fast-forwards from lastLatch" {
+test "RTC trailer loads BCD time, control and fast-forwards from lastLatch" {
     // 2023-11-14 22:13:20 UTC, Tuesday; last latched at 1_700_000_000.
     var trailer = [_]u8{ 0x23, 0x11, 0x14, 0x02, 0x22, 0x13, 0x20, 0x40 } ++
         @as([8]u8, @bitCast(@as(u64, 1_700_000_000)));
@@ -500,7 +445,7 @@ test "mGBA trailer loads BCD time, control and fast-forwards from lastLatch" {
     try std.testing.expectEqual([7]u8{ 23, 11, 14, 2, 22, 13, 20 }, rtc.clock);
 }
 
-test "mGBA default trailer writes BCD clock, control and lastLatch" {
+test "RTC trailer writes BCD clock, control and lastLatch" {
     var rtc: Self = .{ .enabled = true, .clock = .{ 99, 12, 31, 4, 23, 59, 59 }, .fraction = 42 };
     var data: [save_size]u8 = undefined;
     try std.testing.expectEqual(@as(usize, 16), data.len);
@@ -509,12 +454,7 @@ test "mGBA default trailer writes BCD clock, control and lastLatch" {
     try rtc.load(&data, 101);
     try std.testing.expectEqual([7]u8{ 0, 1, 1, 5, 0, 0, 0 }, rtc.clock);
     try std.testing.expectEqual(@as(u32, 0), rtc.fraction);
-    // The legacy layout remains byte-for-byte available for round-trips.
-    var legacy: [miyu_save_size]u8 = undefined;
-    rtc.clock = .{ 23, 11, 14, 2, 22, 13, 20 };
-    rtc.fraction = 7;
-    rtc.saveFormat(&legacy, 1_700_000_000, .miyu);
-    try rtc.load(&legacy, 1_700_000_000);
-    try std.testing.expectEqual([7]u8{ 23, 11, 14, 2, 22, 13, 20 }, rtc.clock);
-    try std.testing.expectEqual(@as(u32, 7), rtc.fraction);
+    // Only the 16-byte trailer is accepted; any other length is rejected.
+    try std.testing.expectError(error.InvalidRtc, rtc.load(data[0..15], 1_700_000_000));
+    try std.testing.expectError(error.InvalidRtc, rtc.load(data[0..8], 1_700_000_000));
 }

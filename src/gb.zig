@@ -228,29 +228,19 @@ pub fn flashSize(self: *const Self) usize {
     return if (self.mapper == .mbc6) maps.flash_size else 0;
 }
 
-/// Trailer layouts written by `writeClockFormat`; `.mgba` is the default.
-pub const RtcSaveFormat = @import("gb/rtc.zig").SaveFormat;
-
-/// Serialises the cartridge clock into caller-owned `out` using the default
-/// mGBA-compatible layout; `out` must hold `clockSize()` bytes. `now` is Unix
-/// seconds and is stored for the next load. HuC3 and TAMA5 keep their existing
-/// 136/40-byte packed clock images in both layouts.
+/// Serialises the cartridge clock into caller-owned `out`; `out` must hold
+/// `clockSize()` bytes. `now` is Unix seconds and is stored for the next load.
+/// MBC3 timer boards write the 48-byte trailer; HuC3 and TAMA5 keep their
+/// existing 40/136-byte packed clock images.
 pub fn writeClock(self: *const Self, out: []u8, now: i64) void {
-    self.writeClockFormat(out, now, .mgba);
-}
-
-/// Serialises the clock in the selected layout; `out` must hold
-/// `clockSizeFor(format)` bytes.
-pub fn writeClockFormat(self: *const Self, out: []u8, now: i64, format: RtcSaveFormat) void {
     if (self.mapper == .huc3 or self.mapper == .tama5) return self.clock_mapper.save(out, now);
-    self.rtc.saveFormat(out, now, format);
+    self.rtc.save(out, now);
 }
 
-/// Restores a clock image from `writeClock`/`writeClockFormat`, advancing the
-/// RTC by the seconds since the stored timestamp. Both the mGBA and legacy
-/// Miyu MBC3 trailers are accepted and selected by length; HuC3/TAMA5 images
-/// keep their exact existing sizes. Errors `InvalidClock` on bad length,
-/// signature, register field or cycle count.
+/// Restores a clock image written by `writeClock`, advancing the RTC by the
+/// seconds since the stored timestamp. Only the 48-byte MBC3 trailer is
+/// accepted; HuC3/TAMA5 images keep their exact existing sizes. Errors
+/// `InvalidClock` on bad length or register field.
 pub fn loadClock(self: *Self, data: []const u8, now: i64) !void {
     if (self.mapper == .huc3 or self.mapper == .tama5) {
         if (data.len != self.clock_mapper.saveSize() or !self.clock_mapper.load(data, now)) return error.InvalidClock;
@@ -260,20 +250,12 @@ pub fn loadClock(self: *Self, data: []const u8, now: i64) !void {
     try self.rtc.load(data, now);
 }
 
-/// Returns the byte count `writeClock` needs, or zero when the board has no clock.
+/// Returns the byte count `writeClock` needs: 48 for MBC3 timer boards, the
+/// packed image size for HuC3/TAMA5, or zero when the board has no clock.
 pub fn clockSize(self: *const Self) usize {
-    return self.clockSizeFor(.mgba);
-}
-
-/// Returns the byte count `writeClockFormat` needs for `format`, or zero when
-/// the board has no clock. HuC3 and TAMA5 use the same size for both formats.
-pub fn clockSizeFor(self: *const Self, format: RtcSaveFormat) usize {
     if (self.mapper == .huc3 or self.mapper == .tama5) return self.clock_mapper.saveSize();
     if (!self.hasClock()) return 0;
-    return switch (format) {
-        .mgba => @import("gb/rtc.zig").mgba_save_size,
-        .miyu => @import("gb/rtc.zig").miyu_save_size,
-    };
+    return @import("gb/rtc.zig").trailer_size;
 }
 
 /// Returns whether the mapper exposes an RTC (MBC3 timer carts, HuC3 or TAMA5).
