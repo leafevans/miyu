@@ -20,7 +20,7 @@ python tools/cinema.py .zig-cache/cinema/gba --bgr555
 
 `.zig-cache/cinema` is a local fixture cache for ROMs and PNG baselines; pass any ROM/fixture root explicitly (`*.gba` selects the GBA suite mode automatically). No ROMs or baselines are bundled.
 
-Latest (2026-12-15, direct test binaries): `test-core` **262/262**; aggregate **435/435** = 426 main + 2 suite + 7 CLI-option tests, passing in both Debug and ReleaseFast. (The Phase 1 cleanup removed the legacy RTC tests and the removed-option test; the CLI has 22 options.) Earlier ROM suites (not rerun after idle-loop skipping): Mooneye 99 passed / 14 unsupported; acceptance 66 / 9; Blargg 40 passed, 1 failed (`dmg_sound/10`), 0 timeouts; SameSuite 12 passed, 62 failed, 5 unsupported; GBA suite **6,990/6,998** excluding video tests (Timer count-up 935/936; SIO timing 4/4; Misc 5/12). Performance anchors are historical ([performance.md](performance.md)).
+Latest (2026-12-15, direct test binaries): `test-core` **262/262**; aggregate **436/436** = 427 main + 2 suite + 7 CLI-option tests, passing in both Debug and ReleaseFast. (The Phase 1 cleanup removed the legacy RTC tests and the removed-option test; the CLI has 22 options.) GBA cinema image regression passed 3/3 with idle-loop skipping enabled. Earlier unit/ROM suites (not rerun after idle-loop skipping): Mooneye 99 passed / 14 unsupported; acceptance 66 / 9; Blargg 40 passed, 1 failed (`dmg_sound/10`), 0 timeouts; SameSuite 12 passed, 62 failed, 5 unsupported; GBA suite **6,990/6,998** excluding video tests (Timer count-up 935/936; SIO timing 4/4; Misc 5/12). Performance anchors are historical ([performance.md](performance.md)).
 
 ## Snapshots (v20)
 

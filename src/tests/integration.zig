@@ -665,3 +665,29 @@ test "GBA idle detection rejects IO polling and changing-register loops" {
         try std.testing.expect(!core.gba.bus.halted);
     }
 }
+
+test "GBA idle-loop HALT wakes on a timer IRQ and resumes the loop" {
+    const a = std.testing.allocator;
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    var rom: [0x10]u8 = @splat(0);
+    std.mem.writeInt(u32, rom[0..4], 0xEAFFFFFE, .little); // b .
+    try core.initInto(.gba, &rom, null);
+    const bus = &core.gba.bus;
+    bus.write32(0x03007ffc, 0x03000000); // HLE IRQ handler pointer
+    bus.write32(0x03000000, 0xE3A00404); // mov r0,#0x04000000
+    bus.write32(0x03000004, 0xE3A01008); // mov r1,#8
+    bus.write32(0x03000008, 0xE5C01202); // strb r1,[r0,#0x202] (ack timer IRQ)
+    bus.write32(0x0300000c, 0xE3A02402); // mov r2,#0x02000000
+    bus.write32(0x03000010, 0xE3A0305A); // mov r3,#0x5a
+    bus.write32(0x03000014, 0xE5823000); // str r3,[r2]
+    bus.write32(0x03000018, 0xE12FFF1E); // bx lr
+    bus.write16(0x04000200, 8); // IE: timer 0
+    bus.write16(0x04000208, 1); // IME
+    bus.write32(0x04000100, 0x00c0fc00); // timer 0 reload, enable, IRQ
+    core.setIdleLoop(0x08000000);
+    try std.testing.expectEqual(@as(u8, 0), bus.ewram[0]);
+    _ = try core.runFrame();
+    try std.testing.expectEqual(@as(u8, 0x5a), bus.ewram[0]);
+    try std.testing.expect(bus.idle.halts >= 2);
+}
