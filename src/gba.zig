@@ -89,8 +89,8 @@ const blank: Self = .{ .rom = &.{}, .save = .{}, .rtc = .{} };
 
 pub noinline fn initInto(self: *Self, rom: []const u8) !void {
     if (rom.len < 4 or rom.len > 0x4000000) return error.InvalidRom;
-    // Copy the defaults from static storage; a giant struct literal would
-    // allocate another ~710 KiB temporary in the caller's stack frame.
+    // Copy defaults from static storage; a giant struct literal would add
+    // another ~710 KiB temporary to the caller's stack frame.
     self.* = blank;
     self.rom = rom;
     self.save = .init(rom);
@@ -99,8 +99,8 @@ pub noinline fn initInto(self: *Self, rom: []const u8) !void {
     if (self.vfame == null) self.multicart = Multicart.detect(rom);
     const override = if (rom.len >= 0xb0) overrides.find(rom) else null;
     // The Pokémon-hack heuristic runs before the static table, so a hack
-    // that keeps the Ruby game code (AXVE) still gets the hack fallback instead
-    // of the retail entry. Known retail CRCs return false and use the table.
+    // keeping the Ruby code (AXVE) still gets the hack fallback, not the
+    // retail entry. Known retail CRCs return false and use the table.
     const pokemon_hack = overrides.isPokemonHack(rom);
     if (override) |o| {
         self.save.kind = switch (o.save) {
@@ -109,9 +109,9 @@ pub noinline fn initInto(self: *Self, rom: []const u8) !void {
             .sram => .sram,
             .flash64 => .flash64,
             .flash128 => .flash128,
-            // The EEPROM part is 8 KiB. Do not leave
-            // these titles on the provisional 512 B kind: a game that never
-            // touches a high block would otherwise keep a 512 B battery.
+            // EEPROM part is 8 KiB. Don't leave these titles on the
+            // provisional 512 B kind: a game that never hits a high block
+            // would otherwise keep a 512 B battery.
             .eeprom8k => .eeprom8k,
         };
         if (o.hardware.rtc) self.rtc.enabled = true;
@@ -126,8 +126,7 @@ pub noinline fn initInto(self: *Self, rom: []const u8) !void {
         self.rtc.enabled = true;
         self.vba_bug_compat = true;
     } else if (override == null) {
-        // Remaining table fallback: Classic NES Series IDs starting with
-        // F use 8 KiB EEPROM.
+        // Table fallback: Classic NES Series IDs starting with F use 8 KiB EEPROM.
         if (rom.len >= 0xb0 and rom[0xac] == 'F') self.save.kind = .eeprom8k;
     }
     const ereader_id = rom.len >= 0xb0 and (std.mem.eql(u8, rom[0xac..0xb0], "PEAJ") or
@@ -138,7 +137,7 @@ pub noinline fn initInto(self: *Self, rom: []const u8) !void {
         EReader.calibrate(self.save.bytes());
     }
     if (self.multicart != null) {
-        // Force SRAM and disconnect GPIO for these bootleg boards.
+        // Force SRAM and disconnect GPIO on these bootleg boards.
         self.save.kind = .sram;
         self.rtc.enabled = false;
         self.gpio.solar = false;
@@ -151,6 +150,7 @@ pub noinline fn initInto(self: *Self, rom: []const u8) !void {
     for ([_]usize{ 0x21, 0x27, 0x31, 0x37, 0x300 }) |i| self.io[i] = 1;
     self.setKeys(0);
 }
+
 fn half(data: []const u8, i: usize) u16 {
     return data[i] | (@as(u16, data[i + 1]) << 8);
 }
@@ -177,6 +177,10 @@ inline fn romByte(self: *const Self, addr: u32) ?u8 {
 /// raises IRQ12.
 pub fn setKeys(self: *Self, keys: u16) void {
     self.keypad.setKeys(&self.io, keys);
+    if (self.idle.pollsKeypad()) {
+        self.halted = false;
+        self.idle.wake();
+    }
 }
 
 fn videoOffset(self: *Self, addr: u32) ?usize {
@@ -514,6 +518,7 @@ pub fn servicePending(self: *Self, cpu: anytype) !?u8 {
     if (self.irq_delay > 2 or (self.irq_delay != 0 and !timer_irq)) return null;
     const waking = self.halted;
     self.halted = false;
+    self.idle.wake();
     if (flags == 0) {
         self.irq_delay = 7;
         return if (waking and self.wait_mask != null) 1 else null;
@@ -930,6 +935,10 @@ inline fn advance(self: *Self, cycles: u8) void {
     if (self.dot < 1232) return;
     self.dot -= 1232;
     self.io[6] = (self.io[6] + 1) % 228;
+    if (self.idle.pollsVcount()) {
+        self.halted = false;
+        self.idle.wake();
+    }
     self.io[4] &= 0xfd;
     self.compareLine();
     if (self.io[6] == 0) {

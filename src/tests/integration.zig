@@ -632,9 +632,9 @@ test "GBA explicit idleLoop override halts and survives reset" {
     try std.testing.expect(core.gba.bus.idle.halts > 0);
 }
 
-test "GBA idle detection rejects IO polling and changing-register loops" {
+test "GBA idle detection rejects unsafe IO polling and changing-register loops" {
     const a = std.testing.allocator;
-    // Thumb IO read loop: ldr r0,=0x04000006; ldrh r1,[r0]; b 0x0A
+    // Thumb IO read loop outside the polling whitelist: timer 0 counter.
     {
         const core = try a.create(Core);
         defer a.destroy(core);
@@ -643,7 +643,7 @@ test "GBA idle detection rejects IO polling and changing-register loops" {
         putThumb(&rom, 0x08, 0x4802);
         putThumb(&rom, 0x0A, 0x8801);
         putThumb(&rom, 0x0C, 0xE7FD);
-        std.mem.writeInt(u32, rom[0x14..][0..4], 0x04000006, .little);
+        std.mem.writeInt(u32, rom[0x14..][0..4], 0x04000100, .little);
         try core.initInto(.gba, &rom, null);
         _ = try core.runFrame();
         try std.testing.expectEqual(@as(u32, 0xffffffff), core.gba.bus.idle.loop_addr);
@@ -664,6 +664,63 @@ test "GBA idle detection rejects IO polling and changing-register loops" {
         try std.testing.expectEqual(@as(u64, 0), core.gba.bus.idle.halts);
         try std.testing.expect(!core.gba.bus.halted);
     }
+}
+
+test "GBA idle-loop skips VCOUNT polling until VBlank and resumes" {
+    const a = std.testing.allocator;
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    var rom: [0x200]u8 = @splat(0);
+    putThumbEntry(&rom);
+    // r0 = 0x04000006, r1 = 0x03000000; poll VCOUNT until > 0x9F, then store 0x5A.
+    putThumb(&rom, 0x08, 0x4804); // ldr r0,[pc,#16] -> 0x1C
+    putThumb(&rom, 0x0A, 0x4905); // ldr r1,[pc,#20] -> 0x20
+    putThumb(&rom, 0x0C, 0x8802); // loop: ldrh r2,[r0]
+    putThumb(&rom, 0x0E, 0x2A9F); // cmp r2,#0x9F
+    putThumb(&rom, 0x10, 0xD801); // bhi 0x16
+    putThumb(&rom, 0x12, 0xE7FB); // b 0x0C
+    putThumb(&rom, 0x14, 0x46C0); // nop
+    putThumb(&rom, 0x16, 0x235A); // movs r3,#0x5A
+    putThumb(&rom, 0x18, 0x600B); // str r3,[r1]
+    putThumb(&rom, 0x1A, 0xE7FE); // b .
+    std.mem.writeInt(u32, rom[0x1C..][0..4], 0x04000006, .little);
+    std.mem.writeInt(u32, rom[0x20..][0..4], 0x03000000, .little);
+    try core.initInto(.gba, &rom, null);
+    _ = try core.runFrame();
+    try std.testing.expectEqual(@as(u32, 0x0800000C), core.gba.bus.idle.loop_addr);
+    try std.testing.expect(core.gba.bus.idle.poll_vcount);
+    try std.testing.expect(core.gba.bus.idle.halts > 0);
+    try std.testing.expectEqual(@as(u8, 0x5A), core.gba.bus.iwram[0]);
+}
+
+test "GBA idle-loop skips KEYINPUT polling and wakes on setKeys" {
+    const a = std.testing.allocator;
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    var rom: [0x200]u8 = @splat(0);
+    putThumbEntry(&rom);
+    // Wait until KEYINPUT low byte != 0xFF (A pressed), then store 0x5A.
+    putThumb(&rom, 0x08, 0x4804); // ldr r0,[pc,#16] -> 0x1C
+    putThumb(&rom, 0x0A, 0x4905); // ldr r1,[pc,#20] -> 0x20
+    putThumb(&rom, 0x0C, 0x7802); // loop: ldrb r2,[r0]
+    putThumb(&rom, 0x0E, 0x2AFF); // cmp r2,#0xFF
+    putThumb(&rom, 0x10, 0xD0FC); // beq 0x0C
+    putThumb(&rom, 0x12, 0x235A); // movs r3,#0x5A
+    putThumb(&rom, 0x14, 0x600B); // str r3,[r1]
+    putThumb(&rom, 0x16, 0xE7FE); // b .
+    putThumb(&rom, 0x18, 0x46C0); // nop
+    std.mem.writeInt(u32, rom[0x1C..][0..4], 0x04000130, .little);
+    std.mem.writeInt(u32, rom[0x20..][0..4], 0x03000000, .little);
+    try core.initInto(.gba, &rom, null);
+    _ = try core.runFrame();
+    try std.testing.expectEqual(@as(u32, 0x0800000C), core.gba.bus.idle.loop_addr);
+    try std.testing.expect(core.gba.bus.idle.poll_keypad);
+    try std.testing.expect(core.gba.bus.idle.halts > 0);
+    try std.testing.expectEqual(@as(u8, 0), core.gba.bus.iwram[0]);
+    core.setKeys(1);
+    try std.testing.expect(!core.gba.bus.halted);
+    _ = try core.runFrame();
+    try std.testing.expectEqual(@as(u8, 0x5A), core.gba.bus.iwram[0]);
 }
 
 test "GBA idle-loop HALT wakes on a timer IRQ and resumes the loop" {
