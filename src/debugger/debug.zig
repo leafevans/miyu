@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Non-invasive debugger: breakpoints match logical PC, not bank/ISA. Trace
 //! entries describe the next fetch, not retirement — an interrupt or idle cycle
-//! can replace the displayed instruction. The core is borrowed and outlives
-//! the debugger.
+//! can replace the shown instruction. Core is borrowed, outlives the debugger.
 const std = @import("std");
 const Core = @import("../core.zig").Core;
 const Symbols = @import("symbols.zig").Symbols;
 const Self = @This();
 
 core: *Core,
-/// Optional ELF symbol table borrowed from the caller.
+/// Optional ELF symbol table, borrowed.
 symbols: ?*const Symbols = null,
 points: [32]u32 = undefined,
 count: usize = 0,
@@ -21,23 +20,22 @@ watch_hit: ?u32 = null,
 
 pub const max_watchpoints = 16;
 pub const max_watch_bytes = 32;
-/// A contiguous byte range sampled at instruction boundaries. Detects changes
-/// made by a step; transient accesses restored within the same instruction
-/// aren't observable.
+/// Contiguous byte range sampled at instruction boundaries. Detects changes
+/// made by a step; accesses restored within the same instruction aren't seen.
 pub const Watchpoint = struct { address: u32, length: u8 };
 
-/// Debugger over a borrowed core; the caller owns the core and keeps it alive.
+/// Debugger over a borrowed core; caller owns the core and keeps it alive.
 pub fn init(core: *Core) Self {
     return .{ .core = core };
 }
 
-/// Attaches an ELF symbol table for trace/disassembly lookup; borrowed, caller
+/// Attaches a borrowed ELF symbol table for trace/disassembly lookup; caller
 /// keeps it alive.
 pub fn setSymbols(self: *Self, symbols: ?*const Symbols) void {
     self.symbols = symbols;
 }
 
-/// Returns the symbol name covering `addr`, if any.
+/// Symbol name covering `addr`, if any.
 pub fn symbolAt(self: *const Self, addr: u32) ?[]const u8 {
     const symbols = self.symbols orelse return null;
     return symbols.nameAt(addr);
@@ -49,8 +47,7 @@ pub const Registers = union(enum) {
     gba: @import("../cpu/arm.zig"),
 };
 
-/// Returns a snapshot of the active CPU's registers by value; no reference into
-/// the core is kept.
+/// Snapshot of the active CPU's registers by value; no reference into the core.
 pub fn registers(self: *const Self) Registers {
     return switch (self.core.*) {
         .gb => |*m| .{ .gb = m.cpu },
@@ -58,8 +55,127 @@ pub fn registers(self: *const Self) Registers {
     };
 }
 
-/// Current CPU byte map, including GB access restrictions and 16-bit wrap.
-/// Avoid GBA halfword reads: those can clock EEPROM or access RTC GPIO.
+fn eqName(a: []const u8, b: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(a, b);
+}
+
+fn gbaRegisterIndex(name: []const u8) ?u8 {
+    if (name.len >= 2 and (name[0] == 'r' or name[0] == 'R')) {
+        const register_index = std.fmt.parseInt(u8, name[1..], 10) catch return null;
+        return if (register_index <= 15) register_index else null;
+    }
+    if (eqName(name, "sp")) return 13;
+    if (eqName(name, "lr")) return 14;
+    if (eqName(name, "pc")) return 15;
+    if (eqName(name, "ip")) return 12;
+    return null;
+}
+
+/// Reads a named CPU register (ARM r0-r15/ip/sp/lr/pc/cpsr; SM83
+/// a/b/c/d/e/f/h/l/af/bc/de/hl/pc/sp), ASCII case-insensitive.
+pub fn readRegister(self: *const Self, name: []const u8) ?i32 {
+    switch (self.core.*) {
+        .gba => |*m| {
+            if (gbaRegisterIndex(name)) |register_index| return @bitCast(m.cpu.r[register_index]);
+            if (eqName(name, "cpsr")) return @bitCast(m.cpu.cpsr);
+            return null;
+        },
+        .gb => |*m| {
+            const cpu = &m.cpu;
+            if (eqName(name, "a")) return cpu.a;
+            if (eqName(name, "f")) return cpu.f;
+            if (eqName(name, "b")) return @as(i32, @intCast(cpu.bc >> 8));
+            if (eqName(name, "c")) return @as(i32, @intCast(cpu.bc & 0xff));
+            if (eqName(name, "d")) return @as(i32, @intCast(cpu.de >> 8));
+            if (eqName(name, "e")) return @as(i32, @intCast(cpu.de & 0xff));
+            if (eqName(name, "h")) return @as(i32, @intCast(cpu.hl >> 8));
+            if (eqName(name, "l")) return @as(i32, @intCast(cpu.hl & 0xff));
+            if (eqName(name, "af")) return @intCast((@as(u32, cpu.a) << 8) | (cpu.f & 0xf0));
+            if (eqName(name, "bc")) return cpu.bc;
+            if (eqName(name, "de")) return cpu.de;
+            if (eqName(name, "hl")) return cpu.hl;
+            if (eqName(name, "pc")) return cpu.pc;
+            if (eqName(name, "sp")) return cpu.sp;
+            return null;
+        },
+    }
+}
+
+/// Writes a named CPU register; false for an unknown name. Values are masked
+/// like the hardware fields (8-bit SM83 registers, 16-bit pairs, CPSR as given).
+pub fn writeRegister(self: *Self, name: []const u8, value: i32) bool {
+    const raw: u32 = @bitCast(value);
+    switch (self.core.*) {
+        .gba => |*m| {
+            if (gbaRegisterIndex(name)) |register_index| {
+                m.cpu.r[register_index] = raw;
+                return true;
+            }
+            if (eqName(name, "cpsr")) {
+                m.cpu.cpsr = raw;
+                return true;
+            }
+            return false;
+        },
+        .gb => |*m| {
+            const cpu = &m.cpu;
+            if (eqName(name, "a")) {
+                cpu.a = @truncate(raw);
+                return true;
+            }
+            if (eqName(name, "f")) {
+                cpu.f = @truncate(raw & 0xf0);
+                return true;
+            }
+            if (eqName(name, "b") or eqName(name, "c")) {
+                cpu.bc = setPairByte(cpu.bc, eqName(name, "b"), raw);
+                return true;
+            }
+            if (eqName(name, "d") or eqName(name, "e")) {
+                cpu.de = setPairByte(cpu.de, eqName(name, "d"), raw);
+                return true;
+            }
+            if (eqName(name, "h") or eqName(name, "l")) {
+                cpu.hl = setPairByte(cpu.hl, eqName(name, "h"), raw);
+                return true;
+            }
+            if (eqName(name, "af")) {
+                cpu.a = @truncate(raw >> 8);
+                cpu.f = @truncate(raw & 0xf0);
+                return true;
+            }
+            if (eqName(name, "bc")) {
+                cpu.bc = @truncate(raw);
+                return true;
+            }
+            if (eqName(name, "de")) {
+                cpu.de = @truncate(raw);
+                return true;
+            }
+            if (eqName(name, "hl")) {
+                cpu.hl = @truncate(raw);
+                return true;
+            }
+            if (eqName(name, "pc")) {
+                cpu.pc = @truncate(raw);
+                return true;
+            }
+            if (eqName(name, "sp")) {
+                cpu.sp = @truncate(raw);
+                return true;
+            }
+            return false;
+        },
+    }
+}
+
+fn setPairByte(pair: u16, high: bool, value: u32) u16 {
+    const byte: u16 = @truncate(value);
+    return if (high) (pair & 0x00ff) | ((byte & 0xff) << 8) else (pair & 0xff00) | (byte & 0xff);
+}
+
+/// Current CPU byte map (GB access restrictions, 16-bit wrap). Avoid GBA
+/// halfword reads: they can clock EEPROM or RTC GPIO.
 pub fn peek(self: *const Self, addr: u32) u8 {
     return switch (self.core.*) {
         .gb => |*m| m.bus.read(@truncate(addr)),
@@ -67,8 +183,8 @@ pub fn peek(self: *const Self, addr: u32) u8 {
     };
 }
 
-/// Writes one byte through the CPU byte map. GBA IO and save accesses keep
-/// their normal side effects; this is a debugger poke, not a raw memory map.
+/// Writes one byte through the CPU byte map; GBA IO/save side effects apply.
+/// This is a debugger poke, not a raw memory write.
 pub fn poke(self: *Self, addr: u32, value: u8) void {
     switch (self.core.*) {
         .gb => |*m| m.bus.write(@truncate(addr), value),
@@ -81,10 +197,8 @@ fn index(self: *const Self, addr: u32) ?usize {
     return null;
 }
 
-/// Adds a logical PC breakpoint, ignoring duplicates. Returns
-/// `error.InvalidAddress` for GB addresses above 0xffff and
-/// `error.BreakpointsFull`
-/// once 32 entries are present.
+/// Adds a logical PC breakpoint, ignoring duplicates. Errors:
+/// `InvalidAddress` for GB addresses above 0xffff, `BreakpointsFull` at 32.
 pub fn addBreakpoint(self: *Self, addr: u32) !void {
     if (self.core.* == .gb and addr > 0xffff) return error.InvalidAddress;
     if (self.index(addr) != null) return;
@@ -93,8 +207,8 @@ pub fn addBreakpoint(self: *Self, addr: u32) !void {
     self.count += 1;
 }
 
-/// Removes a breakpoint and returns whether it was present. Removal swaps the
-/// last entry into the freed slot, so insertion order is not preserved.
+/// Removes a breakpoint, returning whether it was present. Swaps the last entry
+/// into the freed slot, so insertion order isn't preserved.
 pub fn removeBreakpoint(self: *Self, addr: u32) bool {
     const i = self.index(addr) orelse return false;
     self.count -= 1;
@@ -150,18 +264,17 @@ fn advance(self: *Self) !void {
 
 /// A debugger snapshot: register copies, elapsed dots and the next instruction.
 pub const Trace = struct {
-    /// Copy of the CPU registers at capture time.
+    /// CPU registers copied at capture time.
     regs: Registers,
-    /// Elapsed console dots at capture time: GB base clock or GBA clock.
+    /// Elapsed console dots at capture: GB base clock or GBA clock.
     cycles: u64,
     /// Disassembly of the next fetch; its text() borrows this field.
     instruction: Instruction,
-    /// ELF symbol containing the next fetch PC, when a symbol table is loaded.
+    /// ELF symbol containing the next fetch PC, if a symbol table is loaded.
     symbol: ?[]const u8 = null,
 };
 
-/// Returns the current registers, dot count and disassembly of the next fetch
-/// without stepping the core.
+/// Current registers, dot count and next-fetch disassembly without stepping.
 pub fn trace(self: *const Self) Trace {
     return .{
         .regs = self.registers(),
@@ -173,37 +286,37 @@ pub fn trace(self: *const Self) Trace {
     };
 }
 
-/// Steps once and returns the pre-step snapshot, ignoring a breakpoint at the
-/// current PC. Sets `watch_hit` when a change watchpoint fired. Errors from
-/// Core.step are propagated.
+/// Steps once, returning the pre-step snapshot and ignoring a breakpoint at the
+/// current PC. Sets `watch_hit` if a change watchpoint fired. Errors from
+/// Core.step propagate.
 pub fn step(self: *Self) !Trace {
     const before = self.trace();
     try self.advance();
     return before;
 }
 
-/// Outcome of run or runTraced: why it stopped, how many steps ran and the PC
-/// that was checked when it stopped.
+/// Outcome of run/runTraced: why it stopped, steps completed and the PC checked
+/// at the stop.
 pub const Stop = struct {
-    /// Breakpoint, change watchpoint or budget, whichever the check reached first.
+    /// Breakpoint, change watchpoint or budget, whichever was reached first.
     reason: enum { breakpoint, watchpoint, budget },
-    /// Number of completed Core.step calls in this run.
+    /// Completed Core.step calls in this run.
     steps: usize,
-    /// PC inspected at the stop; that instruction has not run yet.
+    /// PC inspected at the stop; that instruction hasn't run yet.
     pc: u32,
     /// First changed watched address when `reason == .watchpoint`.
     watch: ?u32 = null,
 };
 
-/// Runs until a breakpoint or until `budget` steps have run, without recording a
-/// trace. Shared semantics live in runTraced.
+/// Runs until a breakpoint or `budget` steps, without recording a trace. Shared
+/// semantics live in runTraced.
 pub fn run(self: *Self, budget: usize) !Stop {
     return self.runTraced(budget, &.{});
 }
 
-/// Records the first min(out.len, steps) snapshots; each step costs one unit
-/// even in HALT. A breakpoint wins ties with budget exhaustion. Entries past
-/// the stop stay untouched; step errors propagate.
+/// Records the first min(out.len, steps) snapshots (one unit per step, even in
+/// HALT). Breakpoints win ties with budget exhaustion; entries past the stop
+/// stay untouched; step errors propagate.
 pub fn runTraced(self: *Self, budget: usize, out: []Trace) !Stop {
     self.watch_hit = null;
     var n: usize = 0;
@@ -220,9 +333,9 @@ pub fn runTraced(self: *Self, budget: usize, out: []Trace) !Stop {
     }
 }
 
-/// One decoded instruction: fetch address, ISA, width and formatted text. The
-/// text buffer is inline, so a copied Instruction keeps its text; `text()`
-/// borrows the value and is invalidated on re-decode.
+/// One decoded instruction: fetch address, ISA, width and formatted text.
+/// The inline buffer survives copies; `text()` borrows the value and is
+/// invalidated on re-decode.
 pub const Instruction = struct {
     /// Logical decode address; GB addresses are masked to 16 bits.
     address: u32,
@@ -235,8 +348,7 @@ pub const Instruction = struct {
     buffer: [64]u8 = undefined,
     len: usize = 0,
 
-    /// Mnemonic and operands in the inline buffer; invalidated on re-decode or
-    /// destroy.
+    /// Mnemonic and operands; invalidated on re-decode or destroy.
     pub fn text(self: *const Instruction) []const u8 {
         return self.buffer[0..self.len];
     }
@@ -246,9 +358,9 @@ pub const Instruction = struct {
     }
 };
 
-/// Decodes in the current CPU mode: common loads, arithmetic and control flow;
-/// other encodings stay as data with their real width. Byte reads only, so GBA
-/// save/GPIO registers aren't clocked.
+/// Decodes one instruction in the current CPU mode: common loads, arithmetic
+/// and control flow; other encodings stay as data at their real width. Byte
+/// reads only (no save/GPIO clocking).
 pub fn disassemble(self: *const Self, addr: u32) Instruction {
     var ins: Instruction = switch (self.core.*) {
         .gb => .{ .address = addr & 0xffff, .isa = .sm83, .size = gbSize(self.peek(addr)) },

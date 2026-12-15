@@ -5,24 +5,24 @@
 //! `core.zig`). Host I/O and argument parsing live under `src/cli/` and are
 //! deliberately not re-exported here.
 const core = @import("core.zig");
+const build_options = @import("build_options");
 
 // Machine API, re-exported so embedders need a single import.
-/// Runtime machine union; construct it with `Core.init` or `Core.boot`.
+/// Runtime machine union; build with `Core.init` or `Core.boot`.
 pub const Core = core.Core;
-/// Four-tone DMG display palette accepted by `Core.setDmgPalette`.
+/// Four-tone DMG palette for `Core.setDmgPalette`.
 pub const DmgPalette = core.DmgPalette;
-/// Full twelve-color DMG palette set accepted by `Core.setDmgColors`.
+/// Full twelve-color DMG palette set for `Core.setDmgColors`.
 pub const DmgColors = core.DmgColors;
-/// Battle Chip Gate attachment protocol and flavor selection.
+/// Battle Chip Gate protocol and flavor selection.
 pub const BattleChip = core.BattleChip;
-/// Game Boy Player attachment protocol and rumble state.
+/// Game Boy Player protocol and rumble state.
 pub const GameBoyPlayer = core.GameBoyPlayer;
 /// Named DMG palette presets and a case-insensitive lookup.
 pub const dmgPresets = core.dmgPresets;
 pub const dmgPaletteByName = core.dmgPaletteByName;
-/// Hardware model passed at construction: `gb`, `gbc`, `gbc_auto` (CGB
-/// hardware that follows the cartridge header's CGB flag), `sgb` (DMG
-/// hardware plus the Super Game Boy ICD2) or `gba`.
+/// Model at construction: `gb`, `gbc`, `gbc_auto` (CGB hardware following the
+/// cart's CGB flag), `sgb` (DMG + Super Game Boy ICD2) or `gba`.
 pub const Model = core.Model;
 /// Borrowed pixels and dimensions of one displayed frame.
 pub const Frame = core.Frame;
@@ -30,15 +30,15 @@ pub const Frame = core.Frame;
 pub const GameBoy = core.GameBoy;
 /// GBA machine type as stored inside `Core`.
 pub const Advance = core.Advance;
-/// Cartridge mapper override accepted by `Core.initWithMapper`.
+/// Cartridge mapper override for `Core.initWithMapper`.
 pub const MapperKind = core.MapperKind;
 /// Size and MD5 check for boot firmware images.
 pub const knownFirmware = core.knownFirmware;
 
-// Optional features built on the machine API. Each one borrows a `Core`.
+// Optional features built on the machine API. Each borrows a `Core`.
 /// Two to four locally linked GBA systems sharing one cable clock.
 pub const Multiplayer = @import("features/multiplayer.zig");
-/// Import and export SharkPort SPS and GSV battery files.
+/// SharkPort SPS and GSV battery file import/export.
 pub const SharkPort = @import("format/sharkport.zig");
 /// e-Reader card and dot-code strip emulation.
 pub const EReader = @import("gba/ereader.zig").EReader;
@@ -64,10 +64,15 @@ pub const Symbols = @import("debugger/symbols.zig");
 pub const WavRecorder = @import("media/wav.zig").WavRecorder;
 /// Uncompressed 24-bit BGR video recorder with RIFF/AVI output.
 pub const AviRecorder = @import("media/avi.zig").AviRecorder;
-/// Transport-agnostic GDB Remote Serial Protocol stub and frame codec.
+/// Transport-agnostic GDB RSP stub and frame codec.
 pub const Gdb = @import("debugger/gdb.zig");
-/// Optional Lua 5.4 scripting host with emulator memory and frame hooks.
-pub const Script = @import("script/host.zig").Script;
+/// Whether this build includes the optional Lua 5.4 scripting host.
+pub const scripting_enabled = build_options.lua;
+/// Lua scripting host (or a disabled stub for `-Dlua=false`).
+pub const Script = if (build_options.lua)
+    @import("script/host.zig").Script
+else
+    @import("script/disabled.zig").Script;
 /// Sample rate of Miyu's PCM output and WAV recordings.
 pub const wavSampleRate = @import("media/wav.zig").sample_rate;
 /// Cheat code parsing and per-frame application.

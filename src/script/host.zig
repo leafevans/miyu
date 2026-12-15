@@ -14,8 +14,8 @@ pub const Script = struct {
     core: *Core,
     last_error: ?[]u8 = null,
 
-    /// Creates a Lua state, opens the standard libraries and registers the
-    /// `emu` table. The core is borrowed and must outlive the script.
+    /// Creates a Lua state, opens standard libraries and registers the `emu`
+    /// table. The core is borrowed and must outlive the script.
     pub fn init(core: *Core) !Script {
         const vm = lua.luaL_newstate() orelse return error.LuaInitFailed;
         errdefer lua.lua_close(vm);
@@ -59,8 +59,8 @@ pub const Script = struct {
         return error.LuaError;
     }
 
-    /// Compiles and executes a Lua chunk immediately. Top-level errors are
-    /// returned as `error.LuaError` with details in `lastError()`.
+    /// Compiles and runs a Lua chunk; top-level errors give `error.LuaError` with
+    /// details in `lastError()`.
     pub fn load(self: *Script, source: []const u8, name: []const u8) !void {
         self.clearError();
         const top = lua.lua_gettop(self.state);
@@ -71,9 +71,24 @@ pub const Script = struct {
         lua.lua_settop(self.state, top);
     }
 
-    /// Dispatches the `frame` callbacks manager event and then calls the
-    /// global `on_frame` function if one is defined. Hosts normally invoke
-    /// this after each `Core.runFrame`.
+    /// Dispatches a named callbacks-manager event to Lua callbacks. Hosts can
+    /// use this for events they observe (for example `reset` after resetting
+    /// the Core); `frame()` remains the convenience frame hook.
+    pub fn dispatch(self: *Script, event: []const u8) !void {
+        self.clearError();
+        const top = lua.lua_gettop(self.state);
+        _ = lua.lua_getglobal(self.state, "__miyu_dispatch_event");
+        if (lua.lua_type(self.state, -1) != lua.LUA_TFUNCTION) {
+            lua.lua_settop(self.state, top);
+            return;
+        }
+        _ = lua.lua_pushlstring(self.state, event.ptr, event.len);
+        if (lua.lua_pcallk(self.state, 1, 0, 0, 0, null) != lua.LUA_OK) return self.fail(top);
+        lua.lua_settop(self.state, top);
+    }
+
+    /// Dispatches the `frame` callback manager event, then calls the global
+    /// `on_frame` if defined. Hosts normally invoke this after `Core.runFrame`.
     pub fn frame(self: *Script) !void {
         self.clearError();
         const top = lua.lua_gettop(self.state);
@@ -89,17 +104,19 @@ pub const Script = struct {
     fn registerEmu(self: *Script) void {
         lua.lua_createtable(self.state, 0, 10);
         const functions = .{
-            .{ "read8", luaRead8 },          .{ "read16", luaRead16 },             .{ "read32", luaRead32 },
-            .{ "busRead8", luaRead8 },       .{ "busRead16", luaRead16 },          .{ "busRead32", luaRead32 },
-            .{ "write8", luaWrite8 },        .{ "write16", luaWrite16 },           .{ "write32", luaWrite32 },
-            .{ "busWrite8", luaWrite8 },     .{ "busWrite16", luaWrite16 },        .{ "busWrite32", luaWrite32 },
-            .{ "pc", luaPc },                .{ "setKeys", luaSetKeys },           .{ "cycles", luaCycles },
-            .{ "addKeys", luaAddKeys },      .{ "clearKeys", luaClearKeys },       .{ "addKey", luaAddKey },
-            .{ "clearKey", luaClearKey },    .{ "getKey", luaGetKey },             .{ "getKeys", luaGetKeys },
-            .{ "readRange", luaReadRange },  .{ "runFrame", luaRunFrame },         .{ "step", luaStep },
-            .{ "platform", luaPlatform },    .{ "frameCounter", luaFrameCounter }, .{ "frameCycles", luaFrameCycles },
-            .{ "frequency", luaFrequency },  .{ "romSize", luaRomSize },           .{ "getGameTitle", luaGameTitle },
-            .{ "getGameCode", luaGameCode },
+            .{ "read8", luaRead8 },                 .{ "read16", luaRead16 },                   .{ "read32", luaRead32 },
+            .{ "busRead8", luaRead8 },              .{ "busRead16", luaRead16 },                .{ "busRead32", luaRead32 },
+            .{ "write8", luaWrite8 },               .{ "write16", luaWrite16 },                 .{ "write32", luaWrite32 },
+            .{ "busWrite8", luaWrite8 },            .{ "busWrite16", luaWrite16 },              .{ "busWrite32", luaWrite32 },
+            .{ "pc", luaPc },                       .{ "setKeys", luaSetKeys },                 .{ "cycles", luaCycles },
+            .{ "addKeys", luaAddKeys },             .{ "clearKeys", luaClearKeys },             .{ "addKey", luaAddKey },
+            .{ "clearKey", luaClearKey },           .{ "getKey", luaGetKey },                   .{ "getKeys", luaGetKeys },
+            .{ "readRange", luaReadRange },         .{ "runFrame", luaRunFrame },               .{ "step", luaStep },
+            .{ "platform", luaPlatform },           .{ "frameCounter", luaFrameCounter },       .{ "frameCycles", luaFrameCycles },
+            .{ "frequency", luaFrequency },         .{ "romSize", luaRomSize },                 .{ "getGameTitle", luaGameTitle },
+            .{ "getGameCode", luaGameCode },        .{ "saveStateBuffer", luaSaveStateBuffer }, .{ "loadStateBuffer", luaLoadStateBuffer },
+            .{ "getSaveData", luaGetSaveData },     .{ "setSaveData", luaSetSaveData },         .{ "readRegister", luaReadRegister },
+            .{ "writeRegister", luaWriteRegister }, .{ "checksum", luaChecksum },
         };
         inline for (functions) |function| {
             lua.lua_pushcclosure(self.state, function[1], 0);
@@ -336,6 +353,131 @@ pub const Script = struct {
         const state = vm.?;
         const name = (memInfo(state) orelse return 0).name;
         _ = lua.lua_pushlstring(state, name.ptr, name.len);
+        return 1;
+    }
+
+    /// Returns a binary snapshot string, or nil when allocation fails.
+    fn luaSaveStateBuffer(vm_state: ?*lua.lua_State) callconv(.c) c_int {
+        const vm = vm_state.?;
+        const core = callbackCore(vm);
+        const bytes = core.saveState(std.heap.c_allocator) catch return 0;
+        defer std.heap.c_allocator.free(bytes);
+        _ = lua.lua_pushlstring(vm, bytes.ptr, bytes.len);
+        return 1;
+    }
+
+    /// Loads a snapshot passed as a Lua string; returns true or false.
+    fn luaLoadStateBuffer(vm_state: ?*lua.lua_State) callconv(.c) c_int {
+        const vm = vm_state.?;
+        const base = argBase(vm);
+        var length: usize = 0;
+        const data = lua.lua_tolstring(vm, base, &length) orelse {
+            lua.lua_pushboolean(vm, 0);
+            return 1;
+        };
+        const ok = blk: {
+            callbackCore(vm).loadState(std.heap.c_allocator, data[0..length]) catch break :blk false;
+            break :blk true;
+        };
+        lua.lua_pushboolean(vm, @intFromBool(ok));
+        return 1;
+    }
+
+    /// Returns battery bytes. The optional second argument is Unix seconds for
+    /// RTC cartridges (defaults to 0).
+    fn luaGetSaveData(vm_state: ?*lua.lua_State) callconv(.c) c_int {
+        const vm = vm_state.?;
+        const core = callbackCore(vm);
+        const size = core.saveSize();
+        const bytes = std.heap.c_allocator.alloc(u8, size) catch return 0;
+        defer std.heap.c_allocator.free(bytes);
+        const now: i64 = @intCast(lua.lua_tointegerx(vm, argBase(vm) + 1, null));
+        core.writeSave(bytes, now) catch return 0;
+        _ = lua.lua_pushlstring(vm, bytes.ptr, bytes.len);
+        return 1;
+    }
+
+    /// Applies battery bytes. Optional second argument is Unix seconds for RTC
+    /// cartridges (defaults to 0). Returns true on success, false on size error.
+    fn luaSetSaveData(vm_state: ?*lua.lua_State) callconv(.c) c_int {
+        const vm = vm_state.?;
+        const base = argBase(vm);
+        var length: usize = 0;
+        const data = lua.lua_tolstring(vm, base, &length) orelse {
+            lua.lua_pushboolean(vm, 0);
+            return 1;
+        };
+        const now: i64 = @intCast(lua.lua_tointegerx(vm, base + 1, null));
+        const ok = blk: {
+            callbackCore(vm).loadSave(data[0..length], now) catch break :blk false;
+            break :blk true;
+        };
+        lua.lua_pushboolean(vm, @intFromBool(ok));
+        return 1;
+    }
+
+    fn registerName(vm: *lua.lua_State) ?[]const u8 {
+        var length: usize = 0;
+        const pointer = lua.lua_tolstring(vm, argBase(vm), &length) orelse return null;
+        return pointer[0..length];
+    }
+
+    fn luaReadRegister(vm_state: ?*lua.lua_State) callconv(.c) c_int {
+        const vm = vm_state.?;
+        const name = registerName(vm) orelse {
+            lua.lua_pushnil(vm);
+            return 1;
+        };
+        const debugger = Debugger.init(callbackCore(vm));
+        const value = debugger.readRegister(name) orelse {
+            lua.lua_pushnil(vm);
+            return 1;
+        };
+        lua.lua_pushinteger(vm, value);
+        return 1;
+    }
+
+    fn luaWriteRegister(vm_state: ?*lua.lua_State) callconv(.c) c_int {
+        const vm = vm_state.?;
+        const base = argBase(vm);
+        var length: usize = 0;
+        const name_pointer = lua.lua_tolstring(vm, base, &length) orelse {
+            lua.lua_pushboolean(vm, 0);
+            return 1;
+        };
+        const value: i32 = @truncate(lua.lua_tointegerx(vm, base + 1, null));
+        var debugger = Debugger.init(callbackCore(vm));
+        lua.lua_pushboolean(vm, @intFromBool(debugger.writeRegister(name_pointer[0..length], value)));
+        return 1;
+    }
+
+    /// CRC32 (type 0, big-endian bytes), MD5 (1) or SHA1 (2) of the ROM image.
+    fn luaChecksum(vm_state: ?*lua.lua_State) callconv(.c) c_int {
+        const vm = vm_state.?;
+        const core = callbackCore(vm);
+        const rom = switch (core.*) {
+            .gb => |*m| m.bus.rom,
+            .gba => |*m| m.bus.rom,
+        };
+        const kind = lua.lua_tointegerx(vm, argBase(vm), null);
+        switch (kind) {
+            0 => {
+                var digest: [4]u8 = undefined;
+                std.mem.writeInt(u32, &digest, std.hash.crc.@"CRC-32/ISO-HDLC".hash(rom), .big);
+                _ = lua.lua_pushlstring(vm, &digest, digest.len);
+            },
+            1 => {
+                var digest: [std.crypto.hash.Md5.digest_length]u8 = undefined;
+                std.crypto.hash.Md5.hash(rom, &digest, .{});
+                _ = lua.lua_pushlstring(vm, &digest, digest.len);
+            },
+            2 => {
+                var digest: [std.crypto.hash.Sha1.digest_length]u8 = undefined;
+                std.crypto.hash.Sha1.hash(rom, &digest, .{});
+                _ = lua.lua_pushlstring(vm, &digest, digest.len);
+            },
+            else => lua.lua_pushnil(vm),
+        }
         return 1;
     }
 
@@ -692,15 +834,106 @@ test "Lua callbacks manager supports add, oneshot, remove and frame dispatch" {
             "callbacks:add('frame', function() n = n + 1; emu:write8(0xc000, n) end)\n" ++
             "callbacks:oneshot('frame', function() emu:write8(0xc001, emu:read8(0xc001) + 1) end)\n" ++
             "local gone = callbacks:add('frame', function() emu:write8(0xc002, 1) end)\n" ++
-            "callbacks:remove(gone)\n",
+            "callbacks:remove(gone)\n" ++
+            "callbacks:add('reset', function() emu:write8(0xc003, 9) end)\n",
         "callbacks_setup",
     );
     try script.frame();
     try testing.expectEqual(@as(u8, 1), core.gb.bus.read(0xc000));
     try testing.expectEqual(@as(u8, 1), core.gb.bus.read(0xc001));
     try testing.expectEqual(@as(u8, 0), core.gb.bus.read(0xc002));
+    try script.dispatch("reset");
+    try testing.expectEqual(@as(u8, 9), core.gb.bus.read(0xc003));
     try script.frame();
     try testing.expectEqual(@as(u8, 2), core.gb.bus.read(0xc000));
     try testing.expectEqual(@as(u8, 1), core.gb.bus.read(0xc001));
     try testing.expectEqual(@as(u8, 0), core.gb.bus.read(0xc002));
+}
+
+test "Lua state buffer round trips machine state and restores after mutation" {
+    var rom: [0x150]u8 = @splat(0);
+    var core = try Core.init(.gb, &rom);
+    core.gb.bus.wram[0x100] = 0x34;
+    var script = try Script.init(&core);
+    defer script.deinit();
+    try script.load(
+        "local snap = emu:saveStateBuffer()\n" ++
+            "assert(type(snap) == 'string' and #snap > 0)\n" ++
+            "emu:write8(0xc100, 0x99)\n" ++
+            "assert(emu:loadStateBuffer(snap) == true)\n" ++
+            "assert(emu:read8(0xc100) == 0x34)\n" ++
+            "assert(emu:loadStateBuffer('bad') == false)\n" ++
+            "assert(emu:read16(0xc100) == 0x34)\n",
+        "state_buffer",
+    );
+    try testing.expectEqual(@as(u8, 0x34), core.gb.bus.wram[0x100]);
+}
+
+test "Lua battery buffer returns and accepts GBA SRAM bytes" {
+    var rom: [0x200]u8 = @splat(0);
+    var core = try Core.init(.gba, &rom);
+    core.gba.bus.save.kind = .sram;
+    core.gba.bus.save.data[0] = 0x99;
+    var script = try Script.init(&core);
+    defer script.deinit();
+    try script.load(
+        "local data = emu:getSaveData(1700000000)\n" ++
+            "assert(#data == 0x8000)\n" ++
+            "assert(string.byte(data, 1) == 0x99)\n" ++
+            "assert(emu:setSaveData(string.char(0x77) .. string.sub(data, 2), 1700000000) == true)\n" ++
+            "assert(string.byte(emu:getSaveData(1700000000), 1) == 0x77)\n" ++
+            "assert(emu:setSaveData('x', 0) == false)\n",
+        "battery_buffer",
+    );
+    try testing.expectEqual(@as(u8, 0x77), core.gba.bus.save.data[0]);
+}
+
+test "Lua register APIs read and write GBA and GB CPU registers" {
+    var gba_rom: [0x200]u8 = @splat(0);
+    var gba_core = try Core.init(.gba, &gba_rom);
+    var gba_script = try Script.init(&gba_core);
+    defer gba_script.deinit();
+    try gba_script.load(
+        "assert(emu:readRegister('pc') == 0x08000000)\n" ++
+            "assert(emu:writeRegister('r0', 0x12345678))\n" ++
+            "assert(emu:readRegister('r0') == 0x12345678)\n" ++
+            "assert(emu:writeRegister('sp', 0x03007f00))\n" ++
+            "assert(emu:readRegister('sp') == 0x03007f00)\n" ++
+            "assert(emu:readRegister('bogus') == nil and emu:writeRegister('bogus', 1) == false)\n",
+        "gba_registers",
+    );
+    try testing.expectEqual(@as(u32, 0x12345678), gba_core.gba.cpu.r[0]);
+    try testing.expectEqual(@as(u32, 0x03007f00), gba_core.gba.cpu.r[13]);
+    var gb_rom: [0x150]u8 = @splat(0);
+    var gb_core = try Core.init(.gb, &gb_rom);
+    var gb_script = try Script.init(&gb_core);
+    defer gb_script.deinit();
+    try gb_script.load(
+        "assert(emu:readRegister('a') == 1)\n" ++
+            "assert(emu:writeRegister('bc', 0x1234))\n" ++
+            "assert(emu:readRegister('b') == 0x12 and emu:readRegister('c') == 0x34)\n" ++
+            "assert(emu:writeRegister('f', 0xff))\n" ++
+            "assert(emu:readRegister('f') == 0xf0)\n" ++
+            "assert(emu:writeRegister('a', 0x42))\n" ++
+            "assert(emu:readRegister('af') == 0x42f0)\n",
+        "gb_registers",
+    );
+    try testing.expectEqual(@as(u16, 0x1234), gb_core.gb.cpu.bc);
+    try testing.expectEqual(@as(u8, 0x42), gb_core.gb.cpu.a);
+}
+
+test "Lua checksum supports CRC32, MD5 and SHA1" {
+    var rom: [0x150]u8 = @splat(0);
+    @memcpy(rom[0..3], "abc");
+    var core = try Core.init(.gb, &rom);
+    var script = try Script.init(&core);
+    defer script.deinit();
+    try script.load(
+        "local function hex(s) return (s:gsub('.', function(c) return string.format('%02x', string.byte(c)) end)) end\n" ++
+            "assert(hex(emu:checksum(0)) == '62d836cf')\n" ++
+            "assert(hex(emu:checksum(1)) == 'b2e68e31d3e986dae8f36dc9db97aaf0')\n" ++
+            "assert(hex(emu:checksum(2)) == '7d7bc6d782a9e26fa73fff0dc283d99ba882f6d6')\n" ++
+            "assert(emu:checksum(3) == nil)\n",
+        "checksums",
+    );
 }
