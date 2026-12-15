@@ -84,6 +84,10 @@ The GB/GBC wins are robust (non-overlapping ranges, 14–15/15 rounds): short bu
 
 That is an ~8.2% median improvement for a loop with one VRAM halfword store per iteration. Correctness at the time of this A/B: unit tests, GBA BGR555 image regression 3/3 and GBA suite 6,986/6,998; the latest GBA suite result available at the time of writing is 6,990/6,998, see [verification](verification.md).
 
+## Idle-loop skip anchor (2026-12-15)
+
+Targeted synthetic workload: a Thumb loop that polls `VCOUNT` (`0x04000006`) continuously; 120 frames, ReleaseFast x86_64-windows build. Without an override: 0.264 s. With `[override.P0TS] idleLoop = 0x0800000A` forcing the loop start: 0.041 s (about 6.4× faster on this workload; single run, not a general game benchmark). The 3-frame PPM outputs with and without the override were byte-identical. Auto-detection deliberately does not skip this loop because it reads IO; the configured address forces it.
+
 ## Interpreting changes
 
 - Do not compare a single run under different background load; alternate base/optimized binaries and report medians and ranges.

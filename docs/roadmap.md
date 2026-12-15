@@ -14,13 +14,13 @@ This page lists work Miyu has not finished yet, ordered by Miyu-first priorities
 
 ## GBA core accuracy
 
-**Implemented now:** ARM7TDMI/Thumb, WAITCNT timing, DMA with DMA3 capture and takeover open-bus, timers, IRQ, HLE BIOS (including SoftReset) and real BIOS boot, PSG/Direct Sound (8,000–192,000 Hz output, 48 kHz default), SRAM 32/64 KiB, EEPROM 512 B/8 KiB with overrides and fallbacks, lazy unmarked-save detection, `vbaBugCompat`, modes 0–5, sprites/windows/mosaic/blending/brightness/GREENSWAP, title overrides, sensors, Battle Chip Gate, Game Boy Player, VFame, 64 MiB multicarts and raw e-Reader cards. RTC saves use the standard 16-byte trailer.
+**Implemented now:** ARM7TDMI/Thumb, WAITCNT timing, DMA with DMA3 capture and takeover open-bus, timers, IRQ, HLE BIOS (including SoftReset) and real BIOS boot, PSG/Direct Sound (8,000–192,000 Hz output, 48 kHz default), SRAM 32/64 KiB, EEPROM 512 B/8 KiB with overrides and fallbacks, lazy unmarked-save detection, `vbaBugCompat`, modes 0–5, sprites/windows/mosaic/blending/brightness/GREENSWAP, title overrides, sensors, Battle Chip Gate, Game Boy Player, VFame, 64 MiB multicarts and raw e-Reader cards, and automatic/configured idle-loop skipping. RTC saves use the standard 16-byte trailer.
 
 **Next, in order:**
 
 1. **Save and RTC correctness.** RTC enable remains marker/override driven. An ambiguous 64 KiB image defaults to Flash64 (use `--save-kind sram64`), and a later DMA probe can contradict the inferred chip, failing the exit write with `InvalidSaveSize`. Model Flash/EEPROM busy timing and DQ7/Q6 polling, and tighten tilt/e-Reader register details.
 2. **CPU, PPU and bus edges.** Opposing-direction filter; PPU BG map/tile address wrap; GPIO readback/direction; HBlank/SIO/Misc timing edges; SOUNDBIAS resolution and sweep residual; AGB Print, debug registers and SWI 0x2A/0xD4; Matrix Memory mapper.
-3. **Peripherals and conveniences.** Idle-loop skip (`idleLoop` is parsed but not applied), Game Boy Player keypad input, and the e-Reader photo scanner.
+3. **Peripherals and conveniences.** Game Boy Player keypad input and the e-Reader photo scanner.
 
 ## GB / GBC / SGB core accuracy
 
@@ -65,12 +65,12 @@ This page lists work Miyu has not finished yet, ordered by Miyu-first priorities
 
 ## Config, logging and overrides
 
-**Implemented now:** GBA override INI via `miyu.Config` / `--config FILE` with `[override.XXXX]` sections; `savetype` and `hardware` (RTC/RUMBLE/LIGHT_SENSOR/GYRO/TILT/EREADER) apply, `idleLoop` is validated but ignored and reported, and `--save-kind` wins. GB runtime overrides and a logger do not exist. The CLI has no `--debug`, `--log-level`, `--frameskip` or `--version`.
+**Implemented now:** GBA override INI via `miyu.Config` / `--config FILE` with `[override.XXXX]` sections; `savetype`, `hardware` (RTC/RUMBLE/LIGHT_SENSOR/GYRO/TILT/EREADER) and `idleLoop` address overrides apply, and `--save-kind` wins. GB runtime overrides and a logger do not exist. The CLI has no `--debug`, `--log-level`, `--frameskip` or `--version`.
 
 **Next, in order:**
 
 1. A logger with categories, levels and callbacks, and the missing CLI flags (`--log-level`, `--debug`, `--frameskip`, `--version`).
-2. Apply idle-loop skipping and extend the override INI where hardware support allows; runtime GB model/MBC/palette overrides; portable directories and sidecar autoload.
+2. Extend the override INI where hardware support allows; runtime GB model/MBC/palette overrides; portable directories and sidecar autoload.
 
 ## Formats and tooling
 
