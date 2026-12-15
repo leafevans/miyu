@@ -357,13 +357,48 @@ pub const Core = union(enum) {
         return self.writeSaveFormat(out, now, .mgba);
     }
 
-    /// Applies a battery image in either trailer layout (auto-detected): mGBA
-    /// GBA 16-byte / GB MBC3 48-byte trailers and legacy Miyu 24-byte "RTC1" /
-    /// 20-byte "MB1" trailers are both accepted. HuC3/TAMA5 keep their exact
-    /// 136/40-byte images. A 512-byte EEPROM image may carry the 7680-byte
-    /// tail of an 8 KiB save (upgrading the type) in either layout. `now` is
-    /// Unix seconds; a length or RTC validation error occurs before RAM changes
-    /// and before an EEPROM type upgrade.
+    /// Raw cartridge battery (save RAM) size in bytes, excluding RTC/clock trailer.
+    /// This is the storage `SAVESTATE.SAVEDATA` guards when loading a snapshot;
+    /// RTC state is held separately.
+    pub fn batterySize(self: *Core) usize {
+        return switch (self.*) {
+            .gb => |*m| m.bus.ram_size + m.bus.flashSize(),
+            .gba => |*m| m.bus.save.bytes().len,
+        };
+    }
+
+    /// Copies raw battery bytes into `out` (must be `batterySize()` bytes).
+    /// Clock/RTC trailers not included; use `writeSave` for full image.
+    pub fn readBattery(self: *Core, out: []u8) !void {
+        if (out.len != self.batterySize()) return error.InvalidSaveSize;
+        switch (self.*) {
+            .gb => |*m| {
+                @memcpy(out[0..m.bus.ram_size], m.bus.sram[0..m.bus.ram_size]);
+                if (m.bus.flashSize() != 0) @memcpy(out[m.bus.ram_size..], m.bus.flash orelse return error.MissingFlashBuffer);
+            },
+            .gba => |*m| @memcpy(out, m.bus.save.bytes()),
+        }
+    }
+
+    /// Overwrites raw battery bytes from `data` (must be `batterySize()` bytes).
+    /// RTC/clock state left untouched; use `loadSave` for full image.
+    pub fn writeBattery(self: *Core, data: []const u8) !void {
+        if (data.len != self.batterySize()) return error.InvalidSaveSize;
+        switch (self.*) {
+            .gb => |*m| {
+                @memcpy(m.bus.sram[0..m.bus.ram_size], data[0..m.bus.ram_size]);
+                if (m.bus.flashSize() != 0) @memcpy(m.bus.flash orelse return error.MissingFlashBuffer, data[m.bus.ram_size..]);
+            },
+            .gba => |*m| @memcpy(m.bus.save.bytes(), data),
+        }
+    }
+
+    /// Applies battery image in either trailer layout (auto-detected): mGBA GBA
+    /// 16-byte / GB MBC3 48-byte trailers and legacy Miyu 24-byte "RTC1" / 20-byte
+    /// "MB1" trailers accepted. HuC3/TAMA5 keep exact 136/40-byte images. A 512-byte
+    /// EEPROM image may carry 7680-byte tail of 8 KiB save (upgrading type) in either
+    /// layout. `now` is Unix seconds; length or RTC validation error occurs before RAM
+    /// changes and before EEPROM type upgrade.
     pub fn loadSave(self: *Core, data: []const u8, now: i64) !void {
         switch (self.*) {
             .gb => |*m| {
@@ -417,9 +452,9 @@ pub const Core = union(enum) {
         }
     }
 
-    /// Resets to the post-boot CPU/peripheral state, keeping the ROM, battery
-    /// data, RTC/device state and attached serial accessories. `now` timestamps
-    /// the RTC battery trailers. Loaded firmware restarts from its boot entry.
+    /// Resets to post-boot CPU/peripheral state, keeping ROM, battery data,
+    /// RTC/device state and attached serial accessories. `now` timestamps RTC
+    /// battery trailers. Loaded firmware restarts from boot entry.
     pub fn reset(self: *Core, allocator: std.mem.Allocator, now: i64) !void {
         const save_size = self.saveSize();
         const save = try allocator.alloc(u8, save_size);
@@ -440,9 +475,8 @@ pub const Core = union(enum) {
         const sgb2 = m.bus.sgb2;
         const firmware = m.bus.firmware;
         const flash = m.bus.flash;
-        // These cartridge peripherals are host-supplied rather than part of the
-        // cartridge battery/RTC image; a reset keeps the image, printer and
-        // accelerometer readings the host already provided.
+        // Cartridge peripherals are host-supplied, not part of battery/RTC image;
+        // reset keeps image, printer and accelerometer readings provided by host.
         const camera_image = m.bus.camera.image;
         const printer_enabled = m.bus.printer.enabled;
         const mbc7_tilt_x = m.bus.mbc7.tilt_x;
@@ -489,6 +523,7 @@ pub const Core = union(enum) {
             m.cpu.cpsr = 0xd3;
         }
     }
+
     /// Set the GBA tilt sensor's 12-bit X/Y readings (centred at 0x3a0); the cart
     /// latches them into its register window. No-op on GB/GBC.
     pub fn setTilt(self: *Core, x: u16, y: u16) void {
@@ -514,16 +549,16 @@ pub const Core = union(enum) {
         }
     }
 
-    /// Load the GBA RTC from Unix seconds (2000..2099); it keeps ticking after.
-    /// `writeSave`/`loadSave` take a host `now` to persist and fast-forward while
-    /// closed. Errors: `RtcUnavailable`, `InvalidRtcTime`.
+    /// Load GBA RTC from Unix seconds (2000..2099); keeps ticking after.
+    /// `writeSave`/`loadSave` take host `now` to persist and fast-forward while closed.
+    /// Errors: `RtcUnavailable`, `InvalidRtcTime`.
     pub fn setRtcTime(self: *Core, unix_seconds: i64) !void {
         if (self.* != .gba or !self.gba.bus.rtc.enabled) return error.RtcUnavailable;
         try self.gba.bus.rtc.setUnix(unix_seconds);
     }
 
-    /// Current rumble motor level (GBA cartridge GPIO, or GB MBC5/unlicensed
-    /// motor). Poll after stepping or per frame.
+    /// Current rumble motor level (GBA cartridge GPIO, or GB MBC5/unlicensed motor).
+    /// Poll after stepping or per frame.
     pub fn rumble(self: *const Core) bool {
         return switch (self.*) {
             .gb => |*m| m.bus.rumble,
@@ -531,8 +566,8 @@ pub const Core = union(enum) {
         };
     }
 
-    /// Press active-high keys in mask order A, B, Select, Start, Right, Left,
-    /// Up, Down, R, L (bits above 9 ignored; R/L do nothing on GB).
+    /// Press active-high keys in mask order A, B, Select, Start, Right, Left, Up, Down, R, L
+    /// (bits above 9 ignored; R/L do nothing on GB).
     pub fn setKeys(self: *Core, mask: u16) void {
         switch (self.*) {
             .gb => |*m| m.bus.setKeys(@truncate(mask)),
@@ -595,8 +630,8 @@ pub const Core = union(enum) {
 /// Battery-save trailer layout, re-exported from `Core.RtcSaveFormat`.
 pub const RtcSaveFormat = Core.RtcSaveFormat;
 
-// Builds a machine in the caller-owned `core` slot via `initInto`, so tests
-// that reinitialize repeatedly never reserve a 700 KiB by-value `Core` temporary
+// Builds machine in caller-owned `core` slot via `initInto`, so tests that
+// reinitialize repeatedly never reserve a 700 KiB by-value `Core` temporary
 // on the small test-runner stack.
 noinline fn initTestCore(core: *Core, model: Model, rom: []const u8) !void {
     try core.initInto(model, rom, null);
@@ -921,4 +956,50 @@ test "host audio sample rate is configurable and rejected when out of range" {
     try std.testing.expectEqual(@as(u32, 24000), core.audioSampleRate());
     try std.testing.expectError(error.InvalidSampleRate, core.setAudioSampleRate(4000));
     try std.testing.expectEqual(@as(u32, 24000), core.audioSampleRate());
+}
+
+test "battery helpers exclude RTC trailers and round trip raw bytes" {
+    const a = std.testing.allocator;
+    // GBA SRAM with an RTC trailer: batterySize is the raw 32 KiB only.
+    var gba_rom: [0x200]u8 = @splat(0);
+    @memcpy(gba_rom[0x20..0x28], "SIIRTC_V");
+    var gba = try Core.init(.gba, &gba_rom);
+    gba.gba.bus.save.kind = .sram;
+    try std.testing.expectEqual(@as(usize, 0x8000 + 16), gba.saveSize());
+    try std.testing.expectEqual(@as(usize, 0x8000), gba.batterySize());
+    gba.gba.bus.save.data[0] = 0x11;
+    gba.gba.bus.save.data[0x7fff] = 0x22;
+    try gba.setRtcTime(1_700_000_000);
+    const gba_bytes = try a.alloc(u8, gba.batterySize());
+    defer a.free(gba_bytes);
+    try gba.readBattery(gba_bytes);
+    try std.testing.expectEqual(@as(u8, 0x11), gba_bytes[0]);
+    try std.testing.expectEqual(@as(u8, 0x22), gba_bytes[0x7fff]);
+    // Raw writes leave the clock alone and reject a trailer-sized buffer.
+    @memset(gba_bytes, 0x5a);
+    try gba.writeBattery(gba_bytes);
+    try std.testing.expectEqual(@as(u8, 0x5a), gba.gba.bus.save.data[0]);
+    try std.testing.expectEqual([7]u8{ 23, 11, 14, 2, 22, 13, 20 }, gba.gba.bus.rtc.clock);
+    try std.testing.expectError(error.InvalidSaveSize, gba.writeBattery(gba_bytes[0 .. gba_bytes.len - 1]));
+
+    // GB MBC3 RTC: batterySize excludes the 48-byte clock trailer.
+    var gb_rom: [0x8000]u8 = @splat(0);
+    gb_rom[0x147] = 0x10; // MBC3 + timer + RAM + battery
+    gb_rom[0x149] = 2; // 8 KiB RAM
+    var gb = try Core.init(.gbc, &gb_rom);
+    try std.testing.expectEqual(@as(usize, 8192), gb.batterySize());
+    try std.testing.expectEqual(@as(usize, 8192 + 48), gb.saveSize());
+    gb.gb.bus.sram[0] = 0x33;
+    gb.gb.bus.sram[8191] = 0x44;
+    gb.gb.bus.rtc.regs = .{ 1, 2, 3, 4, 0 };
+    const gb_bytes = try a.alloc(u8, gb.batterySize());
+    defer a.free(gb_bytes);
+    try gb.readBattery(gb_bytes);
+    try std.testing.expectEqual(@as(u8, 0x33), gb_bytes[0]);
+    try std.testing.expectEqual(@as(u8, 0x44), gb_bytes[8191]);
+    @memset(gb_bytes, 0x77);
+    try gb.writeBattery(gb_bytes);
+    try std.testing.expectEqual(@as(u8, 0x77), gb.gb.bus.sram[0]);
+    try std.testing.expectEqual([5]u8{ 1, 2, 3, 4, 0 }, gb.gb.bus.rtc.regs);
+    try std.testing.expectError(error.InvalidSaveSize, gb.readBattery(gb_bytes[0..10]));
 }

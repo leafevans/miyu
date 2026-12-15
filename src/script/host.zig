@@ -9,22 +9,44 @@ const script_memory = @import("memory.zig");
 const lua = @import("lua_c");
 const callbacks_lua = @embedFile("callbacks.lua");
 const stdlib_lua = @embedFile("stdlib.lua");
+const storage_lua = @embedFile("storage.lua");
 
 pub const Script = struct {
     state: *lua.lua_State,
     core: *Core,
     last_error: ?[]u8 = null,
+    /// Rumble level latched at init / the previous frame, for change events.
+    last_rumble: bool = false,
+    /// Raw battery bytes latched at init / the previous frame; `battery_now`
+    /// is reusable scratch for the per-frame comparison.
+    last_battery: ?[]u8 = null,
+    battery_now: ?[]u8 = null,
+    /// Resolved script directory, or null for plain `Script.init`.
+    script_dir: ?[]u8 = null,
+
+    /// Callback payload value forwarded to `callbacks:dispatch` by
+    /// `dispatchArgs` (mGBA callback arguments are booleans, integers or
+    /// strings).
+    pub const ScriptArg = union(enum) {
+        boolean: bool,
+        integer: i64,
+        text: []const u8,
+    };
 
     /// Creates a Lua state, opens standard libraries and registers the `emu`
     /// table. The core is borrowed and must outlive the script.
     pub fn init(core: *Core) !Script {
         const vm = lua.luaL_newstate() orelse return error.LuaInitFailed;
-        errdefer lua.lua_close(vm);
         lua.luaL_openlibs(vm);
         lua.lua_pushlightuserdata(vm, core);
         lua.lua_setfield(vm, lua.LUA_REGISTRYINDEX, "miyu.core");
         var self: Script = .{ .state = vm, .core = core };
+        errdefer {
+            self.releaseResources();
+            lua.lua_close(vm);
+        }
         self.registerEmu();
+        self.registerStorageHost();
         self.load(callbacks_lua, "=miyu_callbacks") catch {
             self.clearError();
             return error.LuaInitFailed;
@@ -33,13 +55,136 @@ pub const Script = struct {
             self.clearError();
             return error.LuaInitFailed;
         };
+        self.load(storage_lua, "=miyu_storage") catch {
+            self.clearError();
+            return error.LuaInitFailed;
+        };
+        self.last_rumble = core.rumble();
+        try self.captureBattery();
         return self;
     }
 
+    /// Creates a script and configures its directory / `require` search path.
+    /// `path` may be the script file (the CLI passes `--script FILE`) or the
+    /// directory containing it. Sibling Lua modules can then be loaded with
+    /// `require('name')` and storage buckets live under `<dir>/miyu-storage/`.
+    pub fn initWithScriptPath(core: *Core, path: []const u8) !Script {
+        var self = try Script.init(core);
+        errdefer self.deinit();
+        try self.setScriptPath(path);
+        return self;
+    }
+
+    /// Sets the script directory after construction: prepends it to
+    /// `package.path` (so `require` finds sibling modules) and records it as
+    /// the root for persistent storage. Accepts a file path or directory.
+    pub fn setScriptPath(self: *Script, path: []const u8) !void {
+        const dir = try resolveScriptDir(path);
+        const copy = try std.heap.c_allocator.dupe(u8, dir);
+        errdefer std.heap.c_allocator.free(copy);
+        const top = lua.lua_gettop(self.state);
+        _ = lua.lua_getglobal(self.state, "__miyu_set_script_dir");
+        if (lua.lua_type(self.state, -1) == lua.LUA_TFUNCTION) {
+            _ = lua.lua_pushlstring(self.state, copy.ptr, copy.len);
+            if (lua.lua_pcallk(self.state, 1, 0, 0, 0, null) != lua.LUA_OK) return self.fail(top);
+        }
+        lua.lua_settop(self.state, top);
+        _ = lua.lua_pushlstring(self.state, copy.ptr, copy.len);
+        lua.lua_setfield(self.state, lua.LUA_REGISTRYINDEX, "miyu.script_dir");
+        if (self.script_dir) |old| std.heap.c_allocator.free(old);
+        self.script_dir = copy;
+    }
+
+    /// Resolved script directory, or null when no path was configured.
+    pub fn scriptDir(self: *const Script) ?[]const u8 {
+        return if (self.script_dir) |dir| dir else null;
+    }
+
     pub fn deinit(self: *Script) void {
-        if (self.last_error) |message| std.heap.c_allocator.free(message);
+        self.flushStorage();
+        self.releaseResources();
         lua.lua_close(self.state);
         self.* = undefined;
+    }
+
+    fn releaseResources(self: *Script) void {
+        if (self.last_error) |message| {
+            std.heap.c_allocator.free(message);
+            self.last_error = null;
+        }
+        if (self.last_battery) |bytes| {
+            std.heap.c_allocator.free(bytes);
+            self.last_battery = null;
+        }
+        if (self.battery_now) |bytes| {
+            std.heap.c_allocator.free(bytes);
+            self.battery_now = null;
+        }
+        if (self.script_dir) |dir| {
+            std.heap.c_allocator.free(dir);
+            self.script_dir = null;
+        }
+    }
+
+    /// Flushes every open storage bucket before the VM is torn down (values
+    /// written with auto-flush disabled still reach disk).
+    fn flushStorage(self: *Script) void {
+        const top = lua.lua_gettop(self.state);
+        _ = lua.lua_getglobal(self.state, "__miyu_storage_flush_all");
+        if (lua.lua_type(self.state, -1) == lua.LUA_TFUNCTION) {
+            _ = lua.lua_pcallk(self.state, 0, 0, 0, 0, null);
+        }
+        lua.lua_settop(self.state, top);
+    }
+
+    fn captureBattery(self: *Script) !void {
+        const size = self.core.batterySize();
+        const last = try std.heap.c_allocator.alloc(u8, size);
+        errdefer std.heap.c_allocator.free(last);
+        const now = try std.heap.c_allocator.alloc(u8, size);
+        errdefer std.heap.c_allocator.free(now);
+        self.core.readBattery(last) catch {};
+        @memcpy(now, last);
+        self.last_battery = last;
+        self.battery_now = now;
+    }
+
+    /// Refreshes the latched raw battery image and reports whether the bytes
+    /// changed since the previous call (a size change counts as a change).
+    fn refreshBattery(self: *Script) !bool {
+        const size = self.core.batterySize();
+        if (self.last_battery) |last| {
+            if (last.len == size) {
+                const now = self.battery_now.?;
+                self.core.readBattery(now[0..size]) catch return false;
+                const changed = !std.mem.eql(u8, now[0..size], last);
+                if (changed) @memcpy(last, now[0..size]);
+                return changed;
+            }
+        }
+        const fresh = try std.heap.c_allocator.alloc(u8, size);
+        errdefer std.heap.c_allocator.free(fresh);
+        @memset(fresh, 0);
+        const copy = try std.heap.c_allocator.alloc(u8, size);
+        self.core.readBattery(fresh) catch {};
+        @memcpy(copy, fresh);
+        if (self.last_battery) |old| std.heap.c_allocator.free(old);
+        if (self.battery_now) |old| std.heap.c_allocator.free(old);
+        self.last_battery = fresh;
+        self.battery_now = copy;
+        return true;
+    }
+
+    fn started(self: *Script) bool {
+        _ = lua.lua_getfield(self.state, lua.LUA_REGISTRYINDEX, "miyu.started");
+        const active = lua.lua_toboolean(self.state, -1) != 0;
+        lua.lua_settop(self.state, -2);
+        return active;
+    }
+
+    fn setStarted(self: *Script, active: bool) void {
+        lua.lua_pushboolean(self.state, @intFromBool(active));
+        lua.lua_setfield(self.state, lua.LUA_REGISTRYINDEX, "miyu.started");
     }
 
     /// Last Lua error text from `load` or `frame`, or null after a success.
@@ -81,6 +226,7 @@ pub const Script = struct {
     /// dispatches `reset` after a successful reset.
     pub fn reset(self: *Script, now: i64) !void {
         try self.core.reset(std.heap.c_allocator, now);
+        self.setStarted(true);
         try self.dispatch("reset");
     }
 
@@ -88,6 +234,12 @@ pub const Script = struct {
     /// use this for events they observe (for example `reset` after resetting
     /// the Core); `frame()` remains the convenience frame hook.
     pub fn dispatch(self: *Script, event: []const u8) !void {
+        try self.dispatchArgs(event, &.{});
+    }
+
+    /// Dispatches a callbacks-manager event with payload arguments. Callbacks
+    /// receive the values as booleans, Lua integers or strings in order.
+    pub fn dispatchArgs(self: *Script, event: []const u8, args: []const ScriptArg) !void {
         self.clearError();
         const top = lua.lua_gettop(self.state);
         _ = lua.lua_getglobal(self.state, "__miyu_dispatch_event");
@@ -96,14 +248,41 @@ pub const Script = struct {
             return;
         }
         _ = lua.lua_pushlstring(self.state, event.ptr, event.len);
-        if (lua.lua_pcallk(self.state, 1, 0, 0, 0, null) != lua.LUA_OK) return self.fail(top);
+        for (args) |arg| switch (arg) {
+            .boolean => |value| lua.lua_pushboolean(self.state, @intFromBool(value)),
+            .integer => |value| lua.lua_pushinteger(self.state, value),
+            .text => |value| {
+                _ = lua.lua_pushlstring(self.state, value.ptr, value.len);
+            },
+        };
+        const argc: c_int = 1 + @as(c_int, @intCast(args.len));
+        if (lua.lua_pcallk(self.state, argc, 0, 0, 0, null) != lua.LUA_OK) return self.fail(top);
         lua.lua_settop(self.state, top);
     }
 
-    /// Dispatches the `frame` callback manager event, then calls the global
-    /// `on_frame` if defined. Hosts normally invoke this after `Core.runFrame`.
+    /// Runs the automatic per-frame callback events, then the `frame` callback
+    /// manager event and the global `on_frame` if defined. Order: `start`
+    /// (first frame only), `keysRead` (once per frame), `rumble` (only when the
+    /// motor level changed; numeric 0/1 payload), `savedataUpdated` (only when
+    /// raw battery bytes changed) and `frame`. Rumble and battery state are
+    /// latched at init so the first frame reports no spurious changes. Hosts
+    /// normally invoke this after `Core.runFrame`.
     pub fn frame(self: *Script) !void {
         self.clearError();
+        if (!self.started()) {
+            self.setStarted(true);
+            try self.dispatchArgs("start", &.{});
+        }
+        try self.dispatchArgs("keysRead", &.{});
+        const rumble = self.core.rumble();
+        if (rumble != self.last_rumble) {
+            self.last_rumble = rumble;
+            const args = [_]ScriptArg{.{ .integer = @intFromBool(rumble) }};
+            try self.dispatchArgs("rumble", &args);
+        }
+        if (try self.refreshBattery()) {
+            try self.dispatchArgs("savedataUpdated", &.{});
+        }
         const top = lua.lua_gettop(self.state);
         _ = lua.lua_getglobal(self.state, "__miyu_frame_hook");
         if (lua.lua_type(self.state, -1) != lua.LUA_TFUNCTION) {
@@ -374,6 +553,11 @@ pub const Script = struct {
     fn luaSaveStateBuffer(vm_state: ?*lua.lua_State) callconv(.c) c_int {
         const vm = vm_state.?;
         const core = callbackCore(vm);
+        // Optional `flags` (default C.SAVESTATE.ALL). Miyu has no extdata or
+        // screenshot data, so the snapshot always carries the full machine
+        // state (CPU, RAM, battery and RTC); saving cannot strip the battery
+        // or RTC, and unsupported bits are ignored.
+        _ = lua.lua_tointegerx(vm, argBase(vm), null);
         const bytes = core.saveState(std.heap.c_allocator) catch return 0;
         defer std.heap.c_allocator.free(bytes);
         _ = lua.lua_pushlstring(vm, bytes.ptr, bytes.len);
@@ -381,6 +565,13 @@ pub const Script = struct {
     }
 
     /// Loads a snapshot passed as a Lua string; returns true or false.
+    /// `flags` defaults to C.SAVESTATE.ALL & ~C.SAVESTATE.SAVEDATA (29), like
+    /// mGBA, so the current raw battery is kept unless SAVEDATA is set; RTC
+    /// state is taken from the snapshot unless the RTC bit is clear. With both
+    /// bits clear the current battery and RTC survive the load while CPU, RAM
+    /// and the rest come from the snapshot. `timestamp` is accepted for mGBA
+    /// API compatibility; preserved RTC state is copied exactly, so loading
+    /// never consults the wall clock (tests pass an explicit timestamp).
     fn luaLoadStateBuffer(vm_state: ?*lua.lua_State) callconv(.c) c_int {
         const vm = vm_state.?;
         const base = argBase(vm);
@@ -389,8 +580,12 @@ pub const Script = struct {
             lua.lua_pushboolean(vm, 0);
             return 1;
         };
+        var is_number: c_int = 0;
+        const raw_flags = lua.lua_tointegerx(vm, base + 1, &is_number);
+        const flags: u32 = if (is_number != 0) @truncate(@as(u64, @bitCast(raw_flags))) else state_flags_all & ~state_flag_savedata;
+        const timestamp: i64 = lua.lua_tointegerx(vm, base + 2, null);
         const ok = blk: {
-            callbackCore(vm).loadState(std.heap.c_allocator, data[0..length]) catch break :blk false;
+            loadStateWithFlags(callbackCore(vm), data[0..length], flags, timestamp) catch break :blk false;
             break :blk true;
         };
         lua.lua_pushboolean(vm, @intFromBool(ok));
@@ -521,6 +716,10 @@ pub const Script = struct {
                 }
                 lua.lua_settop(vm, top);
             }
+            // A successful reset means the script has started; the next
+            // frame must not fire `start` again.
+            lua.lua_pushboolean(vm, 1);
+            lua.lua_setfield(vm, lua.LUA_REGISTRYINDEX, "miyu.started");
             break :blk true;
         };
         lua.lua_pushboolean(vm, @intFromBool(ok));
@@ -674,7 +873,252 @@ pub const Script = struct {
         lua.lua_pushinteger(state, if (bit != 0 and callbackCore(state).keys() & bit != 0) 1 else 0);
         return 1;
     }
+
+    /// Registers the filesystem helpers used by storage.lua. They are plain
+    /// globals (not on `emu`) and take a validated bucket name.
+    fn registerStorageHost(self: *Script) void {
+        const functions = .{
+            .{ "__miyu_storage_read", luaStorageRead },
+            .{ "__miyu_storage_write", luaStorageWrite },
+        };
+        inline for (functions) |function| {
+            lua.lua_pushcclosure(self.state, function[1], 0);
+            lua.lua_setglobal(self.state, function[0]);
+        }
+    }
+
+    /// Reads `<script dir>/miyu-storage/<bucket>.json` (nil when the bucket
+    /// file is missing or no script directory is configured).
+    fn luaStorageRead(vm_state: ?*lua.lua_State) callconv(.c) c_int {
+        const vm = vm_state.?;
+        var name_len: usize = 0;
+        const name_ptr = lua.lua_tolstring(vm, 1, &name_len) orelse {
+            lua.lua_pushnil(vm);
+            return 1;
+        };
+        const name = name_ptr[0..name_len];
+        if (!validBucketName(name)) {
+            lua.lua_pushnil(vm);
+            return 1;
+        }
+        const dir = storageDir(vm) orelse {
+            lua.lua_pushnil(vm);
+            return 1;
+        };
+        var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const path = storageFilePath(dir, name, &path_buffer) orelse {
+            lua.lua_pushnil(vm);
+            return 1;
+        };
+        const data = std.Io.Dir.cwd().readFileAlloc(storageIo(), path, std.heap.c_allocator, .limited(64 * 1024 * 1024)) catch {
+            lua.lua_pushnil(vm);
+            return 1;
+        };
+        defer std.heap.c_allocator.free(data);
+        _ = lua.lua_pushlstring(vm, data.ptr, data.len);
+        return 1;
+    }
+
+    /// Writes `<script dir>/miyu-storage/<bucket>.json`. Returns true on
+    /// success, nil when no script directory is configured (memory-only), and
+    /// false plus an error name on I/O failure.
+    fn luaStorageWrite(vm_state: ?*lua.lua_State) callconv(.c) c_int {
+        const vm = vm_state.?;
+        var name_len: usize = 0;
+        const name_ptr = lua.lua_tolstring(vm, 1, &name_len) orelse return storageWriteError(vm, "missing bucket name");
+        const name = name_ptr[0..name_len];
+        if (!validBucketName(name)) return storageWriteError(vm, "invalid bucket name");
+        var content_len: usize = 0;
+        const content_ptr = lua.lua_tolstring(vm, 2, &content_len) orelse return storageWriteError(vm, "missing content");
+        const content = content_ptr[0..content_len];
+        const dir = storageDir(vm) orelse {
+            lua.lua_pushnil(vm);
+            return 1;
+        };
+        var folder_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const folder = std.fmt.bufPrint(&folder_buffer, "{s}/miyu-storage", .{dir}) catch return storageWriteError(vm, "path too long");
+        const cwd = std.Io.Dir.cwd();
+        cwd.createDirPath(storageIo(), folder) catch |err| return storageWriteError(vm, @errorName(err));
+        var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const path = std.fmt.bufPrint(&path_buffer, "{s}/{s}.json", .{ folder, name }) catch return storageWriteError(vm, "path too long");
+        cwd.writeFile(storageIo(), .{ .sub_path = path, .data = content }) catch |err| return storageWriteError(vm, @errorName(err));
+        lua.lua_pushboolean(vm, 1);
+        return 1;
+    }
 };
+
+const state_flag_savedata: u32 = 2;
+const state_flag_rtc: u32 = 8;
+const state_flags_all: u32 = 31;
+
+/// Resolves a script path to the directory used for `require` and storage.
+/// Existing directories are used as-is, existing files use their parent, and
+/// for paths that do not exist a `.lua` suffix (or trailing separator) selects
+/// file/directory handling.
+fn resolveScriptDir(path: []const u8) ![]const u8 {
+    if (path.len == 0) return error.InvalidScriptPath;
+    if (std.Io.Dir.cwd().statFile(storageIo(), path, .{})) |stat| {
+        if (stat.kind == .directory) return path;
+        return std.fs.path.dirname(path) orelse ".";
+    } else |_| {}
+    const trimmed = std.mem.trimEnd(u8, path, "/\\");
+    if (trimmed.len == 0) return path;
+    if (trimmed.len != path.len) return trimmed;
+    if (std.mem.endsWith(u8, path, ".lua")) return std.fs.path.dirname(path) orelse ".";
+    return path;
+}
+
+fn validBucketName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 64) return false;
+    for (name) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '-')) return false;
+    }
+    return true;
+}
+
+/// Returns the configured script directory from the Lua registry, with
+/// trailing separators removed.
+fn storageDir(vm: *lua.lua_State) ?[]const u8 {
+    _ = lua.lua_getfield(vm, lua.LUA_REGISTRYINDEX, "miyu.script_dir");
+    defer lua.lua_settop(vm, -2);
+    if (lua.lua_type(vm, -1) != lua.LUA_TSTRING) return null;
+    var length: usize = 0;
+    const pointer = lua.lua_tolstring(vm, -1, &length) orelse return null;
+    var dir = pointer[0..length];
+    while (dir.len > 1 and (dir[dir.len - 1] == '/' or dir[dir.len - 1] == '\\')) dir = dir[0 .. dir.len - 1];
+    return dir;
+}
+
+fn storageFilePath(dir: []const u8, bucket: []const u8, out: []u8) ?[]const u8 {
+    return std.fmt.bufPrint(out, "{s}/miyu-storage/{s}.json", .{ dir, bucket }) catch null;
+}
+
+/// Blocking file I/O for storage. The scripting API has no Io parameter, so
+/// it uses the standard library's global single-threaded implementation
+/// (synchronous reads/writes only, safe alongside the CLI's own Io instance).
+fn storageIo() std.Io {
+    return std.Io.Threaded.global_single_threaded.io();
+}
+
+fn storageWriteError(vm: *lua.lua_State, message: []const u8) c_int {
+    lua.lua_pushboolean(vm, 0);
+    _ = lua.lua_pushlstring(vm, message.ptr, message.len);
+    return 2;
+}
+
+const GbaRtcState = @import("../gba/rtc.zig");
+const GbRtcState = @import("../gb/rtc.zig").Rtc;
+const GbClockState = @import("../cartridge/clock_mapper.zig").ClockMapper;
+const GbaSaveKind = @import("../gba/save.zig").Kind;
+
+// Debug builds copy a ~727 KiB `Core` for every `switch (core.*)`. Each
+// capture/restore step below is therefore a separate noinline helper: only one
+// such frame is ever live at a time and none of them is on the stack while
+// `Core.loadState` runs (two nested copies overflow the Windows 1 MiB stack).
+
+/// Copies the current raw battery bytes (no RTC trailer) into a heap buffer.
+/// Uses a tag comparison plus in-place payload pointers instead of a value
+/// switch so Debug builds never materialize a ~727 KiB temporary `Core`.
+noinline fn captureRawBattery(core: *Core, out: *?[]u8) !void {
+    if (core.* == .gba) {
+        const m = &core.gba;
+        const bytes = m.bus.save.bytes();
+        const buffer = try std.heap.c_allocator.alloc(u8, bytes.len);
+        errdefer std.heap.c_allocator.free(buffer);
+        @memcpy(buffer, bytes);
+        out.* = buffer;
+        return;
+    }
+    const m = &core.gb;
+    const ram_size = m.bus.ram_size;
+    const flash_size = m.bus.flashSize();
+    const buffer = try std.heap.c_allocator.alloc(u8, ram_size + flash_size);
+    errdefer std.heap.c_allocator.free(buffer);
+    @memcpy(buffer[0..ram_size], m.bus.sram[0..ram_size]);
+    if (flash_size != 0) @memcpy(buffer[ram_size..], m.bus.flash.?);
+    out.* = buffer;
+}
+
+noinline fn captureSaveKind(core: *Core) GbaSaveKind {
+    if (core.* == .gba) return core.gba.bus.save.kind;
+    return .none;
+}
+
+noinline fn captureGbaRtc(core: *Core, out: *GbaRtcState) void {
+    if (core.* == .gba) out.* = core.gba.bus.rtc;
+}
+
+noinline fn captureGbRtc(core: *Core, rtc: *GbRtcState, clock: *GbClockState) void {
+    if (core.* == .gb) {
+        rtc.* = core.gb.bus.rtc;
+        clock.* = core.gb.bus.clock_mapper;
+    }
+}
+
+noinline fn restoreGbaRtc(core: *Core, saved: *const GbaRtcState) void {
+    if (core.* == .gba) core.gba.bus.rtc = saved.*;
+}
+
+noinline fn restoreGbRtc(core: *Core, rtc: *const GbRtcState, clock: *const GbClockState) void {
+    if (core.* == .gb) {
+        core.gb.bus.rtc = rtc.*;
+        core.gb.bus.clock_mapper = clock.*;
+    }
+}
+
+/// Restores the preserved raw battery bytes and the save device type they
+/// belong to; the snapshot's battery bytes are discarded by this overwrite.
+noinline fn restoreRawBattery(core: *Core, data: []const u8, kind: GbaSaveKind) !void {
+    if (core.* == .gba) {
+        const m = &core.gba;
+        m.bus.save.kind = kind;
+        const bytes = m.bus.save.bytes();
+        if (bytes.len != data.len) return error.InvalidSaveSize;
+        @memcpy(bytes, data);
+        return;
+    }
+    const m = &core.gb;
+    const ram_size = m.bus.ram_size;
+    const flash_size = m.bus.flashSize();
+    if (data.len != ram_size + flash_size) return error.InvalidSaveSize;
+    @memcpy(m.bus.sram[0..ram_size], data[0..ram_size]);
+    if (flash_size != 0) @memcpy(m.bus.flash orelse return error.MissingFlashBuffer, data[ram_size..]);
+}
+
+/// Applies the mGBA SAVESTATE flags around `Core.loadState`: a clear SAVEDATA
+/// bit keeps the current raw battery bytes and a clear RTC bit keeps the
+/// current RTC state, while the snapshot still supplies CPU/RAM and the rest
+/// of the machine. Both clear keeps battery and RTC; both set restores
+/// everything from the snapshot. This frame only holds the small saved RTC
+/// values and the battery pointer, so no `Core` copy is live across loadState.
+fn loadStateWithFlags(core: *Core, data: []const u8, flags: u32, timestamp: i64) !void {
+    _ = timestamp; // preserved RTC state is copied exactly; accepted for API parity
+    const keep_battery = flags & state_flag_savedata == 0;
+    const keep_rtc = flags & state_flag_rtc == 0;
+    var saved_battery: ?[]u8 = null;
+    defer if (saved_battery) |bytes| std.heap.c_allocator.free(bytes);
+    var saved_kind: GbaSaveKind = .none;
+    var gba_rtc: GbaRtcState = undefined;
+    var gb_rtc: GbRtcState = undefined;
+    var gb_clock: GbClockState = undefined;
+
+    if (keep_battery) {
+        try captureRawBattery(core, &saved_battery);
+        saved_kind = captureSaveKind(core);
+    }
+    if (keep_rtc) {
+        captureGbaRtc(core, &gba_rtc);
+        captureGbRtc(core, &gb_rtc, &gb_clock);
+    }
+
+    try core.loadState(std.heap.c_allocator, data);
+
+    if (keep_rtc) {
+        restoreGbaRtc(core, &gba_rtc);
+        restoreGbRtc(core, &gb_rtc, &gb_clock);
+    }
+    if (keep_battery) try restoreRawBattery(core, saved_battery.?, saved_kind);
+}
 
 const testing = std.testing;
 
@@ -1421,4 +1865,481 @@ test "Lua emu currentCycle and currentFrame alias the existing counters" {
             "assert(emu:currentCycle() == emu:cycles() and emu:currentCycle() > c0)\n",
         "gb_aliases",
     );
+}
+test "Lua state flags select battery and RTC preservation on load for GBA" {
+    // Debug builds of state.decode have a very large frame; run on a 32 MiB
+    // worker stack so the flag matrix fits comfortably.
+    const Runner = struct {
+        failure: ?anyerror = null,
+        fn run(self: *@This()) void {
+            self.body() catch |err| {
+                self.failure = err;
+            };
+        }
+        fn body(self: *@This()) !void {
+            _ = self;
+            const allocator = std.testing.allocator;
+            var rom: [0x200]u8 = @splat(0);
+            @memcpy(rom[0x20..0x28], "SIIRTC_V");
+            const core = try allocator.create(Core);
+            defer allocator.destroy(core);
+            try core.initInto(.gba, &rom, null);
+            core.gba.bus.save.kind = .sram;
+            core.gba.bus.save.data[0] = 0x11;
+            core.gba.bus.save.data[1] = 0x22;
+            core.gba.bus.ewram[0] = 0x33;
+            try core.setRtcTime(1_700_000_000);
+            var script = try Script.init(core);
+            defer script.deinit();
+            try expectLua(
+                &script,
+                "snap = emu:saveStateBuffer(C.SAVESTATE.ALL)\n" ++
+                    "assert(type(snap) == 'string' and #snap > 0)\n" ++
+                    "assert(type(emu:saveStateBuffer(C.SAVESTATE.SAVEDATA | 0x100)) == 'string')\n" ++
+                    "assert(emu:loadStateBuffer('bad') == false)\n",
+                "state_flag_save",
+            );
+            const snap_time = [7]u8{ 23, 11, 14, 2, 22, 13, 20 };
+            const now_time = [7]u8{ 23, 11, 14, 2, 23, 13, 20 };
+            const Case = struct { flags: ?u32, battery: [2]u8, rtc: [7]u8 };
+            const cases = [_]Case{
+                // Default flags = ALL & ~SAVEDATA (29) and explicit 29: keep the
+                // current raw battery, take RTC from the snapshot.
+                .{ .flags = null, .battery = .{ 0xAA, 0xBB }, .rtc = snap_time },
+                .{ .flags = 29, .battery = .{ 0xAA, 0xBB }, .rtc = snap_time },
+                // Both clear: battery and RTC both survive; CPU/RAM come from the snapshot.
+                .{ .flags = 0, .battery = .{ 0xAA, 0xBB }, .rtc = now_time },
+                // SAVEDATA only: battery from the snapshot, current RTC kept.
+                .{ .flags = 2, .battery = .{ 0x11, 0x22 }, .rtc = now_time },
+                // RTC only: current battery kept, RTC from the snapshot.
+                .{ .flags = 8, .battery = .{ 0xAA, 0xBB }, .rtc = snap_time },
+                // ALL: both from the snapshot.
+                .{ .flags = 31, .battery = .{ 0x11, 0x22 }, .rtc = snap_time },
+            };
+            var call_buffer: [128]u8 = undefined;
+            for (cases) |case| {
+                core.gba.bus.save.data[0] = 0xAA;
+                core.gba.bus.save.data[1] = 0xBB;
+                core.gba.bus.ewram[0] = 0x99;
+                try core.setRtcTime(1_700_003_600);
+                const call = if (case.flags) |flags|
+                    try std.fmt.bufPrint(&call_buffer, "assert(emu:loadStateBuffer(snap, {d}, 1700000000) == true)\n", .{flags})
+                else
+                    "assert(emu:loadStateBuffer(snap) == true)\n";
+                try expectLua(&script, call, "state_flag_load");
+                try testing.expectEqual(case.battery[0], core.gba.bus.save.data[0]);
+                try testing.expectEqual(case.battery[1], core.gba.bus.save.data[1]);
+                try testing.expectEqual(case.rtc, core.gba.bus.rtc.clock);
+                try testing.expectEqual(@as(u8, 0x33), core.gba.bus.ewram[0]);
+            }
+        }
+    };
+    var runner: Runner = .{};
+    const thread = try std.Thread.spawn(.{ .stack_size = 32 * 1024 * 1024 }, Runner.run, .{&runner});
+    thread.join();
+    if (runner.failure) |err| return err;
+}
+
+test "Lua state flags preserve GB battery and MBC3 RTC independently" {
+    // See the GBA test above: state.decode needs a large Debug stack.
+    const Runner = struct {
+        failure: ?anyerror = null,
+        fn run(self: *@This()) void {
+            self.body() catch |err| {
+                self.failure = err;
+            };
+        }
+        fn body(self: *@This()) !void {
+            _ = self;
+            const allocator = std.testing.allocator;
+            var rom: [0x8000]u8 = @splat(0);
+            rom[0x147] = 0x10; // MBC3 + timer + RAM + battery
+            rom[0x149] = 2; // 8 KiB RAM
+            const core = try allocator.create(Core);
+            defer allocator.destroy(core);
+            try core.initInto(.gbc, &rom, null);
+            core.gb.bus.sram[0] = 0x11;
+            core.gb.bus.sram[1] = 0x22;
+            core.gb.bus.wram[0] = 0x33;
+            core.gb.bus.rtc.regs = .{ 10, 20, 30, 40, 0 };
+            var script = try Script.init(core);
+            defer script.deinit();
+            try expectLua(
+                &script,
+                "snap = emu:saveStateBuffer()\n" ++
+                    "assert(type(snap) == 'string' and #snap > 0)\n",
+                "gb_state_save",
+            );
+            const snap_rtc = [5]u8{ 10, 20, 30, 40, 0 };
+            const now_rtc = [5]u8{ 11, 21, 31, 41, 0 };
+            const Case = struct { flags: ?u32, battery: [2]u8, rtc: [5]u8 };
+            const cases = [_]Case{
+                .{ .flags = null, .battery = .{ 0xAA, 0xBB }, .rtc = snap_rtc },
+                .{ .flags = 0, .battery = .{ 0xAA, 0xBB }, .rtc = now_rtc },
+                .{ .flags = 2, .battery = .{ 0x11, 0x22 }, .rtc = now_rtc },
+                .{ .flags = 8, .battery = .{ 0xAA, 0xBB }, .rtc = snap_rtc },
+                .{ .flags = 31, .battery = .{ 0x11, 0x22 }, .rtc = snap_rtc },
+            };
+            var call_buffer: [128]u8 = undefined;
+            for (cases) |case| {
+                core.gb.bus.sram[0] = 0xAA;
+                core.gb.bus.sram[1] = 0xBB;
+                core.gb.bus.wram[0] = 0x99;
+                core.gb.bus.rtc.regs = now_rtc;
+                const call = if (case.flags) |flags|
+                    try std.fmt.bufPrint(&call_buffer, "assert(emu:loadStateBuffer(snap, {d}, 1700000000) == true)\n", .{flags})
+                else
+                    "assert(emu:loadStateBuffer(snap) == true)\n";
+                try expectLua(&script, call, "gb_state_load");
+                try testing.expectEqual(case.battery[0], core.gb.bus.sram[0]);
+                try testing.expectEqual(case.battery[1], core.gb.bus.sram[1]);
+                try testing.expectEqual(case.rtc, core.gb.bus.rtc.regs);
+                try testing.expectEqual(@as(u8, 0x33), core.gb.bus.wram[0]);
+            }
+        }
+    };
+    var runner: Runner = .{};
+    const thread = try std.Thread.spawn(.{ .stack_size = 32 * 1024 * 1024 }, Runner.run, .{&runner});
+    thread.join();
+    if (runner.failure) |err| return err;
+}
+
+test "Lua dispatchArgs forwards boolean integer and text callback payloads" {
+    var rom: [0x200]u8 = @splat(0);
+    var core = try Core.init(.gba, &rom);
+    var script = try Script.init(&core);
+    defer script.deinit();
+    try expectLua(
+        &script,
+        "received = nil\n" ++
+            "callbacks:add('custom', function(...) received = { n = select('#', ...), ... } end)\n",
+        "dispatch_setup",
+    );
+    try script.dispatchArgs("custom", &.{
+        .{ .boolean = true },
+        .{ .integer = -42 },
+        .{ .text = "hello" },
+    });
+    try expectLua(
+        &script,
+        "assert(received.n == 3)\n" ++
+            "assert(received[1] == true and type(received[1]) == 'boolean')\n" ++
+            "assert(received[2] == -42 and math.type(received[2]) == 'integer')\n" ++
+            "assert(received[3] == 'hello' and type(received[3]) == 'string')\n",
+        "dispatch_verify",
+    );
+    // A false boolean is still passed as a real argument.
+    try script.dispatchArgs("custom", &.{.{ .boolean = false }});
+    try expectLua(
+        &script,
+        "assert(received.n == 1 and received[1] == false and type(received[1]) == 'boolean')\n",
+        "dispatch_false",
+    );
+    // dispatch() and an empty argument list forward zero payload values.
+    try script.dispatch("custom");
+    try expectLua(&script, "assert(received.n == 0)\n", "dispatch_empty");
+    try script.dispatchArgs("custom", &.{});
+    try expectLua(&script, "assert(received.n == 0)\n", "dispatch_args_empty");
+    // Unknown events are harmless no-ops.
+    try script.dispatchArgs("no_such_event", &.{.{ .integer = 1 }});
+}
+
+test "Lua frame dispatches start, keysRead, rumble, savedataUpdated and frame in order" {
+    var rom: [0x200]u8 = @splat(0);
+    var core = try Core.init(.gba, &rom);
+    core.gba.bus.save.kind = .sram;
+    core.gba.bus.gpio.rumble_motor = false;
+    var script = try Script.init(&core);
+    defer script.deinit();
+    try expectLua(
+        &script,
+        "log = {}\n" ++
+            "local function rec(name)\n" ++
+            "  return function(...)\n" ++
+            "    local entry = { name = name, argc = select('#', ...) }\n" ++
+            "    if entry.argc > 0 then entry.arg1 = ...; entry.argtype = type(...) end\n" ++
+            "    log[#log + 1] = entry\n" ++
+            "  end\n" ++
+            "end\n" ++
+            "for _, name in ipairs({'start', 'keysRead', 'rumble', 'savedataUpdated', 'frame', 'reset'}) do\n" ++
+            "  callbacks:add(name, rec(name))\n" ++
+            "end\n" ++
+            "callbacks:add('frame', function() frame_calls = (frame_calls or 0) + 1 end)\n",
+        "event_setup",
+    );
+    // First frame: initial rumble/battery are latched at init, so no spurious
+    // rumble or savedataUpdated events.
+    try script.frame();
+    try expectLua(
+        &script,
+        "assert(#log == 3, 'first frame event count: ' .. #log)\n" ++
+            "assert(log[1].name == 'start' and log[1].argc == 0)\n" ++
+            "assert(log[2].name == 'keysRead' and log[2].argc == 0)\n" ++
+            "assert(log[3].name == 'frame' and log[3].argc == 0)\n" ++
+            "assert(frame_calls == 1)\n",
+        "frame1",
+    );
+    // Second frame with no state change: only keysRead and frame.
+    try script.frame();
+    try expectLua(
+        &script,
+        "assert(#log == 5 and log[4].name == 'keysRead' and log[5].name == 'frame')\n" ++
+            "assert(frame_calls == 2)\n",
+        "frame2",
+    );
+    core.gba.bus.gpio.rumble_motor = true;
+    core.gba.bus.save.data[0] = 0x77;
+    try script.frame();
+    try expectLua(
+        &script,
+        "assert(#log == 9, 'changed frame event count: ' .. #log)\n" ++
+            "assert(log[6].name == 'keysRead' and log[6].argc == 0)\n" ++
+            "assert(log[7].name == 'rumble' and log[7].argc == 1 and log[7].arg1 == 1)\n" ++
+            "assert(log[7].argtype == 'number' and math.type(log[7].arg1) == 'integer')\n" ++
+            "assert(log[8].name == 'savedataUpdated' and log[8].argc == 0)\n" ++
+            "assert(log[9].name == 'frame' and log[9].argc == 0)\n",
+        "frame3",
+    );
+    // Unchanged state again: no repeat events.
+    try script.frame();
+    try expectLua(
+        &script,
+        "assert(#log == 11 and log[10].name == 'keysRead' and log[11].name == 'frame')\n",
+        "frame4",
+    );
+    // Reset dispatches reset; the following frame must not fire start again.
+    core.gba.bus.gpio.rumble_motor = false;
+    try script.reset(1_700_000_000);
+    try expectLua(
+        &script,
+        "assert(log[#log].name == 'reset' and log[#log].argc == 0)\n" ++
+            "reset_mark = #log\n",
+        "after_reset",
+    );
+    try script.frame();
+    try expectLua(
+        &script,
+        "assert(log[reset_mark + 1].name == 'keysRead')\n" ++
+            "assert(log[reset_mark + 2].name == 'rumble' and log[reset_mark + 2].arg1 == 0)\n" ++
+            "assert(log[reset_mark + 3].name == 'frame')\n" ++
+            "assert(#log == reset_mark + 3)\n" ++
+            "local starts = 0\n" ++
+            "for i = 1, #log do\n" ++
+            "  if log[i].name == 'start' then starts = starts + 1 end\n" ++
+            "end\n" ++
+            "assert(starts == 1)\n",
+        "after_reset_frame",
+    );
+    // Callback errors are contained; later callbacks and frame still run.
+    try expectLua(
+        &script,
+        "local saved_print, saved_stderr = print, io.stderr\n" ++
+            "local errors = {}\n" ++
+            "reached = false\n" ++
+            "print = function(msg) errors[#errors + 1] = tostring(msg) end\n" ++
+            "io.stderr = { write = function(self, s) errors[#errors + 1] = tostring(s) end, flush = function() end }\n" ++
+            "callbacks:add('keysRead', function() error('keys boom') end)\n" ++
+            "callbacks:add('keysRead', function() reached = true end)\n" ++
+            "error_mark = #log\n" ++
+            "function verify_frame_error()\n" ++
+            "  print, io.stderr = saved_print, saved_stderr\n" ++
+            "  assert(reached == true)\n" ++
+            "  assert(#errors == 1 and string.find(errors[1], 'keys boom', 1, true) ~= nil)\n" ++
+            "  assert(#log == error_mark + 2)\n" ++
+            "  assert(log[error_mark + 1].name == 'keysRead' and log[error_mark + 2].name == 'frame')\n" ++
+            "end\n",
+        "frame_error_setup",
+    );
+    try script.frame();
+    try expectLua(&script, "verify_frame_error()\n", "frame_error_verify");
+}
+
+test "Lua storage persists JSON buckets and require loads sibling modules" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(dir);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "helper.lua",
+        .data = "local M = {}\nfunction M.add(a, b) return a + b end\nfunction M.tag() return 'from-helper' end\nreturn M\n",
+    });
+    const main_path = try std.fs.path.join(allocator, &.{ dir, "main.lua" });
+    defer allocator.free(main_path);
+    const store_dir = try std.fs.path.join(allocator, &.{ dir, "miyu-storage" });
+    defer allocator.free(store_dir);
+    const main_file = try std.fs.path.join(allocator, &.{ store_dir, "main.json" });
+    defer allocator.free(main_file);
+
+    var rom: [0x200]u8 = @splat(0);
+    var core = try Core.init(.gba, &rom);
+    {
+        // initWithScriptPath accepts the script file path (as passed by --script).
+        var script = try Script.initWithScriptPath(&core, main_path);
+        defer script.deinit();
+        try testing.expectEqualStrings(dir, script.scriptDir().?);
+        try expectLua(
+            &script,
+            "local helper = require('helper')\n" ++
+                "assert(helper.add(2, 3) == 5 and helper.tag() == 'from-helper')\n" ++
+                "assert(type(storage) == 'table' and storage.getBucket and storage.flushAll)\n" ++
+                "b = assert(storage:getBucket('main'))\n" ++
+                "b.count = 1\n" ++
+                "b.name = 'miyu'\n" ++
+                "b.enabled = true\n" ++
+                "b.ratio = 1.5\n" ++
+                "b.list = { 1, 'two', false, { nested = true } }\n" ++
+                "b.table = { a = 1, inner = { text = 'x' } }\n" ++
+                "b.empty = {}\n" ++
+                "assert(b.count == 1 and b:get('count') == 1)\n" ++
+                "b.temp = 5\n" ++
+                "b.temp = nil\n" ++
+                "assert(b.temp == nil)\n" ++
+                "b:setSInt('sint', -7)\n" ++
+                "b:setSInt('sint_str', '12')\n" ++
+                "b:setUInt('uint', 7)\n" ++
+                "b:setFloat('float', 2.5)\n" ++
+                "b:setBool('bool', true)\n" ++
+                "b:setStr('str', 'hello')\n" ++
+                "b:setList('list2', { 'a', 'b' })\n" ++
+                "b:setTable('tbl', { k = 'v' })\n" ++
+                "b:setVoid('gone')\n" ++
+                "assert(b:get('sint') == -7 and b.sint_str == 12 and b.uint == 7 and b.float == 2.5)\n" ++
+                "assert(b.bool == true and b.str == 'hello' and b.list2[2] == 'b' and b.tbl.k == 'v')\n" ++
+                "assert(b:get('gone') == nil)\n" ++
+                "assert(#b.list == 4 and b.list[2] == 'two' and b.list[4].nested == true)\n" ++
+                "b:enableAutoFlush(false)\n" ++
+                "b.pending = 'later'\n" ++
+                "storage:flushAll()\n" ++
+                "b.pending = 'unsaved'\n" ++
+                "b:reload()\n" ++
+                "assert(b.pending == 'later')\n" ++
+                "b:enableAutoFlush(true)\n" ++
+                "b:flush()\n",
+            "storage_setup",
+        );
+        // Bucket names that could escape miyu-storage are rejected.
+        try expectLua(
+            &script,
+            "assert(storage:getBucket('../evil') == nil)\n" ++
+                "assert(storage:getBucket('..') == nil)\n" ++
+                "assert(storage:getBucket('.') == nil)\n" ++
+                "assert(storage:getBucket('a/b') == nil)\n" ++
+                "assert(storage:getBucket('a' .. string.char(92) .. 'b') == nil)\n" ++
+                "assert(storage:getBucket('') == nil)\n" ++
+                "assert(storage:getBucket(42) == nil)\n" ++
+                "assert(storage:getBucket(string.rep('x', 65)) == nil)\n" ++
+                "assert(storage:getBucket('deep..name') == nil)\n" ++
+                "local ok = assert(storage:getBucket('good-name_1'))\n" ++
+                "ok.marker = 'ok'\n",
+            "storage_traversal",
+        );
+        // disable auto-flush on the main bucket: deinit must still persist it.
+        try expectLua(
+            &script,
+            "local b = assert(storage:getBucket('main'))\n" ++
+                "b:enableAutoFlush(false)\n" ++
+                "b.deinit_written = 'kept'\n",
+            "storage_deinit_setup",
+        );
+    }
+    // Files live under <script dir>/miyu-storage/<bucket>.json.
+    const json = try std.Io.Dir.cwd().readFileAlloc(io, main_file, allocator, .limited(1024 * 1024));
+    defer allocator.free(json);
+    try testing.expect(std.mem.indexOf(u8, json, "\"count\":1") != null);
+    try testing.expect(std.mem.indexOf(u8, json, "\"sint\":-7") != null);
+    try testing.expect(std.mem.indexOf(u8, json, "\"pending\":\"later\"") != null);
+    try testing.expect(std.mem.indexOf(u8, json, "\"deinit_written\":\"kept\"") != null);
+    try testing.expect(std.mem.indexOf(u8, json, "\"ratio\":1.5") != null);
+    const marker_file = try std.fs.path.join(allocator, &.{ store_dir, "good-name_1.json" });
+    defer allocator.free(marker_file);
+    const marker_json = try std.Io.Dir.cwd().readFileAlloc(io, marker_file, allocator, .limited(1024 * 1024));
+    defer allocator.free(marker_json);
+    try testing.expect(std.mem.indexOf(u8, marker_json, "\"marker\":\"ok\"") != null);
+    // Traversal attempts did not create anything outside the storage directory.
+    const evil_file = try std.fs.path.join(allocator, &.{ dir, "evil.json" });
+    defer allocator.free(evil_file);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, evil_file, .{}));
+
+    // A fresh Script with the same directory (passed as a directory this time)
+    // reloads the persisted values and can still require the sibling module.
+    {
+        var script = try Script.initWithScriptPath(&core, dir);
+        defer script.deinit();
+        try expectLua(
+            &script,
+            "local b = assert(storage:getBucket('main'))\n" ++
+                "assert(b.count == 1 and b.name == 'miyu' and b.enabled == true)\n" ++
+                "assert(math.type(b.count) == 'integer')\n" ++
+                "assert(b.ratio == 1.5 and math.type(b.ratio) == 'float')\n" ++
+                "assert(b.list[1] == 1 and b.list[2] == 'two' and b.list[3] == false and b.list[4].nested == true)\n" ++
+                "assert(b.table.a == 1 and b.table.inner.text == 'x')\n" ++
+                "assert(type(b.empty) == 'table' and next(b.empty) == nil)\n" ++
+                "assert(b:get('sint') == -7 and b.sint_str == 12 and b.uint == 7)\n" ++
+                "assert(b:get('float') == 2.5 and b.bool == true and b.str == 'hello')\n" ++
+                "assert(b.list2[1] == 'a' and b.tbl.k == 'v')\n" ++
+                "assert(b.temp == nil and b:get('gone') == nil)\n" ++
+                "assert(b.pending == 'later' and b.deinit_written == 'kept')\n" ++
+                "assert(b:get('missing') == nil)\n" ++
+                "assert(storage:getBucket('../evil') == nil)\n" ++
+                "local same = assert(storage:getBucket('main'))\n" ++
+                "assert(same == b)\n" ++
+                "b.count = b.count + 1\n" ++
+                "local helper = require('helper')\n" ++
+                "assert(helper.add(40, 2) == 42)\n",
+            "storage_reload",
+        );
+    }
+    // And the increment from the second script survived into a third.
+    {
+        var script = try Script.initWithScriptPath(&core, main_path);
+        defer script.deinit();
+        try expectLua(
+            &script,
+            "local b = assert(storage:getBucket('main'))\n" ++
+                "assert(b.count == 2 and math.type(b.count) == 'integer')\n" ++
+                "assert(b.ratio == 1.5 and b.deinit_written == 'kept')\n",
+            "storage_second_restart",
+        );
+    }
+}
+
+test "Lua storage works in memory without a script directory and writes no files" {
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+    try testing.expectError(error.FileNotFound, cwd.statFile(io, "miyu-storage", .{}));
+    var rom: [0x200]u8 = @splat(0);
+    var core = try Core.init(.gba, &rom);
+    {
+        var script = try Script.init(&core);
+        defer script.deinit();
+        try testing.expect(script.scriptDir() == null);
+        try expectLua(
+            &script,
+            "local b = assert(storage:getBucket('memory'))\n" ++
+                "b.value = 41\n" ++
+                "b:setStr('str', 'ok')\n" ++
+                "assert(b:flush() == true)\n" ++
+                "assert(storage:flushAll() == true)\n" ++
+                "local again = assert(storage:getBucket('memory'))\n" ++
+                "assert(again == b and again.value == 41 and again.str == 'ok')\n" ++
+                "assert(storage:getBucket('../escape') == nil)\n" ++
+                "assert(b:get('missing') == nil)\n",
+            "memory_storage",
+        );
+    }
+    // No script directory: nothing reached the working directory.
+    try testing.expectError(error.FileNotFound, cwd.statFile(io, "miyu-storage", .{}));
+    // In-memory values do not survive into a new Script.
+    {
+        var script = try Script.init(&core);
+        defer script.deinit();
+        try expectLua(
+            &script,
+            "local b = assert(storage:getBucket('memory'))\n" ++
+                "assert(b.value == nil and b.str == nil)\n",
+            "memory_storage_fresh",
+        );
+    }
 }

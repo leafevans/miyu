@@ -69,10 +69,8 @@ pub fn encode(allocator: std.mem.Allocator, core: *const Core) ![]u8 {
 pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void {
     if (data.len < header + 32 or !std.mem.eql(u8, data[0..4], "MIYU")) return error.InvalidState;
     if (std.mem.readInt(u16, data[4..6], .little) != version) return error.UnsupportedStateVersion;
-    if (data[6] != model(core)) return error.StateModelMismatch;
     const end = data.len - 32;
     if (!std.mem.eql(u8, data[end..], &digest(data[0..end]))) return error.InvalidState;
-    if (!std.mem.eql(u8, data[7..71], &imageIds(core))) return error.StateImageMismatch;
 
     const next = try allocator.create(Core);
     defer allocator.destroy(next);
@@ -81,27 +79,45 @@ pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void
     // borrowed image pointers alive.
     @memcpy(std.mem.asBytes(next), std.mem.asBytes(core));
     var reader: Reader = .{ .rest = data[header..end] };
-    switch (next.*) {
-        inline else => |*m| try fields(&reader, m),
-    }
-    if (reader.rest.len != 0 or model(next) != model(core)) return error.InvalidState;
+    // One switch only. Debug builds materialize a full Core copy per switch or
+    // per `core.gb`/`next.gba` access; validations therefore capture the small
+    // original metadata before `fields` and never touch `core` again until the
+    // final byte copy. This keeps Lua loadStateBuffer inside a 1 MiB stack.
     switch (next.*) {
         .gb => |*m| {
+            const expected_model: u8 = if (m.bus.video.sgb.enabled) (if (m.bus.sgb2) 5 else 4) else if (!m.bus.cgb_hw) 0 else if (m.bus.video.cgb) 1 else 3;
+            if (data[6] != expected_model) return error.StateModelMismatch;
+            const ids: [64]u8 = digest(m.bus.rom) ++ (if (m.bus.firmware) |fw| digest(fw) else @as(Digest, @splat(0)));
+            if (!std.mem.eql(u8, data[7..71], &ids)) return error.StateImageMismatch;
+            const orig_ram_size = m.bus.ram_size;
+            const orig_mapper = m.bus.mapper;
+            const orig_video_cgb = m.bus.video.cgb;
+            const orig_video_cgb_hw = m.bus.video.cgb_hw;
+            const orig_cgb_hw = m.bus.cgb_hw;
+            const orig_sgb_enabled = m.bus.video.sgb.enabled;
+            try fields(&reader, m);
             const v = &m.bus.video;
-            if (m.bus.ram_size != core.gb.bus.ram_size or m.bus.mapper != core.gb.bus.mapper or
-                v.cgb != core.gb.bus.video.cgb or v.cgb_hw != core.gb.bus.video.cgb_hw or
-                m.bus.cgb_hw != core.gb.bus.cgb_hw or v.bank > 1 or v.count > v.sprites.len or
+            if (m.bus.ram_size != orig_ram_size or m.bus.mapper != orig_mapper or
+                v.cgb != orig_video_cgb or v.cgb_hw != orig_video_cgb_hw or
+                m.bus.cgb_hw != orig_cgb_hw or v.bank > 1 or v.count > v.sprites.len or
                 v.line >= 154 or v.dot >= 456 or v.mode > 3) return error.InvalidState;
             const sg = &v.sgb;
-            if (sg.enabled != core.gb.bus.video.sgb.enabled or sg.render_mode > 3 or
+            if (sg.enabled != orig_sgb_enabled or sg.render_mode > 3 or
                 sg.transfer_frames > 5 or sg.buffer_index > 7 or sg.bit < -1 or sg.bit > 129 or
                 sg.controllers > 3 or sg.current_controller > 3 or sg.command_header >> 3 > 25)
                 return error.InvalidState;
             for (v.sprites[0..v.count]) |offset| if (offset >= v.oam.len or offset % 4 != 0) return error.InvalidState;
+            const decoded_model: u8 = if (v.sgb.enabled) (if (m.bus.sgb2) 5 else 4) else if (!m.bus.cgb_hw) 0 else if (v.cgb) 1 else 3;
+            if (reader.rest.len != 0 or decoded_model != expected_model) return error.InvalidState;
         },
         .gba => |*m| {
+            if (data[6] != 2) return error.StateModelMismatch;
+            const ids: [64]u8 = digest(m.bus.rom) ++ (if (m.bus.firmware) |fw| digest(fw) else @as(Digest, @splat(0)));
+            if (!std.mem.eql(u8, data[7..71], &ids)) return error.StateImageMismatch;
+            const orig_reader = m.bus.reader != null;
+            try fields(&reader, m);
             const b = &m.bus;
-            if ((b.reader != null) != (core.gba.bus.reader != null)) return error.InvalidState;
+            if ((b.reader != null) != orig_reader) return error.InvalidState;
             if (b.reader) |*device| {
                 if (device.queued > device.cards.len) return error.InvalidState;
             }
@@ -112,12 +128,12 @@ pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void
                 if (t.remaining == 0 or (t.width != 2 and t.width != 4) or
                     (t.fast and (t.width != 4 or t.remaining % 8 != 0))) return error.InvalidState;
             }
+            if (reader.rest.len != 0) return error.InvalidState;
+            b.video_cache = .{};
         },
     }
-    if (next.* == .gba) next.gba.bus.video_cache = .{};
     @memcpy(std.mem.asBytes(core), std.mem.asBytes(next));
 }
-
 // Wire helpers. `fields` accepts either one, keeping encode and decode in a
 // single definition.
 const Writer = struct {

@@ -1,8 +1,8 @@
 -- SPDX-License-Identifier: MPL-2.0
 -- mGBA-compatible standard library shim installed by src/script/host.zig.
 -- Provides the exported C constants, system metadata, util helpers and a
--- lightweight console shim. Canvas/image/input/storage/socket/debugger
--- objects are intentionally not implemented here.
+-- lightweight console shim; `storage` lives in storage.lua. Canvas/image/
+-- input/socket/debugger objects are intentionally not implemented here.
 
 C = {
     PLATFORM = { NONE = -1, GBA = 0, GB = 1 },
@@ -25,6 +25,27 @@ system = {
     commit = "",
     revision = -1,
 }
+
+-- Configures the directory of the running script: it is prepended to
+-- `package.path` so `require('helper')` finds sibling modules, and the
+-- storage shim places bucket files under `<dir>/miyu-storage/`.
+-- Called by Script.setScriptPath / Script.initWithScriptPath.
+__miyu_script_dir = nil
+function __miyu_set_script_dir(dir)
+    if type(dir) ~= "string" or dir == "" then
+        return
+    end
+    dir = dir:gsub("\\", "/"):gsub("/+$", "")
+    if dir == "" then
+        dir = "/"
+    end
+    __miyu_script_dir = dir
+    local entries = { dir .. "/?.lua", dir .. "/?/init.lua" }
+    if package.path and package.path ~= "" then
+        entries[#entries + 1] = package.path
+    end
+    package.path = table.concat(entries, ";")
+end
 
 util = {}
 

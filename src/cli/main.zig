@@ -38,6 +38,7 @@ pub fn main(init: std.process.Init) !void {
     const save_format = opts.save_format;
     const cheats_path = opts.cheats_path;
     const gdb_port = opts.gdb_port;
+    const config_path = opts.config_path;
     const replay = input != null;
     const cwd = std.Io.Dir.cwd();
     const source = try cwd.readFileAlloc(init.io, opts.rom_path, arena, .limited(64 * 1024 * 1024 + 1));
@@ -54,6 +55,19 @@ pub fn main(init: std.process.Init) !void {
         const flash = try arena.create([0x100000]u8);
         @memset(flash, 0xff);
         core.gb.bus.flash = flash;
+    }
+    if (config_path) |path| {
+        const config_text = try cwd.readFileAlloc(init.io, path, arena, .limited(1024 * 1024));
+        var config = miyu.Config.parse(arena, config_text) catch |err| {
+            std.debug.print("Config error: {s}\n", .{@errorName(err)});
+            return err;
+        };
+        defer config.deinit();
+        const applied = config.applyGba(core) catch |err| {
+            std.debug.print("Config error: {s}\n", .{@errorName(err)});
+            return err;
+        };
+        if (applied.idle_loop_ignored) std.debug.print("Config: idleLoop parsed but not applied (no idle-loop skip)\n", .{});
     }
     if (kind) |k| try core.setSaveKind(k);
     const host_now = rtc_time orelse std.Io.Clock.real.now(init.io).toSeconds();
@@ -102,7 +116,7 @@ pub fn main(init: std.process.Init) !void {
     defer if (script) |*s| s.deinit();
     if (script_path) |path| {
         const script_source = try cwd.readFileAlloc(init.io, path, arena, .limited(4 * 1024 * 1024));
-        script = try miyu.Script.init(core);
+        script = try miyu.Script.initWithScriptPath(core, path);
         script.?.load(script_source, path) catch |err| {
             std.debug.print("Script error: {s}\n", .{script.?.lastError() orelse @errorName(err)});
             return err;

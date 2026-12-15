@@ -81,6 +81,8 @@ pub const wavSampleRate = @import("media/wav.zig").sample_rate;
 pub const Cheats = @import("features/cheats.zig");
 /// mGBA `.cheats`, libretro `.cht` and EZ Flash CHT cheat-file parsing.
 pub const CheatFiles = @import("features/cheat_files.zig");
+/// mGBA-compatible INI overrides (`[override.XXXX]`): GBA save type and hardware.
+pub const Config = @import("features/config.zig").Config;
 /// Cartridge devices: solar/gyro GPIO, MBC7 motion and the GB Printer.
 pub const Devices = @import("cartridge/devices.zig");
 /// Per-title GBA save and cartridge hardware overrides.
@@ -105,6 +107,7 @@ test {
     _ = Script;
     _ = Cheats;
     _ = CheatFiles;
+    _ = Config;
     _ = RtcSaveFormat;
     _ = Devices;
     _ = GbaOverrides;

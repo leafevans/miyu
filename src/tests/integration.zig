@@ -538,3 +538,44 @@ test "GBA: ARM stores to DISPCNT and mode 3 VRAM" {
         try expect(core.gba.cycles - n * 280896 < 20); // non-sequential ARM branch
     }
 }
+
+test "GBA RTC EEPROM 512 images upgrade to 8 KiB for both trailer layouts" {
+    const a = std.heap.page_allocator;
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    // Heap ROM + in-place init: Core.init's by-value return does not fit the
+    // 1 MiB test-runner stack in Debug builds.
+    const rom = try a.alloc(u8, 0x100);
+    defer a.free(rom);
+    @memset(rom, 0);
+    rom[0x20..0x28].* = "SIIRTC_V".*;
+    try core.initInto(.gba, rom, null);
+    core.gba.bus.rtc.enabled = true;
+    const full = try a.alloc(u8, 8192 + 24);
+    defer a.free(full);
+    const bad = try a.alloc(u8, 8192 + 24);
+    defer a.free(bad);
+    for ([_]Core.RtcSaveFormat{ .mgba, .miyu }) |format| {
+        const trailer: usize = if (format == .mgba) 16 else 24;
+        core.gba.bus.save.kind = .eeprom8k;
+        @memset(core.gba.bus.save.bytes(), 0);
+        core.gba.bus.save.bytes()[0] = 0x33;
+        core.gba.bus.save.bytes()[8191] = 0x44;
+        try core.setRtcTime(1_700_000_000);
+        const image = full[0 .. 8192 + trailer];
+        try core.writeSaveFormat(image, 1_700_000_000, format);
+        core.gba.bus.save.kind = .eeprom512;
+        core.gba.bus.rtc.clock = .{ 0, 1, 1, 6, 0, 0, 0 };
+        core.gba.bus.rtc.status = 0;
+        try core.loadSave(image, 1_700_003_600);
+        try std.testing.expectEqual(Core.SaveKind.eeprom8k, core.gba.bus.save.kind);
+        try expect(core.gba.bus.save.bytes().len == 8192);
+        try expect(core.gba.bus.save.bytes()[0] == 0x33 and core.gba.bus.save.bytes()[8191] == 0x44);
+        try std.testing.expectEqual([7]u8{ 23, 11, 14, 2, 23, 13, 20 }, core.gba.bus.rtc.clock);
+        core.gba.bus.save.kind = .eeprom512;
+        @memcpy(bad[0..image.len], image);
+        bad[8192 + 2] = 0x32;
+        try std.testing.expectError(error.InvalidRtc, core.loadSave(bad[0..image.len], 1_700_003_600));
+        try expect(core.gba.bus.save.kind == .eeprom512 and core.gba.bus.save.bytes().len == 512);
+    }
+}

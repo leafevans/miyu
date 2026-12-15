@@ -1,6 +1,8 @@
 -- mGBA-style callback manager installed by src/script/host.zig.
--- The Zig host dispatches named events; `frame` is currently wired.
--- Callbacks are kept in registration-order buckets and removed by id.
+-- The Zig host dispatches named events (`frame`, `reset`, `start`,
+-- `keysRead`, `rumble`, `savedataUpdated`, ...) and forwards callback
+-- arguments. Callbacks are kept in registration-order buckets and removed
+-- by id.
 callbacks = { _groups = {}, _next = 1 }
 function callbacks:add(name, fn)
     assert(type(name) == "string", "callback name must be a string")
@@ -53,8 +55,8 @@ function callbacks:dispatch(name, ...)
     end
 end
 
-function __miyu_dispatch_event(name)
-  callbacks:dispatch(name)
+function __miyu_dispatch_event(name, ...)
+  callbacks:dispatch(name, ...)
 end
 function __miyu_frame_hook()
     callbacks:dispatch("frame")
