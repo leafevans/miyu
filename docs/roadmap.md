@@ -24,12 +24,12 @@ This page lists work Miyu has not finished yet, ordered by Miyu-first priorities
 
 ## GB / GBC / SGB core accuracy
 
-**Implemented now:** SM83, the MBC1/2/3/5/30, MBC1M, MMM01, MBC6, M161, HuC1, HuC3, TAMA5 and MBC7 families, selected unlicensed boards, 26-entry header-CRC mapper overrides, CGB double speed, DMG compatibility on CGB, per-dot pixel FIFO, OAM/HDMA, VBlank STAT edges, selectable DMG tints with 144 GBC-compatibility and 46 SGB-preference colour tables, Game Boy Camera, GB Printer and Super Game Boy ICD2. MBC3 RTC saves use the standard 48-byte trailer; HuC3/TAMA5 keep 136/40-byte images.
+**Implemented now:** SM83, the MBC1/2/3/5/30, MBC1M, MMM01, MBC6, M161, HuC1, HuC3, TAMA5 and MBC7 families, selected unlicensed boards, 26-entry header-CRC mapper overrides, CGB double speed, DMG compatibility on CGB, per-dot pixel FIFO, OAM/HDMA, VBlank STAT edges, selectable DMG tints with 144 GBC-compatibility and 46 SGB-preference colour tables, Game Boy Camera, GB Printer and Super Game Boy ICD2; automatic model selection (`auto`: CGB/SGB/DMG from the cartridge header or known BIOS) and per-title model/palette overrides. MBC3 RTC saves use the standard 48-byte trailer; HuC3/TAMA5 keep 136/40-byte images.
 
 **Next, in order:**
 
 1. **Public device APIs.** Camera, MBC7 tilt and Printer are reachable only through `core.gb.bus.*` fields; expose `Core`-level access and make `setTilt` meaningful on GB.
-2. **Models, overrides and boards.** Automatic SGB selection and additional MGB/AGB/SCGB/DMG0/CGB0/CGBE models; runtime per-title model/MBC/palette overrides; the 44 non-DMG presets and an SGB border toggle; GBX metadata.
+2. **Models, overrides and boards.** Additional MGB/AGB/SCGB/DMG0/CGB0/CGBE models; runtime per-title MBC overrides (`mbc` in the INI is validated but ignored; model/palette already apply); the 44 non-DMG presets and an SGB border toggle; GBX metadata.
 3. **Timing and audio accuracy.** S-APU PCM mixing (envelope/state are tracked); PSG noise/high-pass mixer; DMG STAT-write IRQ quirk and sub-M-cycle bus timing; cartridge-bus open-bus decay; SGB per-scanline transfer capture; remaining MBC1M/MBC2/MBC7/RTC details; opposing-direction filter.
 4. **Companion files.** GB cheat files (see below).
 
@@ -65,12 +65,12 @@ This page lists work Miyu has not finished yet, ordered by Miyu-first priorities
 
 ## Config, logging and overrides
 
-**Implemented now:** GBA override INI via `miyu.Config` / `--config FILE` with `[override.XXXX]` sections; `savetype`, `hardware` (RTC/RUMBLE/LIGHT_SENSOR/GYRO/TILT/EREADER) and `idleLoop` address overrides apply, and `--save-kind` wins. GB runtime overrides and a logger do not exist. The CLI has no `--debug`, `--log-level`, `--frameskip` or `--version`.
+**Implemented now:** override INI via `miyu.Config` / `--config FILE` for GBA `[override.XXXX]` (`savetype`, `hardware`, `idleLoop`; `--save-kind` wins) and GB `[gb.override.CRC32]` (`model` resolved before construction, `pal[0..11]` applied to the DMG palette, `mbc` validated but ignored). Explicit CLI `--model` wins over a configured model; `--palette` wins over configured palette. GB runtime MBC application and a logger do not exist. The CLI has no `--debug`, `--log-level`, `--frameskip` or `--version`.
 
 **Next, in order:**
 
 1. A logger with categories, levels and callbacks, and the missing CLI flags (`--log-level`, `--debug`, `--frameskip`, `--version`).
-2. Extend the override INI where hardware support allows; runtime GB model/MBC/palette overrides; portable directories and sidecar autoload.
+2. Apply GB `mbc` overrides; extend the override INI where hardware support allows; portable directories and sidecar autoload.
 
 ## Formats and tooling
 

@@ -13,9 +13,9 @@ zig build run -Doptimize=ReleaseFast -- gbc game.gbc 30 frame.ppm
 
 测试无需外部 ROM。第二条命令导出第 30 帧；默认运行一帧并跳过 BIOS。
 
-`miyu [options] gb|gbc|gbc_auto|sgb|sgb2|gba ROM [frames] [output.ppm]`
+`miyu [options] auto|gb|gbc|gbc_auto|sgb|sgb2|gba ROM [frames] [output.ppm]`
 
-`gb` 使用 DMG 硬件，`gbc` 即使卡带头为 DMG-only 也强制 CGB 模式，`gbc_auto` 按卡带头在 CGB 与 DMG 兼容模式间选择，`sgb` 增加 Super Game Boy ICD2（调色板/属性/边框与 256×224 画面），`sgb2` 为其启动寄存器变体，`gba` 使用 Game Boy Advance。`gbc_auto` 不会选择 SGB；请显式传入 `sgb`/`sgb2`。
+`auto` 选择 Game Boy 家族：卡带头 CGB 标志置位时用 CGB 硬件，SGB 标志与旧 licensee 标记同时存在时用 SGB，否则 DMG；提供已知启动 BIOS 时也可由 BIOS 选择型号（GBC/SGB/SGB2/GBA）。`gb` 使用 DMG 硬件，`gbc` 即使卡带头为 DMG-only 也强制 CGB 模式，`gbc_auto` 按卡带头在 CGB 与 DMG 兼容模式间选择，`sgb` 增加 Super Game Boy ICD2（调色板/属性/边框与 256×224 画面），`sgb2` 为其启动寄存器变体，`gba` 使用 Game Boy Advance。`auto` 是 Game Boy 家族选择（没有 GBA BIOS 时请显式使用 `gba`）；`gbc_auto` 不会选择 SGB；请显式传入 `sgb`/`sgb2` 或使用 `auto`。
 
 | 参数 | 用途 |
 | --- | --- |
@@ -39,9 +39,9 @@ zig build run -Doptimize=ReleaseFast -- gbc game.gbc 30 frame.ppm
 | `--script FILE` | 运行 Lua 5.4 脚本；每完成一帧调用全局 `on_frame`。 |
 | `--cheats FILE` | 载入 `.cheats` 文本、libretro `.cht` 或 EZ Flash CHT；合并启用集合（仅 GBA）。 |
 | `--gdb PORT` | 在 `127.0.0.1:PORT` 提供 GDB RSP，等待一个客户端后再运行（仅 GBA）。 |
-| `--config FILE` | 在读档/RTC 加载前应用 override INI `[override.XXXX]`（`savetype`、`hardware`、`idleLoop`）；`--save-kind` 优先（仅 GBA）。 |
+| `--config FILE` | 应用 override INI：GBA `[override.XXXX]`（`savetype`、`hardware`、`idleLoop`）与 GB `[gb.override.CRC32]`（`model`、`pal[0..11]`；`mbc` 校验但不应用）。在构造前解析；显式 `--model` 优先于 GB model，`--save-kind` 优先于配置 savetype，`--palette` 优先于配置调色板。 |
 
-每份卡带单独存档；快照需要相同 ROM、固件和机型。`--state-in`、`--save`、`--import-save` 是互斥的存档来源；任何输出路径不得复用输入或其它输出。仅 GBA：`--card`、`--import-save`、`--export-save`、`--save-kind`、`--rtc-time`、`--tilt`、`--gyro`、`--solar`、`--gdb`、`--cheats`、`--config`。`--mapper` 覆盖 GB 板型；`--palette` 在 GBA 上会被拒绝。共 **22 个选项**；Phase 1 移除了旧版 RTC 尾数据切换。
+每份卡带单独存档；快照需要相同 ROM、固件和机型。`--state-in`、`--save`、`--import-save` 是互斥的存档来源；任何输出路径不得复用输入或其它输出。仅 GBA：`--card`、`--import-save`、`--export-save`、`--save-kind`、`--rtc-time`、`--tilt`、`--gyro`、`--solar`、`--gdb`、`--cheats`。`--config` 同时适用于 GBA 与 GB 段；`--mapper` 覆盖 GB 板型；`--palette` 在 GBA 上会被拒绝。共 **22 个选项**；Phase 1 移除了旧版 RTC 尾数据切换。
 
 ## 嵌入应用
 
@@ -53,7 +53,7 @@ zig build run -Doptimize=ReleaseFast -- gbc game.gbc 30 frame.ppm
 - `attachBattleChipGate(flavor)`/`detachBattleChipGate()` 与 `attachGameBoyPlayer()`/`detachGameBoyPlayer()` 连接 GBA 串行设备（Gate 状态入快照；GBP 提供震动与屏幕 Logo 自动检测）。GB 相机/MBC7/打印机只能经 `core.gb.bus.*` 访问（`camera.image` 128×112 灰度、`printer.enabled`、`mbc7.tilt_x/y`）；CLI 没有 GB 相机/倾斜/打印机选项。
 - `setDmgPalette([4]u16)`/`setDmgColors([12]u16)` 选择 DMG 色调；`dmgPaletteByName` 解析 `Grayscale`、`DMG Green`、`GB Pocket`、`GB Light`。色调属于宿主状态，不入快照。内建 144 条 GBC 兼容与 46 条 SGB 偏好配色表；只有 4 个命名预设。
 - `Cheats` 是内存中的代码引擎；`CheatFiles` 将 `.cheats` 文本、libretro `.cht` 与 EZ Flash CHT 解析为命名 `Library`（`CheatFiles.Kind` 为 `.text`/`.libretro`/`.ezflash`；用 `setEnabled`/`setEnabledByName`/`enableAll` 切换，用 `apply`/`patchRom`/`toCheats` 应用）。CLI `--cheats FILE` 合并启用集合。执行钩子、GB 作弊码文件与 EZ Flash GBK 名称转换未实现。
-- `Config.parse(allocator, text)` / `applyGba(core)`（CLI `--config FILE`）应用 override INI（`[override.XXXX]`）：`savetype`、`hardware`（RTC/RUMBLE/LIGHT_SENSOR/GYRO/TILT/EREADER；0 清空，0x8000 跳过，GB_PLAYER/DETECTION 报错）与 `idleLoop`（作为 GBA idle 循环地址覆盖应用；显式地址关闭自动检测）。代码中可用 `Core.setIdleLoop(address: ?u32)`。`--save-kind` 优先；GB 运行时覆盖仍缺失。
+- `Config.parse(allocator, text)` / `applyGba(core)` / `applyGb(core)`（CLI `--config FILE`）读取 GBA `[override.XXXX]`（`savetype`、`hardware`、`idleLoop` 通过 `Core.setIdleLoop`）与 GB `[gb.override.CRC32]` 段：`model` 由 `gbModelOverride(rom)` 在构造前解析；`pal[0..11]` 24 位 RGB 写入 12 色 DMG 调色板并按 BG→OBJ 传播；`mbc` 校验并报告 `mbc_ignored`，不应用。`autoModelForRom(rom)` 与 `firmwareModel(bytes)` 提供自动规则；`Core.bootInto(.auto)` 优先用已知固件。显式 `--model` 优先于配置的 GB model，`--save-kind` 优先于 savetype，`--palette` 优先于配置调色板。GB MBC 覆盖与 MGB/AGB/SCGB/DMG0/CGB0/CGBE 机型仍缺失。详见[验证文档](docs/verification.md)。
 - `Debugger` 提供断点、变化 watchpoint、追踪、部分反汇编与 ELF32 符号。`Gdb.GdbStub` 是 RSP 编解码器；`Gdb.Server` 增加回环 TCP（`--gdb PORT`），含 target XML、内存、二进制 `X` 写入、`Z0`/`Z1`、`vCont`、memory map、no-ack 与 Ctrl-C。`Z2`–`Z4` watchpoint、栈回溯、完整反汇编、`.sym` 与交互式 CLI 调试器缺失（见 [verification](docs/verification.md#gdb-and-debugger)）。
 - `Search` 搜索字节/半字/字并按变化/增大/减小筛选（仅库内；GBA 扫描原始内存，GB 扫描经总线，可能触发 mapper/RTC 副作用）。
 - `Script.init(core)` / `initWithScriptPath(core, path)` 托管内置 PUC Lua 5.4.8（`-Dlua=false` stub 镜像 API）。`frame()` 依次派发 `start` → `keysRead` → `rumble`（仅变化时 0/1）→ `savedataUpdated`（原始电池变化时）→ `frame` + `on_frame`。`emu` 覆盖内存/总线、按键、时序、寄存器、`checksum`、存档、`reset` 与缓冲式状态：`saveStateBuffer([flags])` 默认 `ALL`；`loadStateBuffer(buffer[, flags[, timestamp]])` 默认 `29`（`ALL & ~SAVEDATA`），清除相应标志时保留当前电池字节/存档类型与/或 RTC，`ALL` 全部恢复。`storage` 在 `<script dir>/miyu-storage/` 持久化类 JSON bucket；脚本目录 `require` 可用。不是完整强类型对象模型/LuaJIT 环境：缺 `socket`、`image`、`input`、`canvas`、调试器对象、文件/槽接口与截图；storage 为类 JSON（不能删 bucket），`saveStateBuffer` 不能剥离 extdata。完整 API：[verification](docs/verification.md#host-apis-and-peripherals)。
@@ -64,7 +64,7 @@ Miyu 是带 Zig API 与 CLI 的模拟器；各表概述覆盖范围，按优先�
 
 | 机型 | 已实现 | 尚未实现 |
 | --- | --- | --- |
-| GB / GBC / SGB | SM83、MBC1/2/3/5/30、MBC1M、MMM01、MBC6、M161、HuC1、HuC3、TAMA5、MBC7、Game Boy Camera、GB Printer、部分非官方板、卡带头 CRC 映射覆盖（强制 MBC3 RTC、M161、PKJD、NT 板、Li Cheng）、CGB 倍速、CGB 上 DMG 兼容模式、逐点像素 FIFO、OAM/HDMA、VBlank STAT 边界、MBC3 RTC（标准 48 字节尾数据）、DMG 色调与按标题配色表；Super Game Boy ICD2（JOYP 包、MLT_REQ、PAL/ATTR/MASK、CHR/PCT/ATTR 传输、256×224 边框、SOUND/SOU_TRN） | S-APU 实际发声（已跟踪状态/包络但未混音）；自动 SGB 与 MGB/AGB/SCGB/DMG0/CGB0/CGBE 机型；Camera/MBC7 倾斜/Printer 的公开 `Core` 接口（仅 `core.gb.bus.*`）；卡带总线 open-bus 衰减；运行时按标题 model/MBC/调色板覆盖、44 个非 DMG 预设、SGB 边框开关；PSG noise/high-pass 混音；DMG STAT 写入 IRQ 特性与亚 M-cycle 时序；SGB 逐行捕获；MBC1M/MBC2/MBC7/RTC 细节；GB 作弊码文件 |
+| GB / GBC / SGB | SM83、MBC1/2/3/5/30、MBC1M、MMM01、MBC6、M161、HuC1、HuC3、TAMA5、MBC7、Game Boy Camera、GB Printer、部分非官方板、卡带头 CRC 映射覆盖（强制 MBC3 RTC、M161、PKJD、NT 板、Li Cheng）、CGB 倍速、CGB 上 DMG 兼容模式、逐点像素 FIFO、OAM/HDMA、VBlank STAT 边界、MBC3 RTC（标准 48 字节尾数据）、DMG 色调与按标题配色表；Super Game Boy ICD2（JOYP 包、MLT_REQ、PAL/ATTR/MASK、CHR/PCT/ATTR 传输、256×224 边框、SOUND/SOU_TRN）；自动型号选择（`auto`）与按标题 model/调色板覆盖 | S-APU 实际发声（已跟踪状态/包络但未混音）；MGB/AGB/SCGB/DMG0/CGB0/CGBE 机型；Camera/MBC7 倾斜/Printer 的公开 `Core` 接口（仅 `core.gb.bus.*`）；卡带总线 open-bus 衰减；运行时按标题 MBC 覆盖、44 个非 DMG 预设、SGB 边框开关；PSG noise/high-pass 混音；DMG STAT 写入 IRQ 特性与亚 M-cycle 时序；SGB 逐行捕获；MBC1M/MBC2/MBC7/RTC 细节；GB 作弊码文件 |
 | GBA | ARM7TDMI/Thumb、WAITCNT 时序、DMA（含 DMA3 捕获/接管 open-bus）、定时器、IRQ、HLE BIOS（含 SoftReset）与真实 BIOS 启动、PSG/Direct Sound（输出 8,000–192,000 Hz，默认 48 kHz）、SRAM 32/64 KiB、EEPROM 512 B/8 KiB 及 override 与 Classic NES/宝可梦改版回退、未标记卡带惰性存档识别、`vbaBugCompat`、模式 0–5、精灵/窗口/马赛克/混色/亮度/GREENSWAP、标题 override、倾斜/震动/光/陀螺仪、Battle Chip Gate 各变体、Game Boy Player（震动、Logo 自动检测）、VFame、64 MiB 合卡、e-Reader 预解码卡；标准 16 字节 RTC 尾数据；自动检测与配置的 idle-loop 跳过 | Matrix Memory；AGB Print、调试寄存器、SWI 0x2A/0xD4；GBP 手柄按键；相反方向过滤；e-Reader 照片扫描；HBlank/SIO/Misc 时序；BG map/tile 回绕；GPIO 回读/方向；Flash/EEPROM 忙时序；SOUNDBIAS resolution/sweep；无 Dolphin 传输；无无线 |
 
 | 宿主功能 / 格式 | 状态与限制 |
@@ -73,7 +73,7 @@ Miyu 是带 Zig API 与 CLI 的模拟器；各表概述覆盖范围，按优先�
 | 调试器 / GDB | TCP GDB 服务器（`--gdb PORT`）：no-ack、`vCont`、memory map、二进制 `X` 写入、Ctrl-C；进程内断点、变化 watchpoint、追踪。无 `Z2`–`Z4`、栈回溯、完整反汇编、`.sym` 或交互式 CLI 调试器。 |
 | 作弊码 | 导入 `.cheats` 文本、libretro `.cht`、EZ Flash CHT 与命名集合（`Kind` 为 `.text`/`.libretro`/`.ezflash`）；`--cheats`；GBA VBA；GameShark/CodeBreaker/Action Replay/PARv3/Game Genie，含条件、指针、填充与 PARv3 静态 IO 写入。无执行钩子、条件 ROM 补丁、GB 作弊码文件或自动加载。 |
 | 内存搜索、回退、槽、输入影片 | 仅库内（CLI 未接入）。搜索缺字符串/guess/对齐/块选择；已含回退；10 个内存 `MSL1` 槽；内存输入影片与 CLI `--input`。 |
-| 日志 / 配置 / 覆盖 | 无日志器；GBA override INI 覆盖 `savetype`/`hardware`（`idleLoop` 作为 idle 循环地址覆盖应用）；无运行时 GB 覆盖。CLI 缺 `--debug`、`--log-level`、`--frameskip`、`--version`。 |
+| 日志 / 配置 / 覆盖 | 无日志器；override INI 覆盖 GBA `savetype`/`hardware`/`idleLoop` 与 GB `model`/`pal[0..11]`（`mbc` 校验但不应用）；无运行时 GB MBC 覆盖或额外主机型号。CLI 缺 `--debug`、`--log-level`、`--frameskip`、`--version`。 |
 | 截图 / 录制 | CLI 输出 P6 PPM、16-bit WAV 与未压缩 AVI。无 PNG 截图/状态、Lua 图像接口或 `.mvl` 视频日志。 |
 | 压缩包 / 自动加载 | 仅普通文件路径；无 zip/7z/rar ROM，也不自动加载同目录的补丁/存档/作弊码/符号/状态。 |
 | 联机 / 传输 | 本地 2 机 GB/GBC 与 2–4 机 GBA、UART/JoyBus 钩子、Battle Chip Gate 与 Game Boy Player。无 Dolphin TCP 传输；GB 联机为指令粒度；端口固定；无 e-Reader 照片扫描。 |
