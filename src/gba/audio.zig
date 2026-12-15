@@ -1,24 +1,24 @@
 // SPDX-License-Identifier: MPL-2.0
-//! GBA audio: the GB PSG reached through sound registers 0x04000060..0x040000A7,
-//! plus the two 32-byte Direct Sound FIFOs mixed through a 10-bit SOUNDBIAS
-//! PWM DAC. `tick` takes GBA CPU cycles (16.777216 MHz) and divides them down
-//! to the 4.194304 MHz PSG clock, carrying sub-dot time in `phase`.
+//! GBA audio: GB PSG via registers 0x04000060..0x040000A7 plus two 32-byte
+//! Direct Sound FIFOs through a 10-bit SOUNDBIAS PWM DAC. `tick` takes GBA CPU
+//! cycles, dividing them to the 4.194304 MHz PSG clock with sub-dot time in
+//! `phase`.
 const std = @import("std");
 const Self = @This();
 
 const Fifo = struct {
-    /// Eight 32-bit words written by the CPU or DMA. The ring advances its
-    /// write index on every write, overwriting the oldest word when full.
+    /// Eight 32-bit words written by the CPU or DMA. The ring advances its write
+    /// index on every write, overwriting the oldest word when full.
     data: [8]u32 = @splat(0),
     write: u3 = 0,
     read: u3 = 0,
-    /// Word currently being played and bytes left in it.
+    /// Word being played and bytes left in it.
     internal: u32 = 0,
     remaining: u8 = 0,
-    // Last byte handed to the mixer; cleared to zero when the FIFO runs dry.
+    // Last byte handed to the mixer; zeroed when the FIFO runs dry.
     sample: i8 = 0,
-    /// FIFO IO latch used to compose 8/16-bit writes into 32-bit words: every
-    /// FIFO access is funnelled through the 32-bit write path.
+    /// FIFO IO latch composing 8/16-bit writes into 32-bit words; every FIFO
+    /// access funnels through the 32-bit write path.
     io_word: u32 = 0,
 
     fn words(self: *const Fifo) u8 {
@@ -61,22 +61,19 @@ const Psg = @import("../audio.zig");
 psg: Psg = .{ .powered = false, .regs = @splat(0), .gba_style = true },
 /// One eight-word (32-byte) FIFO per Direct Sound channel.
 fifo: [2]Fifo = @splat(.{}),
-/// True while the SOUNDCNT_X master enable (bit 7) is set.
+/// SOUNDCNT_X master enable (bit 7).
 enabled: bool = false,
-/// SOUNDCNT_H low byte: bits 0-1 scale the PSG and bits 2-3 pick 50% or 100%
-/// for FIFO A and B.
+/// SOUNDCNT_H low byte: PSG scale (0-1), FIFO A/B 50/100% (2-3).
 volume: u8 = 0,
-/// SOUNDCNT_H high byte, one nibble per FIFO: bit 1 enables the left output,
-/// bit 0 the right, bit 2 selects timer 0 or 1 and bit 3 resets the FIFO.
+/// SOUNDCNT_H high byte, one nibble per FIFO: left (1), right (0), timer 0/1 (2), reset (3).
 routing: u8 = 0,
-/// GBA-only DAC state: SOUNDBIAS, the channel 3 forced volume and the wave bank
-/// the CPU sees.
+/// GBA-only DAC state: SOUNDBIAS, ch3 forced volume and CPU-visible wave bank.
 dac: Psg.Gba = .{},
 /// CPU cycles carried below one 4-cycle PSG dot.
 phase: u2 = 0,
 
-// Maps a GBA sound-register offset onto its GB PSG address; registers without a
-// PSG counterpart (SOUNDBIAS, wave RAM, FIFOs) map to zero.
+// Maps a GBA sound-register offset to its GB PSG address; registers with no PSG
+// counterpart (SOUNDBIAS, wave RAM, FIFOs) map to zero.
 fn address(offset: u16) u16 {
     return switch (offset) {
         0x60 => 0xff10,
@@ -92,9 +89,8 @@ fn address(offset: u16) u16 {
     };
 }
 
-/// Returns the value a game reads from sound register `offset`, an IO offset
-/// in 0x0060..0x00A7. Reserved bits come back masked as the GBA exposes them,
-/// and write-only registers such as the FIFOs read back as zero.
+/// Value a game reads from sound register `offset` (IO 0x0060..0x00A7). Reserved
+/// bits are masked as the GBA exposes them; write-only regs (FIFOs) read zero.
 pub fn read(self: *Self, offset: u16) u8 {
     const mask: u8 = switch (offset) {
         0x60 => 0x7f,
@@ -115,11 +111,8 @@ pub fn read(self: *Self, offset: u16) u8 {
     return self.psg.read(address(offset)) & mask;
 }
 
-/// Writes sound register `offset` (an IO offset in 0x0060..0x00A7). While the
-/// SOUNDCNT_X master enable is clear only SOUNDCNT_H, SOUNDCNT_X, SOUNDBIAS,
-/// wave RAM and the FIFOs accept data; the PSG-backed registers ignore writes.
-/// Pushes one 32-bit word into FIFO `channel` (0 = A, 1 = B), always advancing
-/// the write index even when the ring is full.
+/// Pushes one 32-bit word into FIFO `channel` (0 = A, 1 = B), advancing the
+/// write index even when the ring is full.
 pub fn writeFifoWord(self: *Self, channel: usize, word: u32) void {
     const c = &self.fifo[channel];
     c.io_word = word;

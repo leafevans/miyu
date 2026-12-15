@@ -584,19 +584,19 @@ fn frameEdgeGba(self: *Self, gba: ?*Gba) void {
     }
 }
 
-/// Public hook for the GB bus: clock the frame sequencer at the current time.
+/// Public GB bus hook: clock the frame sequencer at the current time.
 pub fn frameEdge(self: *Self) void {
     self.frameEdgeGba(null);
 }
 
-/// Public hook for GB DIV writes: resetting DIV while bit 4 (bit 5 in double
-/// speed) is set produces the falling edge that clocks the frame sequencer once.
+/// Public GB DIV hook: a reset with bit 4 (bit 5 at double speed) set produces
+/// the falling edge that clocks the frame sequencer once.
 pub fn divReset(self: *Self, old_div: u16, speed_bit: u1) void {
     if (old_div & (@as(u16, 0x1000) << speed_bit) != 0) self.frameEdge();
 }
 
-/// CGB PCM12/PCM34 readback: settles the selected channels to now and returns
-/// their 4-bit digital outputs. `second` selects channels 3/4.
+/// CGB PCM12/PCM34 readback: settles the selected channels and returns their
+/// 4-bit outputs; `second` selects channels 3/4.
 pub fn pcm(self: *Self, second: bool) u8 {
     if (!self.powered) return 0;
     self.run(if (second) 0xC else 0x3, null);
@@ -606,11 +606,8 @@ pub fn pcm(self: *Self, second: bool) u8 {
         (self.voices[0].sample & 0x0f) | ((self.voices[1].sample & 0x0f) << 4);
 }
 
-/// True when settling all four voices (run(0x1F, gba)) cannot change any
-/// state: every voice is inactive and neither square channel is inside the
-/// long-idle window where runSquare normalizes an inactive channel's phase.
-/// Wave and noise channels return immediately when inactive, and an inactive
-/// square only runs on the wrap term, so this is an exact no-op test.
+/// True when settling all four voices can't change state: every voice is
+/// inactive and neither square channel is in the long-idle wrap window.
 inline fn voicesIdle(self: *const Self, now: u32) bool {
     inline for (self.voices) |voice| {
         if (voice.active) return false;
@@ -619,7 +616,7 @@ inline fn voicesIdle(self: *const Self, now: u32) bool {
 }
 
 /// runSquare settles an inactive channel whose elapsed time is a large positive
-/// signed value (between 0x40000000 and 0x80000000 half-dots).
+/// signed value (0x40000000..0x80000000 half-dots).
 inline fn squareWrapDue(voice: Voice, now: u32) bool {
     return @as(i32, @bitCast(now -% voice.last_update)) > 0x40000000;
 }
@@ -627,10 +624,8 @@ inline fn squareWrapDue(voice: Voice, now: u32) bool {
 /// Advances audio state by `units` half-dots. In automatic mode (GBA and
 /// standalone tests) the frame sequencer is clocked every 8192 dots here.
 fn tickUnits(self: *Self, units: u32, left: i32, right: i32, gba: ?*Gba, mix_samples: bool) void {
-    // Fast path: when the span cannot cross a 48 kHz sample boundary (or, in
-    // automatic mode, a frame-sequencer boundary), the loop below would only
-    // add elapsed time to the phase accumulators. This skips the per-tick
-    // integer division and boundary bookkeeping for short ticks.
+    // Fast path: spans that can't cross a sample or frame-sequencer boundary just
+    // accumulate phase, skipping the loop's division and bookkeeping.
     const advance: u64 = @as(u64, units) * self.sample_rate;
     if (self.external_frame) {
         if (@as(u64, self.sample_phase) + advance < clock_units) {
@@ -663,8 +658,7 @@ fn tickUnits(self: *Self, units: u32, left: i32, right: i32, gba: ?*Gba, mix_sam
         if (self.sample_phase >= clock_units) {
             self.sample_phase -= clock_units;
             if (mix_samples) {
-                // All four voices are silent in the common bench/idle case;
-                // run(0x1F) would only repeat the active/wrap checks.
+                // All voices silent in the common idle case; skip the run(0x1F) checks.
                 if (self.powered and !self.voicesIdle(self.now)) self.run(0x1F, gba);
                 self.mix(left, right, gba);
             }
@@ -683,9 +677,8 @@ inline fn level(self: *const Self, i: usize, gba: ?*const Gba) i32 {
         const byte = self.wave[voice.phase >> 1];
         const nibble: i32 = if (voice.phase & 1 == 0) byte >> 4 else byte & 15;
         if (gba) |g| {
-            // GBA channel 3 is unipolar. Bit 7 of SOUND3CNT_H forces the 75%
-            // level (sample * 3 >> 2); otherwise the GS volume code shifts
-            // the nibble by 0..4.
+            // GBA channel 3 is unipolar: SOUND3CNT_H bit 7 forces the 75%
+            // level; otherwise the GS volume code shifts the nibble 0..4.
             if (g.volume & 0x80 != 0) return (nibble * 3) >> 2;
             return switch (volume) {
                 0 => 0,
@@ -703,13 +696,13 @@ inline fn level(self: *const Self, i: usize, gba: ?*const Gba) i32 {
 }
 
 fn defaultDmgCharge(rate: u32) i32 {
-    // Matches the DMG reference decay over equal time, not equal sample counts.
+    // Matches DMG reference decay over equal time, not equal sample counts.
     const ratio = 131072.0 / @as(f64, @floatFromInt(rate));
     return @intFromFloat(std.math.round(65536.0 * (1.0 - std.math.pow(f64, 65368.0 / 65536.0, ratio))));
 }
 
-/// Changes the output sample rate. Intended for use before running; queued
-/// frames at the old rate are dropped and the resampler phase restarts.
+/// Changes the output sample rate (use before running): queued frames at the
+/// old rate are dropped and the resampler phase restarts.
 pub fn setSampleRate(self: *Self, rate: u32) error{InvalidSampleRate}!void {
     if (rate < min_sample_rate or rate > max_sample_rate) return error.InvalidSampleRate;
     if (rate == self.sample_rate) return;
@@ -727,9 +720,8 @@ fn highPass(self: *Self, side: usize, input: i32) i32 {
     return output;
 }
 
-/// `applyBias`: add the 10-bit SOUNDBIAS level, clamp to the 10-bit
-/// DAC range, remove the bias again and scale by masterVolume 256 * 3 / 16
-/// (= 48). The result is stored in an i16.
+/// `applyBias`: add the SOUNDBIAS level, clamp to the 10-bit DAC range, remove
+/// the bias, then scale by masterVolume 256 * 3 / 16 (= 48).
 pub fn applyBias(sample: i32, bias: u16) i16 {
     const b: i32 = @intCast(bias & 0x3ff);
     const dac: i32 = std.math.clamp(sample + b, 0, 0x3ff);
@@ -741,10 +733,9 @@ inline fn mix(self: *Self, left: i32, right: i32, gba: ?*const Gba) void {
     var r: i32 = 0;
     const gain = self.regs[20];
     if (gba) |g| {
-        // GBA PSG is unipolar: sum channel outputs (0..15 each), shift left
-        // three, apply the NR50 gain, then right-shift by (4 - SOUNDCNT_H
-        // volume). The Direct Sound FIFO term is added in the same units
-        // before the SOUNDBIAS DAC.
+        // GBA PSG is unipolar: sum channel outputs, shift left 3, apply NR50
+        // gain, right-shift by (4 - SOUNDCNT_H volume). Direct Sound FIFO terms
+        // join in the same units before the SOUNDBIAS DAC.
         var sl: i32 = 0;
         var sr: i32 = 0;
         inline for (self.voices, 0..) |voice, i| {
@@ -775,7 +766,7 @@ inline fn mix(self: *Self, left: i32, right: i32, gba: ?*const Gba) void {
             l = left +| self.highPass(0, l - bias * (1 + ((gain >> 4) & 7)));
             r = right +| self.highPass(1, r - bias * (1 + (gain & 7)));
         } else {
-            // Disconnecting every DAC isolates the high-pass capacitors.
+            // All DACs disconnected: the high-pass capacitors are isolated.
             l = left;
             r = right;
         }
@@ -783,7 +774,7 @@ inline fn mix(self: *Self, left: i32, right: i32, gba: ?*const Gba) void {
     self.pushSample(l, r);
 }
 
-/// Queues one stereo frame, evicting the oldest frame when the ring is full.
+/// Queues one stereo frame, evicting the oldest when full.
 inline fn pushSample(self: *Self, l: i32, r: i32) void {
     self.samples[(self.head + self.count) % capacity] = .{
         @intCast(std.math.clamp(l, -32768, 32767)),
@@ -794,40 +785,37 @@ inline fn pushSample(self: *Self, l: i32, r: i32) void {
     } else self.count += 1;
 }
 
-/// Returns true when `cycles` base dots would cross the next 48 kHz boundary.
+/// True when `cycles` base dots would cross the next 48 kHz boundary.
 pub inline fn sampleDue(self: *const Self, cycles: u16) bool {
     return self.sample_phase + @as(u32, cycles) * 2 * self.sample_rate >= clock_units;
 }
 
-/// Advances by `cycles` base dots, splitting at sequencer and sample boundaries
-/// and carrying fractional time. `left` and `right` are external stereo PCM
-/// added after the PSG mix (zero for GB).
+/// Advances by `cycles` base dots, splitting at sequencer/sample boundaries and
+/// carrying fractional time. `left`/`right` are external stereo PCM added after
+/// the PSG mix (zero for GB).
 pub fn tick(self: *Self, cycles: u16, left: i32, right: i32) void {
     self.tickUnits(@as(u32, cycles) * 2, left, right, null, true);
 }
 
-/// Same as `tick`, but also exchanges wave RAM with the GBA DAC bank selected by
-/// `gba` and routes the output through its SOUNDBIAS stage.
+/// Same as `tick`, but also exchanges wave RAM with the GBA DAC bank selected
+/// by `gba` and routes output through its SOUNDBIAS stage.
 pub inline fn tickWithGba(self: *Self, cycles: u16, left: i32, right: i32, gba: ?*Gba) void {
     self.tickUnits(@as(u32, cycles) * 2, left, right, gba, true);
 }
 
-/// Advances PSG state when `sampleDue` already proved no output sample falls in
-/// `cycles` dots. GBA keeps channel state (and wave-bank swaps) live here too.
+/// Advances PSG state when `sampleDue` proved no sample falls in `cycles` dots.
+/// GBA keeps channel state (and wave-bank swaps) live here too.
 pub inline fn tickNoSample(self: *Self, cycles: u16, gba: ?*Gba) void {
     self.tickUnits(@as(u32, cycles) * 2, 0, 0, gba, false);
-    // Only the GBA passes a DAC here. While every voice is idle and no square
-    // channel needs its long-idle wrap settlement, the settle call is a no-op;
-    // skip it (and the four channel checks) on this per-event path.
+    // Only GBA passes a DAC here. With all voices idle and no square needing
+    // long-idle wrap settlement, skip the settle (and channel checks).
     if (gba != null and self.powered and !self.voicesIdle(self.now)) self.run(0x1F, gba);
 }
 
-/// Ticks a powered-down GBA PSG in silence. Since the master enable is off,
-/// every mixed sample is guaranteed zero, so this mirrors `tickUnits(...,
-/// mix_samples = true)`'s auto-clock bookkeeping (absolute time, 48 kHz sample
-/// phase, frame counter) and queues zero frames, skipping voices, mixer and
-/// SOUNDBIAS conversion. Frame boundaries only reset the counter, matching
-/// `frameEdgeGba`.
+/// Ticks a powered-down GBA PSG in silence: every mixed sample is zero, so this
+/// mirrors `tickUnits(..., mix_samples = true)`'s auto-clock bookkeeping (time,
+/// sample phase, frame counter) and queues zero frames, skipping voices, mixer
+/// and SOUNDBIAS conversion. Frame boundaries only reset the counter.
 pub fn tickSilentGba(self: *Self, cycles: u16) void {
     var remaining: u32 = @as(u32, cycles) * 2;
     const advance: u64 = @as(u64, remaining) * self.sample_rate;
@@ -855,12 +843,11 @@ pub fn tickSilentGba(self: *Self, cycles: u16) void {
     }
 }
 
-/// Advances the PSG by an exact number of half-dots from the GB bus, which
-/// splits a tick around DIV falling edges so the frame sequencer stays aligned.
+/// Advances the PSG by exact half-dots from the GB bus, which splits ticks
+/// around DIV falling edges so the frame sequencer stays aligned.
 pub inline fn tickUnitsGb(self: *Self, units: u16) void {
-    // GB bus fast path: the bus clocks the frame sequencer itself, so only an
-    // output-sample boundary can interrupt the span. Use u64 so higher sample
-    // rates cannot overflow units * rate.
+    // GB bus clocks the sequencer itself, so only a sample boundary can split
+    // the span. u64 so high sample rates can't overflow units * rate.
     if (self.external_frame) {
         const advance: u64 = @as(u64, units) * self.sample_rate;
         if (@as(u64, self.sample_phase) + advance < clock_units) {
@@ -872,8 +859,8 @@ pub inline fn tickUnitsGb(self: *Self, units: u16) void {
     self.tickUnits(units, 0, 0, null, true);
 }
 
-/// Copies up to `out.len` queued stereo frames to caller-owned `out` and returns
-/// the count copied; unconsumed frames stay queued.
+/// Copies up to `out.len` queued stereo frames into caller-owned `out` and
+/// returns the count copied; unconsumed frames stay queued.
 pub fn drain(self: *Self, out: [][2]i16) usize {
     const n = @min(self.count, out.len);
     const first = @min(n, capacity - self.head);
