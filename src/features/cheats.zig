@@ -10,8 +10,8 @@ const Core = @import("../core.zig").Core;
 const Self = @This();
 
 /// Cheat text syntax, one format per line. `gb_*` formats decode GB; `_raw`
-/// variants skip TEA decryption.
-pub const Format = enum { gb_gameshark, game_genie, codebreaker, gameshark, gameshark_raw, action_replay, action_replay_raw, gb_vba, gb_codebreaker };
+/// variants skip TEA decryption; `vba` is GBA VisualBoyAdvance `AAAAAAAA:VV...`.
+pub const Format = enum { gb_gameshark, game_genie, codebreaker, gameshark, gameshark_raw, action_replay, action_replay_raw, vba, gb_vba, gb_codebreaker };
 const Op = enum { write, add, bit_or, bit_and, eq, ne, gt, lt, le, ge, signed_lt, signed_gt, bits, keys, never, jump, pointer, patch, bank };
 const Code = struct {
     address: u32,
@@ -53,6 +53,9 @@ breaker: ?cipher.Breaker = null,
 pending: ?Pending = null,
 /// Index of the open conditional block, or null outside one.
 block: ?usize = null,
+/// Cipher format chosen by `addAuto` (or a file directive); null lets the next
+/// 32-bit GBA line probe GameShark, Action Replay and their raw variants.
+auto_format: ?Format = null,
 
 /// Gates button-activated codes; they run only while the activator is held.
 pub fn setButton(self: *Self, pressed: bool) void {
@@ -85,6 +88,7 @@ pub fn add(self: *Self, format: Format, text: []const u8) !void {
     };
     if ((self.len != 0 or self.pending != null or self.breaker != null) and self.gb != gb) return error.MixedPlatforms;
     if (self.pending) |p| if (p.format != format) return error.IncompleteCode;
+    if (format == .vba) return self.addVba(line);
     if (gb) {
         if (self.len == self.codes.len) return error.TooManyCodes;
         self.codes[self.len] = try decodeGb(format, line);
@@ -136,6 +140,203 @@ pub fn add(self: *Self, format: Format, text: []const u8) !void {
             else => return error.UnsupportedCode,
         }),
     }
+}
+
+/// Decodes one GBA VBA `AAAAAAAA:VV...` line (1, 2 or 4 value bytes). ROM
+/// addresses in 0x08000000..0x0DFFFFFF become static patches; other addresses
+/// go through the normal write path. Three-byte values are rejected like mGBA.
+fn addVba(self: *Self, line: []const u8) !void {
+    if (line.len < 11 or line[8] != ':') return error.InvalidCode;
+    const address = try hex(line[0..8]);
+    const digits = line[9..];
+    if (digits.len != 2 and digits.len != 4 and digits.len != 8) return error.InvalidCode;
+    const width: u8 = @intCast(digits.len / 2);
+    const value = try hex(digits);
+    if (address >= 0x08000000 and address < 0x0e000000) {
+        if (self.block != null) return error.UnsupportedCode;
+        // ROM mirrors repeat every 32 MiB; patchRom addresses file offsets.
+        return self.push(.{ .address = (address - 0x08000000) & 0x01ffffff, .width = width, .value = value, .op = .patch });
+    }
+    // VBA can also write the GBA IO page directly; the engine's static IO path
+    // supports 1/2/4-byte writes inside 0x04000000..0x040003FF.
+    const io = address >= 0x04000000 and address < 0x04000400;
+    try self.push(.{ .address = address, .width = width, .value = value, .io = io });
+}
+
+/// Parses one undirected GBA code line. VBA lines (`AAAAAAAA:VV`) and
+/// CodeBreaker lines (four-digit operand) are recognized first; 32-bit lines
+/// use the previously selected/detected cipher format, or probe GameShark,
+/// Action Replay and both raw variants with mGBA's probability heuristic.
+/// The first 32-bit decode locks the format for later lines of this set.
+pub fn addAuto(self: *Self, text: []const u8) !void {
+    const line = std.mem.trim(u8, text, " \t\r\n");
+    if (line.len == 0) return error.InvalidCode;
+    if (line.len > 8 and line[8] == ':') return self.add(.vba, line);
+    if (line.len < 8) return error.InvalidCode;
+    _ = try hex(line[0..8]);
+    const rest = std.mem.trimStart(u8, line[8..], " \t");
+    if (rest.len == 0) return error.InvalidCode;
+    var digits: usize = 0;
+    while (digits < rest.len and isHexDigit(rest[digits])) : (digits += 1) {}
+    if (digits != rest.len) return error.InvalidCode;
+    if (digits == 4) return self.add(.codebreaker, line);
+    if (digits != 8) return error.InvalidCode;
+    if (self.auto_format) |format| switch (format) {
+        .gameshark, .gameshark_raw, .action_replay, .action_replay_raw => return self.add(format, line),
+        else => {},
+    };
+    const a = try hex(line[0..8]);
+    const b = try hex(rest);
+    var best: Format = .gameshark;
+    var best_score: i32 = std.math.minInt(i32);
+    var o1 = a;
+    var o2 = b;
+    cipher.tea(&o1, &o2, cipher.gsa);
+    var score = gamesharkScore(o1, o2);
+    if (score > best_score) {
+        best_score = score;
+        best = .gameshark;
+    }
+    o1 = a;
+    o2 = b;
+    cipher.tea(&o1, &o2, cipher.par);
+    score = actionReplayScore(o1, o2);
+    if (score > best_score) {
+        best_score = score;
+        best = .action_replay;
+    }
+    score = gamesharkScore(a, b);
+    if (score > best_score) {
+        best_score = score;
+        best = .gameshark_raw;
+    }
+    score = actionReplayScore(a, b);
+    if (score > best_score) {
+        best_score = score;
+        best = .action_replay_raw;
+    }
+    try self.add(best, line);
+    self.auto_format = best;
+}
+
+fn isHexDigit(c: u8) bool {
+    return switch (c) {
+        '0'...'9', 'a'...'f', 'A'...'F' => true,
+        else => false,
+    };
+}
+
+/// mGBA's `GBACheatAddressIsReal` heuristic: how plausible a decoded GBA
+/// address looks as a cheat target.
+fn addressScore(address: u32) i32 {
+    const offset = address & 0x00ffffff;
+    return switch (address >> 24) {
+        0 => -0x80,
+        2 => if (offset > 0x40000) -0x40 else 0x20,
+        3 => if (offset > 0x8000) -0x40 else 0x20,
+        4 => if (offset > 0x400) -0x80 else 0x10,
+        5, 6, 7 => -0x8,
+        8...13 => -0x8,
+        14, 15 => if (offset > 0x20000) -0x80 else -0x8,
+        else => -0xc0,
+    };
+}
+
+/// Port of mGBA's `GBACheatGameSharkProbability`.
+fn gamesharkScore(op1: u32, op2: u32) i32 {
+    if (op2 == 0x001dc0de) return 0x100;
+    var p: i32 = 0;
+    const address = op1 & 0x0fffffff;
+    switch (op1 >> 28) {
+        0 => {
+            p += 0x20;
+            if (op2 & 0xffffff00 != 0) p -= 0x10;
+            p += addressScore(address);
+        },
+        1 => {
+            p += 0x20;
+            if (op2 & 0xffff0000 != 0) p -= 0x10;
+            p += addressScore(address);
+        },
+        2 => {
+            p += 0x20;
+            p += addressScore(address);
+        },
+        3 => {
+            p += 0x20;
+            if (op2 & 0xcfff0000 != 0) p -= 0x10;
+        },
+        6 => {
+            p += 0x20;
+            if (op2 & 0xcfff0000 != 0) p -= 0x10;
+        },
+        8 => p += 0x10,
+        13 => {
+            p += 0x20;
+            if (op2 & 0xffcf0000 != 0) p -= 0x10;
+            p += addressScore(address);
+        },
+        14 => {
+            p += 0x20;
+            p += addressScore(op2);
+            if (op1 & 0x0f000000 != 0) p -= 0x10;
+        },
+        15 => {
+            p += 0x20;
+            if (op2 & 0xffff0000 != 0) p -= 0x10;
+        },
+        else => p -= 0x40,
+    }
+    return p;
+}
+
+/// Port of mGBA's `GBACheatProActionReplayProbability`.
+fn actionReplayScore(op1: u32, op2: u32) i32 {
+    if (op2 == 0x001dc0de) return 0x100;
+    if (op1 == 0xdeadface and (op2 & 0xffff0000) == 0) return 0x100;
+    var p: i32 = 0;
+    if (op1 == 0) {
+        p += 0x40;
+        const address = parAddr(op2);
+        switch (op2 & 0xfe000000) {
+            0x80000000, 0x82000000, 0x84000000 => p += addressScore(address),
+            0x18000000, 0x1a000000, 0x1c000000, 0x1e000000 => {},
+            0x00000000, 0x08000000, 0x10000000, 0x12000000, 0x14000000, 0x40000000, 0x60000000 => {
+                if (op2 & 0x01000000 != 0) p -= 0x40;
+            },
+            else => p -= 0x40,
+        }
+        return p;
+    }
+    const width: u5 = @intCast((op1 & 0x06000000) >> 22);
+    const mask: u32 = if (width == 0) 0 else (@as(u32, 1) << width) - 1;
+    if (op1 & 0x38000000 != 0) {
+        p += 0x20;
+        if (width >= 24) return 0;
+        if (op2 & ~mask != 0) p -= 0x10;
+    } else {
+        const address = parAddr(op1);
+        p += 0x20;
+        switch (op1 & 0xc0000000) {
+            0x80000000 => {
+                if (op2 & ~mask != 0) p -= 0x10;
+                p += addressScore(address);
+                if (op1 & 0x01000000 != 0) return 0;
+            },
+            0x00000000, 0x40000000 => {
+                p += addressScore(address);
+                if (op1 & 0x01000000 != 0) return 0;
+            },
+            0xc0000000 => {},
+            else => unreachable,
+        }
+    }
+    return p;
+}
+
+/// True when the set holds no unfinished multi-line code or open block.
+pub fn complete(self: *const Self) bool {
+    return self.pending == null and self.block == null;
 }
 
 fn check(addr: u32, width: u8) !void {
@@ -395,7 +596,13 @@ pub fn patchRom(self: *const Self, rom: []u8) void {
         if (code.op != .patch) continue;
         var pos: usize = code.address;
         if (!self.gb) {
-            if (pos + 2 <= rom.len) std.mem.writeInt(u16, rom[pos..][0..2], @truncate(code.value), .little);
+            if (pos + @as(usize, code.width) > rom.len) continue;
+            switch (code.width) {
+                1 => rom[pos] = @truncate(code.value),
+                2 => std.mem.writeInt(u16, rom[pos..][0..2], @truncate(code.value), .little),
+                4 => std.mem.writeInt(u32, rom[pos..][0..4], code.value, .little),
+                else => {},
+            }
             continue;
         }
         while (pos < rom.len) : (pos += 0x4000) {
@@ -403,6 +610,23 @@ pub fn patchRom(self: *const Self, rom: []u8) void {
             if (code.address < 0x4000) break;
         }
     }
+}
+
+/// Appends every decoded operation and the cipher state of `other` to this
+/// set. Used by the cheat-file library to merge enabled named sets into one
+/// bounded `Cheats`; both sets must be complete and on the same platform.
+pub fn appendSet(self: *Self, other: *const Self) !void {
+    if (self.pending != null or self.block != null or other.pending != null or other.block != null) return error.IncompleteCode;
+    if (other.len == 0) return;
+    if (self.len != 0 and self.gb != other.gb) return error.MixedPlatforms;
+    if (self.len + other.len > self.codes.len) return error.TooManyCodes;
+    @memcpy(self.codes[self.len..][0..other.len], other.codes[0..other.len]);
+    self.len += other.len;
+    self.gb = other.gb;
+    self.gsa = other.gsa;
+    self.par = other.par;
+    self.breaker = other.breaker;
+    self.auto_format = other.auto_format;
 }
 
 fn signed(v: u32, width: u8) i32 {
@@ -594,4 +818,8 @@ test "PAR v3 static IO opcodes write the GBA IO page and reject out-of-page offs
     set.apply(&core);
     try std.testing.expectEqual(@as(u16, 0x4018), core.gba.bus.read16(0x04000204));
     try std.testing.expectError(error.UnsupportedAddress, set.load(.action_replay_raw, "C6FFFFFC 00000001"));
+}
+
+test {
+    _ = @import("cheat_files.zig");
 }

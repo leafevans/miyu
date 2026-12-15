@@ -12,6 +12,8 @@ const build_options = @import("build_options");
 pub const Core = core.Core;
 /// Four-tone DMG palette for `Core.setDmgPalette`.
 pub const DmgPalette = core.DmgPalette;
+/// Clock trailer layout for battery saves: mGBA-compatible (default) or legacy Miyu.
+pub const RtcSaveFormat = core.RtcSaveFormat;
 /// Full twelve-color DMG palette set for `Core.setDmgColors`.
 pub const DmgColors = core.DmgColors;
 /// Battle Chip Gate protocol and flavor selection.
@@ -77,6 +79,8 @@ else
 pub const wavSampleRate = @import("media/wav.zig").sample_rate;
 /// Cheat code parsing and per-frame application.
 pub const Cheats = @import("features/cheats.zig");
+/// mGBA `.cheats`, libretro `.cht` and EZ Flash CHT cheat-file parsing.
+pub const CheatFiles = @import("features/cheat_files.zig");
 /// Cartridge devices: solar/gyro GPIO, MBC7 motion and the GB Printer.
 pub const Devices = @import("cartridge/devices.zig");
 /// Per-title GBA save and cartridge hardware overrides.
@@ -100,6 +104,8 @@ test {
     _ = Gdb;
     _ = Script;
     _ = Cheats;
+    _ = CheatFiles;
+    _ = RtcSaveFormat;
     _ = Devices;
     _ = GbaOverrides;
     _ = @import("tests/devices.zig");
