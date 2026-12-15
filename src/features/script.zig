@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Optional Lua 5.4 scripting host for Miyu. The vendored PUC Lua runtime is
-//! linked into the `miyu` package module; `miyu-core` stays pure Zig.
+//! Optional Lua 5.4 scripting host. The vendored PUC Lua runtime links into the
+//! `miyu` package module; `miyu-core` stays pure Zig.
 const std = @import("std");
 const Core = @import("../core.zig").Core;
 const Debugger = @import("debug.zig");
+const script_memory = @import("script_memory.zig");
 /// Translated from vendor/lua headers by build.zig (`addTranslateC`).
 const c = @import("lua_c");
 
@@ -91,7 +92,34 @@ pub const Script = struct {
             c.lua_pushcclosure(self.L, function[1], 0);
             c.lua_setfield(self.L, -2, function[0]);
         }
+        c.lua_createtable(self.L, 0, 12);
+        const domains: []const script_memory.Domain = switch (self.core.*) {
+            .gb => &script_memory.gb_domains,
+            .gba => &script_memory.gba_domains,
+        };
+        for (domains) |id| {
+            if (script_memory.info(self.core, id) == null) continue;
+            self.pushDomain(id);
+        }
+        c.lua_setfield(self.L, -2, "memory");
         c.lua_setglobal(self.L, "emu");
+    }
+
+    fn pushDomain(self: *Script, id: script_memory.Domain) void {
+        const L = self.L;
+        c.lua_createtable(L, 0, 11);
+        const functions = .{
+            .{ "read8", memRead8 },         .{ "read16", memRead16 }, .{ "read32", memRead32 },
+            .{ "readRange", memReadRange }, .{ "write8", memWrite8 }, .{ "write16", memWrite16 },
+            .{ "write32", memWrite32 },     .{ "base", memBase },     .{ "bound", memBound },
+            .{ "size", memSize },           .{ "name", memName },
+        };
+        inline for (functions) |function| {
+            c.lua_pushinteger(L, @intCast(@backingInt(id)));
+            c.lua_pushcclosure(L, function[1], 1);
+            c.lua_setfield(L, -2, function[0]);
+        }
+        c.lua_setfield(L, -2, script_memory.keyName(id));
     }
 
     fn callbackCore(L: *c.lua_State) *Core {
@@ -208,6 +236,95 @@ pub const Script = struct {
         _ = callbackCore(state).step() catch return 0;
         return 0;
     }
+
+    fn domainId(L: *c.lua_State) script_memory.Domain {
+        const raw = c.lua_tointegerx(L, c.LUA_REGISTRYINDEX - 1, null);
+        return @fromBackingInt(@intCast(@as(u8, @intCast(raw))));
+    }
+
+    fn memRead8(L: ?*c.lua_State) callconv(.c) c_int {
+        const state = L.?;
+        const value = script_memory.read8(callbackCore(state), domainId(state), argAddress(state, argBase(state)));
+        c.lua_pushinteger(state, value);
+        return 1;
+    }
+
+    fn memReadWide(state: *c.lua_State, comptime bytes: u8) c_int {
+        const id = domainId(state);
+        const core = callbackCore(state);
+        const address = argAddress(state, argBase(state));
+        var value: u32 = 0;
+        for (0..bytes) |i| value |= @as(u32, script_memory.read8(core, id, address +% @as(u32, @intCast(i)))) << @intCast(i * 8);
+        c.lua_pushinteger(state, value);
+        return 1;
+    }
+
+    fn memRead16(L: ?*c.lua_State) callconv(.c) c_int {
+        return memReadWide(L.?, 2);
+    }
+    fn memRead32(L: ?*c.lua_State) callconv(.c) c_int {
+        return memReadWide(L.?, 4);
+    }
+
+    fn memReadRange(L: ?*c.lua_State) callconv(.c) c_int {
+        const state = L.?;
+        const id = domainId(state);
+        const base = argBase(state);
+        const address = argAddress(state, base);
+        const length_value = c.lua_tointegerx(state, base + 1, null);
+        if (length_value <= 0 or length_value > 16 * 1024 * 1024) {
+            _ = c.lua_pushlstring(state, "", 0);
+            return 1;
+        }
+        const length: usize = @intCast(length_value);
+        const buffer = std.heap.c_allocator.alloc(u8, length) catch return 0;
+        defer std.heap.c_allocator.free(buffer);
+        const core = callbackCore(state);
+        for (buffer, 0..) |*byte, i| byte.* = script_memory.read8(core, id, address +% @as(u32, @intCast(i)));
+        _ = c.lua_pushlstring(state, buffer.ptr, length);
+        return 1;
+    }
+
+    fn memWriteWide(state: *c.lua_State, comptime bytes: u8) c_int {
+        const id = domainId(state);
+        const core = callbackCore(state);
+        const base = argBase(state);
+        const address = argAddress(state, base);
+        const value: u64 = @bitCast(c.lua_tointegerx(state, base + 1, null));
+        for (0..bytes) |i| script_memory.write8(core, id, address +% @as(u32, @intCast(i)), @truncate(value >> @intCast(i * 8)));
+        return 0;
+    }
+    fn memWrite8(L: ?*c.lua_State) callconv(.c) c_int {
+        return memWriteWide(L.?, 1);
+    }
+    fn memWrite16(L: ?*c.lua_State) callconv(.c) c_int {
+        return memWriteWide(L.?, 2);
+    }
+    fn memWrite32(L: ?*c.lua_State) callconv(.c) c_int {
+        return memWriteWide(L.?, 4);
+    }
+
+    fn memInfo(state: *c.lua_State) ?script_memory.Info {
+        return script_memory.info(callbackCore(state), domainId(state));
+    }
+    fn memBase(L: ?*c.lua_State) callconv(.c) c_int {
+        c.lua_pushinteger(L.?, (memInfo(L.?) orelse return 1).base);
+        return 1;
+    }
+    fn memBound(L: ?*c.lua_State) callconv(.c) c_int {
+        c.lua_pushinteger(L.?, (memInfo(L.?) orelse return 1).bound);
+        return 1;
+    }
+    fn memSize(L: ?*c.lua_State) callconv(.c) c_int {
+        c.lua_pushinteger(L.?, (memInfo(L.?) orelse return 1).size);
+        return 1;
+    }
+    fn memName(L: ?*c.lua_State) callconv(.c) c_int {
+        const state = L.?;
+        const name = (memInfo(state) orelse return 0).name;
+        _ = c.lua_pushlstring(state, name.ptr, name.len);
+        return 1;
+    }
 };
 
 const testing = std.testing;
@@ -274,4 +391,81 @@ test "Lua emu methods support colon syntax, ranges and frame stepping" {
     const before_step = core.gb.cycles;
     try script.load("emu:step()", "step_chunk");
     try testing.expect(core.gb.cycles > before_step);
+}
+
+test "Lua memory domains expose GBA raw ranges and metadata" {
+    var rom: [0x200]u8 = @splat(0);
+    rom[0] = 0x42;
+    var core = try Core.init(.gba, &rom);
+    core.gba.bus.ewram[0x123] = 0xab;
+    core.gba.bus.ewram[0x124] = 0xcd;
+    core.gba.bus.iwram[0x7fff] = 0xcd;
+    core.gba.bus.palette[2] = 0x12;
+    core.gba.bus.vram[0x10] = 0x56;
+    core.gba.bus.oam[0] = 0x78;
+    core.gba.bus.save.kind = .sram;
+    core.gba.bus.save.data[0] = 0x99;
+    var script = try Script.init(&core);
+    defer script.deinit();
+    try script.load(
+        "assert(emu.memory.wram:name() == 'EWRAM')\n" ++
+            "assert(emu.memory.wram:base() == 0x02000000)\n" ++
+            "assert(emu.memory.wram:bound() == 0x02040000)\n" ++
+            "assert(emu.memory.wram:size() == 0x40000)\n" ++
+            "assert(emu.memory.wram:read8(0x123) == 0xab)\n" ++
+            "assert(emu.memory.wram:read16(0x123) == 0xcdab)\n" ++
+            "emu.memory.wram:write16(0x200, 0x1234)\n" ++
+            "assert(emu.memory.wram:read16(0x200) == 0x1234)\n" ++
+            "assert(emu.memory.iwram:read8(0x7fff) == 0xcd)\n" ++
+            "assert(emu.memory.vram:read8(0x10) == 0x56)\n" ++
+            "assert(emu.memory.palette:read8(2) == 0x12)\n" ++
+            "assert(emu.memory.oam:read8(0) == 0x78)\n" ++
+            "assert(emu.memory.cart0:read8(0) == 0x42)\n" ++
+            "assert(emu.memory.cart0:size() == 0x200)\n" ++
+            "assert(emu.memory.sram:read8(0) == 0x99)\n" ++
+            "assert(emu.memory.sram:base() == 0x0e000000)\n" ++
+            "emu.memory.sram:write8(1, 0x5a)\n" ++
+            "assert(emu.memory.sram:readRange(0, 2) == string.char(0x99, 0x5a))\n" ++
+            "assert(emu.memory.flash == nil and emu.memory.eeprom == nil)\n",
+        "gba_domains",
+    );
+    try testing.expectEqual(@as(u8, 0x34), core.gba.bus.ewram[0x200]);
+    try testing.expectEqual(@as(u8, 0x12), core.gba.bus.ewram[0x201]);
+    try testing.expectEqual(@as(u8, 0x5a), core.gba.bus.save.data[1]);
+}
+
+test "Lua memory domains expose GB banks, RAM and metadata" {
+    var rom: [0x3000]u8 = @splat(0);
+    rom[0] = 0x42;
+    rom[0x2000] = 0x34;
+    var core = try Core.init(.gb, &rom);
+    core.gb.bus.video.vram[0][0x12] = 0x34;
+    core.gb.bus.wram[0x100] = 0x56;
+    core.gb.bus.sram[0] = 0x78;
+    core.gb.bus.ram_size = 0x8000;
+    core.gb.bus.video.oam[0] = 0x9a;
+    core.gb.bus.io[0x10] = 0xbc;
+    core.gb.bus.io[0x80] = 0xde;
+    var script = try Script.init(&core);
+    defer script.deinit();
+    try script.load(
+        "assert(emu.memory.cart0:read8(0) == 0x42)\n" ++
+            "assert(emu.memory.cart0:size() == 0x800000)\n" ++
+            "assert(emu.memory.vram:size() == 0x2000)\n" ++
+            "assert(emu.memory.vram:read8(0x12) == 0x34)\n" ++
+            "assert(emu.memory.wram:size() == 0x2000)\n" ++
+            "assert(emu.memory.wram:read8(0x100) == 0x56)\n" ++
+            "assert(emu.memory.sram:read8(0) == 0x78)\n" ++
+            "assert(emu.memory.oam:read8(0) == 0x9a)\n" ++
+            "assert(emu.memory.io:read8(0x10) == 0xbc)\n" ++
+            "assert(emu.memory.hram:read8(0) == 0xde)\n" ++
+            "assert(emu.memory.hram:base() == 0xff80 and emu.memory.hram:size() == 0x7f)\n" ++
+            "emu.memory.wram:write8(0x101, 0x11)\n" ++
+            "emu.memory.sram:write8(1, 0x22)\n" ++
+            "assert(emu.memory.wram:read16(0x100) == 0x1156)\n" ++
+            "assert(emu.memory.cart0:read8(0x2000) == 0x34)\n",
+        "gb_domains",
+    );
+    try testing.expectEqual(@as(u8, 0x11), core.gb.bus.wram[0x101]);
+    try testing.expectEqual(@as(u8, 0x22), core.gb.bus.sram[1]);
 }
