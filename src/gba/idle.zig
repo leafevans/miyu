@@ -35,10 +35,11 @@ pub const Idle = struct {
     probe_dirty: bool = false,
     probe_regs: [16]u32 = @splat(0),
     /// Latest failed probe target (visible to diagnostics/tests) plus a small
-    /// cache so hot ordinary loops are not re-probed every time another loop
-    /// runs between iterations.
+    /// direct-mapped cache so hot ordinary loops are not re-probed every time
+    /// another loop runs between iterations. O(1) lookup keeps the backward-
+    /// branch fast path cheap for probe-heavy code such as the test harness.
     failed_addr: u32 = none,
-    failed_addrs: [16]u32 = @splat(none),
+    failed_slots: [32]u32 = @splat(none),
     failed_count: u32 = 0,
     /// Volatile IO registers read by the current probe / the armed loops.
     /// VCOUNT polling wakes at each scanline boundary; KEYINPUT polling wakes
@@ -82,23 +83,13 @@ pub const Idle = struct {
 
     inline fn isFailed(self: *const Idle, addr: u32) bool {
         if (addr == self.failed_addr) return true;
-        if (self.failed_count == 0) return false;
-        const count: usize = @min(self.failed_count, self.failed_addrs.len);
-        for (self.failed_addrs[0..count]) |entry| {
-            if (entry == addr) return true;
-        }
-        return false;
+        return self.failed_slots[(addr >> 1) & (self.failed_slots.len - 1)] == addr;
     }
 
     fn markFailed(self: *Idle, addr: u32) void {
-        if (!self.isFailed(addr)) {
-            if (self.failed_count < self.failed_addrs.len) {
-                self.failed_addrs[self.failed_count] = addr;
-            } else {
-                self.failed_addrs[self.failed_count % self.failed_addrs.len] = addr;
-            }
-            self.failed_count +%= 1;
-        }
+        const slot = (addr >> 1) & (self.failed_slots.len - 1);
+        if (self.failed_slots[slot] != addr) self.failed_count +%= 1;
+        self.failed_slots[slot] = addr;
         self.failed_addr = addr;
     }
 
