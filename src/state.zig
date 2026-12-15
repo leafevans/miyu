@@ -11,14 +11,16 @@ const GB = @import("gb.zig");
 const GBA = @import("gba.zig");
 
 // Wire layout: MIYU | version (LE16) | model | ROM and firmware digests (zero
-// when absent) | machine fields | BLAKE3 of every preceding byte. Version 11
+// when absent) | machine fields | BLAKE3 of every preceding byte. Version 12
 // hashes only live audio slots and leaves borrowed images out. Bump `version`
 // whenever a field order, width, enum tag or meaning changes.
-// Version 11 stores the GB timer, serial, DMA and RTC peripheral state under
+// Version 12 stores the GB timer, serial, DMA and RTC peripheral state under
 // their `src/gb/` modules, the GBA Direct Sound FIFO as an 8x32-bit word ring
-// with prefetched internal sample/remaining state, and keeps the v9 model tag
+// with prefetched internal sample/remaining state, the DMA3 video-capture
+// latch, DMA takeover open-bus state (bus value, takeover PC and CPU
+// fallthrough), the EEPROM command address width, and keeps the v9 model tag
 // (`cgb_hw` separates CGB DMG compatibility mode from DMG hardware).
-const version = 11;
+const version = 12;
 const header = 71;
 const Digest = [32]u8;
 
@@ -170,6 +172,7 @@ const gba_fields = [_][]const u8{
     "io",
     "pixels",
     "dot",
+    "cpu_fallthrough",
     "halted",
     "stopped",
     "irq_delay",

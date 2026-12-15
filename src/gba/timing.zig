@@ -202,7 +202,13 @@ pub fn View(comptime Bus: type) type {
 
         inline fn beginFetch(self: *Self, addr: u32, width: u32) void {
             const t = &self.bus.timing;
+            // A DMA takeover window lasts for exactly the next instruction; a
+            // later revisit of the same PC must use the normal open-bus path.
+            if (self.bus.dma.takeover_valid and addr != self.bus.dma.takeover_pc) {
+                self.bus.dma.takeover_valid = false;
+            }
             self.fallthrough = addr +% width;
+            self.bus.cpu_fallthrough = self.fallthrough;
             self.thumb = width == 2;
             const ahead = addr +% (2 * width);
             if (t.pipeline and t.next != null and t.next != ahead) t.flush();
@@ -309,6 +315,14 @@ pub fn View(comptime Bus: type) type {
 
         // Reconstruct the fetch-stage value only for an undriven data read.
         fn openBus(self: *Self) u32 {
+            // A transfer scheduled during the previous instruction leaves its
+            // data on the bus for the immediately following one, exactly as
+            // mGBA's GBALoadBad does (`gba->bus` when PC - dmaPC == width).
+            const dma = &self.bus.dma;
+            if (dma.takeover_valid) {
+                const width: u32 = if (self.thumb) 2 else 4;
+                if (self.fallthrough -% width == dma.takeover_pc) return dma.bus_value;
+            }
             const next = self.fallthrough;
             if (next >> 24 == 4 or next >= 0x0d000000) return 0;
             if (!self.thumb) return self.bus.read32(next +% 4);
@@ -408,8 +422,16 @@ pub fn View(comptime Bus: type) type {
     };
 }
 
+const DmaStub = struct {
+    takeover_valid: bool = false,
+    takeover_pc: u32 = 0,
+    bus_value: u32 = 0,
+};
+
 const TestBus = struct {
     timing: Timing = .{},
+    cpu_fallthrough: u32 = 0,
+    dma: DmaStub = .{},
 
     fn tick(_: *@This(), _: u8) void {}
 

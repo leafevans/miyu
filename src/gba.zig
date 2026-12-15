@@ -23,6 +23,10 @@ io: [0x400]u8 = @splat(0),
 /// Position in the current scanline in CPU cycles: 1232 per line, 1008
 /// before HBlank starts.
 dot: u16 = 0,
+/// Fallthrough address of the instruction the CPU last fetched; a transfer
+/// scheduled during that instruction keeps its data on the bus for the next
+/// sequential instruction (see `Timing.View.openBus`).
+cpu_fallthrough: u32 = 0,
 halted: bool = false,
 stopped: bool = false,
 /// Cycles left before an interrupt already pending in IF is delivered.
@@ -760,6 +764,17 @@ inline fn advance(self: *Self, cycles: u8) void {
         if (self.io[4] & 8 != 0) self.io[0x202] |= 1;
         self.dma.trigger(self, .vblank);
     } else if (self.io[6] == 227) self.io[4] &= 0xfe;
+
+    // DMA3 video capture (NBA PPU::UpdateVideoTransferDMA): at the line start
+    // with VCOUNT 2..161 a latched capture requests a normal DMA3 transfer;
+    // the channel's three-cycle startup delay places the first beat after the
+    // line start. At VCOUNT 162 an active capture is stopped and the next
+    // frame's active bit is latched; a capture therefore lasts one frame only.
+    if (self.io[6] == 162) {
+        self.dma.endVideo(self);
+    } else if (self.io[6] >= 2 and self.io[6] < 162 and self.dma.video_active) {
+        self.dma.triggerVideo(self);
+    }
 }
 
 const expect = std.testing.expectEqual;

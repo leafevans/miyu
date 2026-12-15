@@ -5,7 +5,7 @@
 //! EEPROM transfers update the save device's transfer count.
 const Dma = @This();
 /// Start condition selected by the channel's control register: an immediate
-/// write, VBlank, HBlank, or a sound FIFO request.
+/// write, VBlank, HBlank, a sound FIFO request, or DMA3 video capture.
 pub const Trigger = enum(u2) { immediate, vblank, hblank, special };
 
 const Channel = struct {
@@ -40,6 +40,19 @@ cpu_write: bool = false,
 /// Set when the CPU itself enabled the pending transfer; IWRAM execution then
 /// overlaps it.
 cpu_started: bool = false,
+/// Latched video-capture state: set at VCOUNT 162 when DMA3 is enabled with
+/// timing 3. While set, scanlines 2..161 request a normal DMA3 transfer; the
+/// next VCOUNT 162 stops an active capture and latches the following frame.
+video_active: bool = false,
+/// Value the last completed DMA beat drove on the data bus. An unmapped or
+/// open-bus read returns it for the instruction that follows the one during
+/// which the transfer was scheduled (mGBA's `gba->bus`/`dmaPC` rule).
+bus_value: u32 = 0,
+/// Fallthrough address of the instruction during which the last transfer was
+/// scheduled; the following sequential instruction is the open-bus window.
+takeover_pc: u32 = 0,
+/// True once a transfer has been scheduled and `takeover_pc` is meaningful.
+takeover_valid: bool = false,
 
 fn bit(ch: u2) u4 {
     return @as(u4, 1) << ch;
@@ -88,6 +101,37 @@ pub fn requestFifo(self: *Dma, bus: anytype, dest: u32) void {
     }
 }
 
+/// True when DMA3 is enabled with the video-capture timing (trigger 3), the
+/// condition NBA's `HasVideoDMA` checks when latching a new frame at VCOUNT 162.
+pub fn hasVideo(_: *const Dma, bus: anytype) bool {
+    const control = bus.read16(base(3) + 10);
+    return control & 0x8000 != 0 and (control >> 12) & 3 == @backingInt(Trigger.special);
+}
+
+/// Requests one scanline of DMA3 video capture. Unlike the sound-FIFO special
+/// requests on channels 1/2, channel 3 uses its programmed count and width.
+pub fn triggerVideo(self: *Dma, bus: anytype) void {
+    self.request(bus, 3, .special);
+}
+
+/// Stops DMA3 video capture the way NBA's `DisableVideoDMA` does: clear the
+/// enable bit and drop pending work/ownership, leaving SAD/DAD/CNT registers
+/// untouched so the game can observe or re-enable the channel.
+pub fn disableVideo(self: *Dma, bus: anytype) void {
+    bus.io[0xdf] &= 0x7f;
+    self.ready &= ~bit(3);
+    if (self.owner == 3) self.owner = null;
+}
+
+/// VCOUNT 162 hook: stop the capture latched for the frame that just ended,
+/// then latch whether DMA3 is currently enabled for video capture. Disabling
+/// first means a capture runs for exactly one frame and is auto-cleared; the
+/// game has to enable DMA3 again after VCOUNT 162 for another frame.
+pub fn endVideo(self: *Dma, bus: anytype) void {
+    if (self.video_active) self.disableVideo(bus);
+    self.video_active = self.hasVideo(bus);
+}
+
 fn request(self: *Dma, bus: anytype, ch: u2, event: Trigger) void {
     if (self.ready & bit(ch) != 0) return;
     const addr = base(ch);
@@ -102,11 +146,16 @@ fn request(self: *Dma, bus: anytype, ch: u2, event: Trigger) void {
     c.left = if (count == 0) limit else count;
     c.first = false;
     if (ch == 3 and bus.save.isEeprom(c.dst)) bus.save.dmaCount(c.left);
-    if (event == .special) {
+    // Timing 3 on DMA1/DMA2 is the sound-FIFO special case: four 32-bit words
+    // with a fixed destination. On DMA3 timing 3 is video capture, which uses
+    // the normal programmed count, width and address modes.
+    if (event == .special and ch < 3) {
         c.left = 4;
         c.control = (control & ~@as(u16, 0x60)) | 0x440;
     }
     c.delay = 3;
+    self.takeover_pc = bus.cpu_fallthrough;
+    self.takeover_valid = true;
     self.ready |= bit(ch);
 }
 
@@ -225,9 +274,11 @@ fn beat(self: *Dma, bus: anytype, ch: u2, sequential: bool, exclusive: bool) u8 
     }
     if (width == 4) {
         bus.write32(dst, c.latch);
+        self.bus_value = c.latch;
     } else {
         const shift: u5 = if (dst & 2 == 0) 0 else 16;
         bus.write16(dst, @truncate(c.latch >> shift));
+        self.bus_value = (c.latch & 0xffff) | (c.latch << 16);
     }
     if (c.left != 0 or self.ready & bit(ch) == 0) return cycles;
 

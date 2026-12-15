@@ -33,6 +33,10 @@ input_bits: u8 = 0,
 reading: bool = false,
 /// Block address, masked to 6 or 14 bits.
 block: usize = 0,
+/// Address width of the current DMA EEPROM command: 6 for the 512-byte part
+/// or 14 for the 8 KiB part. Chosen from the transfer length, not from the
+/// provisional size, so a wide read can discover the larger part.
+address_bits: u8 = 6,
 /// 64-bit data word being shifted in or out.
 payload: u64 = 0,
 /// Bits left in the reply: four dummy bits then the 64 data bits.
@@ -169,13 +173,19 @@ pub fn isEeprom(self: *const Self, addr: u32) bool {
 }
 
 /// Called once before a DMA transfer to EEPROM, not once per halfword: the
-/// transfer length selects the 512-byte or 8 KiB part and starts a new command.
+/// transfer length selects the command's 6- or 14-bit address field and starts
+/// a new command. A 14-bit write command is only used by the 8 KiB part; a
+/// 14-bit read may upgrade a provisional 512-byte part when data is read.
 /// Other lengths are left alone so a pending 68-bit read reply survives.
 pub fn dmaCount(self: *Self, count: u32) void {
     if (!self.serial()) return;
     switch (count) {
-        9, 73 => self.kind = .eeprom512,
-        17, 81 => self.kind = .eeprom8k,
+        9, 73 => self.address_bits = 6,
+        17 => self.address_bits = 14,
+        81 => {
+            self.address_bits = 14;
+            self.kind = .eeprom8k;
+        },
         else => return, // In particular, leave the 68-bit response intact.
     }
     self.input_bits = 0;
@@ -188,7 +198,7 @@ pub fn dmaCount(self: *Self, count: u32) void {
 pub fn writeBit(self: *Self, v: u16) void {
     if (!self.serial()) return;
     const bit = v & 1;
-    const header: u8 = if (self.kind == .eeprom512) 8 else 16;
+    const header: u8 = 2 + self.address_bits;
     const pos = self.input_bits;
     if (pos == 0) {
         if (bit == 0) return;
@@ -205,6 +215,10 @@ pub fn writeBit(self: *Self, v: u16) void {
     } else {
         self.input_bits = 0;
         if (bit != 0) return;
+        // A 512-byte part only has 64 blocks; reading or writing a higher
+        // 14-bit block address reveals the 8 KiB part. Keep the existing low
+        // 512 bytes and let the rest of the backing store stay erased (0xff).
+        if (self.kind == .eeprom512 and self.block >= 64) self.kind = .eeprom8k;
         const page = self.data[self.block * 8 ..][0..8];
         if (self.reading) {
             self.payload = std.mem.readInt(u64, page, .big);
@@ -314,5 +328,35 @@ test "EEPROM DMA command widths, block order and four dummy bits" {
         var result: u64 = 0;
         for (0..64) |_| result = (result << 1) | save.readBit();
         try expect(result == value and save.readBit() == 1);
+    }
+}
+
+test "EEPROM read and write above 512 bytes upgrade to the 8 KiB part" {
+    const value: u64 = 0x0123456789abcdef;
+    for ([_]bool{ true, false }) |reading| {
+        var save = init("EEPROM_V124");
+        try expect(save.kind == .eeprom512);
+        save.data[0] = 0x5a;
+        save.data[511] = 0xa5;
+        save.dmaCount(17); // 14-bit read/write command on the provisional part
+        try expect(save.kind == .eeprom512 and save.address_bits == 14);
+        save.writeBit(1);
+        save.writeBit(if (reading) 1 else 0);
+        save.sendBits(0x40, 14); // block 64 = byte offset 512
+        if (reading) {
+            save.writeBit(0);
+            try expect(save.kind == .eeprom8k and save.bytes().len == 8192);
+            try expect(save.data[0] == 0x5a and save.data[511] == 0xa5);
+            for (0..4) |_| try expect(save.readBit() == 0);
+            var result: u64 = 0;
+            for (0..64) |_| result = (result << 1) | save.readBit();
+            try expect(result == 0xffffffffffffffff);
+        } else {
+            save.sendBits(value, 64);
+            save.writeBit(0);
+            try expect(save.kind == .eeprom8k and save.bytes().len == 8192);
+            try expect(save.data[0] == 0x5a and save.data[511] == 0xa5);
+            try expect(std.mem.readInt(u64, save.data[512..][0..8], .big) == value);
+        }
     }
 }

@@ -229,6 +229,155 @@ test "GBA probe: re-enabling IE preserves the pending IRQ deadline" {
     try eq(0x18, c.pc());
 }
 
+test "GBA probe: DMA3 video capture copies scanlines 2..161 and auto-clears" {
+    const c = try testing.allocator.create(Core);
+    defer testing.allocator.destroy(c);
+    c.* = try .init(.gba, &.{ 0, 0, 0, 0 });
+    const b = &c.gba.bus;
+    const src = 0x02000000;
+    const dst = 0x03000000;
+    for (0..160) |j| {
+        b.write32(src + @as(u32, @intCast(j * 8)), 0x1000 + @as(u32, @intCast(j)));
+        b.write32(src + @as(u32, @intCast(j * 8 + 4)), 0x2000 + @as(u32, @intCast(j)));
+    }
+    b.write32(0x040000d4, src);
+    b.write32(0x040000d8, dst);
+    // Enable + timing 3 (video capture) + repeat + 32-bit units, count 2.
+    b.write32(0x040000dc, 0xb6000002);
+    try testing.expect(b.dma.ready == 0);
+    try testing.expect(!b.dma.video_active);
+    try testing.expectEqual(@as(u32, 0), b.read32(dst));
+
+    // VCOUNT 162 latches the enabled capture for the following frame.
+    b.io[6] = 161;
+    b.dot = 1231;
+    b.tick(1);
+    try testing.expectEqual(@as(u8, 162), b.io[6]);
+    try testing.expect(b.dma.video_active);
+    try testing.expect(b.io[0xdf] & 0x80 != 0);
+    try testing.expect(b.dma.ready == 0);
+
+    // Lines 2..161 each request one transfer; the three-cycle startup leaves
+    // the first beat until after the line start.
+    for (2..162) |line| {
+        b.io[6] = @intCast(if (line == 2) 1 else line - 1);
+        b.dot = 1231;
+        b.tick(1);
+        if (line == 2) {
+            try testing.expectEqual(@as(u8, 3), b.dma.channels[3].delay);
+            try testing.expectEqual(@as(u32, 0), b.read32(dst));
+            b.dma.tick(2);
+            try testing.expectEqual(@as(u8, 1), b.dma.channels[3].delay);
+            try testing.expectEqual(@as(u32, 0), b.read32(dst));
+        }
+        b.dma.tick(3);
+        while (b.dma.ready != 0) _ = b.dma.step(b);
+        const j = line - 2;
+        try testing.expectEqual(@as(u32, 0x1000 + @as(u32, @intCast(j))), b.read32(dst + @as(u32, @intCast(j * 8))));
+        try testing.expectEqual(@as(u32, 0x2000 + @as(u32, @intCast(j))), b.read32(dst + @as(u32, @intCast(j * 8 + 4))));
+        try testing.expect(b.dma.ready == 0);
+    }
+    // 161 -> 162 stops the capture: enable bit cleared, active false, pending cancelled.
+    b.io[6] = 161;
+    b.dot = 1231;
+    b.tick(1);
+    try testing.expectEqual(@as(u8, 162), b.io[6]);
+    try testing.expect(!b.dma.video_active);
+    try testing.expectEqual(@as(u16, 0), b.read16(0x040000de) & 0x8000);
+    try testing.expect(b.dma.ready == 0);
+    try testing.expectEqual(@as(u32, 0x109f), b.read32(dst + 159 * 8));
+
+    // Next frame: no capture without software re-enabling the channel.
+    b.io[6] = 227;
+    b.dot = 1231;
+    b.tick(1);
+    try testing.expectEqual(@as(u8, 0), b.io[6]);
+    b.io[6] = 0;
+    b.dot = 1231;
+    b.tick(1);
+    try testing.expectEqual(@as(u8, 1), b.io[6]);
+    b.io[6] = 1;
+    b.dot = 1231;
+    b.tick(1);
+    try testing.expectEqual(@as(u8, 2), b.io[6]);
+    try testing.expect(!b.dma.video_active);
+    try testing.expect(b.dma.ready == 0);
+    try testing.expectEqual(@as(u32, 0x1000), b.read32(dst));
+
+    // Re-enabling DMA3 after VCOUNT 162 captures the next frame from SAD/DAD.
+    b.write16(0x040000de, 0xb600);
+    try testing.expect(b.dma.ready == 0);
+    b.io[6] = 161;
+    b.dot = 1231;
+    b.tick(1);
+    try testing.expect(b.dma.video_active);
+    b.io[6] = 1;
+    b.dot = 1231;
+    b.tick(1);
+    try testing.expect(b.dma.ready & 8 != 0);
+    b.dma.tick(3);
+    while (b.dma.ready != 0) _ = b.dma.step(b);
+    try testing.expectEqual(@as(u32, 0x1000), b.read32(dst));
+    try testing.expectEqual(@as(u32, 0x2000), b.read32(dst + 4));
+}
+
+test "GBA probe: DMA3 video capture without repeat clears enable after one line" {
+    const c = try testing.allocator.create(Core);
+    defer testing.allocator.destroy(c);
+    c.* = try .init(.gba, &.{ 0, 0, 0, 0 });
+    const b = &c.gba.bus;
+    const src = 0x02000000;
+    const dst = 0x03000000;
+    b.write32(src, 0xaaaa0001);
+    b.write32(src + 4, 0xaaaa0002);
+    b.write32(src + 8, 0xbbbb0003);
+    b.write32(src + 12, 0xbbbb0004);
+    b.write32(0x040000d4, src);
+    b.write32(0x040000d8, dst);
+    b.write32(0x040000dc, 0xb4000002); // video timing 3, 32-bit, repeat clear
+    try testing.expect(b.dma.ready == 0);
+    try testing.expect(!b.dma.video_active);
+    b.io[6] = 161;
+    b.dot = 1231;
+    b.tick(1);
+    try testing.expect(b.dma.video_active);
+    // Wrap through VCOUNT 0 and 1 without requests, then trigger on line 2.
+    b.io[6] = 227;
+    b.dot = 1231;
+    b.tick(1);
+    try testing.expectEqual(@as(u8, 0), b.io[6]);
+    try testing.expect(b.dma.ready == 0);
+    b.io[6] = 0;
+    b.dot = 1231;
+    b.tick(1);
+    try testing.expectEqual(@as(u8, 1), b.io[6]);
+    try testing.expect(b.dma.ready == 0);
+    b.io[6] = 1;
+    b.dot = 1231;
+    b.tick(1);
+    try testing.expectEqual(@as(u8, 2), b.io[6]);
+    try testing.expect(b.dma.ready & 8 != 0);
+    b.dma.tick(3);
+    while (b.dma.ready != 0) _ = b.dma.step(b);
+    try testing.expectEqual(@as(u32, 0xaaaa0001), b.read32(dst));
+    try testing.expectEqual(@as(u32, 0xaaaa0002), b.read32(dst + 4));
+    try testing.expect(b.dma.video_active);
+    try testing.expectEqual(@as(u8, 0), b.io[0xdf] & 0x80);
+    // Line 3: active is still latched, but the enable bit is clear now.
+    b.io[6] = 2;
+    b.dot = 1231;
+    b.tick(1);
+    try testing.expectEqual(@as(u8, 3), b.io[6]);
+    try testing.expect(b.dma.ready == 0);
+    try testing.expectEqual(@as(u32, 0), b.read32(dst + 8));
+    // VCOUNT 162 drops the stale latch since DMA3 is no longer enabled.
+    b.io[6] = 161;
+    b.dot = 1231;
+    b.tick(1);
+    try testing.expectEqual(@as(u8, 162), b.io[6]);
+    try testing.expect(!b.dma.video_active);
+}
+
 test "GBA probe: RegisterRamReset clears both wave banks and disables sound" {
     const c = try testing.allocator.create(Core);
     defer testing.allocator.destroy(c);
@@ -287,4 +436,27 @@ test "GBA probe: CpuSet SWI clobbers r3 with 0x170" {
     _ = try c.step();
     try eq(0x170, c.gba.cpu.r[3]);
     try eq(0x08000004, c.pc());
+}
+
+test "GBA probe: a DMA takeover supplies open bus for one following instruction" {
+    const c = try testing.allocator.create(Core);
+    defer testing.allocator.destroy(c);
+    c.* = try .init(.gba, &.{ 0, 0, 0, 0 });
+    const b = &c.gba.bus;
+    b.write32(ram, 0xe5910000); // ldr r0,[r1]
+    b.write32(ram + 4, 0xe5910000); // ldr r0,[r1]
+    b.write32(ram + 12, 0x11223344);
+    c.gba.cpu.r[15] = ram;
+    c.gba.cpu.r[1] = 0x10000000;
+    // A transfer scheduled during the instruction before `ram` leaves its
+    // data-bus value for this instruction only; the following read reverts
+    // to the reconstructed prefetch value.
+    b.dma.takeover_pc = ram;
+    b.dma.takeover_valid = true;
+    b.dma.bus_value = 0xdead0000;
+    b.cpu_fallthrough = ram;
+    _ = try c.step();
+    try eq(0xdead0000, c.gba.cpu.r[0]);
+    _ = try c.step();
+    try eq(0x11223344, c.gba.cpu.r[0]);
 }

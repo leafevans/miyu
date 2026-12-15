@@ -22,7 +22,7 @@ zig build regress -Doptimize=ReleaseFast -- .zig-cache/mgba/cinema/gb/acid
 python tools/cinema.py .zig-cache/mgba/cinema/gba --bgr555
 ```
 
-本地最新结果：Mooneye 99 通过、14 不支持（SGB/MGB/AGB/DMG0/CGB0 机型变体与视觉测试）；acceptance 66 通过、9 不支持。Blargg 40 通过、1 失败（`dmg_sound/10`，mGBA 也 xfail）、0 超时。SameSuite 12 通过、62 失败、5 不支持。GBA Suite r94 6,985/6,998，排除视频项（NanoBoyAdvance 6,915/7,002；Timer count-up 935/936）。即时存档 v11 与旧版不兼容，电池存档不变。
+本地最新结果：Mooneye 99 通过、14 不支持（SGB/MGB/AGB/DMG0/CGB0 机型变体与视觉测试）；acceptance 66 通过、9 不支持。Blargg 40 通过、1 失败（`dmg_sound/10`，mGBA 也 xfail）、0 超时。SameSuite 12 通过、62 失败、5 不支持。GBA Suite r94 6,986/6,998，排除视频项（NanoBoyAdvance 6,915/7,002；Timer count-up 935/936；Misc 5/12）。即时存档 v12 与旧版不兼容，电池存档不变。
 
 ## 卡带与状态格式
 
@@ -34,7 +34,7 @@ python tools/cinema.py .zig-cache/mgba/cinema/gba --bgr555
 
 普通存档为原始 RAM。MBC3 时钟和带 SIIRTC 标记的卡带分别追加 20 和 24 字节的 Miyu 时钟数据，不是即时存档。`saveSize`、`loadSave` 和 `writeSave` 由调用方提供缓冲与 Unix 秒数。Flash 和 EEPROM 暂不模拟写入忙周期。
 
-`Core.saveState` 返回调用者拥有的缓冲，`Core.loadState` 在临时机器中校验后恢复。版本 11 按小端逐字段保存，包含有效音频队列，不嵌入 ROM 或固件；GB 外设状态嵌套在 `timer`、`serial`、`dma`、`rtc` 下，GBA Direct Sound FIFO 是带内部预取样本状态的 8×32 位字环，机型标签区分 DMG 硬件、CGB 模式和 CGB 硬件运行 DMG 兼容模式。恢复需匹配机型、ROM、固件及格式版本。仅加载可信文件；BLAKE3 校验不等于来源认证。`--state-in` 不能和 `--save` 同用。
+`Core.saveState` 返回调用者拥有的缓冲，`Core.loadState` 在临时机器中校验后恢复。版本 12 按小端逐字段保存，包含有效音频队列，不嵌入 ROM 或固件；GB 外设状态嵌套在 `timer`、`serial`、`dma`、`rtc` 下，GBA Direct Sound FIFO 是带内部预取样本状态的 8×32 位字环，DMA3 视频捕获锁存、DMA 接管 open-bus 状态与 EEPROM 命令地址宽度随 GBA 总线保存，机型标签区分 DMG 硬件、CGB 模式和 CGB 硬件运行 DMG 兼容模式。恢复需匹配机型、ROM、固件及格式版本。仅加载可信文件；BLAKE3 校验不等于来源认证。`--state-in` 不能和 `--save` 同用。
 
 ## 会话与外设
 
@@ -75,3 +75,7 @@ GBA HLE BIOS 对齐 mGBA 的 stub 表：未知、SoundDriver 与 MusicPlayer 调
 `Model.gbc_auto` 选择 CGB 硬件，并按卡带头 CGB flag 决定 CGB 或 DMG 兼容模式；`.gbc` 仍强制 CGB 模式，`.gb` 仍保持 DMG 硬件。CGB 硬件运行 DMG-only 卡时采用 CGB boot ROM 的兼容态（DIV=0x2674、AF=0x1180、BC=0、DE=8、HL=0x7C、调色板索引 0x88/0x90、CGB I/O 可读），并保留 VBlank OAM STAT 提前触发等 CGB 硬件特性。带 RAM 的卡带类型若 RAM 大小字节为 0，则分配最小 8 KiB bank，避免测试/自制程序的报告被丢弃。
 
 GBA 音频对齐 mGBA 参考模型：PSG 通道输出单极性 0..15 样本，混音应用 NR50 增益与 SOUNDCNT_H 音量移位，SOUNDBIAS 加上并钳位 10 位偏置后按 48 缩放输出。Direct Sound FIFO 是 8×32 位字环，带预取的 internal sample 与剩余字节计数；空 FIFO 输出静音，满环回绕覆盖，剩余少于 4 个 word 时触发 DMA 请求，byte/halfword 写经 IO latch 组合为 32 位 word。45 个差分探针对照 mGBA libretro，覆盖 square、wave、noise、envelope、sweep、gain、pan、FIFO 满/空/DMA/字节写与 SOUNDBIAS，稳态值全部一致。已知近似：输出固定 48 kHz，SOUNDBIAS resolution 不改变采样时序/过渡精度，且不复刻 mGBA 在 sweep overflow 后残留样本的疑似 bug（Miyu 将 inactive 通道静音）。
+
+DMA3 视频捕获（timing 3）在 VCOUNT 162 锁存，在下一帧 VCOUNT 2..161 的每个 scanline 开始后触发，并在 VCOUNT 到 162 时自动清除，只捕获一帧；每行沿用通道正常的源、目标、计数与宽度模式。EEPROM 命令根据 DMA 传输长度决定 6 位或 14 位地址宽度；读写超过临时 512 字节范围的 block 会把器件升级为 8 KiB，同时保留低 512 字节。两项行为分别遵循 NanoBoyAdvance 的时序模型与 mGBA 的存档语义。
+
+DMA 在一条指令执行期间接管总线后，会把最后一个数据总线值留在 open bus 上，供紧随其后的那条指令的未映射/无驱动读取取回；这遵循 mGBA 的 `dmaPC`/`gba->bus` 规则与 NanoBoyAdvance 的 memory latch。Misc 的 DMA prefetch 读取项已通过（GBA Suite 6,986/6,998；Misc 5/12）。HBlank 标志翻转时序与 SIO 时序边界仍为近似。

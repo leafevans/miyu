@@ -22,7 +22,7 @@ zig build run -Doptimize=ReleaseFast -- gbc game.gbc 30 frame.ppm
 | `--bios FILE` | 从固件启动，进入卡带后开始计帧。 |
 | `--patch FILE` | 在内存中应用 IPS、UPS 或 BPS 补丁。 |
 | `--save FILE` | 加载游戏内存档，正常退出时原子替换。 |
-| `--state-out FILE` / `--state-in FILE` | 保存或恢复可信的 v11 整机快照。 |
+| `--state-out FILE` / `--state-in FILE` | 保存或恢复可信的 v12 整机快照。 |
 
 每份卡带使用独立存档。恢复快照需要相同的 ROM、固件和机型。`--state-in` 与 `--save` 不能同时使用。
 
@@ -41,7 +41,7 @@ zig build run -Doptimize=ReleaseFast -- gbc game.gbc 30 frame.ppm
 | 机型 | 已实现 | 尚未实现 |
 | --- | --- | --- |
 | GB / GBC | SM83、MBC1/2/3/5/30、MBC1M、MMM01、MBC6、M161、HuC1、HuC3、TAMA5、MBC7、Game Boy Camera、部分非官方映射、CGB 倍速、CGB 硬件运行 DMG 兼容模式、像素 FIFO、OAM/HDMA、VBlank STAT 边界、MBC3 RTC | SGB；少量总线争用和 LCD/APU 时序边界 |
-| GBA | ARM7TDMI/Thumb、WAITCNT 时序、DMA、定时器、IRQ、HLE BIOS 与真实 BIOS 启动、与 mGBA 对齐的 PSG/Direct Sound 音频（单极混音、FIFO 环形缓冲、SOUNDBIAS）、模式 0–5、普通与仿射精灵、窗口、马赛克、混色、亮度、GREENSWAP、标题 override 及倾斜/震动/光/陀螺仪设备 | SGB 仅涉及 GB；行中光栅效果、部分 SIO/Misc 时序边界、固定 48 kHz / SOUNDBIAS 过渡近似、传感器/震动宿主输入、无线与 Battle Chip Gate |
+| GBA | ARM7TDMI/Thumb、WAITCNT 时序、DMA（含 DMA3 视频捕获与接管后的 open-bus 读回）、定时器、IRQ、HLE BIOS 与真实 BIOS 启动、与 mGBA 对齐的 PSG/Direct Sound 音频（单极混音、FIFO 环形缓冲、SOUNDBIAS）、EEPROM 512 B/8 KiB 自动识别、模式 0–5、普通与仿射精灵、窗口、马赛克、混色、亮度、GREENSWAP、标题 override 及倾斜/震动/光/陀螺仪设备 | SGB 仅涉及 GB；行中光栅效果、部分 HBlank 标志/SIO/Misc 时序边界、固定 48 kHz / SOUNDBIAS 过渡近似、传感器/震动宿主输入、无线与 Battle Chip Gate |
 
 [验证与格式说明](docs/verification.zh-CN.md) · [更新日志](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md)
 
