@@ -7,6 +7,49 @@ const Debugger = @import("debug.zig");
 const script_memory = @import("script_memory.zig");
 /// Translated from vendor/lua headers by build.zig (`addTranslateC`).
 const c = @import("lua_c");
+const callbacks_lua =
+    \\callbacks = { _groups = {}, _next = 1 }
+    \\function callbacks:add(name, fn)
+    \\  assert(type(name) == "string", "callback name must be a string")
+    \\  assert(type(fn) == "function", "callback must be a function")
+    \\  local id = self._next
+    \\  self._next = id + 1
+    \\  local group = self._groups[name]
+    \\  if not group then group = {}; self._groups[name] = group end
+    \\  group[id] = fn
+    \\  return id
+    \\end
+    \\function callbacks:oneshot(name, fn)
+    \\  local id
+    \\  id = self:add(name, function(...)
+    \\    self:remove(id)
+    \\    return fn(...)
+    \\  end)
+    \\  return id
+    \\end
+    \\function callbacks:remove(id)
+    \\  for _, group in pairs(self._groups) do group[id] = nil end
+    \\end
+    \\function callbacks:dispatch(name, ...)
+    \\  local group = self._groups[name]
+    \\  if not group then return end
+    \\  local ids = {}
+    \\  for id in pairs(group) do ids[#ids + 1] = id end
+    \\  table.sort(ids)
+    \\  for _, id in ipairs(ids) do
+    \\    local fn = group[id]
+    \\    if fn then
+    \\      local ok, err = pcall(fn, ...)
+    \\      if not ok then print("Lua callback error: " .. tostring(err)) end
+    \\    end
+    \\  end
+    \\end
+    \\function __miyu_frame_hook()
+    \\  callbacks:dispatch("frame")
+    \\  local f = on_frame
+    \\  if type(f) == "function" then f() end
+    \\end
+;
 
 pub const Script = struct {
     L: *c.lua_State,
@@ -23,6 +66,10 @@ pub const Script = struct {
         c.lua_setfield(L, c.LUA_REGISTRYINDEX, "miyu.core");
         var self: Script = .{ .L = L, .core = core };
         self.registerEmu();
+        self.load(callbacks_lua, "=miyu_callbacks") catch {
+            self.clearError();
+            return error.LuaInitFailed;
+        };
         return self;
     }
 
@@ -66,12 +113,13 @@ pub const Script = struct {
         c.lua_settop(self.L, top);
     }
 
-    /// Calls the global `on_frame` function if one is defined (a no-op
-    /// otherwise). Hosts normally invoke this after each `Core.runFrame`.
+    /// Dispatches the `frame` callbacks manager event and then calls the
+    /// global `on_frame` function if one is defined. Hosts normally invoke
+    /// this after each `Core.runFrame`.
     pub fn frame(self: *Script) !void {
         self.clearError();
         const top = c.lua_gettop(self.L);
-        _ = c.lua_getglobal(self.L, "on_frame");
+        _ = c.lua_getglobal(self.L, "__miyu_frame_hook");
         if (c.lua_type(self.L, -1) != c.LUA_TFUNCTION) {
             c.lua_settop(self.L, top);
             return;
@@ -674,4 +722,27 @@ test "Lua emu metadata and game info for GB" {
             "emu:clearKey(0); assert(emu:getKeys() == 0 and emu:getKey(0) == 0)\n",
         "gb_metadata",
     );
+}
+
+test "Lua callbacks manager supports add, oneshot, remove and frame dispatch" {
+    var rom: [0x150]u8 = @splat(0);
+    var core = try Core.init(.gb, &rom);
+    var script = try Script.init(&core);
+    defer script.deinit();
+    try script.load(
+        "local n = 0\n" ++
+            "callbacks:add('frame', function() n = n + 1; emu:write8(0xc000, n) end)\n" ++
+            "callbacks:oneshot('frame', function() emu:write8(0xc001, emu:read8(0xc001) + 1) end)\n" ++
+            "local gone = callbacks:add('frame', function() emu:write8(0xc002, 1) end)\n" ++
+            "callbacks:remove(gone)\n",
+        "callbacks_setup",
+    );
+    try script.frame();
+    try testing.expectEqual(@as(u8, 1), core.gb.bus.read(0xc000));
+    try testing.expectEqual(@as(u8, 1), core.gb.bus.read(0xc001));
+    try testing.expectEqual(@as(u8, 0), core.gb.bus.read(0xc002));
+    try script.frame();
+    try testing.expectEqual(@as(u8, 2), core.gb.bus.read(0xc000));
+    try testing.expectEqual(@as(u8, 1), core.gb.bus.read(0xc001));
+    try testing.expectEqual(@as(u8, 0), core.gb.bus.read(0xc002));
 }
