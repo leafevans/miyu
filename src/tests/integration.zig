@@ -476,7 +476,8 @@ test "internal serial clock completes during HALT and raises IF bit seven" {
     b.halted = true;
     try std.testing.expectEqual(64, try core.step());
     try expect(b.read16(0x04000202) == 0x80 and b.read8(0x0400012a) == 0xff);
-    try std.testing.expectEqual(7, try core.step());
+    // SIO IRQ wake includes the BIOS IRQ frame/return path: 7 propagation + 26 HLE clocks.
+    try std.testing.expectEqual(33, try core.step());
     _ = try core.step();
     try expect(!b.halted);
 }
