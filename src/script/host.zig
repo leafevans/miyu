@@ -1216,11 +1216,12 @@ test "Lua emu:reset contains errors raised by reset callbacks" {
         &script,
         "local calls, after = 0, false\n" ++
             "callbacks:add('reset', function() calls = calls + 1; error('reset boom') end)\n" ++
-            "local saved_print = print\n" ++
+            "local saved_print, saved_stderr = print, io.stderr\n" ++
             "local errors = {}\n" ++
             "print = function(msg) errors[#errors + 1] = tostring(msg) end\n" ++
+            "io.stderr = { write = function(self, s) errors[#errors + 1] = tostring(s) end, flush = function() end }\n" ++
             "local ok = emu:reset(1700000000)\n" ++
-            "print = saved_print\n" ++
+            "print, io.stderr = saved_print, saved_stderr\n" ++
             "assert(ok == true and calls == 1)\n" ++
             "assert(#errors == 1 and string.find(errors[1], 'reset boom', 1, true) ~= nil)\n" ++
             "callbacks:add('reset', function() after = true end)\n" ++

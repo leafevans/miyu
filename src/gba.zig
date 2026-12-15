@@ -82,9 +82,16 @@ pub fn init(rom: []const u8) !Self {
 /// Initializes `self` in place so callers with a heap-allocated Core never
 /// materialize the ~710 KiB bus on the stack. Used by `Core.initInto`;
 /// returns `error.InvalidRom` for images outside 4 B..64 MiB.
+const blank: Self = .{ .rom = &.{}, .save = .{}, .rtc = .{} };
+
 pub noinline fn initInto(self: *Self, rom: []const u8) !void {
     if (rom.len < 4 or rom.len > 0x4000000) return error.InvalidRom;
-    self.* = .{ .rom = rom, .save = .init(rom), .rtc = .init(rom) };
+    // Copy the defaults from static storage; a giant struct literal would
+    // allocate another ~710 KiB temporary in the caller's stack frame.
+    self.* = blank;
+    self.rom = rom;
+    self.save = .init(rom);
+    self.rtc = .init(rom);
     self.vfame = VFame.detect(rom);
     if (self.vfame == null) self.multicart = Multicart.detect(rom);
     const override = if (rom.len >= 0xb0) overrides.find(rom) else null;

@@ -38,7 +38,17 @@ function callbacks:dispatch(name, ...)
         local fn = group[id]
         if fn then
             local ok, err = pcall(fn, ...)
-            if not ok then print("Lua callback error: " .. tostring(err)) end
+            if not ok then
+                local message = "Lua callback error: " .. tostring(err) .. "\n"
+                -- Errors belong on stderr; stdout is reserved for host output (and
+                -- for the structured test runner protocol).
+                if io and io.stderr then
+                    io.stderr:write(message)
+                    io.stderr:flush()
+                else
+                    print(message)
+                end
+            end
         end
     end
 end

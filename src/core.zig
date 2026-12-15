@@ -141,8 +141,22 @@ pub const Core = union(enum) {
         if (model == .gba and mapper != null) return error.InvalidMapper;
         const m = modes(model, rom);
         return switch (model) {
-            .gb, .gbc, .gbc_auto, .sgb, .sgb2 => .{ .gb = .{ .cpu = if (m.sgb2) .initSgb2() else if (m.sgb) .initSgb() else .initModel(m.cgb_hw, m.cgb_mode), .bus = try .initWithModes(rom, m.cgb_hw, m.cgb_mode, m.sgb, m.sgb2, mapper) } },
-            .gba => .{ .gba = .{ .cpu = .{}, .bus = try .init(rom) } },
+            .gb, .gbc, .gbc_auto, .sgb, .sgb2 => blk: {
+                const Bus = @import("gb.zig");
+                const bus = try std.heap.page_allocator.create(Bus);
+                defer std.heap.page_allocator.destroy(bus);
+                try bus.initWithModesInto(rom, m.cgb_hw, m.cgb_mode, m.sgb, m.sgb2, mapper);
+                break :blk .{ .gb = .{ .cpu = if (m.sgb2) .initSgb2() else if (m.sgb) .initSgb() else .initModel(m.cgb_hw, m.cgb_mode), .bus = bus.* } };
+            },
+            .gba => blk: {
+                // Heap temporary: never build the ~710 KiB Gba on the stack of
+                // a caller that only needs the returned Core.
+                const Gba = @import("gba.zig");
+                const bus = try std.heap.page_allocator.create(Gba);
+                defer std.heap.page_allocator.destroy(bus);
+                try bus.initInto(rom);
+                break :blk .{ .gba = .{ .cpu = .{}, .bus = bus.* } };
+            },
         };
     }
 
@@ -154,7 +168,7 @@ pub const Core = union(enum) {
             .gb, .gbc, .gbc_auto, .sgb, .sgb2 => {
                 const m = modes(model, rom);
                 self.* = .{ .gb = .{ .cpu = if (m.sgb2) .initSgb2() else if (m.sgb) .initSgb() else .initModel(m.cgb_hw, m.cgb_mode), .bus = undefined } };
-                self.gb.bus = try .initWithModes(rom, m.cgb_hw, m.cgb_mode, m.sgb, m.sgb2, mapper);
+                try self.gb.bus.initWithModesInto(rom, m.cgb_hw, m.cgb_mode, m.sgb, m.sgb2, mapper);
             },
             .gba => {
                 self.* = .{ .gba = .{ .cpu = .{}, .bus = undefined } };
@@ -412,72 +426,69 @@ pub const Core = union(enum) {
         defer allocator.free(save);
         try self.writeSave(save, now);
         switch (self.*) {
-            .gb => |*m| {
-                const rom = m.bus.rom;
-                const cgb_hw = m.bus.cgb_hw;
-                const cgb_mode = m.bus.video.cgb;
-                const sgb = m.bus.video.sgb.enabled;
-                const sgb2 = m.bus.sgb2;
-                const firmware = m.bus.firmware;
-                const flash = m.bus.flash;
-                // These cartridge peripherals are host-supplied rather than
-                // part of the cartridge battery/RTC image. A reset restarts
-                // the hardware but keeps the image, printer attachment and
-                // accelerometer readings the host already provided.
-                const camera_image = m.bus.camera.image;
-                const printer_enabled = m.bus.printer.enabled;
-                const mbc7_tilt_x = m.bus.mbc7.tilt_x;
-                const mbc7_tilt_y = m.bus.mbc7.tilt_y;
-                var fresh = try @import("gb.zig").initWithModes(rom, cgb_hw, cgb_mode, sgb, sgb2, null);
-                fresh.flash = flash;
-                fresh.camera.image = camera_image;
-                fresh.printer.enabled = printer_enabled;
-                fresh.mbc7.tilt_x = mbc7_tilt_x;
-                fresh.mbc7.tilt_y = mbc7_tilt_y;
-                self.* = .{ .gb = .{
-                    .cpu = if (sgb2) @import("cpu/sm83.zig").initSgb2() else if (sgb) @import("cpu/sm83.zig").initSgb() else @import("cpu/sm83.zig").initModel(cgb_hw, cgb_mode),
-                    .bus = fresh,
-                } };
-                if (firmware) |image| {
-                    const gb = &self.gb;
-                    gb.bus.boot = image;
-                    gb.bus.firmware = image;
-                    gb.bus.video.write(0xff40, 0);
-                    gb.bus.io[15] = 0;
-                    gb.bus.timer.divider = 0;
-                    gb.cpu = .{ .pc = 0, .sp = 0, .a = 0, .f = 0, .bc = 0, .de = 0, .hl = 0, .cgb_mode = gb.bus.video.cgb };
-                }
-                try self.loadSave(save, now);
-            },
-            .gba => |*m| {
-                const rom = m.bus.rom;
-                const save_kind = m.bus.save.kind;
-                const gpio = m.bus.gpio;
-                const rtc = m.bus.rtc;
-                const gbp = m.bus.sio.gbp;
-                const gate = m.bus.sio.battlechip;
-                const firmware = m.bus.firmware;
-                var fresh = try @import("gba.zig").init(rom);
-                fresh.save.kind = save_kind;
-                fresh.gpio = gpio;
-                fresh.rtc = rtc;
-                fresh.sio.gbp = gbp;
-                fresh.sio.battlechip = gate;
-                if (firmware) |image| {
-                    fresh.firmware = image;
-                    fresh.io[0x300] = 0;
-                }
-                self.* = .{ .gba = .{ .cpu = .{}, .bus = fresh } };
-                if (firmware != null) {
-                    self.gba.cpu.r = @splat(0);
-                    self.gba.cpu.banks = @splat(@splat(0));
-                    self.gba.cpu.cpsr = 0xd3;
-                }
-                try self.loadSave(save, now);
-            },
+            .gb => |*m| try resetGb(m),
+            .gba => |*m| try resetGba(m),
+        }
+        try self.loadSave(save, now);
+    }
+
+    noinline fn resetGb(m: anytype) !void {
+        const rom = m.bus.rom;
+        const cgb_hw = m.bus.cgb_hw;
+        const cgb_mode = m.bus.video.cgb;
+        const sgb = m.bus.video.sgb.enabled;
+        const sgb2 = m.bus.sgb2;
+        const firmware = m.bus.firmware;
+        const flash = m.bus.flash;
+        // These cartridge peripherals are host-supplied rather than part of the
+        // cartridge battery/RTC image; a reset keeps the image, printer and
+        // accelerometer readings the host already provided.
+        const camera_image = m.bus.camera.image;
+        const printer_enabled = m.bus.printer.enabled;
+        const mbc7_tilt_x = m.bus.mbc7.tilt_x;
+        const mbc7_tilt_y = m.bus.mbc7.tilt_y;
+        m.cpu = if (sgb2) @import("cpu/sm83.zig").initSgb2() else if (sgb) @import("cpu/sm83.zig").initSgb() else @import("cpu/sm83.zig").initModel(cgb_hw, cgb_mode);
+        try m.bus.initWithModesInto(rom, cgb_hw, cgb_mode, sgb, sgb2, null);
+        m.bus.flash = flash;
+        m.bus.camera.image = camera_image;
+        m.bus.printer.enabled = printer_enabled;
+        m.bus.mbc7.tilt_x = mbc7_tilt_x;
+        m.bus.mbc7.tilt_y = mbc7_tilt_y;
+        if (firmware) |image| {
+            m.bus.boot = image;
+            m.bus.firmware = image;
+            m.bus.video.write(0xff40, 0);
+            m.bus.io[15] = 0;
+            m.bus.timer.divider = 0;
+            m.cpu = .{ .pc = 0, .sp = 0, .a = 0, .f = 0, .bc = 0, .de = 0, .hl = 0, .cgb_mode = m.bus.video.cgb };
         }
     }
 
+    noinline fn resetGba(m: anytype) !void {
+        const rom = m.bus.rom;
+        const save_kind = m.bus.save.kind;
+        const gpio = m.bus.gpio;
+        const rtc = m.bus.rtc;
+        const gbp = m.bus.sio.gbp;
+        const gate = m.bus.sio.battlechip;
+        const firmware = m.bus.firmware;
+        m.cpu = .{};
+        try m.bus.initInto(rom);
+        m.bus.save.kind = save_kind;
+        m.bus.gpio = gpio;
+        m.bus.rtc = rtc;
+        m.bus.sio.gbp = gbp;
+        m.bus.sio.battlechip = gate;
+        if (firmware) |image| {
+            m.bus.firmware = image;
+            m.bus.io[0x300] = 0;
+        }
+        if (firmware != null) {
+            m.cpu.r = @splat(0);
+            m.cpu.banks = @splat(@splat(0));
+            m.cpu.cpsr = 0xd3;
+        }
+    }
     /// Set the GBA tilt sensor's 12-bit X/Y readings (centred at 0x3a0); the cart
     /// latches them into its register window. No-op on GB/GBC.
     pub fn setTilt(self: *Core, x: u16, y: u16) void {

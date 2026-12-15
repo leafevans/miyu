@@ -135,6 +135,13 @@ pub fn initWithMapper(rom: []const u8, cgb: bool, override: ?unl.Kind) !Self {
 /// writes, speed switch and post-boot values. A DMG-only cart on CGB uses
 /// `cgb_hw = true, cgb_mode = false`. `sgb` enables the SGB ICD2 on JOYP.
 pub fn initWithModes(rom: []const u8, cgb_hw: bool, cgb_mode: bool, sgb: bool, sgb2: bool, override: ?unl.Kind) !Self {
+    var bus: Self = undefined;
+    try bus.initWithModesInto(rom, cgb_hw, cgb_mode, sgb, sgb2, override);
+    return bus;
+}
+
+/// Initializes a caller-owned GB bus in place; see `initWithModes`.
+pub noinline fn initWithModesInto(self: *Self, rom: []const u8, cgb_hw: bool, cgb_mode: bool, sgb: bool, sgb2: bool, override: ?unl.Kind) !void {
     if (rom.len < 0x150) return error.InvalidRom;
     const cart = maps.header(rom);
     const forced: ?header_overrides.Forced = if (override == null) header_overrides.find(rom[0x100..0x150]) else null;
@@ -165,7 +172,7 @@ pub fn initWithModes(rom: []const u8, cgb_hw: bool, cgb_mode: bool, sgb: bool, s
         0xff => .huc1,
         else => return error.UnsupportedMapper,
     };
-    var self: Self = .{
+    self.* = .{
         .rom = rom,
         .mapper = mapper,
         .ram_enabled = mapper == .plain,
@@ -207,14 +214,13 @@ pub fn initWithModes(rom: []const u8, cgb_hw: bool, cgb_mode: bool, sgb: bool, s
     // SGB boot ROM leaves NR52=0xF0 (no channels active); DMG/CGB keep channel
     // 1 enabled so NR52 reads 0xF1.
     if (!sgb) self.audio.voices[0].active = true;
-    hw.initPostBoot(&self, cgb_hw, cgb_mode);
+    hw.initPostBoot(self, cgb_hw, cgb_mode);
     if (sgb) {
         // SGB post-boot JOYP (both lines high) and DIV phase: the first read
         // after 33 NOPs sees 0xD9 (mooneye boot_div-S).
         self.io[0] = 0x30;
         self.timer.divider = if (sgb2) 0xd84c else 0xd85c;
     }
-    return self;
 }
 
 /// Returns the MBC6 external flash size in bytes, or zero for other mappers.
