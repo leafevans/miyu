@@ -11,6 +11,8 @@ pub const MapperKind = @import("cartridge/unlicensed.zig").Kind;
 pub const DmgPalette = @import("gb/video.zig").DmgPalette;
 /// Full twelve-color DMG set: BG, OBJ palette 0 and OBJ palette 1 shades.
 pub const DmgColors = @import("gb/video.zig").DmgColors;
+/// Host luminance frame for the Game Boy Camera (112 rows x 128 samples).
+pub const CameraImage = @import("cartridge/camera.zig").Image;
 /// Battle Chip Gate / Progress / Beast Link accessory protocol.
 pub const BattleChip = @import("gba/battlechip.zig").BattleChip;
 /// Game Boy Player normal-32 serial protocol and rumble state.
@@ -552,13 +554,62 @@ pub const Core = union(enum) {
         }
     }
 
-    /// Set the GBA tilt sensor's 12-bit X/Y readings (centred at 0x3a0); the cart
-    /// latches them into its register window. No-op on GB/GBC.
+    /// Set host tilt readings. GBA uses 12-bit values centred at 0x3a0; GB/MBC7
+    /// uses raw 16-bit accelerometer counts (0x8000 mid-scale), latched by the
+    /// game's 0x55/0xaa sequence. No-op for GB cartridges without MBC7.
     pub fn setTilt(self: *Core, x: u16, y: u16) void {
         switch (self.*) {
-            .gb => {},
+            .gb => |*m| {
+                m.bus.mbc7.tilt_x = x;
+                m.bus.mbc7.tilt_y = y;
+            },
             .gba => |*m| m.bus.gpio.setTiltInput(x, y),
         }
+    }
+
+    /// Supplies or clears the host luminance frame for a Game Boy Camera
+    /// cartridge. The 112x128 samples run 0 black to 255 white; the camera
+    /// expands them when the game writes register 0. GB only, else
+    /// `error.InvalidModel`.
+    pub fn setCameraImage(self: *Core, image: ?CameraImage) !void {
+        switch (self.*) {
+            .gb => |*m| m.bus.camera.image = image,
+            .gba => return error.InvalidModel,
+        }
+    }
+
+    /// Enables or disables a host-attached Game Boy Printer on the serial
+    /// link. GB only, else `error.InvalidModel`.
+    pub fn setPrinterEnabled(self: *Core, enabled: bool) !void {
+        switch (self.*) {
+            .gb => |*m| m.bus.printer.enabled = enabled,
+            .gba => return error.InvalidModel,
+        }
+    }
+
+    /// True when a Game Boy Printer is attached; false on GBA.
+    pub fn printerEnabled(self: *const Core) bool {
+        return switch (self.*) {
+            .gb => |*m| m.bus.printer.enabled,
+            .gba => false,
+        };
+    }
+
+    /// Number of completed Game Boy Printer pages; 0 on GBA.
+    pub fn printerPages(self: *const Core) u32 {
+        return switch (self.*) {
+            .gb => |*m| m.bus.printer.pages,
+            .gba => 0,
+        };
+    }
+
+    /// Shade (0 white .. 3 black) of the last completed Game Boy Printer page
+    /// at (x, y); null on GBA. Out-of-page positions read 0.
+    pub fn printerPixel(self: *const Core, x: usize, y: usize) ?u2 {
+        return switch (self.*) {
+            .gb => |*m| m.bus.printer.pixel(x, y),
+            .gba => null,
+        };
     }
 
     /// Set the raw GBA gyro rate shifted out on the next sample. No-op on GB/GBC.

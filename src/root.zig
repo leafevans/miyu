@@ -14,6 +14,8 @@ pub const Core = core.Core;
 pub const DmgPalette = core.DmgPalette;
 /// Full twelve-color DMG palette set for `Core.setDmgColors`.
 pub const DmgColors = core.DmgColors;
+/// Host luminance frame for `Core.setCameraImage`.
+pub const CameraImage = core.CameraImage;
 /// Battle Chip Gate protocol and flavor selection.
 pub const BattleChip = core.BattleChip;
 /// Game Boy Player protocol and rumble state.
