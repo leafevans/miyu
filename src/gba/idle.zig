@@ -114,7 +114,6 @@ pub const Idle = struct {
     }
 
     fn addLoop(self: *Idle, addr: u32, vcount: bool, keypad: bool) bool {
-        std.debug.print("ADD {x} v={} k={} count={}\n", .{ addr, vcount, keypad, self.failed_count });
         if (self.isArmed(addr)) {
             self.poll_vcount = self.poll_vcount or vcount;
             self.poll_keypad = self.poll_keypad or keypad;

@@ -36,9 +36,6 @@ dot: u16 = 0,
 /// instruction (see `Timing.View.openBus`).
 cpu_fallthrough: u32 = 0,
 halted: bool = false,
-/// Idle-loop policy and transient probe state. Host timing state, not serialized
-/// into guest snapshots.
-idle: @import("gba/idle.zig").Idle = .{},
 stopped: bool = false,
 /// Cycles left before an interrupt already pending in IF is delivered.
 irq_delay: u8 = 7,
@@ -72,6 +69,10 @@ palette: [0x400]u8 = @splat(0),
 oam: [0x400]u8 = @splat(0),
 video_cache: @import("gba/video/cache.zig") = .{},
 pixels: [240 * 160]u16 = @splat(0),
+/// Idle-loop policy and transient probe state. Host timing state, not serialized
+/// into guest snapshots. Kept at the end so its growth does not move the hot
+/// bus fields that precede it.
+idle: @import("gba/idle.zig").Idle = .{},
 
 /// Creates a bus around `rom` (borrowed, 4 B to 64 MiB; otherwise
 /// `error.InvalidRom`). Starts at post-BIOS state with identity BG2/BG3
