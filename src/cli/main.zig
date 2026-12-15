@@ -13,7 +13,7 @@ pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const raw = try init.minimal.args.toSlice(arena);
     const opts = try Options.parse(raw);
-    const model = opts.model;
+    const requested_model = opts.model;
     const count = opts.count;
     const output = opts.output;
     const bios_path = opts.bios_path;
@@ -42,9 +42,39 @@ pub fn main(init: std.process.Init) !void {
     const cwd = std.Io.Dir.cwd();
     const source = try cwd.readFileAlloc(init.io, opts.rom_path, arena, .limited(64 * 1024 * 1024 + 1));
     const rom = if (patch_path) |path| try miyu.Patch.apply(arena, source, try cwd.readFileAlloc(init.io, path, arena, .limited(64 * 1024 * 1024))) else source;
+    // The override INI is parsed once before construction: a GB section may
+    // pick the model, and `applyGba`/`applyGb` run right after init, before
+    // save/RTC loading and `--save-kind`.
+    var config_opt: ?miyu.Config = null;
+    defer if (config_opt) |*config| config.deinit();
+    if (config_path) |path| {
+        const config_text = try cwd.readFileAlloc(init.io, path, arena, .limited(1024 * 1024));
+        config_opt = miyu.Config.parse(arena, config_text) catch |err| {
+            std.debug.print("Config error: {s}\n", .{@errorName(err)});
+            return err;
+        };
+    }
+    // Firmware loads before model selection so known BIOS firmware resolves
+    // `auto`; the 16385-byte cap keeps the existing size validation.
+    var bios_image: ?[]const u8 = null;
+    if (bios_path) |path| bios_image = try cwd.readFileAlloc(init.io, path, arena, .limited(16385));
+    // Effective model: explicit CLI model > per-title GB override > known BIOS
+    // firmware > cartridge header. A config `model = auto` falls through.
+    const model: miyu.Model = if (requested_model != .auto)
+        requested_model
+    else blk: {
+        if (config_opt) |*config| {
+            if (config.gbModelOverride(rom)) |configured| {
+                if (configured != .auto) break :blk configured;
+            }
+        }
+        if (bios_image) |image| {
+            if (miyu.firmwareModel(image)) |detected| break :blk detected;
+        }
+        break :blk miyu.autoModelForRom(rom);
+    };
     const core = try arena.create(miyu.Core);
-    if (bios_path) |path| {
-        const image = try cwd.readFileAlloc(init.io, path, arena, .limited(16385));
+    if (bios_image) |image| {
         const known = try miyu.knownFirmware(model, image);
         std.debug.print("BIOS: {s}\n", .{if (known) "known" else "custom"});
         try core.bootInto(model, rom, image, mapper);
@@ -55,18 +85,21 @@ pub fn main(init: std.process.Init) !void {
         @memset(flash, 0xff);
         core.gb.bus.flash = flash;
     }
-    if (config_path) |path| {
-        const config_text = try cwd.readFileAlloc(init.io, path, arena, .limited(1024 * 1024));
-        var config = miyu.Config.parse(arena, config_text) catch |err| {
-            std.debug.print("Config error: {s}\n", .{@errorName(err)});
-            return err;
-        };
-        defer config.deinit();
-        const applied = config.applyGba(core) catch |err| {
-            std.debug.print("Config error: {s}\n", .{@errorName(err)});
-            return err;
-        };
-        _ = applied;
+    // Both appliers are gated on the effective model (GB sections never touch
+    // GBA, and vice versa). `--palette` still wins over a configured palette;
+    // an `mbc` key is only reported, never applied to the mapper.
+    if (config_opt) |*config| {
+        if (model == .gba) {
+            _ = config.applyGba(core) catch |err| {
+                std.debug.print("Config error: {s}\n", .{@errorName(err)});
+                return err;
+            };
+        } else {
+            _ = config.applyGb(core) catch |err| {
+                std.debug.print("Config error: {s}\n", .{@errorName(err)});
+                return err;
+            };
+        }
     }
     if (kind) |k| try core.setSaveKind(k);
     const host_now = rtc_time orelse std.Io.Clock.real.now(init.io).toSeconds();

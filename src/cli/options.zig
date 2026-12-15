@@ -32,7 +32,7 @@ pub const Options = struct {
     gdb_port: ?u16 = null,
     config_path: ?[]const u8 = null,
 
-    pub const usage = "miyu [--bios FILE] [--patch FILE] [--card FILE] [--mapper TYPE] [--import-save FILE] [--export-save FILE.sps|FILE.gsv] [--input FRAME:KEYS,...] [--save FILE] [--state-in FILE] [--state-out FILE] [--save-kind TYPE] [--rtc-time UNIX] [--tilt X,Y] [--gyro RATE] [--solar LEVEL] [--palette NAME] [--wav FILE] [--avi FILE] [--script FILE] [--cheats FILE] [--gdb PORT] [--config FILE] gb|gbc|gbc_auto|sgb|sgb2|gba ROM [frames] [output.ppm]\n";
+    pub const usage = "miyu [--bios FILE] [--patch FILE] [--card FILE] [--mapper TYPE] [--import-save FILE] [--export-save FILE.sps|FILE.gsv] [--input FRAME:KEYS,...] [--save FILE] [--state-in FILE] [--state-out FILE] [--save-kind TYPE] [--rtc-time UNIX] [--tilt X,Y] [--gyro RATE] [--solar LEVEL] [--palette NAME] [--wav FILE] [--avi FILE] [--script FILE] [--cheats FILE] [--gdb PORT] [--config FILE] auto|gb|gbc|gbc_auto|sgb|sgb2|gba ROM [frames] [output.ppm]\n";
 
     /// Parse `args` (including argv[0]) and validate model/path constraints.
     pub fn parse(args: []const []const u8) !Options {
@@ -114,7 +114,6 @@ pub const Options = struct {
         if (opts.palette != null and opts.model == .gba) return error.ExpectedGameBoy;
         if (opts.gdb_port != null and opts.model != .gba) return error.GdbRequiresGba;
         if (opts.cheats_path != null and opts.model != .gba) return error.CheatsRequireGba;
-        if (opts.config_path != null and opts.model != .gba) return error.ConfigRequiresGba;
         if (opts.imported != null and (opts.state_in != null or opts.save_path != null)) return error.ConflictingSaveSources;
         if (opts.state_in != null and opts.save_path != null) return error.ConflictingSaveSources;
         const outputs = [_]?[]const u8{ opts.output, opts.state_out, opts.save_path, opts.exported, opts.wav_path, opts.avi_path };
@@ -200,6 +199,45 @@ test "parse --config as a source path" {
     try std.testing.expectEqualStrings("miyu.ini", opts.config_path.?);
     const conflict = [_][]const u8{ "miyu", "--config", "same.ini", "--save", "same.ini", "gba", "rom.gba" };
     try std.testing.expectError(error.ConflictingPaths, Options.parse(&conflict));
-    const gb = [_][]const u8{ "miyu", "--config", "miyu.ini", "gb", "rom.gb" };
-    try std.testing.expectError(error.ConfigRequiresGba, Options.parse(&gb));
+    // `--config` is no longer GBA-only: GBA sections plus GB `[gb.override.*]`
+    // sections are parsed for every model, including auto selection.
+    for ([_][]const u8{ "auto", "gb", "gbc", "gbc_auto", "sgb", "sgb2", "gba" }) |model| {
+        const args_m = [_][]const u8{ "miyu", "--config", "miyu.ini", model, "rom.gb" };
+        const parsed = try Options.parse(&args_m);
+        try std.testing.expectEqualStrings("miyu.ini", parsed.config_path.?);
+    }
+}
+
+test "parse model auto and keep GBA-only options rejected on it" {
+    const auto = [_][]const u8{ "miyu", "auto", "rom.gb" };
+    const opts = try Options.parse(&auto);
+    try expect(miyu.Model.auto, opts.model);
+    try std.testing.expect(opts.config_path == null);
+    // A named DMG tint and --mapper apply to the auto-selected Game Boy family.
+    const tinted = [_][]const u8{ "miyu", "--palette", "Grayscale", "auto", "rom.gb" };
+    const tinted_opts = try Options.parse(&tinted);
+    try std.testing.expect(tinted_opts.palette != null);
+    const mapped = [_][]const u8{ "miyu", "--mapper", "wisdom_tree", "auto", "rom.gb" };
+    const mapped_opts = try Options.parse(&mapped);
+    try expect(miyu.MapperKind.wisdom_tree, mapped_opts.mapper.?);
+    // Every other GBA-only flag still rejects auto before any core is built.
+    const gba_only = [_][]const []const u8{
+        &.{ "miyu", "--card", "card.bin", "auto", "rom.gb" },
+        &.{ "miyu", "--import-save", "a.sps", "auto", "rom.gb" },
+        &.{ "miyu", "--export-save", "a.sps", "auto", "rom.gb" },
+        &.{ "miyu", "--rtc-time", "1700000000", "auto", "rom.gb" },
+        &.{ "miyu", "--tilt", "321,654", "auto", "rom.gb" },
+        &.{ "miyu", "--gyro", "1200", "auto", "rom.gb" },
+        &.{ "miyu", "--solar", "9", "auto", "rom.gb" },
+    };
+    for (gba_only) |args| {
+        try std.testing.expectError(error.ExpectedGba, Options.parse(args));
+    }
+    const gdb = [_][]const u8{ "miyu", "--gdb", "2345", "auto", "rom.gb" };
+    try std.testing.expectError(error.GdbRequiresGba, Options.parse(&gdb));
+    const cheats = [_][]const u8{ "miyu", "--cheats", "codes.cheats", "auto", "rom.gb" };
+    try std.testing.expectError(error.CheatsRequireGba, Options.parse(&cheats));
+    // Unknown model names are still rejected as InvalidModel.
+    const bad = [_][]const u8{ "miyu", "MGB", "rom.gb" };
+    try std.testing.expectError(error.InvalidModel, Options.parse(&bad));
 }

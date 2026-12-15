@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Miyu per-title GBA overrides read from an INI file ([override.XXXX]).
+//! Miyu per-title overrides read from an INI file: GBA `[override.XXXX]` and
+//! Game Boy `[gb.override.XXXXXXXX]`.
 //!
-//! Only `[override.XXXX]` sections, where `XXXX` is the four-byte game code
-//! at ROM offset 0xAC, are interpreted. Section and key names are matched
+//! GBA sections use `XXXX`, the four-byte game code at ROM offset 0xAC. Game
+//! Boy sections use eight hex digits giving the CRC32 of the 80-byte cartridge
+//! header (ROM 0x100..0x150). Section and key names are matched
 //! case-insensitively, names and values are trimmed, blank lines and
 //! full-line `#`/`;` comments are skipped, and repeated keys or sections use
 //! the last value. Unknown sections, unknown keys and top-level settings are
 //! tolerated so existing override files load unchanged.
 //!
-//! Recognized keys inside an override section:
+//! Recognized keys inside a GBA override section:
 //! - `savetype`: SRAM, SRAM512, EEPROM, EEPROM512, FLASH512, FLASH1M, NONE or
 //!   AUTODETECT, mapped to `Core.SaveKind`.
 //! - `hardware`: decimal or `0x` hexadecimal hardware bitmask. RTC (1),
@@ -20,33 +22,84 @@
 //!   explicit address disables automatic loop detection (`0xFFFFFFFF` leaves
 //!   automatic detection on). Reported through `ApplyResult.idle_loop_applied`.
 //!
+//! Recognized keys inside a GB override section:
+//! - `model`: `auto`, `dmg`, `gb`, `cgb`, `gbc`, `sgb` or `sgb2`
+//!   (case-insensitive). `.auto` keeps automatic selection. Known-but-
+//!   unsupported models (`mgb`, `agb`, `scgb`, `hgb`, `dmg0`, `cgb0`, `cgbe`)
+//!   fail with `error.UnsupportedModel`; any other value fails with
+//!   `error.InvalidConfigValue`. The model is informational: callers apply it
+//!   before construction and it never overrides an explicit CLI model.
+//! - `pal[0]`..`pal[11]`: decimal or `0x` hexadecimal 24-bit RGB (0xRRGGBB).
+//!   The color is packed to 15-bit BGR555 the way the reference does:
+//!   `((c & 0xF8) << 7) | ((c & 0xF800) >> 6) | ((c & 0xF80000) >> 19)`.
+//!   Writing `pal[i]` sets slot i, plus i+4 if i<8 and i+8 if i<4, so BG
+//!   entries propagate to OBJ palettes 0/1. Slots not written keep the default
+//!   DMG colors. Values above 0xFFFFFF and malformed numbers fail with
+//!   `error.InvalidConfigValue`; a malformed `pal[...]` key or an index above
+//!   11 is also `error.InvalidConfigValue`. Any `pal` key makes
+//!   `GbApplyResult.palette_applied` true and replaces the core's 12-color
+//!   palette via `Core.setDmgColors`.
+//! - `mbc`: decimal or `0x` hexadecimal u32. Recognized and validated (bad
+//!   values fail `InvalidConfigValue`), reported through
+//!   `GbApplyResult.mbc_ignored`, but not applied: the mapper stays as
+//!   detected from the header/board heuristics.
+//!
 //! `Config.parse` owns its small override table and does not borrow the input
 //! text. `applyGba` sets a save type before the first step (and before
 //! `loadSave` sizes the battery image), so call it right after construction.
+//! `applyGb` only applies palette data; model and MBC are resolved by the
+//! caller before/at construction.
 const std = @import("std");
 const Core = @import("../core.zig").Core;
+const Model = @import("../core.zig").Model;
+const DmgColors = @import("../core.zig").DmgColors;
 const overrides = @import("../gba/overrides.zig");
 const EReader = @import("../gba/ereader.zig").EReader;
+const default_dmg_colors = @import("../gb/video.zig").default_dmg_colors;
 
 /// Selected GBA cartridge hardware, using same bit meanings as
 /// `gba/overrides.zig`: `rtc`, `rumble`, `solar` (light sensor), `gyro`,
 /// `tilt` and `ereader`.
 pub const Hardware = overrides.Hardware;
 
+const gb_types = struct {
+    /// Result of `applyGb`: what a Game Boy title's header-CRC override selected.
+    /// All fields default when no GB override matched.
+    pub const GbApplyResult = struct {
+        /// True when the ROM's header-CRC section supplied ≥1 recognized
+        /// directive (`model`, any `pal[i]`, or `mbc`).
+        matched: bool = false,
+        /// `model` from the matched section (may be `.auto`). Informational only:
+        /// callers resolve it before construction; a mismatch with the running
+        /// core isn't an error (an explicit CLI model wins).
+        model: ?Model = null,
+        /// True when the matched section had ≥1 `pal[i]`, applied via
+        /// `Core.setDmgColors`.
+        palette_applied: bool = false,
+        /// True when the matched section had an `mbc` key. It was recognized and
+        /// validated, but isn't applied; the detected mapper is left in place.
+        mbc_ignored: bool = false,
+    };
+};
+
+/// Result of applying GB overrides; also reachable as `Config.GbApplyResult`.
+pub const GbApplyResult = gb_types.GbApplyResult;
+
 /// Parsed override table. Obtain with `Config.parse` and release with `deinit`.
 pub const Config = struct {
     allocator: std.mem.Allocator,
     overrides: []Override,
+    gb_overrides: []GbOverride,
 
-    /// Result of `applyGba`: what configuration was selected for the cartridge.
+    /// Result of `applyGba`: the configuration selected for the cartridge.
     /// All fields are defaults when no override matched.
     pub const ApplyResult = struct {
         /// True when the ROM's game-code section supplied ≥1 recognized directive.
         matched: bool = false,
-        /// `savetype` from the matched section; null if key absent or AUTODETECT.
-        /// Absent key leaves the detected save kind alone (incl. eReader default).
+        /// `savetype` from the matched section; null if the key is absent or AUTODETECT.
+        /// An absent key leaves the detected save kind alone (including the eReader default).
         save_kind: ?Core.SaveKind = null,
-        /// Hardware replacement from the matched section; null if `hardware` absent
+        /// Hardware replacement from the matched section; null if `hardware` is absent
         /// or = HW_NO_OVERRIDE (0x8000), leaving existing flags untouched.
         /// `hardware = 0` is present and non-null, clearing every flag.
         hardware_override: ?overrides.Hardware = null,
@@ -58,24 +111,34 @@ pub const Config = struct {
     pub const SaveKind = Core.SaveKind;
     /// Alias so callers can spell hardware mask as `Config.Hardware`.
     pub const Hardware = overrides.Hardware;
+    /// Alias so callers can spell the GB result as `Config.GbApplyResult`.
+    pub const GbApplyResult = gb_types.GbApplyResult;
 
     /// Parses `text` into an owned override table. `text` is borrowed only for
     /// the call and may be freed afterwards.
     ///
     /// Errors: `InvalidConfigEncoding` (non-UTF-8; a leading BOM is accepted),
     /// `InvalidConfigLine` (malformed line), `InvalidConfigValue` (recognized key,
-    /// bad value), `UnsupportedHardware` (hardware bits Miyu can't represent).
+    /// bad value), `UnsupportedHardware` (hardware bits Miyu can't represent),
+    /// `UnsupportedModel` (known GB model name Miyu does not implement).
     /// Nothing leaked on error.
     pub noinline fn parse(allocator: std.mem.Allocator, text: []const u8) !Config {
         if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidConfigEncoding;
         const body = if (std.mem.startsWith(u8, text, "\xef\xbb\xbf")) text[3..] else text;
         var list: std.ArrayList(Override) = .empty;
         errdefer list.deinit(allocator);
+        var gb_list: std.ArrayList(GbOverride) = .empty;
+        errdefer gb_list.deinit(allocator);
         // Index of current override record, or null when current section is unknown
         // or has not yet supplied a recognized key.
         var current: ?usize = null;
         // Game code of current `[override.XXXX]` section, if any.
         var current_code: ?[4]u8 = null;
+        // Index of current GB override record, or null until its first
+        // recognized key creates or joins one.
+        var current_gb: ?usize = null;
+        // CRC32 of the current `[gb.override.XXXXXXXX]` section, if any.
+        var current_gb_crc: ?u32 = null;
         var lines = std.mem.splitScalar(u8, body, '\n');
         while (lines.next()) |raw| {
             const line = std.mem.trim(u8, raw, " \t\r");
@@ -86,15 +149,30 @@ pub const Config = struct {
                 if (name.len == 0) return error.InvalidConfigLine;
                 current = null;
                 current_code = null;
+                current_gb = null;
+                current_gb_crc = null;
                 const prefix = "override.";
+                const gb_prefix = "gb.override.";
                 if (name.len == prefix.len + 4 and std.ascii.eqlIgnoreCase(name[0..prefix.len], prefix)) {
                     const code: [4]u8 = name[prefix.len..][0..4].*;
                     current_code = code;
-                    // Repeated section continues existing record so keys it omits keep
-                    // values from earlier sections.
+                    // A repeated section continues the existing record, so keys
+                    // it omits keep values from earlier sections.
                     for (list.items, 0..) |item, i| {
                         if (std.ascii.eqlIgnoreCase(&item.code, &code)) {
                             current = i;
+                            break;
+                        }
+                    }
+                } else if (name.len == gb_prefix.len + 8 and std.ascii.eqlIgnoreCase(name[0..gb_prefix.len], gb_prefix) and allHex(name[gb_prefix.len..])) {
+                    // GB sections key on the CRC32 of the 80-byte header; the 8
+                    // hex digits are case-insensitive. A repeated section merges
+                    // into the existing record, so omitted keys keep earlier values.
+                    const crc = std.fmt.parseInt(u32, name[gb_prefix.len..], 16) catch unreachable;
+                    current_gb_crc = crc;
+                    for (gb_list.items, 0..) |item, i| {
+                        if (item.crc == crc) {
+                            current_gb = i;
                             break;
                         }
                     }
@@ -105,36 +183,71 @@ pub const Config = struct {
             const key = std.mem.trim(u8, line[0..eq], " \t");
             if (key.len == 0) return error.InvalidConfigLine;
             const value = std.mem.trim(u8, line[eq + 1 ..], " \t");
-            const code = current_code orelse continue;
-            if (std.ascii.eqlIgnoreCase(key, "savetype")) {
-                const parsed = try parseSaveType(value);
-                current = try ensureEntry(allocator, &list, code, current);
-                list.items[current.?].save_kind = parsed;
-            } else if (std.ascii.eqlIgnoreCase(key, "hardware")) {
-                const parsed = try parseHardware(value);
-                current = try ensureEntry(allocator, &list, code, current);
-                list.items[current.?].hardware = parsed;
-            } else if (std.ascii.eqlIgnoreCase(key, "idleloop")) {
-                const parsed = try parseIdleLoop(value);
-                current = try ensureEntry(allocator, &list, code, current);
-                list.items[current.?].idle_loop = parsed;
+            if (current_code) |code| {
+                if (std.ascii.eqlIgnoreCase(key, "savetype")) {
+                    const parsed = try parseSaveType(value);
+                    current = try ensureEntry(allocator, &list, code, current);
+                    list.items[current.?].save_kind = parsed;
+                } else if (std.ascii.eqlIgnoreCase(key, "hardware")) {
+                    const parsed = try parseHardware(value);
+                    current = try ensureEntry(allocator, &list, code, current);
+                    list.items[current.?].hardware = parsed;
+                } else if (std.ascii.eqlIgnoreCase(key, "idleloop")) {
+                    const parsed = try parseIdleLoop(value);
+                    current = try ensureEntry(allocator, &list, code, current);
+                    list.items[current.?].idle_loop = parsed;
+                }
+            } else if (current_gb_crc) |crc| {
+                if (std.ascii.eqlIgnoreCase(key, "model")) {
+                    const parsed = try parseGbModel(value);
+                    current_gb = try ensureGbEntry(allocator, &gb_list, crc, current_gb);
+                    gb_list.items[current_gb.?].model = parsed;
+                } else if (std.ascii.eqlIgnoreCase(key, "mbc")) {
+                    const parsed = try parseU32(value);
+                    current_gb = try ensureGbEntry(allocator, &gb_list, crc, current_gb);
+                    gb_list.items[current_gb.?].mbc = parsed;
+                } else if (try parsePaletteKey(key)) |index| {
+                    const color = rgb24ToBgr555(try parseU24(value));
+                    current_gb = try ensureGbEntry(allocator, &gb_list, crc, current_gb);
+                    const entry = &gb_list.items[current_gb.?];
+                    setDmgSlot(&entry.colors, index, color);
+                    entry.has_palette = true;
+                }
             }
-            // Any other key in override section, and every key in unknown section,
-            // is tolerated and ignored.
+            // Any other key in an override section, and every key in an unknown
+            // section, is tolerated and ignored.
         }
-        return .{ .allocator = allocator, .overrides = try list.toOwnedSlice(allocator) };
+        const gba_overrides = try list.toOwnedSlice(allocator);
+        errdefer allocator.free(gba_overrides);
+        const gb_overrides = try gb_list.toOwnedSlice(allocator);
+        return .{ .allocator = allocator, .overrides = gba_overrides, .gb_overrides = gb_overrides };
     }
 
-    /// Releases owned override table. Safe to call more than once.
+    /// Releases both owned override tables. Safe to call more than once.
     pub fn deinit(self: *Config) void {
         if (self.overrides.len != 0) self.allocator.free(self.overrides);
+        if (self.gb_overrides.len != 0) self.allocator.free(self.gb_overrides);
         self.overrides = &.{};
+        self.gb_overrides = &.{};
     }
 
     /// Applies this config's override for cartridge's game code to a GBA core
     /// before its first step. See free `applyGba` for full contract.
     pub fn applyGba(self: *const Config, core: *Core) !@This().ApplyResult {
         return applyGbaInner(self, core);
+    }
+
+    /// Returns the `model` configured for the ROM's 80-byte cartridge-header
+    /// CRC32 (including `.auto` when the key is `auto`), or null when no
+    /// `[gb.override.XXXXXXXX]` section matches or it has no `model` key.
+    pub fn gbModelOverride(self: *const Config, rom: []const u8) ?Model {
+        return gbModelOverrideInner(self, rom);
+    }
+
+    /// Applies this config's GB header-CRC override to a Game Boy core. See
+    /// free `applyGb` for the full contract.
+    pub fn applyGb(self: *const Config, core: *Core) !@This().GbApplyResult {
+        return applyGbInner(self, core);
     }
 };
 
@@ -199,6 +312,59 @@ noinline fn findOverride(config: *const Config, code: []const u8) ?*const Overri
     return null;
 }
 
+/// Returns the `model` configured for `rom`'s 80-byte cartridge-header CRC32
+/// (ROM 0x100..0x150) in a `[gb.override.XXXXXXXX]` section, including `.auto`
+/// when the key is `auto`. Null when the ROM is too short, no section matches
+/// its header CRC, or the matched section has no `model` key. Never applies
+/// anything; use before construction to pick the effective model.
+pub fn gbModelOverride(config: *const Config, rom: []const u8) ?Model {
+    return gbModelOverrideInner(config, rom);
+}
+
+noinline fn gbModelOverrideInner(config: *const Config, rom: []const u8) ?Model {
+    const entry = findGbOverride(config, rom) orelse return null;
+    return entry.model;
+}
+
+/// Applies a Game Boy `[gb.override.XXXXXXXX]` override (header CRC32 at ROM
+/// 0x100..0x150) to a GB core. Non-GB cores, short ROMs and unmatched CRCs
+/// are left untouched (`matched == false`). On a match:
+///  - `model` is reported in `GbApplyResult.model` but never applied or checked
+///    against the running core: callers resolve it before construction, and an
+///    explicit model (for example from the CLI) wins. A mismatch is not an
+///    error.
+///  - any `pal[i]` replaces the core's whole 12-color palette via
+///    `Core.setDmgColors`. The `i+4`/`i+8` expansions are applied in file
+///    order at parse time, so later keys win; slots never written keep the
+///    default DMG colors. Reported as `palette_applied`.
+///  - `mbc` was validated (u32 decimal/`0x` hex) at parse time but is not
+///    applied; the detected mapper stays in place. Reported as `mbc_ignored`.
+pub noinline fn applyGb(config: *const Config, core: *Core) !GbApplyResult {
+    return applyGbInner(config, core);
+}
+
+noinline fn applyGbInner(config: *const Config, core: *Core) !GbApplyResult {
+    if (core.* != .gb) return .{};
+    const entry = findGbOverride(config, core.gb.bus.rom) orelse return .{};
+    const result: GbApplyResult = .{
+        .matched = true,
+        .model = entry.model,
+        .palette_applied = entry.has_palette,
+        .mbc_ignored = entry.mbc != null,
+    };
+    if (entry.has_palette) try core.setDmgColors(entry.colors);
+    return result;
+}
+
+noinline fn findGbOverride(config: *const Config, rom: []const u8) ?*const GbOverride {
+    if (rom.len < 0x150) return null;
+    const crc = std.hash.Crc32.hash(rom[0x100..0x150]);
+    for (config.gb_overrides) |*entry| {
+        if (entry.crc == crc) return entry;
+    }
+    return null;
+}
+
 // One merged `[override.XXXX]` record. A record is created only for sections
 // supplying ≥1 recognized directive; unknown-only sections don't match.
 const Override = struct {
@@ -206,6 +372,20 @@ const Override = struct {
     save_kind: ?Core.SaveKind = null,
     hardware: ?Hardware = null,
     idle_loop: ?u32 = null,
+};
+
+// One merged `[gb.override.XXXXXXXX]` record. Like GBA overrides, a record is
+// created only for sections supplying at least one recognized directive;
+// unknown-only and palette-less sections do not match.
+const GbOverride = struct {
+    crc: u32,
+    model: ?Model = null,
+    /// Full 12-color palette starting from the default DMG colors. Each
+    /// `pal[i]` write expands immediately, so a later key overwrites its own
+    /// slot and any earlier key's expansion into it.
+    colors: DmgColors = default_dmg_colors,
+    has_palette: bool = false,
+    mbc: ?u32 = null,
 };
 
 noinline fn ensureEntry(
@@ -216,6 +396,17 @@ noinline fn ensureEntry(
 ) !usize {
     if (current) |index| return index;
     try list.append(allocator, .{ .code = code });
+    return list.items.len - 1;
+}
+
+noinline fn ensureGbEntry(
+    allocator: std.mem.Allocator,
+    list: *std.ArrayList(GbOverride),
+    crc: u32,
+    current: ?usize,
+) !usize {
+    if (current) |index| return index;
+    try list.append(allocator, .{ .crc = crc });
     return list.items.len - 1;
 }
 
@@ -291,6 +482,68 @@ noinline fn parseIdleLoop(value: []const u8) !u32 {
     return std.fmt.parseInt(u32, digits, 16) catch error.InvalidConfigValue;
 }
 
+noinline fn allHex(digits: []const u8) bool {
+    for (digits) |ch| if (!std.ascii.isHex(ch)) return false;
+    return true;
+}
+
+// Decimal or `0x`/`0X` hex 24-bit RGB; values above 0xFFFFFF are invalid.
+noinline fn parseU24(value: []const u8) !u32 {
+    const raw = try parseU32(value);
+    if (raw > 0xffffff) return error.InvalidConfigValue;
+    return raw;
+}
+
+// Reference packing: 0xRRGGBB -> BGR555 with red in bits 0..4, green in 5..9
+// and blue in 10..14 (matching `DmgColors`).
+fn rgb24ToBgr555(rgb: u32) u16 {
+    return @intCast(((rgb & 0xF8) << 7) | ((rgb & 0xF800) >> 6) | ((rgb & 0xF80000) >> 19));
+}
+
+// `pal[i]` sets slot i plus i+4 when i<8 and i+8 when i<4, mirroring the
+// reference per-index write: BG shades also fill OBJ palettes 0 and 1.
+fn setDmgSlot(colors: *DmgColors, index: usize, color: u16) void {
+    colors[index] = color;
+    if (index < 8) colors[index + 4] = color;
+    if (index < 4) colors[index + 8] = color;
+}
+
+// Recognizes `pal[<index>]` (any key case). Returns null for unrelated keys;
+// a malformed `pal[...]` key or an index outside 0..11 is InvalidConfigValue.
+fn parsePaletteKey(key: []const u8) !?usize {
+    if (key.len < 5 or !std.ascii.eqlIgnoreCase(key[0..4], "pal[")) return null;
+    if (key[key.len - 1] != ']') return error.InvalidConfigValue;
+    const digits = key[4 .. key.len - 1];
+    if (digits.len == 0) return error.InvalidConfigValue;
+    for (digits) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidConfigValue;
+    const index = std.fmt.parseInt(usize, digits, 10) catch return error.InvalidConfigValue;
+    if (index > 11) return error.InvalidConfigValue;
+    return index;
+}
+
+// `model` maps supported names to the model used before construction. Names
+// from the reference's GB model set that Miyu does not implement are reported
+// as UnsupportedModel rather than approximated; anything else is malformed.
+noinline fn parseGbModel(value: []const u8) !Model {
+    const names = [_]struct { name: []const u8, model: Model }{
+        .{ .name = "auto", .model = .auto },
+        .{ .name = "DMG", .model = .gb },
+        .{ .name = "GB", .model = .gb },
+        .{ .name = "CGB", .model = .gbc },
+        .{ .name = "GBC", .model = .gbc },
+        .{ .name = "SGB", .model = .sgb },
+        .{ .name = "SGB2", .model = .sgb2 },
+    };
+    for (names) |entry| {
+        if (std.ascii.eqlIgnoreCase(value, entry.name)) return entry.model;
+    }
+    const unsupported = [_][]const u8{ "MGB", "AGB", "SCGB", "HGB", "DMG0", "CGB0", "CGBE" };
+    for (unsupported) |name| {
+        if (std.ascii.eqlIgnoreCase(value, name)) return error.UnsupportedModel;
+    }
+    return error.InvalidConfigValue;
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -319,6 +572,57 @@ noinline fn newGba(allocator: std.mem.Allocator, rom: []const u8) !*Core {
     core.* = undefined;
     try core.initInto(.gba, rom, null);
     return core;
+}
+
+const default_gb_colors = default_dmg_colors;
+
+// Synthetic GB cartridge: 32 KiB, plain ROM type (0x147 = 0), fixed title.
+fn makeGbRom(title: []const u8) [0x8000]u8 {
+    var rom: [0x8000]u8 = @splat(0);
+    @memcpy(rom[0x134..][0..title.len], title);
+    rom[0x147] = 0;
+    return rom;
+}
+
+noinline fn gbCrc(rom: []const u8) u32 {
+    return std.hash.Crc32.hash(rom[0x100..0x150]);
+}
+
+noinline fn newGb(allocator: std.mem.Allocator, rom: []const u8) !*Core {
+    const core = try allocator.create(Core);
+    errdefer allocator.destroy(core);
+    core.* = undefined;
+    try core.initInto(.gb, rom, null);
+    return core;
+}
+
+// Formats `[gb.override.XXXXXXXX]` for the ROM's 80-byte header CRC, in either
+// hex case (both must be accepted).
+noinline fn gbHeader(rom: []const u8, upper: bool) [22]u8 {
+    var header: [22]u8 = undefined;
+    const crc = gbCrc(rom);
+    const written = if (upper)
+        std.fmt.bufPrint(&header, "[gb.override.{X:0>8}]", .{crc}) catch unreachable
+    else
+        std.fmt.bufPrint(&header, "[gb.override.{x:0>8}]", .{crc}) catch unreachable;
+    return written[0..22].*;
+}
+
+// Bare eight-digit CRC hex (no brackets), for tests that spell their own
+// section prefix in a specific case.
+noinline fn gbHex(rom: []const u8, upper: bool) [8]u8 {
+    var hex: [8]u8 = undefined;
+    const crc = gbCrc(rom);
+    const written = if (upper)
+        std.fmt.bufPrint(&hex, "{X:0>8}", .{crc}) catch unreachable
+    else
+        std.fmt.bufPrint(&hex, "{x:0>8}", .{crc}) catch unreachable;
+    return written[0..8].*;
+}
+
+fn appendFmt(buf: []u8, len: *usize, comptime fmt: []const u8, args: anytype) void {
+    const written = std.fmt.bufPrint(buf[len.*..], fmt, args) catch unreachable;
+    len.* += written.len;
 }
 
 test "savetype maps every standard name case-insensitively and last value wins" {
@@ -738,6 +1042,7 @@ test "empty and comment-only configs parse to an empty table" {
         var config = try Config.parse(a, text);
         defer config.deinit();
         try testing.expectEqual(@as(usize, 0), config.overrides.len);
+        try testing.expectEqual(@as(usize, 0), config.gb_overrides.len);
     }
 }
 
@@ -849,4 +1154,418 @@ test "parsed config does not borrow the source text" {
     try testing.expect(result.matched);
     try testing.expectEqual(Core.SaveKind.eeprom8k, core.gba.bus.save.kind);
     try testing.expect(core.gba.bus.gpio.gyro);
+}
+
+test "gb override model maps supported names case-insensitively and last value wins" {
+    const a = testing.allocator;
+    var rom = makeGbRom("MIYUMODEL");
+    const cases = [_]struct { value: []const u8, model: Model }{
+        .{ .value = "auto", .model = .auto },
+        .{ .value = "DMG", .model = .gb },
+        .{ .value = "GB", .model = .gb },
+        .{ .value = "CGB", .model = .gbc },
+        .{ .value = "GBC", .model = .gbc },
+        .{ .value = "SGB", .model = .sgb },
+        .{ .value = "SGB2", .model = .sgb2 },
+        .{ .value = "dMg", .model = .gb },
+        .{ .value = "gB", .model = .gb },
+        .{ .value = "cGb", .model = .gbc },
+        .{ .value = "gBc", .model = .gbc },
+        .{ .value = "sGb", .model = .sgb },
+        .{ .value = "sGb2", .model = .sgb2 },
+        .{ .value = "AUTO", .model = .auto },
+    };
+    const header = gbHeader(&rom, false);
+    for (cases) |case| {
+        var buffer: [128]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buffer, "{s}\nmodel = {s}\n", .{ header, case.value });
+        var config = try Config.parse(a, text);
+        defer config.deinit();
+        try testing.expectEqual(@as(usize, 0), config.overrides.len);
+        try testing.expectEqual(@as(usize, 1), config.gb_overrides.len);
+        try testing.expectEqual(case.model, config.gb_overrides[0].model.?);
+        try testing.expectEqual(@as(?Model, case.model), config.gbModelOverride(&rom));
+    }
+    // Repeated key: last value wins, including a return to `auto`.
+    var buffer: [256]u8 = undefined;
+    var text = try std.fmt.bufPrint(&buffer, "{s}\nmodel = dmg\nmodel = GBC\nmodel = sgb2\n", .{header});
+    var config = try Config.parse(a, text);
+    defer config.deinit();
+    try testing.expectEqual(@as(usize, 1), config.gb_overrides.len);
+    try testing.expectEqual(Model.sgb2, config.gb_overrides[0].model.?);
+    try testing.expectEqual(@as(?Model, Model.sgb2), gbModelOverride(&config, &rom));
+    text = try std.fmt.bufPrint(&buffer, "{s}\nmodel = SGB\nmodel = auto\n", .{header});
+    var auto_config = try Config.parse(a, text);
+    defer auto_config.deinit();
+    try testing.expectEqual(@as(?Model, Model.auto), auto_config.gbModelOverride(&rom));
+}
+
+test "gb override rejects unsupported and malformed model names" {
+    const a = testing.allocator;
+    var rom = makeGbRom("MIYUBADMDL");
+    const header = gbHeader(&rom, false);
+    // Known GB-family model names Miyu does not implement are never approximated.
+    for ([_][]const u8{ "MGB", "mgb", "AGB", "agb", "SCGB", "scgb", "DMG0", "dmg0", "CGB0", "cgb0", "CGBE", "cgbe", "HGB", "hgb" }) |name| {
+        var buffer: [128]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buffer, "{s}\nmodel = {s}\n", .{ header, name });
+        try testing.expectError(error.UnsupportedModel, Config.parse(a, text));
+    }
+    // Anything else recognized-looking but not a supported name is a bad value.
+    for ([_][]const u8{ "", "MGB2", "GBX", "GBA", "gbc_auto", "auto2", "SGB3", "CGB2", "0", "dmg pocket", "AUTO DETECT", "CGB-MODE", "GB.", "gba" }) |name| {
+        var buffer: [128]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buffer, "{s}\nmodel = {s}\n", .{ header, name });
+        try testing.expectError(error.InvalidConfigValue, Config.parse(a, text));
+    }
+}
+
+test "gb override palettes convert 24-bit RGB and expand per reference slots" {
+    const a = testing.allocator;
+    var rom = makeGbRom("MIYUPAL");
+    const header = gbHeader(&rom, false);
+    const core = try newGb(a, &rom);
+    defer a.destroy(core);
+    // The synthetic title has no built-in colorization table: baseline is default.
+    try testing.expectEqualSlices(u16, &default_gb_colors, &core.gb.bus.video.dmg_palette);
+    // Each single key expands to i, i+4 (i<8) and i+8 (i<4); other slots stay default.
+    const cases = [_]struct { key: []const u8, value: []const u8, color: u16, slots: []const usize }{
+        .{ .key = "pal[0]", .value = "0xFF0000", .color = 0x001F, .slots = &.{ 0, 4, 8 } },
+        .{ .key = "pal[1]", .value = "0x00FF00", .color = 0x03E0, .slots = &.{ 1, 5, 9 } },
+        .{ .key = "pal[2]", .value = "0x0000FF", .color = 0x7C00, .slots = &.{ 2, 6, 10 } },
+        .{ .key = "pal[3]", .value = "0xFFFFFF", .color = 0x7FFF, .slots = &.{ 3, 7, 11 } },
+        .{ .key = "pal[4]", .value = "0x123456", .color = 0x28C2, .slots = &.{ 4, 8 } },
+        .{ .key = "pal[5]", .value = "0xABCDEF", .color = 0x7735, .slots = &.{ 5, 9 } },
+        .{ .key = "pal[6]", .value = "0x000000", .color = 0x0000, .slots = &.{ 6, 10 } },
+        .{ .key = "pal[7]", .value = "0x7F7F7F", .color = 0x3DEF, .slots = &.{ 7, 11 } },
+        .{ .key = "pal[8]", .value = "0x010203", .color = 0x0000, .slots = &.{8} },
+        .{ .key = "pal[9]", .value = "0xF8F8F8", .color = 0x7FFF, .slots = &.{9} },
+        .{ .key = "pal[10]", .value = "0x112233", .color = 0x1882, .slots = &.{10} },
+        .{ .key = "pal[11]", .value = "0x445566", .color = 0x3148, .slots = &.{11} },
+    };
+    for (cases) |case| {
+        var buffer: [128]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buffer, "{s}\n{s} = {s}\n", .{ header, case.key, case.value });
+        var config = try Config.parse(a, text);
+        defer config.deinit();
+        var expected = default_gb_colors;
+        for (case.slots) |slot| expected[slot] = case.color;
+        const result = try config.applyGb(core);
+        try testing.expect(result.matched);
+        try testing.expect(result.palette_applied);
+        try testing.expect(result.model == null);
+        try testing.expect(!result.mbc_ignored);
+        try testing.expectEqualSlices(u16, &expected, &core.gb.bus.video.dmg_palette);
+        // Unmatched CRCs and palette-only sections leave the model lookup null.
+        try testing.expectEqual(@as(?Model, null), config.gbModelOverride(&rom));
+        try core.setDmgColors(default_gb_colors);
+    }
+    // Decimal, mixed-case keys and 0X hex are accepted too.
+    const dec_cases = [_]struct { key: []const u8, value: []const u8, color: u16, slots: []const usize }{
+        .{ .key = "pal[0]", .value = "16711680", .color = 0x001F, .slots = &.{ 0, 4, 8 } },
+        .{ .key = "pal[3]", .value = "16777215", .color = 0x7FFF, .slots = &.{ 3, 7, 11 } },
+        .{ .key = "PAL[4]", .value = "0X00Ff00", .color = 0x03E0, .slots = &.{ 4, 8 } },
+        .{ .key = "Pal[11]", .value = "0", .color = 0x0000, .slots = &.{11} },
+    };
+    for (dec_cases) |case| {
+        var buffer: [128]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buffer, "{s}\n{s} = {s}\n", .{ header, case.key, case.value });
+        var config = try Config.parse(a, text);
+        defer config.deinit();
+        var expected = default_gb_colors;
+        for (case.slots) |slot| expected[slot] = case.color;
+        _ = try config.applyGb(core);
+        try testing.expectEqualSlices(u16, &expected, &core.gb.bus.video.dmg_palette);
+        try core.setDmgColors(default_gb_colors);
+    }
+    // File order matters: a later pal[0] overwrites the OBJ slots an earlier
+    // pal[4] wrote, while a later pal[4] overwrites only OBJ palette 0/1.
+    var buffer: [256]u8 = undefined;
+    var text = try std.fmt.bufPrint(&buffer, "{s}\npal[4] = 0x0000FF\npal[0] = 0xFF0000\n", .{header});
+    var config = try Config.parse(a, text);
+    defer config.deinit();
+    var expected = default_gb_colors;
+    expected[0] = 0x001F;
+    expected[4] = 0x001F;
+    expected[8] = 0x001F;
+    _ = try config.applyGb(core);
+    try testing.expectEqualSlices(u16, &expected, &core.gb.bus.video.dmg_palette);
+    try core.setDmgColors(default_gb_colors);
+    text = try std.fmt.bufPrint(&buffer, "{s}\npal[0] = 0xFF0000\npal[4] = 0x0000FF\n", .{header});
+    var reverse = try Config.parse(a, text);
+    defer reverse.deinit();
+    expected = default_gb_colors;
+    expected[0] = 0x001F;
+    expected[4] = 0x7C00;
+    expected[8] = 0x7C00;
+    _ = try reverse.applyGb(core);
+    try testing.expectEqualSlices(u16, &expected, &core.gb.bus.video.dmg_palette);
+    // Full 12-key table: every slot ends at its own key's converted color.
+    const full_rgbs = [_]u32{ 0xFF0000, 0x00FF00, 0x0000FF, 0xFFFFFF, 0x123456, 0xABCDEF, 0x000000, 0x7F7F7F, 0x010203, 0xF8F8F8, 0x112233, 0x445566 };
+    const full_colors = [_]u16{ 0x001F, 0x03E0, 0x7C00, 0x7FFF, 0x28C2, 0x7735, 0x0000, 0x3DEF, 0x0000, 0x7FFF, 0x1882, 0x3148 };
+    var full_buf: [1024]u8 = undefined;
+    var full_len: usize = 0;
+    appendFmt(&full_buf, &full_len, "{s}\n", .{header});
+    for (full_rgbs, 0..) |rgb, i| appendFmt(&full_buf, &full_len, "pal[{d}] = 0x{X:0>6}\n", .{ i, rgb });
+    var full = try Config.parse(a, full_buf[0..full_len]);
+    defer full.deinit();
+    _ = try full.applyGb(core);
+    try testing.expectEqualSlices(u16, &full_colors, &core.gb.bus.video.dmg_palette);
+    // Applying the same palette to a fresh core (default palette) gives the same set.
+    try core.setDmgColors(default_gb_colors);
+    _ = try full.applyGb(core);
+    try testing.expectEqualSlices(u16, &full_colors, &core.gb.bus.video.dmg_palette);
+}
+
+test "gb override rejects malformed palette values and keys" {
+    const a = testing.allocator;
+    var rom = makeGbRom("MIYUBADPAL");
+    const header = gbHeader(&rom, false);
+    for ([_][]const u8{ "", "0x", "0X", "0x1000000", "16777216", "0xFFFFFFF", "4294967295", "4294967296", "-1", "+1", "0x1g", "1 2", "0b1", "0x-1", "1234567890123", "0xFF0000 # red", "0xFF0000;red", "red" }) |bad| {
+        var buffer: [192]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buffer, "{s}\npal[0] = {s}\n", .{ header, bad });
+        try testing.expectError(error.InvalidConfigValue, Config.parse(a, text));
+    }
+    for ([_][]const u8{ "pal[12]", "pal[13]", "pal[-1]", "pal[]", "pal[abc]", "pal[1.5]", "pal[0", "pal[0]junk", "pal[ 0]", "pal[0 ]", "PAL[99]", "pal[999999999999999999999]" }) |bad_key| {
+        var buffer: [192]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buffer, "{s}\n{s} = 0xFF0000\n", .{ header, bad_key });
+        try testing.expectError(error.InvalidConfigValue, Config.parse(a, text));
+    }
+    // Boundary values at both ends are valid; unrelated `palette` is unknown and ignored.
+    var buffer: [256]u8 = undefined;
+    const text = try std.fmt.bufPrint(&buffer, "{s}\npal[0] = 0xFFFFFF\npal[11] = 16777215\npal[1] = 0\npal[2] = 0x0\npalette = nonsense\n", .{header});
+    var config = try Config.parse(a, text);
+    defer config.deinit();
+    try testing.expectEqual(@as(usize, 1), config.gb_overrides.len);
+    try testing.expect(config.gb_overrides[0].has_palette);
+    try testing.expectEqual(@as(u16, 0x7FFF), config.gb_overrides[0].colors[0]);
+    try testing.expectEqual(@as(u16, 0x7FFF), config.gb_overrides[0].colors[4]);
+    try testing.expectEqual(@as(u16, 0x7FFF), config.gb_overrides[0].colors[8]);
+}
+
+test "gb mbc is validated, reported as ignored and never applied" {
+    const a = testing.allocator;
+    var rom = makeGbRom("MIYUMBC");
+    rom[0x147] = 0x01; // MBC1 header: detected mapper must stay MBC1
+    const header = gbHeader(&rom, false);
+    const core = try newGb(a, &rom);
+    defer a.destroy(core);
+    try testing.expect(core.gb.bus.mapper == .mbc1);
+    const before_mapper = core.gb.bus.mapper;
+    const cases = [_]struct { value: []const u8, mbc: u32 }{
+        .{ .value = "5", .mbc = 5 },
+        .{ .value = "0", .mbc = 0 },
+        .{ .value = "0x1B", .mbc = 0x1b },
+        .{ .value = "0X1b", .mbc = 0x1b },
+        .{ .value = "27", .mbc = 27 },
+        .{ .value = "4294967295", .mbc = 0xFFFFFFFF },
+    };
+    for (cases) |case| {
+        var buffer: [160]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buffer, "{s}\nmbc = {s}\n", .{ header, case.value });
+        var config = try Config.parse(a, text);
+        defer config.deinit();
+        try testing.expectEqual(@as(usize, 1), config.gb_overrides.len);
+        try testing.expectEqual(@as(?u32, case.mbc), config.gb_overrides[0].mbc);
+        try testing.expect(config.gbModelOverride(&rom) == null);
+        const result = try config.applyGb(core);
+        try testing.expect(result.matched);
+        try testing.expect(result.mbc_ignored);
+        try testing.expect(result.model == null);
+        try testing.expect(!result.palette_applied);
+        // Not applied: the detected mapper and the palette are unchanged.
+        try testing.expectEqual(before_mapper, core.gb.bus.mapper);
+        try testing.expectEqualSlices(u16, &default_gb_colors, &core.gb.bus.video.dmg_palette);
+    }
+    for ([_][]const u8{ "", "0x", "0X", "-1", "+5", "0x1g", "1 2", "mbc5", "0b1", "4294967296", "0x100000000", "5.0", "0x1B # mbc5" }) |bad| {
+        var buffer: [160]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buffer, "{s}\nmbc = {s}\n", .{ header, bad });
+        try testing.expectError(error.InvalidConfigValue, Config.parse(a, text));
+    }
+    // Repeated mbc: last value wins (still ignored and never applied).
+    var buffer: [256]u8 = undefined;
+    const merged = try std.fmt.bufPrint(&buffer, "{s}\nmbc = 5\nmbc = 0x1b\n", .{header});
+    var config = try Config.parse(a, merged);
+    defer config.deinit();
+    try testing.expectEqual(@as(?u32, 0x1b), config.gb_overrides[0].mbc);
+    const result = try config.applyGb(core);
+    try testing.expect(result.mbc_ignored and result.matched);
+    try testing.expect(core.gb.bus.mapper == .mbc1);
+    // A GB section with only unknown keys creates no record and matches nothing.
+    var unknown_buf: [256]u8 = undefined;
+    const unknown_text = try std.fmt.bufPrint(&unknown_buf, "{s}\nfutureKey = MBC5\nmbc5 = 1\n", .{header});
+    var unknown = try Config.parse(a, unknown_text);
+    defer unknown.deinit();
+    try testing.expectEqual(@as(usize, 0), unknown.gb_overrides.len);
+    const unknown_result = try unknown.applyGb(core);
+    try testing.expect(!unknown_result.matched);
+    try testing.expect(!unknown_result.mbc_ignored);
+    try testing.expectEqual(before_mapper, core.gb.bus.mapper);
+}
+
+test "gb model lookup is header-CRC scoped and applyGb leaves model mismatch nonfatal" {
+    const a = testing.allocator;
+    var rom = makeGbRom("MIYUONE");
+    var other = makeGbRom("MIYUTWO");
+    try testing.expect(gbCrc(&rom) != gbCrc(&other));
+    const header = gbHeader(&rom, false);
+    const other_header = gbHeader(&other, false);
+    var buffer: [512]u8 = undefined;
+    const text = try std.fmt.bufPrint(&buffer, "{s}\nmodel = SGB\n", .{header});
+    var config = try Config.parse(a, text);
+    defer config.deinit();
+    const core = try newGb(a, &rom);
+    defer a.destroy(core);
+    try testing.expectEqual(@as(?Model, Model.sgb), config.gbModelOverride(&rom));
+    try testing.expectEqual(@as(?Model, null), config.gbModelOverride(&other));
+    try testing.expectEqual(@as(?Model, null), config.gbModelOverride(rom[0..0x14f]));
+    try testing.expectEqual(@as(?Model, null), config.gbModelOverride(&.{}));
+    const result = try config.applyGb(core);
+    try testing.expect(result.matched);
+    try testing.expectEqual(@as(?Model, Model.sgb), result.model);
+    try testing.expect(!result.palette_applied);
+    try testing.expect(!result.mbc_ignored);
+    // Informational only: the plain DMG core keeps its hardware and palette; no error.
+    try testing.expect(!core.gb.bus.cgb_hw and !core.gb.bus.video.cgb and !core.gb.bus.video.sgb.enabled);
+    try testing.expectEqualSlices(u16, &default_gb_colors, &core.gb.bus.video.dmg_palette);
+
+    // A section for another title (model = auto) neither applies nor reports here.
+    const auto_text = try std.fmt.bufPrint(&buffer, "{s}\nmodel = auto\n", .{other_header});
+    var auto_config = try Config.parse(a, auto_text);
+    defer auto_config.deinit();
+    try testing.expectEqual(@as(?Model, Model.auto), auto_config.gbModelOverride(&other));
+    const no_match = try auto_config.applyGb(core);
+    try testing.expect(!no_match.matched);
+    try testing.expect(no_match.model == null and !no_match.palette_applied and !no_match.mbc_ignored);
+    try testing.expectEqualSlices(u16, &default_gb_colors, &core.gb.bus.video.dmg_palette);
+
+    // GBA and GB sections coexist in one config; each applier only touches its
+    // own machine type, and a GB section keyed to a GBA header CRC cannot fire
+    // on the GBA core.
+    var gba_rom: [0x200]u8 = @splat(0);
+    @memcpy(gba_rom[0xac..0xb0], "BPRE");
+    const gba_crc = gbCrc(&gba_rom);
+    var mixed_buf: [512]u8 = undefined;
+    const mixed_text = try std.fmt.bufPrint(&mixed_buf, "{s}\nmodel = GBC\npal[0] = 0xFF0000\nmbc = 5\n[override.BPRE]\nsavetype = SRAM\n[gb.override.{x:0>8}]\nmodel = SGB\n", .{ header, gba_crc });
+    var mixed = try Config.parse(a, mixed_text);
+    defer mixed.deinit();
+    try testing.expectEqual(@as(usize, 1), mixed.overrides.len);
+    try testing.expectEqual(@as(usize, 2), mixed.gb_overrides.len);
+    var expected = default_gb_colors;
+    expected[0] = 0x001F;
+    expected[4] = 0x001F;
+    expected[8] = 0x001F;
+    const gb_result = try mixed.applyGb(core);
+    try testing.expect(gb_result.matched and gb_result.palette_applied and gb_result.mbc_ignored);
+    try testing.expectEqual(@as(?Model, Model.gbc), gb_result.model);
+    try testing.expectEqualSlices(u16, &expected, &core.gb.bus.video.dmg_palette);
+    try testing.expect(!core.gb.bus.cgb_hw);
+    const reversed = try mixed.applyGba(core);
+    try testing.expect(!reversed.matched);
+    try testing.expect(reversed.save_kind == null);
+    const gba_core = try a.create(Core);
+    defer a.destroy(gba_core);
+    gba_core.* = undefined;
+    try gba_core.initInto(.gba, &gba_rom, null);
+    try testing.expectEqual(Core.SaveKind.flash128, gba_core.gba.bus.save.kind);
+    // `applyGb` is a no-op on a GBA core even though its header CRC has a GB section.
+    const gba_noop = try mixed.applyGb(gba_core);
+    try testing.expect(!gba_noop.matched);
+    try testing.expect(gba_noop.model == null and !gba_noop.palette_applied and !gba_noop.mbc_ignored);
+    try testing.expectEqual(Core.SaveKind.flash128, gba_core.gba.bus.save.kind);
+    // `applyGba` still handles only GBA and applies the GBA section on that core.
+    const gba_result = try mixed.applyGba(gba_core);
+    try testing.expect(gba_result.matched);
+    try testing.expectEqual(Core.SaveKind.sram, gba_result.save_kind.?);
+    try testing.expectEqual(Core.SaveKind.sram, gba_core.gba.bus.save.kind);
+}
+
+test "gb override INI tolerates comments, CRLF, BOM, unknown settings and merges repeated sections" {
+    const a = testing.allocator;
+    var rom = makeGbRom("MIYUINI");
+    var other = makeGbRom("MIYUOTHER");
+    const upper = gbHex(&rom, true);
+    const lower = gbHex(&rom, false);
+    const other_hex = gbHex(&other, false);
+    var buffer: [2048]u8 = undefined;
+    const text = try std.fmt.bufPrint(&buffer, "\xef\xbb\xbf# gb override INI\r\n" ++
+        "; full-line comment\r\n" ++
+        "\r\n" ++
+        "globalSetting = 123\r\n" ++
+        "[Some Unknown Section]\r\n" ++
+        "model = MGB\r\n" ++
+        "pal[0] = 0xFF0000\r\n" ++
+        "[override.BPRE]\r\n" ++
+        "\t SaveType \t=\t SRAM \r\n" ++
+        "[GB.OVERRIDE.{s}]\r\n" ++
+        "  MoDeL = SGB \t\r\n" ++
+        "futureKey = anything goes # not an inline comment\r\n" ++
+        "pal[1] = 0x00FF00\r\n" ++
+        "mbc = 5\r\n" ++
+        "[gb.override.{s}]\r\n" ++
+        "model = gbc\r\n" ++
+        "pal[4] = 0x0000FF\r\n" ++
+        "mbc = 0x1b\r\n" ++
+        "[gb.override.{s}]\r\n" ++
+        "model = auto\r\n" ++
+        "[gb.override.1234567G]\r\n" ++
+        "model = MGB\r\n" ++
+        "pal[12] = 0xFFFFFF\r\n" ++
+        "[gb.override.{s}.extra]\r\n" ++
+        "model = CGB0\r\n", .{ upper, lower, other_hex, lower });
+    var config = try Config.parse(a, text);
+    defer config.deinit();
+    try testing.expectEqual(@as(usize, 1), config.overrides.len);
+    try testing.expectEqual(@as(usize, 2), config.gb_overrides.len);
+    try testing.expectEqual(@as(?Model, Model.gbc), config.gbModelOverride(&rom));
+    try testing.expectEqual(@as(?Model, Model.auto), config.gbModelOverride(&other));
+    try testing.expectEqual(@as(?u32, 0x1b), config.gb_overrides[0].mbc);
+    // Merged record for `rom`: case-insensitive section prefix/hex, later model
+    // wins, and palette keys accumulate in file order (pal[1] green fills OBJ
+    // slots 5/9; pal[4] blue then fills OBJ 0/1 slots 4/8).
+    const core = try newGb(a, &rom);
+    defer a.destroy(core);
+    var expected = default_gb_colors;
+    expected[1] = 0x03E0;
+    expected[5] = 0x03E0;
+    expected[9] = 0x03E0;
+    expected[4] = 0x7C00;
+    expected[8] = 0x7C00;
+    const result = try config.applyGb(core);
+    try testing.expect(result.matched);
+    try testing.expectEqual(@as(?Model, Model.gbc), result.model);
+    try testing.expect(result.palette_applied and result.mbc_ignored);
+    try testing.expectEqualSlices(u16, &expected, &core.gb.bus.video.dmg_palette);
+    // The GBA section in the same file still parses and applies as before.
+    const gba_core = try a.create(Core);
+    defer a.destroy(gba_core);
+    var gba_rom = makeRom("BPRE");
+    gba_core.* = undefined;
+    try gba_core.initInto(.gba, &gba_rom, null);
+    const gba_result = try config.applyGba(gba_core);
+    try testing.expect(gba_result.matched);
+    try testing.expectEqual(Core.SaveKind.sram, gba_result.save_kind.?);
+    // Inline comments are not stripped from GB values either.
+    for ([_][]const u8{ "pal[0] = 0xFF0000 # red", "pal[0] = 0xFF0000 ; red", "mbc = 5 # mbc5", "mbc = 5 ; mbc5", "model = gbc # comment" }) |line| {
+        const bad_text = try std.fmt.bufPrint(&buffer, "[gb.override.{s}]\n{s}\n", .{ lower, line });
+        try testing.expectError(error.InvalidConfigValue, Config.parse(a, bad_text));
+    }
+}
+
+test "parsed config does not borrow GB override source text" {
+    const a = testing.allocator;
+    var rom = makeGbRom("MIYUOWN");
+    const header = gbHeader(&rom, false);
+    var buffer: [256]u8 = undefined;
+    const text = try std.fmt.bufPrint(&buffer, "{s}\nmodel = gbc\npal[0] = 0xFF0000\nmbc = 5\n", .{header});
+    const source = try a.dupe(u8, text);
+    var config = try Config.parse(a, source);
+    defer config.deinit();
+    @memset(source, 'X');
+    a.free(source);
+    try testing.expectEqual(@as(?Model, Model.gbc), config.gbModelOverride(&rom));
+    const core = try newGb(a, &rom);
+    defer a.destroy(core);
+    const result = try config.applyGb(core);
+    try testing.expect(result.matched and result.palette_applied and result.mbc_ignored);
+    try testing.expectEqual(@as(u16, 0x001F), core.gb.bus.video.dmg_palette[0]);
+    try testing.expectEqual(@as(u16, 0x001F), core.gb.bus.video.dmg_palette[8]);
 }

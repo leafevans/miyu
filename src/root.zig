@@ -21,8 +21,9 @@ pub const GameBoyPlayer = core.GameBoyPlayer;
 /// Named DMG palette presets and a case-insensitive lookup.
 pub const dmgPresets = core.dmgPresets;
 pub const dmgPaletteByName = core.dmgPaletteByName;
-/// Model at construction: `gb`, `gbc`, `gbc_auto` (CGB hardware following the
-/// cart's CGB flag), `sgb` (DMG + Super Game Boy ICD2) or `gba`.
+/// Model at construction: `auto` (header-based GB/GBC/SGB choice), `gb`, `gbc`,
+/// `gbc_auto` (CGB hardware following the cart's CGB flag), `sgb` (DMG + Super
+/// Game Boy ICD2) or `gba`.
 pub const Model = core.Model;
 /// Borrowed pixels and dimensions of one displayed frame.
 pub const Frame = core.Frame;
@@ -34,6 +35,10 @@ pub const Advance = core.Advance;
 pub const MapperKind = core.MapperKind;
 /// Size and MD5 check for boot firmware images.
 pub const knownFirmware = core.knownFirmware;
+/// Header-based Game Boy family choice used by `Model.auto`.
+pub const autoModelForRom = core.autoModelForRom;
+/// Known firmware image to model mapping used by automatic selection.
+pub const firmwareModel = core.firmwareModel;
 
 // Optional features built on the machine API. Each borrows a `Core`.
 /// Two to four locally linked GBA systems sharing one cable clock.

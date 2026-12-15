@@ -19,30 +19,78 @@ pub const GameBoyPlayer = @import("gba/gameboyplayer.zig").GameBoyPlayer;
 pub const dmgPresets = @import("gb/video.zig").dmg_presets;
 pub const dmgPaletteByName = @import("gb/video.zig").dmgPaletteByName;
 
-/// Machine model at construction: `gb` (DMG), `gbc` (forced CGB), `gbc_auto`
-/// (CGB only if the cart header asks, else DMG compat), `sgb`/`sgb2` (DMG plus
-/// Super Game Boy ICD2, the latter with SGB2 boot registers), `gba`.
-pub const Model = enum { gb, gbc, gbc_auto, sgb, sgb2, gba };
+/// Machine model at construction: `auto` picks the Game Boy family from the
+/// cartridge header (see `autoModelForRom`), or from known boot firmware when
+/// booting with a BIOS; `gb` (DMG), `gbc` (forced CGB), `gbc_auto` (CGB only if
+/// the cart header asks, else DMG compat), `sgb`/`sgb2` (DMG plus Super Game
+/// Boy ICD2, the latter with SGB2 boot registers), `gba`.
+pub const Model = enum { auto, gb, gbc, gbc_auto, sgb, sgb2, gba };
+
+/// Known boot firmware dumps: the MD5 digest each one hashes to and the model
+/// it belongs to. `.gbc` also covers the `.gbc_auto` request.
+const known_firmware = [_]struct { model: Model, md5: []const u8 }{
+    .{ .model = .gb, .md5 = "32fbbd84168d3482956eb3c5051637f5" },
+    .{ .model = .sgb, .md5 = "d574d4f9c12f305074798f54c091a8b4" },
+    .{ .model = .sgb2, .md5 = "e0430bca9925fb9882148fd2dc2418c1" },
+    .{ .model = .gbc, .md5 = "dbfce9db9deaa2567f6a84fde55f9680" },
+    .{ .model = .gba, .md5 = "a860e8c0b6d573d191e4ec7db1b1e4f6" },
+};
+
+fn firmwareMd5(bytes: []const u8) [32]u8 {
+    var digest: [16]u8 = undefined;
+    std.crypto.hash.Md5.hash(bytes, &digest, .{});
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+/// Identifies a known firmware dump by its MD5: returns `.gb`, `.sgb`, `.sgb2`,
+/// `.gbc` or `.gba` for the matching known image, or null for custom/unknown
+/// bytes. Only the three firmware sizes (256, 2304, 16384 bytes) can match.
+/// `.gbc_auto` is never returned; a matching GBC image reports `.gbc`.
+pub fn firmwareModel(bytes: []const u8) ?Model {
+    if (bytes.len != 256 and bytes.len != 2304 and bytes.len != 16384) return null;
+    const actual = firmwareMd5(bytes);
+    for (known_firmware) |entry| {
+        if (std.mem.eql(u8, &actual, entry.md5)) return entry.model;
+    }
+    return null;
+}
+
+/// Detects the Game Boy family from the cartridge header: CGB flag first
+/// (0x143 bit 7), then a Super Game Boy title (0x146 = 0x03 and old licensee
+/// 0x14B = 0x33), else DMG. Images shorter than the 0x150-byte header are
+/// treated as DMG.
+pub fn autoModelForRom(rom: []const u8) Model {
+    if (rom.len >= 0x150 and rom[0x143] & 0x80 != 0) return .gbc;
+    if (rom.len >= 0x150 and rom[0x146] == 0x03 and rom[0x14b] == 0x33) return .sgb;
+    return .gb;
+}
 
 /// Validate firmware: true if the MD5 matches a known dump; custom images are
 /// accepted at the right size; other lengths give `error.InvalidBiosSize`.
+/// For `.auto`, 256, 2304 and 16384 bytes are all valid sizes and the result is
+/// true only when the digest matches a known dump (`firmwareModel(bytes) !=
+/// null`). Concrete models keep their single required size and digest.
 pub fn knownFirmware(model: Model, bytes: []const u8) !bool {
     const size: usize = switch (model) {
         .gb, .sgb, .sgb2 => 256,
         .gbc, .gbc_auto => 2304,
         .gba => 16384,
+        .auto => switch (bytes.len) {
+            256, 2304, 16384 => bytes.len,
+            else => return error.InvalidBiosSize,
+        },
     };
     if (bytes.len != size) return error.InvalidBiosSize;
+    if (model == .auto) return firmwareModel(bytes) != null;
     const expected = switch (model) {
-        .gb => "32fbbd84168d3482956eb3c5051637f5",
-        .sgb => "d574d4f9c12f305074798f54c091a8b4",
-        .sgb2 => "e0430bca9925fb9882148fd2dc2418c1",
-        .gbc, .gbc_auto => "dbfce9db9deaa2567f6a84fde55f9680",
-        .gba => "a860e8c0b6d573d191e4ec7db1b1e4f6",
+        .gb => known_firmware[0].md5,
+        .sgb => known_firmware[1].md5,
+        .sgb2 => known_firmware[2].md5,
+        .gbc, .gbc_auto => known_firmware[3].md5,
+        .gba => known_firmware[4].md5,
+        .auto => unreachable,
     };
-    var digest: [16]u8 = undefined;
-    std.crypto.hash.Md5.hash(bytes, &digest, .{});
-    return std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), expected);
+    return std.mem.eql(u8, &firmwareMd5(bytes), expected);
 }
 
 /// One displayed frame; pixel storage belongs to the machine.
@@ -114,10 +162,12 @@ pub const Core = union(enum) {
     gba: Advance,
 
     /// Effective hardware capabilities for a model and cartridge. `gbc_auto`
-    /// reads the CGB flag at 0x143 (bit 7); short ROMs error when the bus is built.
+    /// reads the CGB flag at 0x143 (bit 7); `auto` resolves the header via
+    /// `autoModelForRom`; short ROMs error when the bus is built.
     const Modes = struct { cgb_hw: bool, cgb_mode: bool, sgb: bool, sgb2: bool = false };
     fn modes(model: Model, rom: []const u8) Modes {
         return switch (model) {
+            .auto => modes(autoModelForRom(rom), rom),
             .gb => .{ .cgb_hw = false, .cgb_mode = false, .sgb = false },
             .gbc => .{ .cgb_hw = true, .cgb_mode = true, .sgb = false },
             .gbc_auto => .{ .cgb_hw = true, .cgb_mode = rom.len >= 0x150 and rom[0x143] & 0x80 != 0, .sgb = false },
@@ -141,7 +191,7 @@ pub const Core = union(enum) {
         if (model == .gba and mapper != null) return error.InvalidMapper;
         const m = modes(model, rom);
         return switch (model) {
-            .gb, .gbc, .gbc_auto, .sgb, .sgb2 => blk: {
+            .auto, .gb, .gbc, .gbc_auto, .sgb, .sgb2 => blk: {
                 const Bus = @import("gb.zig");
                 const bus = try std.heap.page_allocator.create(Bus);
                 defer std.heap.page_allocator.destroy(bus);
@@ -165,7 +215,7 @@ pub const Core = union(enum) {
     pub noinline fn initInto(self: *Core, model: Model, rom: []const u8, mapper: ?MapperKind) !void {
         if (model == .gba and mapper != null) return error.InvalidMapper;
         switch (model) {
-            .gb, .gbc, .gbc_auto, .sgb, .sgb2 => {
+            .auto, .gb, .gbc, .gbc_auto, .sgb, .sgb2 => {
                 const m = modes(model, rom);
                 self.* = .{ .gb = .{ .cpu = if (m.sgb2) .initSgb2() else if (m.sgb) .initSgb() else .initModel(m.cgb_hw, m.cgb_mode), .bus = undefined } };
                 try self.gb.bus.initWithModesInto(rom, m.cgb_hw, m.cgb_mode, m.sgb, m.sgb2, mapper);
@@ -191,10 +241,19 @@ pub const Core = union(enum) {
     }
 
     /// `boot` into caller-owned storage; `core` must be disposable since its
-    /// previous contents are overwritten.
+    /// previous contents are overwritten. For `.auto`, known firmware picks
+    /// the model first (CGB BIOS boots GBC, GBA BIOS boots GBA, and so on);
+    /// custom/unknown firmware falls back to `autoModelForRom(rom)`.
     pub fn bootInto(core: *Core, model: Model, rom: []const u8, firmware: []const u8, mapper: ?MapperKind) !void {
-        _ = try knownFirmware(model, firmware);
-        try core.initInto(model, rom, mapper);
+        const resolved: Model = if (model == .auto) blk: {
+            const known = try knownFirmware(.auto, firmware);
+            if (known) {
+                if (firmwareModel(firmware)) |detected| break :blk detected;
+            }
+            break :blk autoModelForRom(rom);
+        } else model;
+        _ = try knownFirmware(resolved, firmware);
+        try core.initInto(resolved, rom, mapper);
         switch (core.*) {
             .gb => |*m| {
                 m.bus.boot = firmware;
@@ -676,6 +735,112 @@ test "gbc_auto with a CGB header matches forced CGB mode" {
     try std.testing.expectEqual(@as(u16, 0xff56), core.gb.cpu.de);
 }
 
+test "auto model detects CGB, SGB and DMG from the cartridge header" {
+    const a = std.testing.allocator;
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    // 512-byte image, header type 0x147 = 0 (plain ROM); enough for a header.
+    var rom: [0x200]u8 = @splat(0);
+    try std.testing.expectEqual(Model.gb, autoModelForRom(&rom));
+    try initTestCore(core, .auto, &rom);
+    try std.testing.expect(core.* == .gb);
+    try std.testing.expect(!core.gb.bus.cgb_hw and !core.gb.bus.video.cgb);
+    try std.testing.expect(!core.gb.bus.video.sgb.enabled and !core.gb.bus.sgb2);
+    try std.testing.expectEqual(@as(u8, 0xab), core.gb.bus.read(0xff04)); // DMG post-boot DIV
+
+    // CGB flag at 0x143 (bit 7) selects CGB hardware in CGB mode.
+    rom[0x143] = 0x80;
+    try std.testing.expectEqual(Model.gbc, autoModelForRom(&rom));
+    try std.testing.expectEqual(Model.gb, autoModelForRom(rom[0..0x14f])); // short image: no header
+    try initTestCore(core, .auto, &rom);
+    try std.testing.expect(core.gb.bus.cgb_hw and core.gb.bus.video.cgb and core.gb.cpu.cgb_mode);
+    try std.testing.expect(!core.gb.bus.video.sgb.enabled);
+    try std.testing.expectEqual(@as(u8, 0x2f), core.gb.bus.read(0xff04)); // CGB post-boot DIV
+
+    // SGB title: 0x146 = 0x03 (SGB functions), old licensee 0x14B = 0x33.
+    rom[0x143] = 0;
+    rom[0x146] = 0x03;
+    rom[0x14b] = 0x33;
+    try std.testing.expectEqual(Model.sgb, autoModelForRom(&rom));
+    try initTestCore(core, .auto, &rom);
+    try std.testing.expect(core.gb.bus.video.sgb.enabled and !core.gb.bus.sgb2);
+    try std.testing.expect(!core.gb.bus.cgb_hw and !core.gb.bus.video.cgb);
+    try std.testing.expectEqual(@as(u8, 0x30), core.gb.bus.io[0]); // SGB JOYP post-boot
+    try std.testing.expectEqual(@as(u8, 0xd8), core.gb.bus.read(0xff04));
+
+    // Both flags set: CGB is checked first, matching the reference order.
+    rom[0x143] = 0x80;
+    try std.testing.expectEqual(Model.gbc, autoModelForRom(&rom));
+    rom[0x143] = 0;
+    // Either SGB marker alone still yields a plain DMG cartridge.
+    rom[0x14b] = 0;
+    try std.testing.expectEqual(Model.gb, autoModelForRom(&rom));
+    try initTestCore(core, .auto, &rom);
+    try std.testing.expect(!core.gb.bus.video.sgb.enabled and !core.gb.bus.cgb_hw);
+    rom[0x14b] = 0x33;
+    rom[0x146] = 0x02;
+    try std.testing.expectEqual(Model.gb, autoModelForRom(&rom));
+    try initTestCore(core, .auto, &rom);
+    try std.testing.expect(!core.gb.bus.video.sgb.enabled);
+}
+
+test "firmwareModel rejects unknown images and knownFirmware(.auto) validates sizes" {
+    const zeros256: [256]u8 = @splat(0);
+    const zeros2304: [2304]u8 = @splat(0);
+    const zeros16384: [16384]u8 = @splat(0);
+    const short: [255]u8 = @splat(0);
+    const long: [2305]u8 = @splat(0);
+    try std.testing.expect(firmwareModel(&.{}) == null);
+    try std.testing.expect(firmwareModel(&zeros256) == null);
+    try std.testing.expect(firmwareModel(&zeros2304) == null);
+    try std.testing.expect(firmwareModel(&zeros16384) == null);
+    // `.auto` accepts any of the three firmware sizes and no others.
+    try std.testing.expect(!try knownFirmware(.auto, &zeros256));
+    try std.testing.expect(!try knownFirmware(.auto, &zeros2304));
+    try std.testing.expect(!try knownFirmware(.auto, &zeros16384));
+    const bad_sizes = [_][]const u8{ &.{}, @as([]const u8, &short), @as([]const u8, &long), zeros16384[0..16383] };
+    for (bad_sizes) |bad| {
+        try std.testing.expectError(error.InvalidBiosSize, knownFirmware(.auto, bad));
+    }
+    // Concrete models keep their original single size and digest checks.
+    try std.testing.expect(!try knownFirmware(.gb, &zeros256));
+    try std.testing.expect(!try knownFirmware(.gbc, &zeros2304));
+    try std.testing.expect(!try knownFirmware(.gba, &zeros16384));
+    try std.testing.expectError(error.InvalidBiosSize, knownFirmware(.gb, &zeros2304));
+    try std.testing.expectError(error.InvalidBiosSize, knownFirmware(.gba, &zeros2304));
+    try std.testing.expectError(error.InvalidBiosSize, knownFirmware(.gbc, &zeros256));
+    // A known digest is required for `.auto`: custom bytes of a valid size stay false.
+    try std.testing.expect(!try knownFirmware(.auto, &zeros256));
+}
+
+test "auto boot resolves custom firmware by its size via the header fallback" {
+    const a = std.testing.allocator;
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    var rom: [0x200]u8 = @splat(0);
+    const fw256: [256]u8 = @splat(0x11);
+    const fw2304: [2304]u8 = @splat(0x22);
+    const fw300: [300]u8 = @splat(0x33);
+    // Unknown 256-byte firmware on a plain header -> DMG with a custom BIOS.
+    try core.bootInto(.auto, &rom, &fw256, null);
+    try std.testing.expect(core.* == .gb);
+    try std.testing.expect(!core.gb.bus.cgb_hw and !core.gb.bus.video.cgb);
+    try std.testing.expect(core.gb.bus.boot != null and core.gb.bus.firmware != null);
+    try std.testing.expectEqual(@as(u8, 0x11), core.gb.bus.read(0));
+    // CGB header + unknown 2304-byte firmware -> GBC boot.
+    rom[0x143] = 0x80;
+    try core.bootInto(.auto, &rom, &fw2304, null);
+    try std.testing.expect(core.* == .gb);
+    try std.testing.expect(core.gb.bus.cgb_hw and core.gb.bus.video.cgb and core.gb.cpu.cgb_mode);
+    try std.testing.expectEqual(@as(u8, 0x22), core.gb.bus.read(0));
+    try std.testing.expectEqual(@as(u16, 0), core.gb.bus.timer.divider); // bootInto resets DIV
+    // A 2304-byte BIOS does not fit the DMG selected by a plain header.
+    rom[0x143] = 0;
+    try std.testing.expectError(error.InvalidBiosSize, core.bootInto(.auto, &rom, &fw2304, null));
+    // Neither does a 300-byte image belong to any model.
+    try std.testing.expectError(error.InvalidBiosSize, core.bootInto(.auto, &rom, &fw300, null));
+}
+
 test "gbc forces CGB mode while gb stays DMG hardware" {
     const a = std.testing.allocator;
     const core = try a.create(Core);
@@ -834,8 +999,8 @@ test "GB MBC3 RTC save uses one 48-byte trailer; HuC3 and TAMA5 keep fixed sizes
     @memcpy(retired[0..base], image[0..base]);
     try std.testing.expectError(error.InvalidSaveSize, core.loadSave(retired, 101));
 
-    // HuC3 and TAMA5 keep their existing 40/136-byte packed clock images for
-    // the single save layout.
+    // HuC3 and TAMA5 keep their 40/136-byte packed clock images under the
+    // single save layout.
     for ([_]struct { kind: u8, trailer: usize }{
         .{ .kind = 0xfd, .trailer = 40 }, // HuC3
         .{ .kind = 0xfe, .trailer = 136 }, // TAMA5

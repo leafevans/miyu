@@ -691,3 +691,78 @@ test "GBA idle-loop HALT wakes on a timer IRQ and resumes the loop" {
     try std.testing.expectEqual(@as(u8, 0x5a), bus.ewram[0]);
     try std.testing.expect(bus.idle.halts >= 2);
 }
+
+noinline fn gbHeaderCrc32(rom: []const u8) u32 {
+    return std.hash.Crc32.hash(rom[0x100..0x150]);
+}
+
+test "GB auto model and per-title override INI select the model and apply the palette" {
+    const a = std.testing.allocator;
+    // Synthetic 32 KiB SGB cart: SGB title bytes plus a plain ROM header.
+    var rom: [0x8000]u8 = @splat(0);
+    @memcpy(rom[0x134..][0..7], "MIYUSGB");
+    rom[0x146] = 0x03; // SGB functions flag
+    rom[0x14b] = 0x33; // old licensee: SGB title
+    rom[0x147] = 0x00; // plain ROM
+    // Header auto-detect sees SGB; `model = auto` falls through to it.
+    try std.testing.expectEqual(root.Model.sgb, root.autoModelForRom(&rom));
+    var auto_buf: [256]u8 = undefined;
+    const auto_text = try std.fmt.bufPrint(&auto_buf, "[gb.override.{x:0>8}]\nmodel = auto\n", .{gbHeaderCrc32(&rom)});
+    var auto_config = try root.Config.parse(a, auto_text);
+    defer auto_config.deinit();
+    const auto_choice = auto_config.gbModelOverride(&rom);
+    try std.testing.expectEqual(@as(?root.Model, root.Model.auto), auto_choice);
+    const auto_effective: root.Model = if (auto_choice) |m| (if (m == .auto) root.autoModelForRom(&rom) else m) else root.autoModelForRom(&rom);
+    try std.testing.expectEqual(root.Model.sgb, auto_effective);
+    const auto_core = try a.create(root.Core);
+    defer a.destroy(auto_core);
+    auto_core.* = undefined;
+    try auto_core.initInto(auto_effective, &rom, null);
+    try std.testing.expect(auto_core.* == .gb);
+    try std.testing.expect(auto_core.gb.bus.video.sgb.enabled and !auto_core.gb.bus.sgb2);
+
+    // Per-title section: DMG model, custom palette, and an ignored MBC request.
+    var config_buf: [512]u8 = undefined;
+    const config_text = try std.fmt.bufPrint(&config_buf, "[gb.override.{x:0>8}]\nmodel = DMG\npal[0] = 0x1F1F1F\npal[4] = 0xFF0000\nmbc = 0x1B\n", .{gbHeaderCrc32(&rom)});
+    var config = try root.Config.parse(a, config_text);
+    defer config.deinit();
+    const configured = config.gbModelOverride(&rom);
+    try std.testing.expectEqual(@as(?root.Model, root.Model.gb), configured);
+    const effective: root.Model = configured orelse root.autoModelForRom(&rom);
+    try std.testing.expectEqual(root.Model.gb, effective);
+    const core = try a.create(root.Core);
+    defer a.destroy(core);
+    core.* = undefined;
+    try core.initInto(effective, &rom, null);
+    try std.testing.expect(core.* == .gb);
+    try std.testing.expect(!core.gb.bus.cgb_hw and !core.gb.bus.video.cgb and !core.gb.bus.video.sgb.enabled);
+    try std.testing.expect(core.gb.bus.mapper == .plain);
+    const applied = try config.applyGb(core);
+    try std.testing.expect(applied.matched);
+    try std.testing.expectEqual(@as(?root.Model, root.Model.gb), applied.model);
+    try std.testing.expect(applied.palette_applied);
+    try std.testing.expect(applied.mbc_ignored);
+    // pal[0] = 0x1F1F1F -> 0x0C63 fills BG + OBJ0 + OBJ1; pal[4] = 0xFF0000
+    // -> 0x001F fills OBJ0/1 only; unset slots keep the default DMG grays.
+    const expected = [12]u16{ 0x0C63, 0x56B5, 0x294A, 0x0000, 0x001F, 0x56B5, 0x294A, 0x0000, 0x001F, 0x56B5, 0x294A, 0x0000 };
+    try std.testing.expectEqualSlices(u16, &expected, &core.gb.bus.video.dmg_palette);
+    // `mbc` is recognized but never applied: the plain header mapper stays.
+    try std.testing.expect(core.gb.bus.mapper == .plain);
+    // A later host palette (CLI --palette) wins over the config palette.
+    const grayscale = root.dmgPaletteByName("Grayscale").?;
+    try core.setDmgPalette(grayscale);
+    const grey: [12]u16 = grayscale ++ grayscale ++ grayscale;
+    try std.testing.expectEqualSlices(u16, &grey, &core.gb.bus.video.dmg_palette);
+
+    // An explicit model wins over the override: forced GBC stays CGB even
+    // though the section says DMG; applyGb reports the mismatch without error.
+    const forced = try a.create(root.Core);
+    defer a.destroy(forced);
+    forced.* = undefined;
+    try forced.initInto(.gbc, &rom, null);
+    try std.testing.expect(forced.gb.bus.cgb_hw and forced.gb.bus.video.cgb and forced.gb.cpu.cgb_mode);
+    const mismatch = try config.applyGb(forced);
+    try std.testing.expect(mismatch.matched and mismatch.palette_applied);
+    try std.testing.expectEqual(@as(?root.Model, root.Model.gb), mismatch.model);
+    try std.testing.expect(forced.gb.bus.cgb_hw and forced.gb.bus.video.cgb and forced.gb.cpu.cgb_mode);
+}
