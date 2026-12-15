@@ -1,10 +1,35 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Transport-agnostic GDB RSP stub for GBA ARM cores: the host feeds `$...#xx`
 //! payloads to `handle`/`poll` and sends the framed replies over its transport.
+//! `gdb_server.zig` provides the TCP transport and packet pump (`Server`).
 const std = @import("std");
 const Debugger = @import("debug.zig");
 
+/// TCP transport and packet pump, re-exported here so `miyu.Gdb.Server` works
+/// without a separate root export. `gdb_server.zig` is generic over the stub.
+pub const Server = @import("gdb_server.zig").Server;
+
 const target_xml = "<target version=\"1.0\"><architecture>armv4t</architecture><osabi>none</osabi><feature name=\"org.gnu.gdb.arm.core\"><reg name=\"r0\" bitsize=\"32\" type=\"uint32\"/><reg name=\"r1\" bitsize=\"32\" type=\"uint32\"/><reg name=\"r2\" bitsize=\"32\" type=\"uint32\"/><reg name=\"r3\" bitsize=\"32\" type=\"uint32\"/><reg name=\"r4\" bitsize=\"32\" type=\"uint32\"/><reg name=\"r5\" bitsize=\"32\" type=\"uint32\"/><reg name=\"r6\" bitsize=\"32\" type=\"uint32\"/><reg name=\"r7\" bitsize=\"32\" type=\"uint32\"/><reg name=\"r8\" bitsize=\"32\" type=\"uint32\"/><reg name=\"r9\" bitsize=\"32\" type=\"uint32\"/><reg name=\"r10\" bitsize=\"32\" type=\"uint32\"/><reg name=\"r11\" bitsize=\"32\" type=\"uint32\"/><reg name=\"r12\" bitsize=\"32\" type=\"uint32\"/><reg name=\"sp\" bitsize=\"32\" type=\"data_ptr\"/><reg name=\"lr\" bitsize=\"32\"/><reg name=\"pc\" bitsize=\"32\" type=\"code_ptr\"/><flags id=\"cpsr_flags\" size=\"4\"><field name=\"N\" start=\"31\" end=\"31\"/><field name=\"Z\" start=\"30\" end=\"30\"/><field name=\"C\" start=\"29\" end=\"29\"/><field name=\"V\" start=\"28\" end=\"28\"/><field name=\"I\" start=\"7\" end=\"7\"/><field name=\"F\" start=\"6\" end=\"6\"/><field name=\"T\" start=\"5\" end=\"5\"/><field name=\"M\" start=\"0\" end=\"4\"/></flags><reg name=\"cpsr\" bitsize=\"32\" regnum=\"25\" type=\"cpsr_flags\"/></feature></target>";
+
+/// GBA address-space regions advertised through `qXfer:memory-map:read`.
+/// Mirrors mGBA's mapped blocks for a plain GBA (no save-type variants).
+const gba_memory_map = "<memory-map version=\"1.0\">" ++
+    "<memory type=\"rom\" start=\"0x00000000\" length=\"0x00004000\"/>" ++ // BIOS
+    "<memory type=\"ram\" start=\"0x02000000\" length=\"0x00040000\"/>" ++ // EWRAM
+    "<memory type=\"ram\" start=\"0x03000000\" length=\"0x00008000\"/>" ++ // IWRAM
+    "<memory type=\"ram\" start=\"0x04000000\" length=\"0x00000400\"/>" ++ // I/O
+    "<memory type=\"ram\" start=\"0x05000000\" length=\"0x00000400\"/>" ++ // palette
+    "<memory type=\"ram\" start=\"0x06000000\" length=\"0x00018000\"/>" ++ // VRAM
+    "<memory type=\"ram\" start=\"0x07000000\" length=\"0x00000400\"/>" ++ // OAM
+    "<memory type=\"rom\" start=\"0x08000000\" length=\"0x02000000\"/>" ++ // ROM
+    "<memory type=\"rom\" start=\"0x0a000000\" length=\"0x02000000\"/>" ++ // ROM WS1
+    "<memory type=\"rom\" start=\"0x0c000000\" length=\"0x02000000\"/>" ++ // ROM WS2
+    "<memory type=\"ram\" start=\"0x0e000000\" length=\"0x00010000\"/>" ++ // SRAM
+    "</memory-map>";
+
+/// Largest `m` read / `M` or `X` write handled in one request. `PacketSize` is
+/// 0x2000 so GDB segments larger transfers well below this cap.
+const max_transfer = 8192;
 
 fn digit(c: u8) ?u8 {
     return switch (c) {
@@ -58,17 +83,41 @@ fn appendHex32(out: *std.ArrayList(u8), allocator: std.mem.Allocator, value: u32
 
 pub const Decoded = struct { payload: []const u8, consumed: usize };
 
-/// Decodes one `$payload#xx` frame (no binary escaping; payloads are ASCII hex).
-pub fn decodeFrame(bytes: []const u8) ?Decoded {
+/// Frame scan result, including checksum validity. `consumed` is the number of
+/// bytes making up the frame, valid or not, so a transport can discard a bad
+/// frame and continue with the next one. `payload` is raw (escaped) bytes.
+pub const Scanned = struct { payload: []const u8, consumed: usize, valid: bool };
+
+/// Locates one `$payload#xx` frame. Escaped bytes (`}` + byte, as used by
+/// binary `X` writes) are skipped when looking for the terminating `#`, but
+/// the checksum covers the bytes exactly as transmitted (including `}`).
+pub fn scanFrame(bytes: []const u8) ?Scanned {
     if (bytes.len < 4 or bytes[0] != '$') return null;
-    const hash = std.mem.indexOfScalarPos(u8, bytes, 1, '#') orelse return null;
-    if (hash + 2 >= bytes.len) return null;
-    const hi = digit(bytes[hash + 1]) orelse return null;
-    const lo = digit(bytes[hash + 2]) orelse return null;
+    var i: usize = 1;
+    while (i < bytes.len) : (i += 1) {
+        const b = bytes[i];
+        if (b == '}') {
+            if (i + 1 >= bytes.len) return null;
+            i += 1;
+            continue;
+        }
+        if (b == '#') break;
+    }
+    if (i >= bytes.len) return null;
+    if (i + 2 >= bytes.len) return null;
+    const hi = digit(bytes[i + 1]) orelse return null;
+    const lo = digit(bytes[i + 2]) orelse return null;
     var sum: u8 = 0;
-    for (bytes[1..hash]) |byte| sum +%= byte;
-    if (sum != (hi << 4 | lo)) return null;
-    return .{ .payload = bytes[1..hash], .consumed = hash + 3 };
+    for (bytes[1..i]) |byte| sum +%= byte;
+    return .{ .payload = bytes[1..i], .consumed = i + 3, .valid = sum == ((hi << 4) | lo) };
+}
+
+/// Decodes one valid `$payload#xx` frame; null if incomplete, malformed or the
+/// checksum is wrong. `payload` is raw (binary escapes are left to `X`).
+pub fn decodeFrame(bytes: []const u8) ?Decoded {
+    const scanned = scanFrame(bytes) orelse return null;
+    if (!scanned.valid) return null;
+    return .{ .payload = scanned.payload, .consumed = scanned.consumed };
 }
 
 pub fn encodeFrame(allocator: std.mem.Allocator, payload: []const u8) ![]u8 {
@@ -83,23 +132,36 @@ pub fn encodeFrame(allocator: std.mem.Allocator, payload: []const u8) ![]u8 {
     return out.toOwnedSlice(allocator);
 }
 
+/// RSP stub over `Debugger`. `running` is true between a continue request and
+/// the stop reply; the host calls `poll` with an instruction budget while it
+/// is true. A transport supporting acknowledgements and `QStartNoAckMode`
+/// sets `no_ack_supported` before `handle` (the TCP `Server` does this when a
+/// client connects), so raw single-shot users keep the old ack-only replies.
 pub const GdbStub = struct {
     debugger: *Debugger,
     running: bool = false,
+    /// Transport can honour the QStartNoAckMode handshake; checked by qSupported.
+    no_ack_supported: bool = false,
+    /// Set after QStartNoAckMode was accepted; the transport stops ACK/NAK then.
+    no_ack_mode: bool = false,
 
     pub fn init(debugger: *Debugger) GdbStub {
         return .{ .debugger = debugger };
     }
 
-    fn hexPayload(self: *GdbStub, allocator: std.mem.Allocator, out: *std.ArrayList(u8), payload: []const u8) !void {
+    fn finishFrame(self: *GdbStub, allocator: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
         _ = self;
+        var sum: u8 = 0;
+        for (out.items[1..]) |byte| sum +%= byte;
+        try out.append(allocator, '#');
+        try appendHex8(out, allocator, sum);
+    }
+
+    fn hexPayload(self: *GdbStub, allocator: std.mem.Allocator, out: *std.ArrayList(u8), payload: []const u8) !void {
         out.clearRetainingCapacity();
         try out.append(allocator, '$');
         try out.appendSlice(allocator, payload);
-        try out.append(allocator, '#');
-        var sum: u8 = 0;
-        for (payload) |byte| sum +%= byte;
-        try appendHex8(out, allocator, sum);
+        try self.finishFrame(allocator, out);
     }
 
     fn readRegister(self: *GdbStub, reg: u32) ?u32 {
@@ -129,9 +191,77 @@ pub const GdbStub = struct {
         return false;
     }
 
+    /// `qXfer:...:read:` body: `offset,length` hex; reply `m`/`l` + data.
+    fn xfer(self: *GdbStub, allocator: std.mem.Allocator, out: *std.ArrayList(u8), data: []const u8, args: []const u8) !void {
+        const comma = std.mem.indexOfScalar(u8, args, ',') orelse {
+            try self.hexPayload(allocator, out, "E01");
+            return;
+        };
+        var p: usize = 0;
+        const offset = parseHex(args[0..comma], &p) orelse {
+            try self.hexPayload(allocator, out, "E01");
+            return;
+        };
+        var p2: usize = comma + 1;
+        const length = parseHex(args, &p2) orelse {
+            try self.hexPayload(allocator, out, "E01");
+            return;
+        };
+        const start = std.math.cast(usize, offset) orelse {
+            try self.hexPayload(allocator, out, "l");
+            return;
+        };
+        if (start >= data.len) {
+            try self.hexPayload(allocator, out, "l");
+            return;
+        }
+        const want = start +| @as(usize, @intCast(length));
+        const end = @min(data.len, want);
+        out.clearRetainingCapacity();
+        try out.append(allocator, '$');
+        try out.append(allocator, if (end == data.len) 'l' else 'm');
+        try out.appendSlice(allocator, data[start..end]);
+        try self.finishFrame(allocator, out);
+    }
+
+    /// `vCont;<action>[:thread]` for a single thread: `c` continues (no reply),
+    /// `s` steps (`S05`). Any thread suffix is accepted because there is one
+    /// thread. Unknown actions reply empty (unsupported), as does `C`/`S`.
+    fn handleVCont(self: *GdbStub, allocator: std.mem.Allocator, actions: []const u8, out: *std.ArrayList(u8)) !void {
+        var it = std.mem.splitScalar(u8, actions, ';');
+        const action = it.first();
+        if (action.len == 0 or (action.len > 1 and action[1] != ':')) {
+            try self.hexPayload(allocator, out, "");
+            return;
+        }
+        switch (action[0]) {
+            'c' => {
+                self.running = true;
+                out.clearRetainingCapacity();
+            },
+            's' => {
+                _ = self.debugger.step() catch {
+                    try self.hexPayload(allocator, out, "E01");
+                    return;
+                };
+                try self.hexPayload(allocator, out, "S05");
+            },
+            else => try self.hexPayload(allocator, out, ""),
+        }
+    }
+
+    /// Asks a running target to stop (GDB's raw 0x03 interrupt byte). Emits
+    /// `S02` (SIGINT) and clears `running`; no-op when already stopped.
+    pub fn interrupt(self: *GdbStub, allocator: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
+        out.clearRetainingCapacity();
+        if (!self.running) return;
+        self.running = false;
+        try self.hexPayload(allocator, out, "S02");
+    }
+
     /// Handles one request payload (no `$`/`#`), appending framed replies to `out`.
-    /// `c` produces no immediate reply and switches to running mode until
-    /// `poll` observes a stop.
+    /// `c`, `vCont;c` and friends produce no immediate reply and switch to
+    /// running mode until `poll` observes a stop; see `interrupt` for Ctrl-C.
     pub fn handle(self: *GdbStub, allocator: std.mem.Allocator, packet: []const u8, out: *std.ArrayList(u8)) !void {
         out.clearRetainingCapacity();
         if (self.running or packet.len == 0 or self.debugger.core.* != .gba) return;
@@ -142,13 +272,7 @@ pub const GdbStub = struct {
                 try out.append(allocator, '$');
                 for (0..16) |reg| try appendHex32(out, allocator, self.readRegister(@intCast(reg)).?);
                 try appendHex32(out, allocator, self.readRegister(25).?);
-                var sum: u8 = 0;
-
-                for (out.items[1..]) |byte| sum +%= byte;
-
-                try out.append(allocator, '#');
-
-                try appendHex8(out, allocator, sum);
+                try self.finishFrame(allocator, out);
             },
             'G' => {
                 var pos: usize = 1;
@@ -208,20 +332,14 @@ pub const GdbStub = struct {
                     try self.hexPayload(allocator, out, "E01");
                     return;
                 };
-                if (length > 512) {
+                if (length > max_transfer) {
                     try self.hexPayload(allocator, out, "E01");
                     return;
                 }
                 out.clearRetainingCapacity();
                 try out.append(allocator, '$');
                 for (0..length) |i| try appendHex8(out, allocator, self.debugger.peek(address +% @as(u32, @intCast(i))));
-                var sum: u8 = 0;
-
-                for (out.items[1..]) |byte| sum +%= byte;
-
-                try out.append(allocator, '#');
-
-                try appendHex8(out, allocator, sum);
+                try self.finishFrame(allocator, out);
             },
             'M' => {
                 var pos: usize = 1;
@@ -238,16 +356,17 @@ pub const GdbStub = struct {
                     try self.hexPayload(allocator, out, "E01");
                     return;
                 };
-                if (length > 512 or pos >= packet.len or packet[pos] != ':') {
+                const n: usize = @intCast(length);
+                if (n > max_transfer or pos >= packet.len or packet[pos] != ':') {
                     try self.hexPayload(allocator, out, "E01");
                     return;
                 }
                 pos += 1;
-                if (packet.len - pos < length * 2) {
+                if (packet.len - pos < n * 2) {
                     try self.hexPayload(allocator, out, "E01");
                     return;
                 }
-                for (0..length) |i| {
+                for (0..n) |i| {
                     const hi = digit(packet[pos + i * 2]) orelse {
                         try self.hexPayload(allocator, out, "E01");
                         return;
@@ -260,12 +379,65 @@ pub const GdbStub = struct {
                 }
                 try self.hexPayload(allocator, out, "OK");
             },
+            'X' => {
+                // Binary write: X addr,len:data. Bytes in `data` escape '#', '$',
+                // '}' and '*' as '}' followed by byte ^ 0x20. Validate and decode
+                // fully before poking anything, so a malformed packet has no effect.
+                var pos: usize = 1;
+                const address = parseHex(packet, &pos) orelse {
+                    try self.hexPayload(allocator, out, "E01");
+                    return;
+                };
+                if (pos >= packet.len or packet[pos] != ',') {
+                    try self.hexPayload(allocator, out, "E01");
+                    return;
+                }
+                pos += 1;
+                const length = parseHex(packet, &pos) orelse {
+                    try self.hexPayload(allocator, out, "E01");
+                    return;
+                };
+                const n: usize = @intCast(length);
+                if (n > max_transfer or pos >= packet.len or packet[pos] != ':') {
+                    try self.hexPayload(allocator, out, "E01");
+                    return;
+                }
+                pos += 1;
+                var decoded: [max_transfer]u8 = undefined;
+                var i: usize = 0;
+                while (i < n) : (i += 1) {
+                    if (pos >= packet.len) {
+                        try self.hexPayload(allocator, out, "E01");
+                        return;
+                    }
+                    var byte = packet[pos];
+                    pos += 1;
+                    if (byte == '}') {
+                        if (pos >= packet.len) {
+                            try self.hexPayload(allocator, out, "E01");
+                            return;
+                        }
+                        byte = packet[pos] ^ 0x20;
+                        pos += 1;
+                    }
+                    decoded[i] = byte;
+                }
+                for (0..n) |j| self.debugger.poke(address +% @as(u32, @intCast(j)), decoded[j]);
+                try self.hexPayload(allocator, out, "OK");
+            },
             'Z', 'z' => {
                 if (packet.len < 2) {
                     try self.hexPayload(allocator, out, "E01");
                     return;
                 }
                 const kind = packet[1];
+                // Only Z0/Z1 (breakpoints) are implemented. Z2/Z3/Z4 watchpoint
+                // kinds are NOT advertised in qSupported and reply empty here;
+                // Debugger only offers change watchpoints, not read/access ones.
+                if (kind != '0' and kind != '1') {
+                    try self.hexPayload(allocator, out, "");
+                    return;
+                }
                 var pos: usize = 2;
                 if (pos >= packet.len or packet[pos] != ',') {
                     try self.hexPayload(allocator, out, "E01");
@@ -276,12 +448,11 @@ pub const GdbStub = struct {
                     try self.hexPayload(allocator, out, "E01");
                     return;
                 };
-                if (kind != '0' and kind != '1') {
-                    try self.hexPayload(allocator, out, "");
-                    return;
-                }
                 if (packet[0] == 'Z') {
-                    try self.debugger.addBreakpoint(address);
+                    self.debugger.addBreakpoint(address) catch {
+                        try self.hexPayload(allocator, out, "E01");
+                        return;
+                    };
                 } else _ = self.debugger.removeBreakpoint(address);
                 try self.hexPayload(allocator, out, "OK");
             },
@@ -293,61 +464,54 @@ pub const GdbStub = struct {
                 };
                 try self.hexPayload(allocator, out, "S05");
             },
+            'v' => {
+                if (std.mem.eql(u8, packet, "vCont?")) {
+                    try self.hexPayload(allocator, out, "vCont;c;s");
+                } else if (std.mem.startsWith(u8, packet, "vCont;")) {
+                    try self.handleVCont(allocator, packet["vCont;".len..], out);
+                } else try self.hexPayload(allocator, out, "");
+            },
             'q' => {
                 if (std.mem.startsWith(u8, packet, "qSupported")) {
-                    // No-ack mode is not implemented, so do not advertise it:
-                    // the transport keeps framing every reply with `$...#xx`.
-                    try self.hexPayload(allocator, out, "PacketSize=2000;swbreak+;hwbreak+;qXfer:features:read+");
-                } else if (std.mem.startsWith(u8, packet, "qXfer:features:read:target.xml:")) {
-                    const args = packet["qXfer:features:read:target.xml:".len..];
-                    const comma = std.mem.indexOfScalar(u8, args, ',') orelse {
-                        try self.hexPayload(allocator, out, "E01");
-                        return;
-                    };
-                    var p: usize = 0;
-                    const offset = parseHex(args[0..comma], &p) orelse {
-                        try self.hexPayload(allocator, out, "E01");
-                        return;
-                    };
-                    var p2: usize = comma + 1;
-                    const length = parseHex(args, &p2) orelse {
-                        try self.hexPayload(allocator, out, "E01");
-                        return;
-                    };
-                    if (offset >= target_xml.len) {
-                        try self.hexPayload(allocator, out, "l");
-                        return;
+                    const base = "PacketSize=2000;swbreak+;hwbreak+;vContSupported+;qXfer:features:read+;qXfer:memory-map:read+";
+                    // QStartNoAckMode is only advertised when the transport can
+                    // switch off ACK/NAK after the handshake (the TCP Server does).
+                    if (self.no_ack_supported) {
+                        try self.hexPayload(allocator, out, base ++ ";QStartNoAckMode+");
+                    } else {
+                        try self.hexPayload(allocator, out, base);
                     }
-                    const start_offset: usize = @intCast(offset);
-                    const end = @min(target_xml.len, start_offset + @as(usize, length));
-                    out.clearRetainingCapacity();
-                    try out.append(allocator, '$');
-                    try out.append(allocator, if (end == target_xml.len) 'l' else 'm');
-                    try out.appendSlice(allocator, target_xml[start_offset..end]);
-                    var sum: u8 = 0;
-
-                    for (out.items[1..]) |byte| sum +%= byte;
-
-                    try out.append(allocator, '#');
-
-                    try appendHex8(out, allocator, sum);
-                } else if (std.mem.eql(u8, packet, "qAttached")) {
+                } else if (std.mem.startsWith(u8, packet, "qXfer:features:read:target.xml:")) {
+                    try self.xfer(allocator, out, target_xml, packet["qXfer:features:read:target.xml:".len..]);
+                } else if (std.mem.startsWith(u8, packet, "qXfer:memory-map:read::")) {
+                    try self.xfer(allocator, out, gba_memory_map, packet["qXfer:memory-map:read::".len..]);
+                } else if (std.mem.startsWith(u8, packet, "qAttached")) {
                     try self.hexPayload(allocator, out, "1");
                 } else if (std.mem.eql(u8, packet, "qC")) {
                     try self.hexPayload(allocator, out, "QC1");
+                } else if (std.mem.eql(u8, packet, "qfThreadInfo")) {
+                    try self.hexPayload(allocator, out, "m1");
+                } else if (std.mem.eql(u8, packet, "qsThreadInfo")) {
+                    try self.hexPayload(allocator, out, "l");
+                } else if (std.mem.eql(u8, packet, "qOffsets")) {
+                    try self.hexPayload(allocator, out, "");
                 } else try self.hexPayload(allocator, out, "");
             },
-            'Q' => if (std.mem.eql(u8, packet, "QStartNoAckMode"))
-                try self.hexPayload(allocator, out, "")
-            else
-                try self.hexPayload(allocator, out, "OK"),
+            'Q' => {
+                if (std.mem.eql(u8, packet, "QStartNoAckMode")) {
+                    if (self.no_ack_supported) {
+                        self.no_ack_mode = true;
+                        try self.hexPayload(allocator, out, "OK");
+                    } else try self.hexPayload(allocator, out, "");
+                } else try self.hexPayload(allocator, out, "");
+            },
             'H', 'T', 'D' => try self.hexPayload(allocator, out, "OK"),
             'k' => try self.hexPayload(allocator, out, "OK"),
             else => try self.hexPayload(allocator, out, ""),
         }
     }
 
-    /// Advances a running `c` request by up to `budget` steps; a breakpoint or
+    /// Advances a running continue by up to `budget` steps; a breakpoint or
     /// watchpoint appends a stop reply to `out` and leaves running mode. Empty
     /// `out` means still running.
     pub fn poll(self: *GdbStub, allocator: std.mem.Allocator, out: *std.ArrayList(u8), budget: usize) !void {
@@ -404,7 +568,7 @@ test "GDB stub registers, memory and breakpoint stepping" {
     try testing.expectEqualSlices(u8, "OK", payloadOf(&out));
 }
 
-test "GDB frame codec validates checksums" {
+test "GDB frame codec validates checksums and skips escaped terminators" {
     const frame = try encodeFrame(testing.allocator, "qSupported");
     defer testing.allocator.free(frame);
     const decoded = decodeFrame(frame).?;
@@ -413,4 +577,295 @@ test "GDB frame codec validates checksums" {
     var corrupt = frame;
     corrupt[1] ^= 1;
     try testing.expect(decodeFrame(corrupt) == null);
+    try testing.expect(scanFrame(corrupt).?.valid == false);
+
+    // `}` escapes the following byte; the escaped '#' is data, not the end.
+    const binary_payload = "X02000000,2:}#";
+    const bin = try encodeFrame(testing.allocator, binary_payload);
+    defer testing.allocator.free(bin);
+    try testing.expectEqualSlices(u8, binary_payload, decodeFrame(bin).?.payload);
+    try testing.expectEqual(bin.len, decodeFrame(bin).?.consumed);
+}
+
+test "GDB qSupported/no-ack, vCont, X writes and memory map" {
+    const rom = [_]u8{ 0x2a, 0x00, 0xa0, 0xe3, 0x01, 0x10, 0xa0, 0xe3, 0x01, 0x00, 0x80, 0xe0, 0xfe, 0xff, 0xff, 0xea };
+    var core = try @import("../core.zig").Core.init(.gba, &rom);
+    var dbg = Debugger.init(&core);
+    var stub = GdbStub.init(&dbg);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+
+    // Raw stub (no transport): no no-ack advertising, but vCont/memory-map are live.
+    try stub.handle(testing.allocator, "qSupported", &out);
+    try testing.expect(std.mem.indexOf(u8, payloadOf(&out), "QStartNoAckMode") == null);
+    try testing.expect(std.mem.indexOf(u8, payloadOf(&out), "vContSupported+") != null);
+    try testing.expect(std.mem.indexOf(u8, payloadOf(&out), "qXfer:memory-map:read+") != null);
+    try testing.expect(std.mem.indexOf(u8, payloadOf(&out), "qXfer:features:read+") != null);
+    try testing.expect(std.mem.indexOf(u8, payloadOf(&out), "watch") == null);
+
+    // TCP transport sets no_ack_supported before dispatching qSupported.
+    stub.no_ack_supported = true;
+    try stub.handle(testing.allocator, "qSupported", &out);
+    try testing.expect(std.mem.indexOf(u8, payloadOf(&out), "QStartNoAckMode+") != null);
+    try stub.handle(testing.allocator, "QStartNoAckMode", &out);
+    try testing.expectEqualSlices(u8, "OK", payloadOf(&out));
+    try testing.expect(stub.no_ack_mode);
+
+    try stub.handle(testing.allocator, "vCont?", &out);
+    try testing.expectEqualSlices(u8, "vCont;c;s", payloadOf(&out));
+    try stub.handle(testing.allocator, "vCont;t", &out);
+    try testing.expectEqual(@as(usize, 0), payloadOf(&out).len);
+    try stub.handle(testing.allocator, "vCont;s:1", &out);
+    try testing.expectEqualSlices(u8, "S05", payloadOf(&out));
+    try stub.handle(testing.allocator, "vCont;c:1", &out);
+    try testing.expectEqual(@as(usize, 0), out.items.len);
+    try testing.expect(stub.running);
+    try stub.interrupt(testing.allocator, &out);
+    try testing.expectEqualSlices(u8, "S02", payloadOf(&out));
+    try testing.expect(!stub.running);
+
+    // X binary write: '#', '$', '}' and '*' must arrive escaped as } + byte^0x20.
+    try stub.handle(testing.allocator, "X02000000,4:}\x03}\x04}]}\x0a", &out);
+    try testing.expectEqualSlices(u8, "OK", payloadOf(&out));
+    try stub.handle(testing.allocator, "m02000000,4", &out);
+    try testing.expectEqualSlices(u8, "23247d2a", payloadOf(&out));
+    // A malformed X packet is rejected before any byte is written.
+    try stub.handle(testing.allocator, "X02000000,4:ab", &out);
+    try testing.expectEqualSlices(u8, "E01", payloadOf(&out));
+    try stub.handle(testing.allocator, "m02000000,4", &out);
+    try testing.expectEqualSlices(u8, "23247d2a", payloadOf(&out));
+
+    // Watchpoint kinds Z2-Z4 are unsupported and reply empty; Z0 still works.
+    try stub.handle(testing.allocator, "Z2,02000000,4", &out);
+    try testing.expectEqual(@as(usize, 0), payloadOf(&out).len);
+    try stub.handle(testing.allocator, "Z3,02000000,4", &out);
+    try testing.expectEqual(@as(usize, 0), payloadOf(&out).len);
+    try stub.handle(testing.allocator, "Z4,02000000,4", &out);
+    try testing.expectEqual(@as(usize, 0), payloadOf(&out).len);
+
+    // Memory map: chunked reads use m/l markers; whole map contains all regions.
+    try stub.handle(testing.allocator, "qXfer:memory-map:read::0,20", &out);
+    const first = payloadOf(&out);
+    try testing.expectEqual(@as(u8, 'm'), first[0]);
+    try testing.expect(std.mem.startsWith(u8, first[1..], "<memory-map version=\"1.0\">"));
+    try stub.handle(testing.allocator, "qXfer:memory-map:read::0,4000", &out);
+    const whole = payloadOf(&out);
+    try testing.expectEqual(@as(u8, 'l'), whole[0]);
+    try testing.expect(std.mem.indexOf(u8, whole, "<memory type=\"ram\" start=\"0x02000000\" length=\"0x00040000\"/>") != null);
+    try testing.expect(std.mem.indexOf(u8, whole, "<memory type=\"rom\" start=\"0x08000000\" length=\"0x02000000\"/>") != null);
+    try testing.expect(std.mem.endsWith(u8, whole, "</memory-map>"));
+    try stub.handle(testing.allocator, "qXfer:memory-map:read::4000,10", &out);
+    try testing.expectEqualSlices(u8, "l", payloadOf(&out));
+    try stub.handle(testing.allocator, "qXfer:features:read:target.xml:0,10", &out);
+    try testing.expectEqual(@as(u8, 'm'), payloadOf(&out)[0]);
+
+    try stub.handle(testing.allocator, "qfThreadInfo", &out);
+    try testing.expectEqualSlices(u8, "m1", payloadOf(&out));
+    try stub.handle(testing.allocator, "qsThreadInfo", &out);
+    try testing.expectEqualSlices(u8, "l", payloadOf(&out));
+    try stub.handle(testing.allocator, "qC", &out);
+    try testing.expectEqualSlices(u8, "QC1", payloadOf(&out));
+    try stub.handle(testing.allocator, "qAttached", &out);
+    try testing.expectEqualSlices(u8, "1", payloadOf(&out));
+    try stub.handle(testing.allocator, "qOffsets", &out);
+    try testing.expectEqual(@as(usize, 0), payloadOf(&out).len);
+}
+
+const TestClient = struct {
+    io: std.Io,
+    stream: std.Io.net.Stream,
+    err: ?anyerror = null,
+};
+
+fn testClientWrite(io: std.Io, stream: std.Io.net.Stream, bytes: []const u8) !void {
+    var remaining = bytes;
+    while (remaining.len > 0) {
+        // `data` must contain at least one slice (Windows netWrite indexes it).
+        const result = try io.operate(.{ .net_write = .{
+            .socket_handle = stream.socket.handle,
+            .header = remaining,
+            .data = &.{""},
+            .splat = 0,
+            .control = &.{},
+        } });
+        const n = try result.net_write;
+        if (n == 0) return error.ConnectionResetByPeer;
+        remaining = remaining[n..];
+    }
+}
+
+fn testClientSendFrame(io: std.Io, stream: std.Io.net.Stream, payload: []const u8) !void {
+    var buf: [16384]u8 = undefined;
+    buf[0] = '$';
+    @memcpy(buf[1..][0..payload.len], payload);
+    var sum: u8 = 0;
+    for (payload) |b| sum +%= b;
+    const tail = 1 + payload.len;
+    buf[tail] = '#';
+    buf[tail + 1] = hexChar(@truncate(sum >> 4));
+    buf[tail + 2] = hexChar(@truncate(sum & 15));
+    try testClientWrite(io, stream, buf[0 .. tail + 3]);
+}
+
+/// Reads bytes until one valid frame is assembled, skipping ACK/NAK bytes in
+/// front. Returns the payload slice of `raw` (which is overwritten per call).
+fn testClientReadFrame(io: std.Io, stream: std.Io.net.Stream, raw: []u8, acks: *usize) ![]const u8 {
+    var n: usize = 0;
+    var leading: usize = 0;
+    while (true) {
+        var ch: [1]u8 = undefined;
+        var iovecs: [1][]u8 = .{&ch};
+        const got = try stream.read(io, &iovecs);
+        if (got == 0) return error.EndOfStream;
+        const b = ch[0];
+        if (n == 0) {
+            if (b == '+' or b == '-') {
+                leading += 1;
+                continue;
+            }
+            if (b != '$') continue;
+        }
+        if (n >= raw.len) return error.FrameTooLong;
+        raw[n] = b;
+        n += 1;
+        if (n >= 4) {
+            if (decodeFrame(raw[0..n])) |decoded| {
+                acks.* = leading;
+                return decoded.payload;
+            }
+            // A '#' followed by two checksum digits that does not decode means
+            // the server sent a corrupt frame; don't wait for more bytes.
+            var i: usize = 1;
+            while (i < n) : (i += 1) {
+                if (raw[i] == '}') {
+                    i += 1;
+                    continue;
+                }
+                if (raw[i] == '#') break;
+            }
+            if (i + 2 < n) return error.BadServerChecksum;
+        }
+    }
+}
+
+fn testClientWorker(ctx: *TestClient) void {
+    testClientRun(ctx) catch |err| {
+        ctx.err = err;
+    };
+    ctx.stream.close(ctx.io);
+}
+
+fn testClientRun(ctx: *TestClient) !void {
+    const io = ctx.io;
+    const stream = ctx.stream;
+    var raw: [16384]u8 = undefined;
+    var acks: usize = 0;
+
+    // Plain ACK mode handshake first.
+    try testClientSendFrame(io, stream, "qSupported:multiprocess+;swbreak+;hwbreak+");
+    var reply = try testClientReadFrame(io, stream, &raw, &acks);
+    try testing.expectEqual(@as(usize, 1), acks);
+    try testing.expect(std.mem.indexOf(u8, reply, "QStartNoAckMode+") != null);
+    try testing.expect(std.mem.indexOf(u8, reply, "vContSupported+") != null);
+    try testing.expect(std.mem.indexOf(u8, reply, "qXfer:memory-map:read+") != null);
+
+    // A bad checksum in ACK mode gets NAKed; resending the same request then succeeds.
+    // (Once no-ack mode is active the server drops bad frames silently: no NAK.)
+    var bad = [_]u8{ '$', 'p', '0', '#', '0', '0' };
+    try testClientWrite(io, stream, &bad);
+    var ch: [1]u8 = undefined;
+    var ch_iov: [1][]u8 = .{&ch};
+    const got = try stream.read(io, &ch_iov);
+    try testing.expectEqual(@as(usize, 1), got);
+    try testing.expectEqual(@as(u8, '-'), ch[0]);
+    try testClientSendFrame(io, stream, "p0");
+    reply = try testClientReadFrame(io, stream, &raw, &acks);
+    try testing.expectEqual(@as(usize, 1), acks);
+    try testing.expectEqualStrings("00000000", reply);
+
+    // No-ack handshake: the server ACKs the command, replies OK, then goes quiet.
+    try testClientSendFrame(io, stream, "QStartNoAckMode");
+    reply = try testClientReadFrame(io, stream, &raw, &acks);
+    try testing.expectEqual(@as(usize, 1), acks);
+    try testing.expectEqualStrings("OK", reply);
+
+    try testClientSendFrame(io, stream, "vCont?");
+    reply = try testClientReadFrame(io, stream, &raw, &acks);
+    try testing.expectEqual(@as(usize, 0), acks);
+    try testing.expectEqualStrings("vCont;c;s", reply);
+
+    try testClientSendFrame(io, stream, "Z0,8000004,2");
+    reply = try testClientReadFrame(io, stream, &raw, &acks);
+    try testing.expectEqualStrings("OK", reply);
+
+    // Continue: the pump steps the target until the breakpoint at 0x08000004.
+    try testClientSendFrame(io, stream, "vCont;c:1");
+    reply = try testClientReadFrame(io, stream, &raw, &acks);
+    try testing.expectEqualStrings("S05", reply);
+
+    try testClientSendFrame(io, stream, "p0");
+    reply = try testClientReadFrame(io, stream, &raw, &acks);
+    try testing.expectEqualStrings("0000002a", reply);
+
+    // Binary write with escaped bytes, then read it back.
+    try testClientSendFrame(io, stream, "X02000000,4:}\x03}\x04}]}\x0a");
+    reply = try testClientReadFrame(io, stream, &raw, &acks);
+    try testing.expectEqualStrings("OK", reply);
+    try testClientSendFrame(io, stream, "m02000000,4");
+    reply = try testClientReadFrame(io, stream, &raw, &acks);
+    try testing.expectEqualStrings("23247d2a", reply);
+
+    try testClientSendFrame(io, stream, "vCont;s:1");
+    reply = try testClientReadFrame(io, stream, &raw, &acks);
+    try testing.expectEqualStrings("S05", reply);
+
+    try testClientSendFrame(io, stream, "qXfer:memory-map:read::0,4000");
+    reply = try testClientReadFrame(io, stream, &raw, &acks);
+    try testing.expect(reply.len > 20 and reply[0] == 'l');
+    try testing.expect(std.mem.indexOf(u8, reply, "<memory type=\"ram\" start=\"0x02000000\" length=\"0x00040000\"/>") != null);
+    try testing.expect(std.mem.endsWith(u8, reply, "</memory-map>"));
+
+    // Detach: OK reply, then the server closes the connection cleanly.
+    try testClientSendFrame(io, stream, "D");
+    reply = try testClientReadFrame(io, stream, &raw, &acks);
+    try testing.expectEqualStrings("OK", reply);
+}
+
+test "GDB TCP server loopback handshake, no-ack, vCont, X and memory map" {
+    const io = testing.io;
+    var server = try Server.init(testing.allocator, io, 0);
+    defer server.deinit();
+    try testing.expect(server.port() != 0);
+
+    const rom = [_]u8{ 0x2a, 0x00, 0xa0, 0xe3, 0x01, 0x10, 0xa0, 0xe3, 0x01, 0x00, 0x80, 0xe0, 0xfe, 0xff, 0xff, 0xea };
+    var core = try @import("../core.zig").Core.init(.gba, &rom);
+    var dbg = Debugger.init(&core);
+    var stub = GdbStub.init(&dbg);
+
+    const address: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(server.port()) };
+    const stream = try address.connect(io, .{ .mode = .stream });
+    var client: TestClient = .{ .io = io, .stream = stream };
+    const client_thread = try std.Thread.spawn(.{}, testClientWorker, .{&client});
+    var joined = false;
+    defer if (!joined) client_thread.join();
+
+    try server.accept();
+    var result: Server.PumpResult = .idle;
+    var iterations: usize = 0;
+    while (iterations < 200_000) : (iterations += 1) {
+        result = try server.pump(&stub, 50);
+        if (result == .disconnected) break;
+        if (result != .running) std.Io.sleep(io, .fromMilliseconds(1), .awake) catch {};
+    }
+    try testing.expectEqual(Server.PumpResult.disconnected, result);
+    client_thread.join();
+    joined = true;
+    if (client.err) |err| {
+        std.debug.print("GDB test client failed: {s}\n", .{@errorName(err)});
+        return err;
+    }
+}
+
+test {
+    _ = Server;
 }
