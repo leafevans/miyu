@@ -53,3 +53,22 @@ test "solar sensor drives only input pins" {
     b.write16(0x080000c4, 1);
     try std.testing.expectEqual(9, b.read16(0x080000c4));
 }
+
+test "reset keeps host-provided GB camera image, printer and MBC7 readings" {
+    const a = std.testing.allocator;
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    var rom: [32768]u8 = @splat(0);
+    rom[0x147] = 0x22;
+    core.* = try .init(.gbc, &rom);
+    const image: @import("../cartridge/camera.zig").Image = @splat(@splat(0));
+    core.gb.bus.camera.image = image;
+    core.gb.bus.printer.enabled = true;
+    core.gb.bus.mbc7.tilt_x = 0x8271;
+    core.gb.bus.mbc7.tilt_y = 0x8123;
+    try core.reset(a, 1_700_000_000);
+    try std.testing.expect(core.gb.bus.camera.image != null);
+    try std.testing.expect(core.gb.bus.printer.enabled);
+    try std.testing.expectEqual(0x8271, core.gb.bus.mbc7.tilt_x);
+    try std.testing.expectEqual(0x8123, core.gb.bus.mbc7.tilt_y);
+}

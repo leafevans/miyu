@@ -344,8 +344,20 @@ pub const Core = union(enum) {
                 const sgb2 = m.bus.sgb2;
                 const firmware = m.bus.firmware;
                 const flash = m.bus.flash;
+                // These cartridge peripherals are host-supplied rather than
+                // part of the cartridge battery/RTC image. A reset restarts
+                // the hardware but keeps the image, printer attachment and
+                // accelerometer readings the host already provided.
+                const camera_image = m.bus.camera.image;
+                const printer_enabled = m.bus.printer.enabled;
+                const mbc7_tilt_x = m.bus.mbc7.tilt_x;
+                const mbc7_tilt_y = m.bus.mbc7.tilt_y;
                 var fresh = try @import("gb.zig").initWithModes(rom, cgb_hw, cgb_mode, sgb, sgb2, null);
                 fresh.flash = flash;
+                fresh.camera.image = camera_image;
+                fresh.printer.enabled = printer_enabled;
+                fresh.mbc7.tilt_x = mbc7_tilt_x;
+                fresh.mbc7.tilt_y = mbc7_tilt_y;
                 self.* = .{ .gb = .{
                     .cpu = if (sgb2) @import("cpu/sm83.zig").initSgb2() else if (sgb) @import("cpu/sm83.zig").initSgb() else @import("cpu/sm83.zig").initModel(cgb_hw, cgb_mode),
                     .bus = fresh,
