@@ -313,8 +313,9 @@ pub fn irq(s: *Cpu) !void {
 }
 
 /// Applies the state left by the HLE BIOS `SoftReset`: clears r0-r12, installs
-/// IRQ/Supervisor stacks, keeps the user SP/LR bank, clears flags and resumes
-/// at `target` in System mode.
+/// the System, IRQ and Supervisor stacks, sets LR to the restart target, clears
+/// flags and resumes at `target` in System mode. The HLE sequence returns via
+/// `movs pc, lr`, so the old System SP/LR do not survive the call.
 pub fn softReset(s: *Cpu, target: u32) void {
     const current: usize = bank(s.cpsr) catch 0;
     if (current == 1) std.mem.swap([5]u32, s.r[8..13], &s.inactive_high);
@@ -323,8 +324,11 @@ pub fn softReset(s: *Cpu, target: u32) void {
         s.r[13..15].* = s.banks[0];
     }
     @memset(s.r[0..13], 0);
+    s.banks[0] = .{ 0x03007f00, target };
     s.banks[2] = .{ 0x03007fa0, 0 };
     s.banks[3] = .{ 0x03007fe0, 0 };
+    s.r[13] = 0x03007f00;
+    s.r[14] = target;
     s.saved[2] = 0;
     s.saved[3] = 0;
     s.cpsr = 0x1f;

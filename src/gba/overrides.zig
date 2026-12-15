@@ -17,7 +17,7 @@ pub const Hardware = packed struct(u8) {
 };
 
 /// Save device selected by an override; `auto` keeps marker-based detection.
-pub const Save = enum { auto, none, sram, flash64, flash128, eeprom512 };
+pub const Save = enum { auto, none, sram, flash64, flash128, eeprom8k };
 
 /// One game-code entry. `code` is the four-byte title code at ROM offset 0xAC.
 pub const Entry = struct {
@@ -31,28 +31,28 @@ pub const Entry = struct {
 pub const entries = [_]Entry{
     .{ .code = .{ '2', 'G', 'B', 'P' }, .save = .sram, .hardware = .{ .rumble = true } },
     .{ .code = .{ 'A', '2', 'Y', 'E' }, .save = .none },
-    .{ .code = .{ 'A', '3', 'A', 'E' }, .save = .eeprom512 },
-    .{ .code = .{ 'A', '3', 'A', 'J' }, .save = .eeprom512 },
-    .{ .code = .{ 'A', '3', 'A', 'P' }, .save = .eeprom512 },
-    .{ .code = .{ 'A', 'A', '2', 'E' }, .save = .eeprom512 },
-    .{ .code = .{ 'A', 'A', '2', 'J' }, .save = .eeprom512 },
+    .{ .code = .{ 'A', '3', 'A', 'E' }, .save = .eeprom8k },
+    .{ .code = .{ 'A', '3', 'A', 'J' }, .save = .eeprom8k },
+    .{ .code = .{ 'A', '3', 'A', 'P' }, .save = .eeprom8k },
+    .{ .code = .{ 'A', 'A', '2', 'E' }, .save = .eeprom8k },
+    .{ .code = .{ 'A', 'A', '2', 'J' }, .save = .eeprom8k },
     .{ .code = .{ 'A', 'A', '2', 'P' }, .save = .auto },
-    .{ .code = .{ 'A', 'C', '8', 'E' }, .save = .eeprom512 },
-    .{ .code = .{ 'A', 'C', '8', 'J' }, .save = .eeprom512 },
-    .{ .code = .{ 'A', 'C', '8', 'P' }, .save = .eeprom512 },
+    .{ .code = .{ 'A', 'C', '8', 'E' }, .save = .eeprom8k },
+    .{ .code = .{ 'A', 'C', '8', 'J' }, .save = .eeprom8k },
+    .{ .code = .{ 'A', 'C', '8', 'P' }, .save = .eeprom8k },
     .{ .code = .{ 'A', 'F', 'X', 'E' }, .save = .flash64 },
     .{ .code = .{ 'A', 'G', 'F', 'E' }, .save = .flash64 },
     .{ .code = .{ 'A', 'I', '2', 'E' }, .save = .none },
     .{ .code = .{ 'A', 'I', '2', 'P' }, .save = .none },
-    .{ .code = .{ 'A', 'L', 'F', 'E' }, .save = .eeprom512 },
-    .{ .code = .{ 'A', 'L', 'F', 'J' }, .save = .eeprom512 },
-    .{ .code = .{ 'A', 'L', 'F', 'P' }, .save = .eeprom512 },
-    .{ .code = .{ 'A', 'L', 'G', 'P' }, .save = .eeprom512 },
-    .{ .code = .{ 'A', 'L', 'U', 'E' }, .save = .eeprom512 },
-    .{ .code = .{ 'A', 'L', 'U', 'P' }, .save = .eeprom512 },
-    .{ .code = .{ 'A', 'R', '8', 'E' }, .save = .eeprom512 },
+    .{ .code = .{ 'A', 'L', 'F', 'E' }, .save = .eeprom8k },
+    .{ .code = .{ 'A', 'L', 'F', 'J' }, .save = .eeprom8k },
+    .{ .code = .{ 'A', 'L', 'F', 'P' }, .save = .eeprom8k },
+    .{ .code = .{ 'A', 'L', 'G', 'P' }, .save = .eeprom8k },
+    .{ .code = .{ 'A', 'L', 'U', 'E' }, .save = .eeprom8k },
+    .{ .code = .{ 'A', 'L', 'U', 'P' }, .save = .eeprom8k },
+    .{ .code = .{ 'A', 'R', '8', 'E' }, .save = .eeprom8k },
     .{ .code = .{ 'A', 'R', 'E', 'E' }, .save = .sram },
-    .{ .code = .{ 'A', 'R', 'O', 'P' }, .save = .eeprom512 },
+    .{ .code = .{ 'A', 'R', 'O', 'P' }, .save = .eeprom8k },
     .{ .code = .{ 'A', 'S', 'L', 'E' }, .save = .none },
     .{ .code = .{ 'A', 'S', 'L', 'F' }, .save = .none },
     .{ .code = .{ 'A', 'W', '2', 'E' }, .save = .flash64 },
@@ -79,9 +79,9 @@ pub const entries = [_]Entry{
     .{ .code = .{ 'A', 'Z', 'C', 'E' }, .save = .sram },
     .{ .code = .{ 'B', '2', '4', 'E' }, .save = .flash128 },
     .{ .code = .{ 'B', '2', '4', 'P' }, .save = .flash128 },
-    .{ .code = .{ 'B', 'D', 'B', 'E' }, .save = .eeprom512 },
-    .{ .code = .{ 'B', 'D', 'B', 'P' }, .save = .eeprom512 },
-    .{ .code = .{ 'B', 'D', 'K', 'J' }, .save = .eeprom512 },
+    .{ .code = .{ 'B', 'D', 'B', 'E' }, .save = .eeprom8k },
+    .{ .code = .{ 'B', 'D', 'B', 'P' }, .save = .eeprom8k },
+    .{ .code = .{ 'B', 'D', 'K', 'J' }, .save = .eeprom8k },
     .{ .code = .{ 'B', 'F', 'T', 'J' }, .save = .flash128 },
     .{ .code = .{ 'B', 'G', 'W', 'J' }, .save = .flash128 },
     .{ .code = .{ 'B', 'K', 'A', 'J' }, .save = .flash128, .hardware = .{ .rtc = true } },
@@ -110,26 +110,26 @@ pub const entries = [_]Entry{
     .{ .code = .{ 'B', 'P', 'R', 'P' }, .save = .flash128 },
     .{ .code = .{ 'B', 'P', 'R', 'S' }, .save = .flash128 },
     .{ .code = .{ 'B', 'R', '4', 'J' }, .save = .flash64, .hardware = .{ .rtc = true } },
-    .{ .code = .{ 'B', 'S', 'M', 'E' }, .save = .eeprom512 },
-    .{ .code = .{ 'B', 'U', 'H', 'J' }, .save = .eeprom512 },
-    .{ .code = .{ 'K', 'H', 'P', 'J' }, .save = .eeprom512, .hardware = .{ .tilt = true } },
-    .{ .code = .{ 'K', 'Y', 'G', 'E' }, .save = .eeprom512, .hardware = .{ .tilt = true } },
-    .{ .code = .{ 'K', 'Y', 'G', 'J' }, .save = .eeprom512, .hardware = .{ .tilt = true } },
-    .{ .code = .{ 'K', 'Y', 'G', 'P' }, .save = .eeprom512, .hardware = .{ .tilt = true } },
+    .{ .code = .{ 'B', 'S', 'M', 'E' }, .save = .eeprom8k },
+    .{ .code = .{ 'B', 'U', 'H', 'J' }, .save = .eeprom8k },
+    .{ .code = .{ 'K', 'H', 'P', 'J' }, .save = .eeprom8k, .hardware = .{ .tilt = true } },
+    .{ .code = .{ 'K', 'Y', 'G', 'E' }, .save = .eeprom8k, .hardware = .{ .tilt = true } },
+    .{ .code = .{ 'K', 'Y', 'G', 'J' }, .save = .eeprom8k, .hardware = .{ .tilt = true } },
+    .{ .code = .{ 'K', 'Y', 'G', 'P' }, .save = .eeprom8k, .hardware = .{ .tilt = true } },
     .{ .code = .{ 'P', 'E', 'A', 'J' }, .save = .flash128, .hardware = .{ .ereader = true } },
     .{ .code = .{ 'P', 'S', 'A', 'E' }, .save = .flash128, .hardware = .{ .ereader = true } },
     .{ .code = .{ 'P', 'S', 'A', 'J' }, .save = .flash128, .hardware = .{ .ereader = true } },
     .{ .code = .{ 'R', 'Z', 'W', 'E' }, .save = .sram, .hardware = .{ .gyro = true, .rumble = true } },
     .{ .code = .{ 'R', 'Z', 'W', 'J' }, .save = .sram, .hardware = .{ .gyro = true, .rumble = true } },
     .{ .code = .{ 'R', 'Z', 'W', 'P' }, .save = .sram, .hardware = .{ .gyro = true, .rumble = true } },
-    .{ .code = .{ 'T', 'C', 'H', 'K' }, .save = .eeprom512 },
-    .{ .code = .{ 'U', '3', '2', 'E' }, .save = .eeprom512, .hardware = .{ .rtc = true, .solar = true } },
-    .{ .code = .{ 'U', '3', '2', 'J' }, .save = .eeprom512, .hardware = .{ .rtc = true, .solar = true } },
-    .{ .code = .{ 'U', '3', '2', 'P' }, .save = .eeprom512, .hardware = .{ .rtc = true, .solar = true } },
-    .{ .code = .{ 'U', '3', '3', 'J' }, .save = .eeprom512, .hardware = .{ .rtc = true, .solar = true } },
-    .{ .code = .{ 'U', '3', 'I', 'E' }, .save = .eeprom512, .hardware = .{ .rtc = true, .solar = true } },
-    .{ .code = .{ 'U', '3', 'I', 'J' }, .save = .eeprom512, .hardware = .{ .rtc = true, .solar = true } },
-    .{ .code = .{ 'U', '3', 'I', 'P' }, .save = .eeprom512, .hardware = .{ .rtc = true, .solar = true } },
+    .{ .code = .{ 'T', 'C', 'H', 'K' }, .save = .eeprom8k },
+    .{ .code = .{ 'U', '3', '2', 'E' }, .save = .eeprom8k, .hardware = .{ .rtc = true, .solar = true } },
+    .{ .code = .{ 'U', '3', '2', 'J' }, .save = .eeprom8k, .hardware = .{ .rtc = true, .solar = true } },
+    .{ .code = .{ 'U', '3', '2', 'P' }, .save = .eeprom8k, .hardware = .{ .rtc = true, .solar = true } },
+    .{ .code = .{ 'U', '3', '3', 'J' }, .save = .eeprom8k, .hardware = .{ .rtc = true, .solar = true } },
+    .{ .code = .{ 'U', '3', 'I', 'E' }, .save = .eeprom8k, .hardware = .{ .rtc = true, .solar = true } },
+    .{ .code = .{ 'U', '3', 'I', 'J' }, .save = .eeprom8k, .hardware = .{ .rtc = true, .solar = true } },
+    .{ .code = .{ 'U', '3', 'I', 'P' }, .save = .eeprom8k, .hardware = .{ .rtc = true, .solar = true } },
     .{ .code = .{ 'V', '4', '9', 'E' }, .save = .sram, .hardware = .{ .rumble = true } },
     .{ .code = .{ 'V', '4', '9', 'J' }, .save = .sram, .hardware = .{ .rumble = true } },
     .{ .code = .{ 'V', '4', '9', 'P' }, .save = .sram, .hardware = .{ .rumble = true } },
@@ -148,6 +148,29 @@ pub fn find(rom: []const u8) ?*const Entry {
     return null;
 }
 
+// Known retail Pokémon Gen III CRCs. Hacks that keep a stock title or the
+// Ruby game code but change the ROM fall through to the hack heuristic below.
+const pokemon_crcs = [_]u32{
+    0x4881f3f8, 0x8c4d3108, 0x1f1c08fb, 0x34c9df89, 0xa3fdccb1, 0xa0aec80a,
+    0x1a81eedf, 0x3b2056e9, 0x5dc668f6, 0x73a72167, 0x84ee4776, 0x9f08064e,
+    0xbb640df7, 0xdd88761c, 0x61641576, 0xaeac73e6, 0xf0815ee7,
+};
+
+/// True for Pokémon Gen III ROM hacks that mGBA recognizes by the stock
+/// FireRed/Emerald title or Ruby's ``AXVE`` code. Such hacks usually retain
+/// the stock save library while writing beyond 64 KiB, so mGBA selects
+/// 128 KiB Flash and the RTC even when the static table has no CRC entry.
+pub fn isPokemonHack(rom: []const u8) bool {
+    if (rom.len < 0xb0 or rom.len < 0x11c) return false;
+    const stock_title = std.mem.eql(u8, rom[0x108..0x11c], "pokemon red version\x00") or
+        (rom.len >= 0x120 and std.mem.eql(u8, rom[0x108..0x120], "pokemon emerald version\x00"));
+    const ruby_code = std.mem.eql(u8, rom[0xac..0xb0], "AXVE");
+    if (!stock_title and !ruby_code) return false;
+    const crc = std.hash.Crc32.hash(rom);
+    for (pokemon_crcs) |known| if (crc == known) return false;
+    return true;
+}
+
 test "override table selects known save and hardware combinations" {
     var rom: [0xd0]u8 = @splat(0);
     @memcpy(rom[0xac..0xb0], "AXVE");
@@ -161,10 +184,20 @@ test "override table selects known save and hardware combinations" {
     @memcpy(rom[0xac..0xb0], "U3IE");
     const boktai = find(&rom).?;
     try std.testing.expect(boktai.hardware.rtc and boktai.hardware.solar);
-    try std.testing.expectEqual(Save.eeprom512, boktai.save);
+    try std.testing.expectEqual(Save.eeprom8k, boktai.save);
     @memcpy(rom[0xac..0xb0], "RZWE");
     const twisted = find(&rom).?;
     try std.testing.expect(twisted.hardware.gyro and twisted.hardware.rumble);
     @memcpy(rom[0xac..0xb0], "ZZZZ");
     try std.testing.expect(find(&rom) == null);
+}
+
+test "stock Pokémon title or AXVE code marks unknown ROM hashes as hacks" {
+    var rom: [0x200]u8 = @splat(0);
+    try std.testing.expect(!isPokemonHack(&rom));
+    @memcpy(rom[0x108..0x11c], "pokemon red version\x00");
+    try std.testing.expect(isPokemonHack(&rom));
+    @memset(rom[0x108..0x11c], 0);
+    @memcpy(rom[0xac..0xb0], "AXVE");
+    try std.testing.expect(isPokemonHack(&rom));
 }

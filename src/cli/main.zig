@@ -82,15 +82,15 @@ pub fn main(init: std.process.Init) !void {
         }
         std.debug.print("Boot: pc=0x{x} cycles={d}\n", .{ core.pc(), elapsed });
     }
-    // Live host sensors override initial or restored values. An explicit host
-    // clock initialises a fresh RTC only when no battery/snapshot supplied it.
+    // Live host sensors override initial or restored values. A fresh RTC starts
+    // from the host wall clock (or --rtc-time for deterministic runs); an
+    // existing battery trailer or snapshot keeps its persisted calendar.
     if (tilt) |xy| core.setTilt(xy[0], xy[1]);
     if (gyro) |rate| core.setGyro(rate);
     if (solar) |light| core.setSolar(light);
     if (palette) |colors| try core.setDmgPalette(colors);
-    if (rtc_time) |t| {
-        if (loaded_size == null and state_in == null) try core.setRtcTime(t);
-    }
+    if (core.* == .gba and core.gba.bus.rtc.enabled and loaded_size == null and state_in == null)
+        try core.setRtcTime(rtc_time orelse host_now);
     if (card) |path| {
         const reader = if (core.gba.bus.reader) |*device| device else return error.ExpectedEReader;
         if (!reader.queueCard(try cwd.readFileAlloc(init.io, path, arena, .limited(5457)))) return error.InvalidCard;

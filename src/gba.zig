@@ -82,13 +82,25 @@ pub fn init(rom: []const u8) !Self {
             .sram => .sram,
             .flash64 => .flash64,
             .flash128 => .flash128,
-            .eeprom512 => .eeprom512,
+            // mGBA's GBA_SAVEDATA_EEPROM is the 8 KiB part. Do not leave
+            // these titles on the provisional 512 B kind: a game that never
+            // touches a high block would otherwise keep a 512 B battery.
+            .eeprom8k => .eeprom8k,
         };
         if (o.hardware.rtc) bus.rtc.enabled = true;
         if (o.hardware.solar) bus.gpio.solar = true;
         if (o.hardware.gyro) bus.gpio.gyro = true;
         if (o.hardware.tilt) bus.gpio.tilt = true;
         if (o.hardware.rumble) bus.gpio.rumble = true;
+    }
+    if (override == null) {
+        // mGBA's two table fallbacks: Classic NES Series IDs starting with F
+        // use 8 KiB EEPROM, and Gen III Pokémon hacks use 128 KiB Flash + RTC.
+        if (rom.len >= 0xb0 and rom[0xac] == 'F') bus.save.kind = .eeprom8k;
+        if (overrides.isPokemonHack(rom)) {
+            bus.save.kind = .flash128;
+            bus.rtc.enabled = true;
+        }
     }
     const ereader_id = rom.len >= 0xb0 and (std.mem.eql(u8, rom[0xac..0xb0], "PEAJ") or
         std.mem.eql(u8, rom[0xac..0xb0], "PSAJ") or std.mem.eql(u8, rom[0xac..0xb0], "PSAE"));
@@ -285,9 +297,10 @@ pub fn swi(self: *Self, id: u8, regs: *[4]u32) !u32 {
     return 3;
 }
 
-/// CPU-aware SWI entry. `SoftReset` (0x00) clears the low registers and the
-/// 512 mirrored IWRAM bytes, then restarts at ROM unless the BIOS flag at
-/// 0x03fffffa requests an EWRAM entry point.
+/// CPU-aware SWI entry. `SoftReset` (0x00) clears the low registers, installs
+/// the BIOS System/IRQ/Supervisor stacks with LR set to the restart target,
+/// clears the 512 mirrored IWRAM bytes, and restarts at ROM unless the BIOS
+/// flag at 0x03fffffa requests an EWRAM entry point.
 pub fn swiWithCpu(self: *Self, cpu: anytype, id: u8) !u32 {
     if (id != 0x00) return self.swi(id, cpu.r[0..4]);
     const target: u32 = if (self.iwram[0x7ffa] == 0) 0x08000000 else 0x02000000;

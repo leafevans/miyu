@@ -362,21 +362,38 @@ test "per-title overrides select save and cartridge hardware" {
     const cases = [_]struct { code: *const [4]u8, kind: save.Kind, rtc: bool, solar: bool, gyro: bool, tilt: bool, rumble: bool }{
         .{ .code = "AXVE", .kind = .flash128, .rtc = true, .solar = false, .gyro = false, .tilt = false, .rumble = false },
         .{ .code = "BPRE", .kind = .flash128, .rtc = false, .solar = false, .gyro = false, .tilt = false, .rumble = false },
-        .{ .code = "U3IE", .kind = .eeprom512, .rtc = true, .solar = true, .gyro = false, .tilt = false, .rumble = false },
-        .{ .code = "KYGE", .kind = .eeprom512, .rtc = false, .solar = false, .gyro = false, .tilt = true, .rumble = false },
+        .{ .code = "U3IE", .kind = .eeprom8k, .rtc = true, .solar = true, .gyro = false, .tilt = false, .rumble = false },
+        .{ .code = "KYGE", .kind = .eeprom8k, .rtc = false, .solar = false, .gyro = false, .tilt = true, .rumble = false },
         .{ .code = "RZWE", .kind = .sram, .rtc = false, .solar = false, .gyro = true, .tilt = false, .rumble = true },
         .{ .code = "AI2E", .kind = .none, .rtc = false, .solar = false, .gyro = false, .tilt = false, .rumble = false },
     };
     for (cases) |c| {
         @memcpy(rom[0xac..0xb0], c.code);
-        const b = try init(&rom);
+        var b = try init(&rom);
         try expect(c.kind, b.save.kind);
+        if (c.kind == .eeprom8k) try expect(8192, b.save.bytes().len);
         try expect(c.rtc, b.rtc.enabled);
         try expect(c.solar, b.gpio.solar);
         try expect(c.gyro, b.gpio.gyro);
         try expect(c.tilt, b.gpio.tilt);
         try expect(c.rumble, b.gpio.rumble);
     }
+}
+
+test "fallback overrides select Classic NES EEPROM and Pokémon hack Flash with RTC" {
+    var rom: [0x200]u8 = @splat(0);
+    @memcpy(rom[0xac..0xb0], "FABC");
+    var b = try init(&rom);
+    try expect(.eeprom8k, b.save.kind);
+    try expect(8192, b.save.bytes().len);
+    try expect(false, b.rtc.enabled);
+
+    @memset(rom[0xac..0xb0], 0);
+    @memcpy(rom[0x108..0x11c], "pokemon red version\x00");
+    b = try init(&rom);
+    try expect(.flash128, b.save.kind);
+    try expect(0x20000, b.save.bytes().len);
+    try expect(true, b.rtc.enabled);
 }
 
 test "tilt register window and rumble motor use cartridge GPIO" {
@@ -424,8 +441,10 @@ test "HLE SoftReset restores BIOS stacks, clears top IWRAM and restarts at ROM" 
     try expect(0x08000000, cpu.r[15]);
     try expect(0x1f, cpu.cpsr);
     for (cpu.r[0..13]) |value| try expect(0, value);
-    try expect(0x03007e00, cpu.r[13]);
-    try expect(0xdeadbeef, cpu.r[14]);
+    try expect(0x03007f00, cpu.r[13]);
+    try expect(0x08000000, cpu.r[14]);
+    try expect(0x03007f00, cpu.banks[0][0]);
+    try expect(0x08000000, cpu.banks[0][1]);
     try expect(0x03007fa0, cpu.banks[2][0]);
     try expect(0, cpu.banks[2][1]);
     try expect(0, cpu.saved[2]);
@@ -446,6 +465,7 @@ test "HLE SoftReset uses the EWRAM entry point when the BIOS flag is set" {
     b.iwram[0x7ffa] = 1;
     _ = try b.step(&cpu);
     try expect(0x02000000, cpu.r[15]);
+    try expect(0x02000000, cpu.r[14]);
     try expect(0x1f, cpu.cpsr);
     try expect(0, b.iwram[0x7ffa]);
 }
