@@ -364,11 +364,20 @@ pub const Core = union(enum) {
 
     /// Press active-high keys in mask order A, B, Select, Start, Right, Left,
     /// Up, Down, R, L. Bits above 9 are ignored, and R and L do nothing on GB.
-    pub fn setKeys(self: *Core, keys: u16) void {
+    pub fn setKeys(self: *Core, mask: u16) void {
         switch (self.*) {
-            .gb => |*m| m.bus.setKeys(@truncate(keys)),
-            .gba => |*m| m.bus.setKeys(keys & 0x3ff),
+            .gb => |*m| m.bus.setKeys(@truncate(mask)),
+            .gba => |*m| m.bus.setKeys(mask & 0x3ff),
         }
+    }
+
+    /// Current active-high key mask (A, B, Select, Start, Right, Left, Up,
+    /// Down, R, L in bits 0..9), read back from the machine keypad state.
+    pub fn keys(self: *const Core) u16 {
+        return switch (self.*) {
+            .gb => |*m| m.bus.keys,
+            .gba => |*m| ~std.mem.readInt(u16, m.bus.io[0x130..0x132], .little) & 0x3ff,
+        };
     }
 
     /// Selects the four-tone tint for DMG rendering; SGB and CGB modes use
@@ -394,7 +403,8 @@ pub const Core = union(enum) {
     }
 
     /// Attach a Game Boy Player on the GBA normal-32 serial port. Its replies
-    /// and rumble command follow mGBA's `gbp.c`; GBA-only, else `error.InvalidModel`.
+    /// and rumble command use the standard GBP protocol; GBA-only, else
+    /// `error.InvalidModel`.
     pub fn attachGameBoyPlayer(self: *Core) !void {
         switch (self.*) {
             .gba => |*machine| machine.bus.sio.gbp = .{},

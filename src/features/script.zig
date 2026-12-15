@@ -83,10 +83,17 @@ pub const Script = struct {
     fn registerEmu(self: *Script) void {
         c.lua_createtable(self.L, 0, 10);
         const functions = .{
-            .{ "read8", luaRead8 },         .{ "read16", luaRead16 },     .{ "read32", luaRead32 },
-            .{ "write8", luaWrite8 },       .{ "write16", luaWrite16 },   .{ "write32", luaWrite32 },
-            .{ "pc", luaPc },               .{ "setKeys", luaSetKeys },   .{ "cycles", luaCycles },
-            .{ "readRange", luaReadRange }, .{ "runFrame", luaRunFrame }, .{ "step", luaStep },
+            .{ "read8", luaRead8 },          .{ "read16", luaRead16 },             .{ "read32", luaRead32 },
+            .{ "busRead8", luaRead8 },       .{ "busRead16", luaRead16 },          .{ "busRead32", luaRead32 },
+            .{ "write8", luaWrite8 },        .{ "write16", luaWrite16 },           .{ "write32", luaWrite32 },
+            .{ "busWrite8", luaWrite8 },     .{ "busWrite16", luaWrite16 },        .{ "busWrite32", luaWrite32 },
+            .{ "pc", luaPc },                .{ "setKeys", luaSetKeys },           .{ "cycles", luaCycles },
+            .{ "addKeys", luaAddKeys },      .{ "clearKeys", luaClearKeys },       .{ "addKey", luaAddKey },
+            .{ "clearKey", luaClearKey },    .{ "getKey", luaGetKey },             .{ "getKeys", luaGetKeys },
+            .{ "readRange", luaReadRange },  .{ "runFrame", luaRunFrame },         .{ "step", luaStep },
+            .{ "platform", luaPlatform },    .{ "frameCounter", luaFrameCounter }, .{ "frameCycles", luaFrameCycles },
+            .{ "frequency", luaFrequency },  .{ "romSize", luaRomSize },           .{ "getGameTitle", luaGameTitle },
+            .{ "getGameCode", luaGameCode },
         };
         inline for (functions) |function| {
             c.lua_pushcclosure(self.L, function[1], 0);
@@ -325,6 +332,154 @@ pub const Script = struct {
         _ = c.lua_pushlstring(state, name.ptr, name.len);
         return 1;
     }
+
+    fn frameCycles(core: *const Core) u64 {
+        return switch (core.*) {
+            .gb => 70224,
+            .gba => 280896,
+        };
+    }
+
+    fn luaPlatform(L: ?*c.lua_State) callconv(.c) c_int {
+        const state = L.?;
+        c.lua_pushinteger(state, if (callbackCore(state).* == .gba) 0 else 1);
+        return 1;
+    }
+
+    fn luaFrameCounter(L: ?*c.lua_State) callconv(.c) c_int {
+        const state = L.?;
+        const core = callbackCore(state);
+        const cycles = switch (core.*) {
+            inline else => |*m| m.cycles,
+        };
+        c.lua_pushinteger(state, @intCast(cycles / frameCycles(core)));
+        return 1;
+    }
+
+    fn luaFrameCycles(L: ?*c.lua_State) callconv(.c) c_int {
+        const state = L.?;
+        c.lua_pushinteger(state, @intCast(frameCycles(callbackCore(state))));
+        return 1;
+    }
+
+    fn luaFrequency(L: ?*c.lua_State) callconv(.c) c_int {
+        const state = L.?;
+        c.lua_pushinteger(state, if (callbackCore(state).* == .gba) 16777216 else 4194304);
+        return 1;
+    }
+
+    fn luaRomSize(L: ?*c.lua_State) callconv(.c) c_int {
+        const state = L.?;
+        const size: u64 = switch (callbackCore(state).*) {
+            .gb => |*m| m.bus.rom.len,
+            .gba => |*m| m.bus.rom.len,
+        };
+        c.lua_pushinteger(state, @intCast(size));
+        return 1;
+    }
+
+    fn trimNul(bytes: []const u8) []const u8 {
+        const end = std.mem.indexOfScalar(u8, bytes, 0) orelse bytes.len;
+        return bytes[0..end];
+    }
+
+    fn gameTitle(core: *const Core) []const u8 {
+        return switch (core.*) {
+            .gba => |*m| blk: {
+                const rom = m.bus.rom;
+                if (rom.len < 0xac) break :blk "";
+                break :blk trimNul(rom[0xa0..0xac]);
+            },
+            .gb => |*m| blk: {
+                const rom = m.bus.rom;
+                if (rom.len < 0x14c) break :blk "";
+                if (rom[0x14b] == 0x33) break :blk trimNul(rom[0x134..0x13f]);
+                break :blk trimNul(rom[0x134..0x144]);
+            },
+        };
+    }
+
+    fn gameCode(core: *const Core) []const u8 {
+        return switch (core.*) {
+            .gba => |*m| blk: {
+                const rom = m.bus.rom;
+                if (rom.len < 0xb0) break :blk "";
+                break :blk trimNul(rom[0xac..0xb0]);
+            },
+            .gb => |*m| blk: {
+                const rom = m.bus.rom;
+                if (rom.len < 0x143 or rom[0x14b] != 0x33) break :blk "";
+                break :blk trimNul(rom[0x13f..0x143]);
+            },
+        };
+    }
+
+    fn pushBytes(state: *c.lua_State, bytes: []const u8) c_int {
+        _ = c.lua_pushlstring(state, bytes.ptr, bytes.len);
+        return 1;
+    }
+
+    fn luaGameTitle(L: ?*c.lua_State) callconv(.c) c_int {
+        const state = L.?;
+        return pushBytes(state, gameTitle(callbackCore(state)));
+    }
+
+    fn luaGameCode(L: ?*c.lua_State) callconv(.c) c_int {
+        const state = L.?;
+        return pushBytes(state, gameCode(callbackCore(state)));
+    }
+
+    fn luaGetKeys(L: ?*c.lua_State) callconv(.c) c_int {
+        const state = L.?;
+        c.lua_pushinteger(state, callbackCore(state).keys());
+        return 1;
+    }
+
+    fn keyMask(state: *c.lua_State) u16 {
+        const value = c.lua_tointegerx(state, argBase(state), null);
+        return @truncate(@as(u64, @bitCast(value)));
+    }
+
+    fn luaAddKeys(L: ?*c.lua_State) callconv(.c) c_int {
+        const state = L.?;
+        const core = callbackCore(state);
+        core.setKeys((core.keys() | keyMask(state)) & 0x3ff);
+        return 0;
+    }
+
+    fn luaClearKeys(L: ?*c.lua_State) callconv(.c) c_int {
+        const state = L.?;
+        const core = callbackCore(state);
+        core.setKeys(core.keys() & ~keyMask(state));
+        return 0;
+    }
+
+    fn keyBit(state: *c.lua_State) u16 {
+        const index = c.lua_tointegerx(state, argBase(state), null);
+        if (index < 0 or index >= 10) return 0;
+        return @as(u16, 1) << @intCast(index);
+    }
+
+    fn luaAddKey(L: ?*c.lua_State) callconv(.c) c_int {
+        const state = L.?;
+        const core = callbackCore(state);
+        core.setKeys((core.keys() | keyBit(state)) & 0x3ff);
+        return 0;
+    }
+
+    fn luaClearKey(L: ?*c.lua_State) callconv(.c) c_int {
+        const state = L.?;
+        const core = callbackCore(state);
+        core.setKeys(core.keys() & ~keyBit(state));
+        return 0;
+    }
+
+    fn luaGetKey(L: ?*c.lua_State) callconv(.c) c_int {
+        const state = L.?;
+        const bit = keyBit(state);
+        c.lua_pushinteger(state, if (bit != 0 and callbackCore(state).keys() & bit != 0) 1 else 0);
+        return 1;
+    }
 };
 
 const testing = std.testing;
@@ -468,4 +623,55 @@ test "Lua memory domains expose GB banks, RAM and metadata" {
     );
     try testing.expectEqual(@as(u8, 0x11), core.gb.bus.wram[0x101]);
     try testing.expectEqual(@as(u8, 0x22), core.gb.bus.sram[1]);
+}
+
+test "Lua emu metadata and key APIs for GBA" {
+    var rom: [0x200]u8 = @splat(0);
+    @memcpy(rom[0xa0..0xac], "MIYU TEST\x00\x00\x00");
+    @memcpy(rom[0xac..0xb0], "YMUE");
+    var core = try Core.init(.gba, &rom);
+    var script = try Script.init(&core);
+    defer script.deinit();
+    try script.load(
+        "assert(emu:platform() == 0)\n" ++
+            "assert(emu:frameCycles() == 280896)\n" ++
+            "assert(emu:frequency() == 16777216)\n" ++
+            "assert(emu:romSize() == 0x200)\n" ++
+            "assert(emu:getGameTitle() == 'MIYU TEST')\n" ++
+            "assert(emu:getGameCode() == 'YMUE')\n" ++
+            "assert(emu:frameCounter() == 0)\n" ++
+            "assert(emu:getKeys() == 0)\n" ++
+            "emu:addKeys(0x101); assert(emu:getKeys() == 0x101)\n" ++
+            "assert(emu:getKey(0) == 1 and emu:getKey(8) == 1 and emu:getKey(1) == 0)\n" ++
+            "emu:clearKey(0); assert(emu:getKeys() == 0x100)\n" ++
+            "emu:addKey(1); assert(emu:getKeys() == 0x102)\n" ++
+            "emu:clearKeys(0x100); assert(emu:getKeys() == 0x2)\n" ++
+            "emu:setKeys(0x3ff); assert(emu:getKeys() == 0x3ff)\n" ++
+            "emu:busWrite8(0x02000000, 0x5a); assert(emu:busRead8(0x02000000) == 0x5a)\n" ++
+            "emu:runFrame(); assert(emu:frameCounter() == 1)\n",
+        "gba_metadata",
+    );
+    try testing.expectEqual(@as(u8, 0x5a), core.gba.bus.ewram[0]);
+    try testing.expectEqual(@as(u16, 0x3ff), core.keys());
+}
+
+test "Lua emu metadata and game info for GB" {
+    var rom: [0x150]u8 = @splat(0);
+    @memcpy(rom[0x134..0x13f], "POKEMON\x00\x00\x00\x00");
+    @memcpy(rom[0x13f..0x143], "MIYU");
+    rom[0x14b] = 0x33;
+    var core = try Core.init(.gb, &rom);
+    var script = try Script.init(&core);
+    defer script.deinit();
+    try script.load(
+        "assert(emu:platform() == 1)\n" ++
+            "assert(emu:frameCycles() == 70224)\n" ++
+            "assert(emu:frequency() == 4194304)\n" ++
+            "assert(emu:romSize() == 0x150)\n" ++
+            "assert(emu:getGameTitle() == 'POKEMON')\n" ++
+            "assert(emu:getGameCode() == 'MIYU')\n" ++
+            "emu:addKey(0); assert(emu:getKeys() == 1 and emu:getKey(0) == 1)\n" ++
+            "emu:clearKey(0); assert(emu:getKeys() == 0 and emu:getKey(0) == 0)\n",
+        "gb_metadata",
+    );
 }
