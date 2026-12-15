@@ -295,7 +295,9 @@ pub const GdbStub = struct {
             },
             'q' => {
                 if (std.mem.startsWith(u8, packet, "qSupported")) {
-                    try self.hexPayload(allocator, out, "PacketSize=2000;swbreak+;hwbreak+;qXfer:features:read+;QStartNoAckMode+");
+                    // No-ack mode is not implemented, so do not advertise it:
+                    // the transport keeps framing every reply with `$...#xx`.
+                    try self.hexPayload(allocator, out, "PacketSize=2000;swbreak+;hwbreak+;qXfer:features:read+");
                 } else if (std.mem.startsWith(u8, packet, "qXfer:features:read:target.xml:")) {
                     const args = packet["qXfer:features:read:target.xml:".len..];
                     const comma = std.mem.indexOfScalar(u8, args, ',') orelse {
@@ -335,7 +337,11 @@ pub const GdbStub = struct {
                     try self.hexPayload(allocator, out, "QC1");
                 } else try self.hexPayload(allocator, out, "");
             },
-            'Q', 'H', 'T', 'D' => try self.hexPayload(allocator, out, "OK"),
+            'Q' => if (std.mem.eql(u8, packet, "QStartNoAckMode"))
+                try self.hexPayload(allocator, out, "")
+            else
+                try self.hexPayload(allocator, out, "OK"),
+            'H', 'T', 'D' => try self.hexPayload(allocator, out, "OK"),
             'k' => try self.hexPayload(allocator, out, "OK"),
             else => try self.hexPayload(allocator, out, ""),
         }
@@ -374,6 +380,9 @@ test "GDB stub registers, memory and breakpoint stepping" {
     defer out.deinit(testing.allocator);
     try stub.handle(testing.allocator, "qSupported", &out);
     try testing.expect(std.mem.indexOf(u8, payloadOf(&out), "swbreak+") != null);
+    try testing.expect(std.mem.indexOf(u8, payloadOf(&out), "QStartNoAckMode") == null);
+    try stub.handle(testing.allocator, "QStartNoAckMode", &out);
+    try testing.expectEqual(@as(usize, 0), payloadOf(&out).len);
     try stub.handle(testing.allocator, "g", &out);
     try testing.expectEqual(@as(usize, 17 * 8), payloadOf(&out).len);
     try testing.expectEqualSlices(u8, "08000000", payloadOf(&out)[15 * 8 ..][0..8]);
