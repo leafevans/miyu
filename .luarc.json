@@ -1,0 +1,27 @@
+{
+  "$schema": "https://raw.githubusercontent.com/LuaLS/vscode-lua/master/setting/schema.json",
+  "runtime.version": "Lua 5.4",
+  "workspace.ignoreDir": [
+    ".git",
+    ".zig-cache",
+    "zig-out",
+    "vendor/lua"
+  ],
+  "diagnostics.globals": [
+    "C",
+    "emu",
+    "on_frame",
+    "callbacks",
+    "storage",
+    "system",
+    "util",
+    "console",
+    "__miyu_dispatch_event",
+    "__miyu_frame_hook",
+    "__miyu_script_dir",
+    "__miyu_set_script_dir",
+    "__miyu_storage_flush_all",
+    "__miyu_storage_read",
+    "__miyu_storage_write"
+  ]
+}

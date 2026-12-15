@@ -31,6 +31,10 @@ zig build test -Doptimize=ReleaseFast
 - Use inline `//` comments to explain why or which hardware quirk applies, not to restate the code. Keep comments in English. Mention upstream source files when they aid verification, but describe current behavior rather than promising parity.
 - Use `@branchHint(.unlikely)` only on cold device/error branches; measure hot-path work with the anchors in [docs/performance.md](docs/performance.md) before changing inline hints or layout.
 
+## Lua style
+
+- The Lua shims in `src/script/` expose host-provided globals (`emu`, `callbacks`, `storage`, `system`, `util`, `console`, `on_frame`, `__miyu_*`). `.luarc.json` declares these as defined globals for LuaLS, so intentional lowercase globals are not reported as misspelled locals. Keep the list in sync when adding host bindings; do not silence `lowercase-global` project-wide.
+
 ## Pull requests
 
 - Keep each PR focused. Use [Conventional Commits](https://www.conventionalcommits.org/), e.g. `fix(gb): preserve the timer divider on reload`.
