@@ -88,6 +88,22 @@ That is an ~8.2% median improvement for a loop with one VRAM halfword store per 
 
 Targeted synthetic workload: a Thumb loop that polls `VCOUNT` (`0x04000006`) continuously; 120 frames, ReleaseFast x86_64-windows build. Without an override: 0.264 s. With `[override.P0TS] idleLoop = 0x0800000A` forcing the loop start: 0.041 s (about 6.4× faster on this workload; single run, not a general game benchmark). The 3-frame PPM outputs with and without the override were byte-identical. Auto-detection deliberately does not skip this loop because it reads IO; the configured address forces it.
 
+## ROM workload anchors (2026-12-15)
+
+Current performance-pass baseline, measured with `zig build measure -Doptimize=ReleaseFast -- <model> <rom> <warmup> <frames>` on x86_64-windows (ReleaseFast, shared background load). Warm-up 60 frames then 600 measured frames (r94: 30 then 360); values are mean per-frame time, median of five alternating-order runs. These are public test ROMs and synthetic audio fixtures, not a commercial-game benchmark. The next step is profiling the largest gaps while keeping these anchors as regression targets.
+
+| Workload | Model | Mean ns/frame | Approx. frames/s |
+| --- | --- | ---: | ---: |
+| GBA `irq/keyirq` | gba | 33,213 | 30,109 |
+| GBA `obj/2d-wrap` | gba | 31,417 | 31,830 |
+| GBA `blend/disabled-bg-semitrans-blend` | gba | 1,343,459 | 744 |
+| GBA r94 startup (360 frames) | gba | 681,836 | 1,467 |
+| GBA square audio fixture | gba | 42,269 | 23,658 |
+| GBA FIFO audio fixture | gba | 51,427 | 19,445 |
+| GB `dmg-acid2` | gb | 443,143 | 2,257 |
+| GBC `cgb-acid2` | gbc | 444,295 | 2,251 |
+
+All are well above real-time; the pass targets headroom and throughput rather than playability. The blend, GB/GBC acid2 and r94-text workloads are the first profiling targets; 2D-wrap and audio already lead the internal comparison and are not scheduled for optimization.
 ## Interpreting changes
 
 - Do not compare a single run under different background load; alternate base/optimized binaries and report medians and ranges.

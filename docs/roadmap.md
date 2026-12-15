@@ -2,19 +2,35 @@
 
 [Miyu](../README.md) · [Verification and formats](verification.md) · [Architecture](architecture.md)
 
-This page lists work Miyu has not finished yet, ordered by Miyu-first priorities: correctness and trust first, then user-facing workflows, then ecosystem and integration. It replaces the former parity gap report; the implemented surface is summarised in the [README](../README.md), and formats and verification details live in [verification.md](verification.md). Nothing here is a dated release promise, and gaps are not framed against other emulators.
+This page lists work Miyu has not finished yet, ordered by Miyu-first priorities: performance headroom first, then correctness and trust, user-facing workflows, ecosystem and integration. **The current focus is the Performance optimization section.** It replaces the former parity gap report; the implemented surface is summarised in the [README](../README.md), and formats and verification details live in [verification.md](verification.md). Nothing here is a dated release promise, and gaps are not framed against other emulators.
 
 ## Priorities at a glance
 
 | Priority | Focus | Why it comes first |
 | --- | --- | --- |
-| P0 | Save/RTC and core accuracy, debugger basics, logging and config | Persistence must be predictable; failures must be observable and debuggable. |
+| P0 | **Performance optimization** (GB/GBC core and PPU, GBA PPU blending, GBA CPU/bus), then save/RTC and core accuracy, debugger basics, logging and config | Current focus is measurable runtime headroom; then persistence and failures must be predictable and observable. |
 | P1 | Lua completeness, cheats and search, formats and tooling | Turns the core into a usable automation and testing platform. |
 | P2 | Link transports and the integration API | Lets other applications and hosts embed Miyu without Zig-specific glue. |
+
+## Performance optimization
+
+**Current focus.** Optimize the measured hot paths first, with the same correctness gate as any core change. Add ROM workload baselines to [performance.md](performance.md) using the built-in `zig build measure -Doptimize=ReleaseFast -- <model> <rom> <warmup> <frames>` harness; keep comparisons internal and product anchors Miyu-only.
+
+**Next, in order:**
+
+1. **Profile and pin baselines.** Re-measure the representative ROM set (GBA `keyirq`, `2d-wrap`, blend, r94 startup, square/FIFO audio; GB/GBC acid2) with alternating A/B order, several rounds, reported medians and ranges. Do not optimize from one noisy run.
+2. **GB/GBC core and PPU.** The GB/GBC acid2 workloads have the largest relative headroom; profile PPU pixel/scanline work, CPU/bus stepping and frame assembly first. Keep CGB/DMG modes and all accuracy suites unchanged.
+3. **GBA PPU blending.** The disabled-BG semi-transparent blend workload has the largest absolute frame-time cost; profile blend, window and per-pixel loops, then remove redundant work without changing layer precedence or output pixels.
+4. **GBA CPU/bus hot loops.** The timing-heavy r94 startup workload is the next target; profile instruction dispatch, bus reads and memory access. `keyirq` is lower priority (both implementations are far above real-time).
+5. **Correctness gate for every optimization:** `zig build test-core`, Debug and ReleaseFast full tests, GBA cinema 3/3, GBA suite 6,990/6,998, GB suites (Mooneye 99 pass / 14 unsupported, Blargg 40 pass / 1 known fail, SameSuite 12 pass / 62 fail / 5 unsupported), and the 3600-frame stability run. Keep snapshot/state layout stable unless a change truly requires it.
+
+**Do not optimize blindly:** the 2D-wrap and audio fixtures already lead the internal comparison; leave them alone. Prefer one hotspot per change and keep the speedup visible in the A/B numbers. New features resume after the performance pass.
 
 ## GBA core accuracy
 
 **Implemented now:** ARM7TDMI/Thumb, WAITCNT timing, DMA with DMA3 capture and takeover open-bus, timers, IRQ, HLE BIOS (including SoftReset) and real BIOS boot, PSG/Direct Sound (8,000–192,000 Hz output, 48 kHz default), SRAM 32/64 KiB, EEPROM 512 B/8 KiB with overrides and fallbacks, lazy unmarked-save detection, `vbaBugCompat`, modes 0–5, sprites/windows/mosaic/blending/brightness/GREENSWAP, title overrides, sensors, Battle Chip Gate, Game Boy Player, VFame, 64 MiB multicarts and raw e-Reader cards, and automatic/configured idle-loop skipping. RTC saves use the standard 16-byte trailer.
+
+**Priority note:** this is targeted backlog after the performance pass; work from concrete repros rather than a broad accuracy sweep.
 
 **Next, in order:**
 
@@ -25,6 +41,8 @@ This page lists work Miyu has not finished yet, ordered by Miyu-first priorities
 ## GB / GBC / SGB core accuracy
 
 **Implemented now:** SM83, the MBC1/2/3/5/30, MBC1M, MMM01, MBC6, M161, HuC1, HuC3, TAMA5 and MBC7 families, selected unlicensed boards, 26-entry header-CRC mapper overrides, CGB double speed, DMG compatibility on CGB, per-dot pixel FIFO, OAM/HDMA, VBlank STAT edges, selectable DMG tints with 144 GBC-compatibility and 46 SGB-preference colour tables, Game Boy Camera, GB Printer and Super Game Boy ICD2; public `Core` APIs for camera images, MBC7 tilt and printer pages; automatic model selection (`auto`: CGB/SGB/DMG from the cartridge header or known BIOS) and per-title model/palette/MBC overrides (reference numeric ids; explicit `--mapper` wins; forced overrides survive reset; MBC1M stays detection-only). MBC3 RTC saves use the standard 48-byte trailer; HuC3/TAMA5 keep 136/40-byte images.
+
+**Priority note:** this is targeted backlog after the performance pass; work from concrete repros rather than a broad accuracy sweep.
 
 **Next, in order:**
 
