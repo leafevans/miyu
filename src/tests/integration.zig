@@ -362,7 +362,7 @@ test "MBC3 battery clock advances offline and rejects truncated saves" {
     core.* = try .init(.gbc, &rom);
     core.gb.bus.rtc.regs = .{ 59, 59, 23, 255, 1 };
     core.gb.bus.sram[1] = 42;
-    var data: [8192 + 20]u8 = undefined;
+    var data: [8192 + 48]u8 = undefined;
     try core.writeSave(&data, 100);
     core.* = try .init(.gbc, &rom);
     try std.testing.expectError(error.InvalidSaveSize, core.loadSave(data[0..8000], 101));

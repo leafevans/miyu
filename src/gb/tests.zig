@@ -90,7 +90,7 @@ test "unlicensed override takes precedence over a plain header" {
 
 test "clock mapper battery suffixes round trip through the bus" {
     var rom: [0x8000]u8 = @splat(0);
-    for ([_]u8{ 0xfd, 0xfe, 0x10 }, [_]usize{ 40, 136, 20 }) |kind, size| {
+    for ([_]u8{ 0xfd, 0xfe, 0x10 }, [_]usize{ 40, 136, 48 }) |kind, size| {
         rom[0x147] = kind;
         var bus = try init(&rom, false);
         try expect(bus.hasClock() and bus.clockSize() == size);

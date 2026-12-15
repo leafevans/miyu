@@ -1189,7 +1189,7 @@ test "Lua emu:reset dispatches reset callbacks after a successful reset" {
 
 test "Lua emu:reset skips reset callbacks when Core.reset fails" {
     var rom: [0x200]u8 = @splat(0);
-    @memcpy(rom[0..8], "SIIRTC_V"); // RTC cartridge: save image carries a 24-byte RTC trailer
+    @memcpy(rom[0..8], "SIIRTC_V"); // RTC cartridge: save image carries an mGBA 16-byte RTC trailer
     var core = try Core.init(.gba, &rom);
     core.gba.bus.rtc.clock[1] = 13; // invalid month makes RTC restore fail
     var script = try Script.init(&core);

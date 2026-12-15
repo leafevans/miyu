@@ -133,21 +133,22 @@ def reject(cmd, data, error):
 
 def check_clock(cmd):
     first = run(cmd)
-    if len(first) != 8212 or first[8192:8197] != b"MB1\x00\x01":
+    # Default RTC trailer is mGBA-compatible: 5 live u32, 5 latched u32 and a
+    # u64 Unix timestamp (48 bytes) after the 8 KiB battery image.
+    if len(first) != 8192 + 48 or struct.unpack_from("<5I", first, 8192) != (0, 1, 0, 0, 0):
         raise AssertionError(f"bad initial MBC3 clock: {first[8192:]!r}")
     # Move the timestamp forward instead of changing the host clock.
     future = first[:-8] + struct.pack("<q", int(time.time()) + 86400)
     cmd[2].write_bytes(future)
     second = run(cmd)
-    expected = bytearray(first[:-12])
+    expected = bytearray(first[:8212])  # battery image + five live clock u32s
     expected[0] = (expected[0] + 1) & 255
-    expected[8196] = 2
-    if second[:-12] != expected:
+    expected[8192 + 4] = 2  # minutes low byte after the extra frame
+    if second[:8212] != expected:
         raise AssertionError("MBC3 RAM or clock lost on host clock rollback")
-    reject(cmd, second[:8192] + b"BAD" + second[8195:], b"InvalidClock")
-    reject(
-        cmd, second[:-12] + struct.pack("<I", 4194304) + second[-8:], b"InvalidClock"
-    )
+    bad = bytearray(second)
+    struct.pack_into("<I", bad, 8192 + 8, 24)  # live hours out of range
+    reject(cmd, bytes(bad), b"InvalidClock")
     return second
 
 

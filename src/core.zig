@@ -272,6 +272,12 @@ pub const Core = union(enum) {
     /// Save types accepted by `setSaveKind`.
     pub const SaveKind = @import("gba/save.zig").Kind;
 
+    /// Battery-save trailer layout: `.mgba` (default) writes the mGBA 16-byte
+    /// GBA / 48-byte GB MBC3 clock trailers, while `.miyu` keeps the legacy
+    /// 24-byte "RTC1" / 20-byte "MB1" trailers for older Miyu releases. Loading
+    /// auto-detects both layouts regardless of the selected write format.
+    pub const RtcSaveFormat = enum { mgba, miyu };
+
     /// Forces the GBA save type before the first step; later calls or GB cores
     /// return `error.InvalidSaveOverride`.
     pub fn setSaveKind(self: *Core, kind: SaveKind) !void {
@@ -279,50 +285,120 @@ pub const Core = union(enum) {
         self.gba.bus.save.kind = kind;
     }
 
-    /// Battery image size: cartridge RAM plus an optional clock trailer.
-    pub fn saveSize(self: *Core) usize {
-        return switch (self.*) {
-            .gb => |*m| m.bus.ram_size + m.bus.clockSize() + m.bus.flashSize(),
-            .gba => |*m| m.bus.save.bytes().len + @as(usize, if (m.bus.rtc.enabled) @import("gba/rtc.zig").save_size else 0),
+    fn gbRtcFormat(format: Core.RtcSaveFormat) @import("gb.zig").RtcSaveFormat {
+        return switch (format) {
+            .mgba => .mgba,
+            .miyu => .miyu,
         };
     }
 
-    /// Serializes battery data into `out` (exactly `saveSize()` bytes); `now` is
-    /// Unix seconds and only used by RTC cartridges.
-    pub fn writeSave(self: *Core, out: []u8, now: i64) !void {
-        if (out.len != self.saveSize()) return error.InvalidSaveSize;
+    fn gbaRtcFormat(format: Core.RtcSaveFormat) @import("gba/rtc.zig").SaveFormat {
+        return switch (format) {
+            .mgba => .mgba,
+            .miyu => .miyu,
+        };
+    }
+
+    /// Battery image size for `format`: cartridge RAM plus an optional clock
+    /// trailer. `.miyu` keeps HuC3/TAMA5 at their existing 136/40 bytes.
+    pub fn saveSizeFor(self: *Core, format: Core.RtcSaveFormat) usize {
+        return switch (self.*) {
+            .gb => |*m| m.bus.ram_size + m.bus.clockSizeFor(gbRtcFormat(format)) + m.bus.flashSize(),
+            .gba => |*m| m.bus.save.bytes().len + @as(usize, if (m.bus.rtc.enabled) switch (format) {
+                .mgba => @import("gba/rtc.zig").mgba_save_size,
+                .miyu => @import("gba/rtc.zig").miyu_save_size,
+            } else 0),
+        };
+    }
+
+    /// Battery image size in the default mGBA-compatible layout.
+    pub fn saveSize(self: *Core) usize {
+        return self.saveSizeFor(.mgba);
+    }
+
+    /// Serializes battery data into `out` in the selected trailer layout;
+    /// `out` must be exactly `saveSizeFor(format)` bytes. `now` is Unix seconds
+    /// and is only used by RTC cartridges.
+    pub fn writeSaveFormat(self: *Core, out: []u8, now: i64, format: Core.RtcSaveFormat) !void {
+        if (out.len != self.saveSizeFor(format)) return error.InvalidSaveSize;
         switch (self.*) {
             .gb => |*m| {
                 const b = &m.bus;
                 @memcpy(out[0..b.ram_size], b.sram[0..b.ram_size]);
                 if (b.flashSize() != 0) @memcpy(out[b.ram_size..], b.flash orelse return error.MissingFlashBuffer);
-                if (b.hasClock()) b.writeClock(out[b.ram_size..], now);
+                if (b.hasClock()) b.writeClockFormat(out[b.ram_size..], now, gbRtcFormat(format));
             },
             .gba => |*m| {
                 const bytes = m.bus.save.bytes();
                 @memcpy(out[0..bytes.len], bytes);
-                if (m.bus.rtc.enabled) m.bus.rtc.save(out[bytes.len..], now);
+                if (m.bus.rtc.enabled) m.bus.rtc.saveFormat(out[bytes.len..], now, gbaRtcFormat(format));
             },
         }
     }
 
-    /// Applies a battery image matching `saveSize()`, except a 512-byte EEPROM
-    /// image may carry the 7680-byte tail of an 8 KiB save (upgrading the type).
-    /// `now` is Unix seconds; a length mismatch errors before RAM changes.
+    /// Serializes battery data in the default mGBA-compatible layout; `out`
+    /// must be exactly `saveSize()` bytes. `now` is Unix seconds and is only
+    /// used by RTC cartridges.
+    pub fn writeSave(self: *Core, out: []u8, now: i64) !void {
+        return self.writeSaveFormat(out, now, .mgba);
+    }
+
+    /// Applies a battery image in either trailer layout (auto-detected): mGBA
+    /// GBA 16-byte / GB MBC3 48-byte trailers and legacy Miyu 24-byte "RTC1" /
+    /// 20-byte "MB1" trailers are both accepted. HuC3/TAMA5 keep their exact
+    /// 136/40-byte images. A 512-byte EEPROM image may carry the 7680-byte
+    /// tail of an 8 KiB save (upgrading the type) in either layout. `now` is
+    /// Unix seconds; a length or RTC validation error occurs before RAM changes
+    /// and before an EEPROM type upgrade.
     pub fn loadSave(self: *Core, data: []const u8, now: i64) !void {
-        if (self.* == .gba and self.gba.bus.save.kind == .eeprom512 and data.len == self.saveSize() + 7680) self.gba.bus.save.kind = .eeprom8k;
-        if (data.len != self.saveSize()) return error.InvalidSaveSize;
         switch (self.*) {
             .gb => |*m| {
                 const b = &m.bus;
-                if (b.hasClock()) try b.loadClock(data[b.ram_size..], now);
-                if (b.flashSize() != 0) @memcpy(b.flash orelse return error.MissingFlashBuffer, data[b.ram_size..]);
+                const base = b.ram_size + b.flashSize();
+                if (b.hasClock()) {
+                    const trailer = b.clockSizeFor(.mgba);
+                    const legacy = b.clockSizeFor(.miyu);
+                    if (data.len != base + trailer and data.len != base + legacy) return error.InvalidSaveSize;
+                    try b.loadClock(data[base..], now);
+                } else if (data.len != base) {
+                    return error.InvalidSaveSize;
+                }
+                if (b.flashSize() != 0) @memcpy(b.flash orelse return error.MissingFlashBuffer, data[b.ram_size..base]);
                 @memcpy(b.sram[0..b.ram_size], data[0..b.ram_size]);
             },
             .gba => |*m| {
-                const bytes = m.bus.save.bytes();
-                if (m.bus.rtc.enabled) try m.bus.rtc.load(data[bytes.len..], now);
-                @memcpy(bytes, data[0..bytes.len]);
+                const save = &m.bus.save;
+                const base = save.bytes().len;
+                const eeprom512 = save.kind == .eeprom512;
+                if (m.bus.rtc.enabled) {
+                    var target = base;
+                    var format: Core.RtcSaveFormat = undefined;
+                    if (data.len == base + 16) {
+                        format = .mgba;
+                    } else if (data.len == base + 24) {
+                        format = .miyu;
+                    } else if (eeprom512 and data.len == 8192 + 16) {
+                        target = 8192;
+                        format = .mgba;
+                    } else if (eeprom512 and data.len == 8192 + 24) {
+                        target = 8192;
+                        format = .miyu;
+                    } else {
+                        return error.InvalidSaveSize;
+                    }
+                    try m.bus.rtc.load(data[target..], now);
+                    if (target != base) save.kind = .eeprom8k;
+                    @memcpy(save.bytes(), data[0..target]);
+                } else {
+                    if (data.len == base) {
+                        @memcpy(save.bytes(), data);
+                    } else if (eeprom512 and data.len == 8192) {
+                        save.kind = .eeprom8k;
+                        @memcpy(save.bytes(), data);
+                    } else {
+                        return error.InvalidSaveSize;
+                    }
+                }
             },
         }
     }
@@ -505,6 +581,16 @@ pub const Core = union(enum) {
     }
 };
 
+/// Battery-save trailer layout, re-exported from `Core.RtcSaveFormat`.
+pub const RtcSaveFormat = Core.RtcSaveFormat;
+
+// Builds a machine in the caller-owned `core` slot via `initInto`, so tests
+// that reinitialize repeatedly never reserve a 700 KiB by-value `Core` temporary
+// on the small test-runner stack.
+noinline fn initTestCore(core: *Core, model: Model, rom: []const u8) !void {
+    try core.initInto(model, rom, null);
+}
+
 test "RGB24 preserves channel order and expands five-bit components" {
     const frame: Frame = .{ .width = 3, .height = 1, .pixels = &.{ 0x001f, 0x0200, 0x7c00 } };
     var out: [9]u8 = undefined;
@@ -518,7 +604,7 @@ test "e-Reader maps registers and restores the queued strip" {
     defer a.destroy(core);
     var rom: [256]u8 = @splat(0);
     rom[0xac..0xb0].* = "PSAE".*;
-    core.* = try .init(.gba, &rom);
+    try initTestCore(core, .gba, &rom);
     const b = &core.gba.bus;
     try std.testing.expectEqual(131072, core.saveSize());
     b.write16(0x0df80000, 0x1234);
@@ -589,7 +675,7 @@ test "gbc forces CGB mode while gb stays DMG hardware" {
     try std.testing.expectEqual(@as(u8, 0xab), core.gb.bus.read(0xff04));
     try std.testing.expectEqual(@as(u8, 0xff), core.gb.bus.read(0xff4f));
     rom[0x143] = 0;
-    core.* = try .init(.gbc, &rom);
+    try initTestCore(core, .gbc, &rom);
     try std.testing.expect(core.gb.bus.cgb_hw and core.gb.bus.video.cgb and core.gb.cpu.cgb_mode);
     try std.testing.expectEqual(@as(u8, 0x2f), core.gb.bus.read(0xff04));
 }
@@ -640,20 +726,128 @@ test "host RTC time persists in the battery trailer and fast-forwards" {
     defer a.destroy(core);
     var rom: [0x100]u8 = @splat(0);
     rom[0x20..0x28].* = "SIIRTC_V".*;
-    core.* = try .init(.gba, &rom);
+    try initTestCore(core, .gba, &rom);
     try core.setRtcTime(1_700_000_000); // 2023-11-14 22:13:20 UTC
     try std.testing.expectEqual([7]u8{ 23, 11, 14, 2, 22, 13, 20 }, core.gba.bus.rtc.clock);
     const size = core.saveSize();
     const out = try a.alloc(u8, size);
     defer a.free(out);
     try core.writeSave(out, 1_700_000_000);
-    core.* = try .init(.gba, &rom);
+    try initTestCore(core, .gba, &rom);
     try core.loadSave(out, 1_700_003_600);
     try std.testing.expectEqual([7]u8{ 23, 11, 14, 2, 23, 13, 20 }, core.gba.bus.rtc.clock);
     try std.testing.expectError(error.InvalidRtcTime, core.setRtcTime(0));
     var gb_rom: [0x8000]u8 = @splat(0);
-    core.* = try .init(.gb, &gb_rom);
+    try initTestCore(core, .gb, &gb_rom);
     try std.testing.expectError(error.RtcUnavailable, core.setRtcTime(1_700_000_000));
+}
+
+test "GBA RTC save formats auto-detect and preserve legacy Miyu trailers" {
+    const a = std.testing.allocator;
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    var rom: [0x100]u8 = @splat(0);
+    rom[0x20..0x28].* = "SIIRTC_V".*;
+    try initTestCore(core, .gba, &rom);
+    try core.setRtcTime(1_700_000_000); // 2023-11-14 22:13:20 UTC
+    core.gba.bus.rtc.fraction = 9;
+    const base = core.gba.bus.save.bytes().len;
+    const mgba_size = core.saveSize();
+    const miyu_size = core.saveSizeFor(.miyu);
+    try std.testing.expectEqual(base + 16, mgba_size);
+    try std.testing.expectEqual(base + 24, miyu_size);
+
+    // Explicit legacy write starts with the old "RTC1" magic and binary fields.
+    const legacy = try a.alloc(u8, miyu_size);
+    defer a.free(legacy);
+    try core.writeSaveFormat(legacy, 1_700_000_000, .miyu);
+    try std.testing.expectEqualSlices(u8, "RTC1", legacy[base .. base + 4]);
+    try std.testing.expectEqual(@as(u8, 0x40), legacy[base + 4]);
+    try std.testing.expectEqualSlices(u8, &.{ 23, 11, 14, 2, 22, 13, 20 }, legacy[base + 5 .. base + 12]);
+    try std.testing.expectEqual(@as(u32, 9), std.mem.readInt(u32, legacy[base + 12 ..][0..4], .little));
+    // loadSave auto-detects that legacy length and preserves the fraction.
+    try initTestCore(core, .gba, &rom);
+    try core.loadSave(legacy, 1_700_003_600);
+    try std.testing.expectEqual([7]u8{ 23, 11, 14, 2, 23, 13, 20 }, core.gba.bus.rtc.clock);
+    try std.testing.expectEqual(@as(u32, 9), core.gba.bus.rtc.fraction);
+
+    // Default writes now use the 16-byte mGBA trailer and read back by length.
+    const modern = try a.alloc(u8, mgba_size);
+    defer a.free(modern);
+    try core.writeSave(modern, 1_700_003_600);
+    try std.testing.expectEqualSlices(u8, &.{ 0x23, 0x11, 0x14, 0x02, 0x23, 0x13, 0x20, 0x40 }, modern[base .. base + 8]);
+    try std.testing.expectEqual(@as(u64, 1_700_003_600), std.mem.readInt(u64, modern[base + 8 ..][0..8], .little));
+    try initTestCore(core, .gba, &rom);
+    try core.loadSave(modern, 1_700_003_660);
+    try std.testing.expectEqual([7]u8{ 23, 11, 14, 2, 23, 14, 20 }, core.gba.bus.rtc.clock);
+    try std.testing.expectEqual(@as(u32, 0), core.gba.bus.rtc.fraction);
+    // Both formats reject truncated or malformed images before RAM changes.
+    try std.testing.expectError(error.InvalidSaveSize, core.loadSave(modern[0 .. mgba_size - 1], 1_700_003_660));
+    try std.testing.expectError(error.InvalidSaveSize, core.loadSave(legacy[0 .. miyu_size - 1], 1_700_003_660));
+    const bad = try a.dupe(u8, modern);
+    defer a.free(bad);
+    bad[base + 2] = 0x32;
+    try std.testing.expectError(error.InvalidRtc, core.loadSave(bad, 1_700_003_660));
+    try std.testing.expectEqual([7]u8{ 23, 11, 14, 2, 23, 14, 20 }, core.gba.bus.rtc.clock);
+}
+
+test "GB MBC3 RTC formats auto-detect; HuC3 and TAMA5 keep fixed sizes" {
+    const a = std.testing.allocator;
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    var rom: [0x8000]u8 = @splat(0);
+    rom[0x147] = 0x10; // MBC3 + timer + RAM + battery
+    rom[0x149] = 2; // 8 KiB RAM
+    try initTestCore(core, .gbc, &rom);
+    const base = core.gb.bus.ram_size;
+    try std.testing.expectEqual(@as(usize, 8192), base);
+    try std.testing.expectEqual(base + 48, core.saveSize());
+    try std.testing.expectEqual(base + 20, core.saveSizeFor(.miyu));
+
+    core.gb.bus.rtc.regs = .{ 59, 59, 23, 255, 1 };
+    core.gb.bus.sram[1] = 42;
+    const modern = try a.alloc(u8, base + 48);
+    defer a.free(modern);
+    try core.writeSave(modern, 100);
+    try std.testing.expectEqual(@as(u32, 59), std.mem.readInt(u32, modern[base..][0..4], .little));
+    try std.testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, modern[base + 16 ..][0..4], .little));
+    try std.testing.expectEqual(@as(u32, 59), std.mem.readInt(u32, modern[base + 20 ..][0..4], .little));
+    try std.testing.expectEqual(@as(u64, 100), std.mem.readInt(u64, modern[base + 40 ..][0..8], .little));
+    try initTestCore(core, .gbc, &rom);
+    try core.loadSave(modern, 101);
+    try std.testing.expectEqual([5]u8{ 0, 0, 0, 0, 128 }, core.gb.bus.rtc.regs);
+    try std.testing.expectEqual(@as(u8, 42), core.gb.bus.sram[1]);
+
+    // Explicit legacy write uses "MB1" and auto-detects on load.
+    const legacy = try a.alloc(u8, base + 20);
+    defer a.free(legacy);
+    core.gb.bus.rtc.regs = .{ 59, 59, 23, 255, 1 };
+    try core.writeSaveFormat(legacy, 100, .miyu);
+    try std.testing.expectEqualSlices(u8, "MB1", legacy[base .. base + 3]);
+    try initTestCore(core, .gbc, &rom);
+    try core.loadSave(legacy, 101);
+    try std.testing.expectEqual([5]u8{ 0, 0, 0, 0, 128 }, core.gb.bus.rtc.regs);
+    try std.testing.expectEqual(@as(u8, 42), core.gb.bus.sram[1]);
+    // A 20-byte trailer is only accepted for MBC3 boards, never for HuC3/TAMA5.
+    try std.testing.expectError(error.InvalidSaveSize, core.loadSave(legacy[0 .. base + 19], 101));
+
+    // HuC3 and TAMA5 keep their existing 40/136-byte packed clock images for
+    // both write formats, so legacy and mGBA sizes are identical.
+    for ([_]struct { kind: u8, trailer: usize }{
+        .{ .kind = 0xfd, .trailer = 40 }, // HuC3
+        .{ .kind = 0xfe, .trailer = 136 }, // TAMA5
+    }) |entry| {
+        rom[0x147] = entry.kind;
+        try initTestCore(core, .gbc, &rom);
+        try std.testing.expectEqual(core.saveSizeFor(.mgba), core.saveSizeFor(.miyu));
+        try std.testing.expectEqual(core.gb.bus.clockSize(), entry.trailer);
+        try std.testing.expectEqual(core.gb.bus.ram_size + entry.trailer, core.saveSize());
+        const image = try a.alloc(u8, core.saveSize());
+        defer a.free(image);
+        try core.writeSave(image, 100);
+        try initTestCore(core, .gbc, &rom);
+        try core.loadSave(image, 101);
+    }
 }
 
 test "sgb model reports a 256x224 frame with border and centered window" {
