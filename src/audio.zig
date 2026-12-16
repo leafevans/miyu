@@ -105,6 +105,11 @@ powered: bool = true,
 voices: [4]Voice = @splat(.{}),
 /// 15-bit noise LFSR in complemented form (reset to 0x7fff on trigger).
 lfsr: u16 = 0x7fff,
+/// Signed sum of noise LFSR step levels in the current output sample window
+/// (positive steps add, negative steps subtract the volume).
+noise_sum: i32 = 0,
+/// LFSR steps accumulated into `noise_sum` since the last average.
+noise_count: u32 = 0,
 /// Absolute half-dot timestamp (wrapping).
 now: u32 = 0,
 /// Last frame-sequencer step executed (0-7).
@@ -178,9 +183,13 @@ fn writeNR52(self: *Self, v: u8) void {
         self.sweep_occurred = false;
         self.sweep_enabled = false;
         self.readable = false;
+        self.noise_sum = 0;
+        self.noise_count = 0;
     } else if (!was and enable) {
         self.frame = 7;
         self.frame_skip = false;
+        self.noise_sum = 0;
+        self.noise_count = 0;
     }
 }
 
@@ -402,14 +411,21 @@ fn runNoise(self: *Self, now: u32) void {
     const cycles: u32 = (divisor << @intCast((poly >> 4) & 15)) * 16;
     const diff: i32 = @bitCast(now -% voice.last_update);
     if (diff < @as(i32, @intCast(cycles))) return;
-    var steps: u32 = @as(u32, @intCast(diff)) / cycles;
+    const steps: u32 = @as(u32, @intCast(diff)) / cycles;
     voice.last_update +%= steps * cycles;
+    const volume: i32 = voice.volume;
+    var signed_sum: i32 = 0;
     var bit: u1 = 0;
-    while (steps != 0) : (steps -= 1) {
+    var remaining = steps;
+    while (remaining != 0) : (remaining -= 1) {
         bit = @truncate((self.lfsr ^ (self.lfsr >> 1)) & 1);
         self.lfsr = (self.lfsr >> 1) | (@as(u16, bit) << 14);
         if (poly & 8 != 0) self.lfsr = (self.lfsr & 0xffbf) | (@as(u16, bit) << 6);
+        // A zero feedback bit is the high/positive level; one is negative.
+        signed_sum += if (bit == 0) volume else -volume;
     }
+    self.noise_sum += signed_sum;
+    self.noise_count += steps;
     voice.high = bit == 0;
     voice.sample = if (voice.high) voice.volume else 0;
 }
@@ -486,12 +502,14 @@ fn triggerNoise(self: *Self) void {
         voice.length = 64;
         if (ctrl & 0x40 != 0 and self.frame & 1 == 0) voice.length -= 1;
     }
+    self.noise_sum = 0;
+    self.noise_count = 0;
     if (voice.active) voice.last_update = self.now;
 }
 
-/// Applies one sweep calculation. `initial` is the trigger-time overflow check,
-/// which never updates the live frequency. Returns false when the channel must
-/// be disabled (frequency overflowed).
+/// Runs one sweep calculation. `initial` is the trigger-time overflow check —
+/// it never updates the live frequency. Returns false when the channel must be
+/// disabled (frequency overflowed).
 fn updateSweep(self: *Self, initial: bool) bool {
     const r10 = self.regs[0];
     const shift: u3 = @truncate(r10 & 7);
@@ -561,6 +579,8 @@ fn frameEdgeGba(self: *Self, gba: ?*Gba) void {
             const env = self.regs[i * 5 + 2];
             const direction = env & 8 != 0;
             const next_step = env & 7;
+            const old_volume = voice.volume;
+            const was_positive = voice.sample != 0;
             var volume: i32 = voice.volume;
             if (direction) volume += 1 else volume -= 1;
             if (volume >= 15) {
@@ -574,8 +594,15 @@ fn frameEdgeGba(self: *Self, gba: ?*Gba) void {
                 voice.envelope = next_step;
             }
             if (i == 3) {
-                const was_high = voice.sample != 0;
-                voice.sample = if (was_high) voice.volume else 0;
+                // Like the reference: when the noise envelope clocks mid-window,
+                // swap one accumulated sample's level for the new envelope volume.
+                if (self.noise_count != 0) {
+                    const old_signed: i32 = if (was_positive) @as(i32, old_volume) else -@as(i32, old_volume);
+                    const new_signed: i32 = if (was_positive) @as(i32, voice.volume) else -@as(i32, voice.volume);
+                    self.noise_sum -= old_signed;
+                    self.noise_sum += new_signed;
+                }
+                voice.sample = if (was_positive) voice.volume else 0;
                 voice.high = voice.sample != 0;
             } else {
                 self.updateSquareSample(i);
@@ -695,6 +722,18 @@ inline fn level(self: *const Self, i: usize, gba: ?*const Gba) i32 {
     return if (voice.high) voice.volume else -@as(i32, voice.volume);
 }
 
+/// Coalesced noise amplitude for one GB output sample: average the signed LFSR
+/// step levels in the window. A window with at most one step uses the current
+/// channel level and leaves the accumulator for the next window; averaging
+/// clears it.
+fn noiseLevel(self: *Self) i32 {
+    if (self.noise_count <= 1) return self.level(3, null);
+    const average = @divTrunc(self.noise_sum, @as(i32, @intCast(self.noise_count)));
+    self.noise_sum = 0;
+    self.noise_count = 0;
+    return average;
+}
+
 fn defaultDmgCharge(rate: u32) i32 {
     // Matches DMG reference decay over equal time, not equal sample counts.
     const ratio = 131072.0 / @as(f64, @floatFromInt(rate));
@@ -715,8 +754,9 @@ pub fn setSampleRate(self: *Self, rate: u32) error{InvalidSampleRate}!void {
 
 fn highPass(self: *Self, side: usize, input: i32) i32 {
     const output = input - (self.capacitor[side] >> 16);
-    const charge: i32 = if (self.cgb) 5931 else self.dmg_charge;
-    self.capacitor[side] += output * charge;
+    // All GB styles charge 65368/65536 per native sample — the reference's
+    // single filter constant (sample-rate equivalent).
+    self.capacitor[side] += output * self.dmg_charge;
     return output;
 }
 
@@ -733,9 +773,9 @@ inline fn mix(self: *Self, left: i32, right: i32, gba: ?*const Gba) void {
     var r: i32 = 0;
     const gain = self.regs[20];
     if (gba) |g| {
-        // GBA PSG is unipolar: sum channel outputs, shift left 3, apply NR50
-        // gain, right-shift by (4 - SOUNDCNT_H volume). Direct Sound FIFO terms
-        // join in the same units before the SOUNDBIAS DAC.
+        // GBA PSG is unipolar: sum channel outputs → <<3 → NR50 gain →
+        // >>(4 − SOUNDCNT_H volume). Direct Sound FIFO joins in the same units
+        // before the SOUNDBIAS DAC.
         var sl: i32 = 0;
         var sr: i32 = 0;
         inline for (self.voices, 0..) |voice, i| {
@@ -753,23 +793,19 @@ inline fn mix(self: *Self, left: i32, right: i32, gba: ?*const Gba) void {
     } else {
         inline for (self.voices, 0..) |voice, i| {
             if (voice.active) {
-                const amplitude = self.level(i, null);
+                const amplitude = if (i == 3) self.noiseLevel() else self.level(i, null);
                 if (self.regs[21] & (0x10 << i) != 0) l += amplitude;
                 if (self.regs[21] & (1 << i) != 0) r += amplitude;
             }
         }
         l = (l * (1 + ((gain >> 4) & 7)) * 64) >> self.psg_shift;
         r = (r * (1 + (gain & 7)) * 64) >> self.psg_shift;
-        if (self.regs[2] & 0xf8 != 0 or self.regs[7] & 0xf8 != 0 or self.regs[10] & 0x80 != 0 or self.regs[17] & 0xf8 != 0) {
-            // GB mixer bias follows NR50 gain; the coupling capacitor removes DC.
-            const bias: i32 = 8 * 8 * 12;
-            l = left +| self.highPass(0, l - bias * (1 + ((gain >> 4) & 7)));
-            r = right +| self.highPass(1, r - bias * (1 + (gain & 7)));
-        } else {
-            // All DACs disconnected: the high-pass capacitors are isolated.
-            l = left;
-            r = right;
-        }
+        // GB mixer bias follows NR50 gain; AC coupling removes DC. The filter
+        // keeps running with every DAC disconnected: the −bias input still
+        // drifts the capacitors, as on the reference.
+        const bias: i32 = 8 * 8 * 12;
+        l = left +| self.highPass(0, l - bias * (1 + ((gain >> 4) & 7)));
+        r = right +| self.highPass(1, r - bias * (1 + (gain & 7)));
     }
     self.pushSample(l, r);
 }
@@ -922,7 +958,7 @@ test "only DMG retains and accepts length while powered down" {
     }
 }
 
-test "trigger before envelope clock skips that clock and DAC cutoff silences output" {
+test "trigger before envelope clock skips that clock and DAC cutoff keeps filtering bias" {
     var apu: Self = .{ .frame = 7 };
     apu.write(0xff17, 0x21);
     apu.write(0xff19, 0x80);
@@ -935,8 +971,10 @@ test "trigger before envelope clock skips that clock and DAC cutoff silences out
     const charge = apu.capacitor;
     const next = apu.count;
     apu.tick(88, 0, 0);
-    try expectEqual([2]i16{ 0, 0 }, apu.samples[next]);
-    try expectEqual(charge, apu.capacitor);
+    // Even with every DAC disconnected the -bias input keeps drifting the
+    // coupling capacitors; output is no longer forced to zero.
+    try expect(apu.samples[next][0] != 0);
+    try expect(apu.capacitor[0] != charge[0]);
 }
 
 test "active wave RAM follows the fetch address and DMG access window" {
@@ -1084,4 +1122,68 @@ test "runtime sample rate changes resampler and rejects unsupported rates" {
         total += apu.drain(&out);
     }
     try expectEqual(@as(usize, 192000), total);
+}
+
+test "GB noise averages LFSR steps inside one sample window" {
+    var apu: Self = .{};
+    apu.write(0xff24, 0x77);
+    apu.write(0xff25, 0x80); // noise routed to the left only
+    apu.write(0xff21, 0xf0); // volume 15, no envelope clock
+    apu.write(0xff22, 0x00); // ratio 0, shift 0: one LFSR step per 16 half-dots
+    apu.write(0xff23, 0x80); // trigger at time 0
+    // First 48 kHz sample lands at half-dot 175: 10 LFSR steps, all positive.
+    apu.tick(88, 0, 0);
+    try expectEqual(@as(u32, 1), apu.count);
+    try expectEqual(@as(i16, 1536), apu.samples[0][0]);
+    // Second sample at 350: 11 more steps from the state after 10 steps.
+    var lfsr: u16 = 0x7fff;
+    var sum: i32 = 0;
+    for (0..10) |_| {
+        const bit: u1 = @truncate((lfsr ^ (lfsr >> 1)) & 1);
+        lfsr = (lfsr >> 1) | (@as(u16, bit) << 14);
+    }
+    for (0..11) |_| {
+        const bit: u1 = @truncate((lfsr ^ (lfsr >> 1)) & 1);
+        lfsr = (lfsr >> 1) | (@as(u16, bit) << 14);
+        sum += if (bit == 0) 15 else -15;
+    }
+    const average = @divTrunc(sum, 11);
+    try expectEqual(@as(i32, 12), average); // not the instantaneous +15
+    apu.tick(88, 0, 0);
+    try expectEqual(@as(u32, 2), apu.count);
+    const charge: i32 = apu.dmg_charge;
+    const first_input = 15 * 512 - 6144;
+    const second_input = average * 512 - 6144;
+    try expectEqual(@as(i16, @intCast(second_input - ((first_input * charge) >> 16))), apu.samples[1][0]);
+    try expectEqual(@as(u32, 0), apu.noise_count);
+    try expectEqual(@as(i32, 0), apu.noise_sum);
+}
+
+test "noise envelope clock adjusts the accumulated sample sum" {
+    var apu: Self = .{ .frame = 6 };
+    apu.write(0xff21, 0x21); // volume 2, decreasing envelope, period 1
+    apu.write(0xff22, 0x00);
+    apu.write(0xff23, 0x80); // trigger at time 0 with one envelope step pending
+    apu.now = 160;
+    apu.run(0x8, null); // 10 steps, all positive at volume 2
+    try expectEqual(@as(u32, 10), apu.noise_count);
+    try expectEqual(@as(i32, 20), apu.noise_sum);
+    apu.frameEdge(); // step 7: volume 2 -> 1 replaces one +2 sample with +1
+    try expectEqual(@as(u8, 1), apu.voices[3].volume);
+    try expectEqual(@as(u32, 10), apu.noise_count);
+    try expectEqual(@as(i32, 19), apu.noise_sum);
+}
+
+test "CGB high-pass uses the same sample-rate charge as DMG" {
+    var dmg: Self = .{};
+    var cgb: Self = .{ .cgb = true };
+    try expectEqual(dmg.dmg_charge, cgb.dmg_charge);
+    for (0..48) |_| {
+        const d = dmg.highPass(0, 10000);
+        const c = cgb.highPass(0, 10000);
+        try expectEqual(d, c);
+    }
+    try expectEqual(dmg.capacitor[0], cgb.capacitor[0]);
+    const remaining = cgb.highPass(0, 10000);
+    try expect(remaining >= 7120 and remaining <= 7170);
 }
