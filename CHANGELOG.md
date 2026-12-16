@@ -6,6 +6,7 @@ Changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ### Added
 
+- Support static GBA conditional ROM patches in `patchRom`: condition codes comparing ROM-mirror values (eq/ne/gt/lt/bits/signed, widths 1/2/4) gate the following patch/body; conditions on RAM/IO/keys are runtime-dependent and conservatively skip their conditional body. Adds ROM-true, ROM-false and runtime-dependent tests.
 - Add CLI ROM-adjacent sidecar discovery (`src/cli/sidecar.zig`): unless an explicit flag is given, the first existing same-stem `.ips`/`.ups`/`.bps` patch, `.sav`/`.srm` save, `.cheats` file and `.state` snapshot beside the ROM are loaded. Sidecars apply before the existing explicit-flag workflows and absent files are ignored. Adds path-candidate tests.
 - Add EZ Flash CHT GBK/CP936 section-name conversion to UTF-8 using an embedded 47,880-byte CP936 lookup table (`src/features/gbk_table.bin`), with U+FFFD replacement for invalid/truncated sequences; adds Chinese-name and malformed-byte tests.
 - Enable `--cheats FILE` on GB/GBC/SGB CLI targets and load cheat files before `Core.init`; for GB sets the CLI duplicates the ROM, applies enabled Game Genie static patches, then constructs the core from the patched copy. GB GameShark/CodeBreaker/VBA codes apply per frame through the existing `Cheats.apply`. Updates option tests for GB targets.

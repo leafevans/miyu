@@ -603,24 +603,82 @@ fn decodeGb(format: Format, line: []const u8) !Code {
 /// when it fits; GB patches write one byte per 16 KiB bank, below 0x4000 bank 0
 /// only, honoring the optional Game Genie compare byte. Does nothing while a
 /// set is incomplete.
+fn romCondition(code: Code, rom: []const u8) ?bool {
+    if (code.address < 0x08000000 or code.address >= 0x0e000000) return null;
+    const offset = @as(usize, code.address - 0x08000000) & 0x1ffffff;
+    if (offset + code.width > rom.len) return null;
+    const old: u32 = switch (code.width) {
+        1 => rom[offset],
+        2 => std.mem.readInt(u16, rom[offset..][0..2], .little),
+        4 => std.mem.readInt(u32, rom[offset..][0..4], .little),
+        else => return null,
+    };
+    const v = code.value;
+    return switch (code.op) {
+        .eq => old == v,
+        .ne => old != v,
+        .gt => old > v,
+        .lt => old < v,
+        .ge => old >= v,
+        .le => old <= v,
+        .bits => old & v != 0,
+        .signed_lt => signed(old, code.width) < signed(v, code.width),
+        .signed_gt => signed(old, code.width) > signed(v, code.width),
+        else => null,
+    };
+}
+
+fn isCondition(op: Op) bool {
+    return switch (op) {
+        .eq, .ne, .gt, .lt, .le, .ge, .signed_lt, .signed_gt, .bits, .keys, .never => true,
+        else => false,
+    };
+}
+
 pub fn patchRom(self: *const Self, rom: []u8) void {
     if (self.pending != null or self.block != null) return;
-    for (self.codes[0..self.len]) |code| {
-        if (code.op != .patch) continue;
-        var pos: usize = code.address;
-        if (!self.gb) {
-            if (pos + @as(usize, code.width) > rom.len) continue;
-            switch (code.width) {
-                1 => rom[pos] = @truncate(code.value),
-                2 => std.mem.writeInt(u16, rom[pos..][0..2], @truncate(code.value), .little),
-                4 => std.mem.writeInt(u32, rom[pos..][0..4], code.value, .little),
-                else => {},
+    if (self.gb) {
+        for (self.codes[0..self.len]) |code| {
+            if (code.op != .patch) continue;
+            var pos: usize = code.address;
+            while (pos < rom.len) : (pos += 0x4000) {
+                if (code.compare == null or code.compare.? == rom[pos]) rom[pos] = @truncate(code.value);
+                if (code.address < 0x4000) break;
+            }
+        }
+        return;
+    }
+    // GBA: evaluate condition blocks statically when they read the ROM mirror.
+    // Conditions on RAM/IO/keys are runtime state and conservatively skip the
+    // whole conditional body instead of applying its patches unconditionally.
+    var pc: usize = 0;
+    while (pc < self.len) {
+        const code = self.codes[pc];
+        pc += 1;
+        if (isCondition(code.op)) {
+            const pass = romCondition(code, rom) orelse false;
+            if (code.block_span) {
+                if (!pass) pc += code.repeat;
+            } else if (!pass) {
+                for (0..code.repeat) |_| {
+                    while (pc < self.len and self.codes[pc].continuation) pc += 1;
+                    pc += 1;
+                }
             }
             continue;
         }
-        while (pos < rom.len) : (pos += 0x4000) {
-            if (code.compare == null or code.compare.? == rom[pos]) rom[pos] = @truncate(code.value);
-            if (code.address < 0x4000) break;
+        if (code.op == .jump) {
+            pc += code.repeat;
+            continue;
+        }
+        if (code.op != .patch) continue;
+        const pos: usize = code.address;
+        if (pos + @as(usize, code.width) > rom.len) continue;
+        switch (code.width) {
+            1 => rom[pos] = @truncate(code.value),
+            2 => std.mem.writeInt(u16, rom[pos..][0..2], @truncate(code.value), .little),
+            4 => std.mem.writeInt(u32, rom[pos..][0..4], code.value, .little),
+            else => {},
         }
     }
 }
@@ -733,6 +791,23 @@ pub fn apply(self: *const Self, core: *Core) void {
             result +%= code.increment;
         }
     }
+}
+
+test "GBA conditional ROM patches evaluate ROM conditions and skip runtime-dependent ones" {
+    var rom: [0x200]u8 = @splat(0);
+    rom[0x100] = 0xaa;
+    var set: Self = .{};
+    set.codes[0] = .{ .op = .eq, .address = 0x08000100, .value = 0xaa, .width = 1, .repeat = 1 };
+    set.codes[1] = .{ .op = .patch, .address = 0x100, .value = 0x42, .width = 1 };
+    set.codes[2] = .{ .op = .eq, .address = 0x02000000, .value = 0, .width = 1, .repeat = 1 };
+    set.codes[3] = .{ .op = .patch, .address = 0x101, .value = 0x99, .width = 1 };
+    set.len = 4;
+    set.patchRom(&rom);
+    try std.testing.expectEqual(@as(u8, 0x42), rom[0x100]);
+    try std.testing.expectEqual(@as(u8, 0x00), rom[0x101]); // RAM condition skipped its patch
+    rom[0x100] = 0xbb;
+    set.patchRom(&rom);
+    try std.testing.expectEqual(@as(u8, 0xbb), rom[0x100]); // condition false keeps byte
 }
 
 test "GB byte order and conditional bank patches" {
