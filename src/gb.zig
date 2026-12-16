@@ -38,6 +38,7 @@ pub const GbMbc = enum {
     m161,
     mbc3_rtc,
     mbc5_rumble,
+    mbc1m,
     wisdom_tree,
     pkjd,
     nt_old1,
@@ -325,6 +326,7 @@ pub noinline fn initWithModesIntoMbc(self: *Self, rom: []const u8, cgb_hw: bool,
             .m161 => .m161,
             .mbc3_rtc => .mbc3_rtc,
             .mbc5_rumble => .mbc5_rumble,
+            .mbc1m => .mbc1m,
             else => unreachable,
         };
     } else {

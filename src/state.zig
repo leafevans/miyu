@@ -345,7 +345,7 @@ fn fields(io: anytype, ptr: anytype) !void {
                 if (comptime T == GB and std.mem.eql(u8, name, "flash")) continue;
                 if (comptime T == GB and (std.mem.eql(u8, name, "rom") or std.mem.eql(u8, name, "firmware"))) continue;
                 // DMG tint is a host presentation option, not guest state.
-                if (comptime T == GBVideo and std.mem.eql(u8, name, "dmg_palette")) continue;
+                if (comptime T == GBVideo and (std.mem.eql(u8, name, "dmg_palette") or std.mem.eql(u8, name, "sgb_border"))) continue;
                 if (comptime T == Audio and std.mem.eql(u8, name, "samples")) continue;
                 if (comptime T == GB and std.mem.eql(u8, name, "boot")) {
                     var mapped = if (writing) ptr.boot != null else false;

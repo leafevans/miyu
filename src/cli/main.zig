@@ -1,13 +1,33 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Headless CLI: parse options, prepare cartridge images, run a fixed number of
-//! frames, then write snapshots, battery data or a PPM frame.
+//! Headless CLI: parse options, prep cartridge images, run a fixed frame count,
+//! then write snapshots, battery data, or a PPM frame.
 //!
-//! Paths are borrowed from the argument arena. The core lives on the heap since
-//! a machine embeds several hundred kilobytes of RAM.
+//! Paths are borrowed from the arg arena. The core lives on the heap since a
+//! machine embeds several hundred KiB of RAM.
 const std = @import("std");
 const miyu = @import("miyu");
 const Options = @import("options.zig").Options;
 const persistence = @import("persistence.zig");
+
+// Maps GBX mapper metadata onto the GB mapper override table. Special boards take
+// rumble/timer behavior from the GBX flags; unknown ids leave header detection as-is.
+fn gbxMapper(meta: miyu.Gbx.Meta) ?miyu.Core.GbMbc {
+    return switch (meta.mapper) {
+        .rom => .none,
+        .mbc1 => .mbc1,
+        .mbc2 => .mbc2,
+        .mbc3 => if (meta.timer) .mbc3_rtc else .mbc3,
+        .mbc5 => if (meta.rumble) .mbc5_rumble else .mbc5,
+        .mbc7 => .mbc7,
+        .mbc1m => .mbc1m,
+        .mmm01 => .mmm01,
+        .camera => .camera,
+        .huc1 => .huc1,
+        .huc3 => .huc3,
+        .tama5 => .tama5,
+        .unknown => null,
+    };
+}
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
@@ -41,7 +61,15 @@ pub fn main(init: std.process.Init) !void {
     const replay = input != null;
     const cwd = std.Io.Dir.cwd();
     const source = try cwd.readFileAlloc(init.io, opts.rom_path, arena, .limited(64 * 1024 * 1024 + 1));
-    const rom = if (patch_path) |path| try miyu.Patch.apply(arena, source, try cwd.readFileAlloc(init.io, path, arena, .limited(64 * 1024 * 1024))) else source;
+    // GBX images carry a 64-byte metadata footer after the ROM. Strip it before
+    // header/model detection and patching; plain GB images raise NotGbx and pass
+    // through unchanged, while an invalid footer is a hard error.
+    const gbx_meta: ?miyu.Gbx.Meta = miyu.Gbx.parse(source) catch |err| switch (err) {
+        error.NotGbx => null,
+        error.InvalidGbx => return err,
+    };
+    const rom_image = if (gbx_meta) |meta| meta.romBytes(source) else source;
+    const rom = if (patch_path) |path| try miyu.Patch.apply(arena, rom_image, try cwd.readFileAlloc(init.io, path, arena, .limited(64 * 1024 * 1024))) else rom_image;
     // The override INI is parsed once before construction: a GB section may
     // pick the model and the `mbc` mapper override, and `applyGba`/`applyGb` run
     // right after init, before save/RTC loading and `--save-kind`.
@@ -79,15 +107,16 @@ pub fn main(init: std.process.Init) !void {
     // ignores GB sections; an explicit GBA mapper still fails in the core.
     const gb_mbc: ?miyu.Core.GbMbc = if (model == .gba or mapper != null)
         null
-    else if (config_opt) |*config|
-        config.gbMbcOverride(rom)
-    else
-        null;
+    else if (config_opt) |*config| config.gbMbcOverride(rom) orelse (if (gbx_meta) |meta| gbxMapper(meta) else null) else if (gbx_meta) |meta| gbxMapper(meta) else null;
     if (bios_image) |image| {
         const known = try miyu.knownFirmware(model, image);
         std.debug.print("BIOS: {s}\n", .{if (known) "known" else "custom"});
         try core.bootIntoWithMbc(model, rom, image, mapper, gb_mbc);
     } else try core.initIntoWithMbc(model, rom, mapper, gb_mbc);
+    if (gbx_meta) |meta| {
+        if (core.* == .gb and meta.ram_size > 0 and meta.ram_size <= core.gb.bus.sram.len)
+            core.gb.bus.ram_size = @intCast(meta.ram_size);
+    }
     if (core.* == .gb and core.gb.bus.flashSize() != 0) {
         // MBC6 keeps its 1 MiB flash off the machine; the CLI owns the buffer.
         const flash = try arena.create([0x100000]u8);

@@ -23,6 +23,9 @@ pub const GameBoyPlayer = core.GameBoyPlayer;
 /// Named DMG palette presets and a case-insensitive lookup.
 pub const dmgPresets = core.dmgPresets;
 pub const dmgPaletteByName = core.dmgPaletteByName;
+/// All 48 built-in GB color presets (4 uniform DMG + 44 GBC/SGB).
+pub const GbColorPresets = core.GbColorPresets;
+pub const gbColorPresetByName = core.gbColorPresetByName;
 /// Model at construction: `auto` (header-based GB/GBC/SGB choice), `gb`, `gbc`,
 /// `gbc_auto` (CGB hardware following the cart's CGB flag), `sgb` (DMG + Super
 /// Game Boy ICD2) or `gba`.
@@ -69,6 +72,8 @@ pub const Input = @import("features/input.zig");
 pub const Slots = @import("features/slots.zig");
 /// IPS, UPS and BPS ROM patches applied before construction.
 pub const Patch = @import("format/patch.zig");
+/// GBX v1.0 cartridge metadata footer reader.
+pub const Gbx = @import("format/gbx.zig");
 /// Registers, memory inspection, breakpoints and tracing.
 pub const Debugger = @import("debugger/debug.zig");
 /// Two-machine GB/GBC or GBA link cable.
@@ -113,6 +118,7 @@ test {
     _ = Input;
     _ = Slots;
     _ = Patch;
+    _ = Gbx;
     _ = Debugger;
     _ = Link;
     _ = Search;

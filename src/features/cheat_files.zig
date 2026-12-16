@@ -34,9 +34,9 @@ pub const Info = struct {
     total_codes: usize = 0,
 };
 
-/// Bounded collection of named, independently toggleable cheat sets. Each set
-/// owns a decoded `Cheats` snapshot with cipher/state inherited from preceding
-/// sets, so enabling or disabling a set does not change decoding.
+/// Bounded set of named, independently toggleable cheat sets. Each owns a decoded
+/// `Cheats` snapshot with cipher/state inherited from earlier sets, so toggling a
+/// set never changes decoding.
 pub const Library = struct {
     allocator: std.mem.Allocator = std.heap.page_allocator,
     kind: Kind = .text,
@@ -52,7 +52,7 @@ pub const Library = struct {
         self.sets = &.{};
     }
 
-    /// Parses `text`, replacing the library only if the whole file succeeds.
+    /// Parses `text`, replacing the library only if the whole file parses.
     pub fn load(self: *Library, text: []const u8) !Info {
         const next = try parse(self.allocator, text);
         self.deinit();
@@ -84,8 +84,7 @@ pub const Library = struct {
         self.sets[index].enabled = enabled;
     }
 
-    /// Enables or disables every set whose name equals `name`; returns how
-    /// many sets matched (zero means the name was not found).
+    /// Enables/disables every set named `name`; returns match count (0 = not found).
     pub fn setEnabledByName(self: *Library, name: []const u8, enabled: bool) usize {
         var matched: usize = 0;
         for (self.sets) |*set| {
@@ -101,24 +100,22 @@ pub const Library = struct {
         for (self.sets) |*set| set.enabled = enabled;
     }
 
-    /// Applies every enabled set in file order. Sets are independent snapshots;
-    /// disabled sets are skipped entirely.
+    /// Applies every enabled set in file order; disabled sets are skipped.
     pub fn apply(self: *const Library, core: *Core) void {
         for (self.sets) |*set| {
             if (set.enabled) set.cheats.apply(core);
         }
     }
 
-    /// Applies static ROM patches from every enabled set to a caller-owned ROM
-    /// before `Core.init`.
+    /// Applies static ROM patches from every enabled set to a caller-owned ROM before `Core.init`.
     pub fn patchRom(self: *const Library, rom: []u8) void {
         for (self.sets) |*set| {
             if (set.enabled) set.cheats.patchRom(rom);
         }
     }
 
-    /// Atomically merges all enabled decoded sets into `out`. On overflow or
-    /// platform mismatch `out` keeps its previous contents.
+    /// Merges all enabled decoded sets into `out` atomically. On overflow or platform
+    /// mismatch, `out` keeps its previous contents.
     pub fn toCheats(self: *const Library, out: *Cheats) !void {
         var merged: Cheats = .{};
         for (self.sets) |*set| {
@@ -365,10 +362,9 @@ fn parseBool(raw: []const u8) !bool {
     return error.MalformedLibretro;
 }
 
-/// EZ Flash CHT: `[name]` sections followed by `ON=address,byte,...;...` or
-/// `OFF=...`. Addresses below 0x40000 map into EWRAM, others into IWRAM. `ON`
-/// entries start enabled; other prefixes are named `section: prefix` and start
-/// disabled. `[GameInfo]` ends the cheat list.
+/// EZ Flash CHT: `[name]` sections, then `ON=addr,byte,...;...` or `OFF=...`.
+/// Addresses below 0x40000 map to EWRAM, others to IWRAM. `ON` starts enabled;
+/// other prefixes become `section: prefix`, starting disabled. `[GameInfo]` ends the list.
 fn parseEzFlash(allocator: std.mem.Allocator, list: *std.ArrayList(Set), text: []const u8) !void {
     var tokens = std.mem.tokenizeAny(u8, text, "\r\n");
     var section: []const u8 = "";

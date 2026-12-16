@@ -32,6 +32,12 @@ pub const BattleChip = @import("gba/battlechip.zig").BattleChip;
 pub const GameBoyPlayer = @import("gba/gameboyplayer.zig").GameBoyPlayer;
 /// Named DMG palette presets and lookup, shared by embedders and the CLI.
 pub const dmgPresets = @import("gb/video.zig").dmg_presets;
+/// All 48 built-in GB color presets (four uniform DMG tints + 44 GBC/SGB).
+pub const GbColorPresets = @import("gb/color_presets.zig");
+/// One 12-shade GB color preset and its BGR555 colors.
+pub const GbColorPreset = GbColorPresets.Preset;
+/// Looks up a built-in 12-shade GB preset by name (case-insensitive).
+pub const gbColorPresetByName = GbColorPresets.byName;
 pub const dmgPaletteByName = @import("gb/video.zig").dmgPaletteByName;
 
 /// Machine model at construction: `auto` picks the Game Boy family from the
@@ -354,7 +360,7 @@ pub const Core = union(enum) {
     /// contents change every step.
     pub fn frame(self: *const Core) Frame {
         return switch (self.*) {
-            .gb => |*m| if (m.bus.video.sgb.enabled)
+            .gb => |*m| if (m.bus.video.sgb.enabled and m.bus.video.sgb_border)
                 .{ .width = 256, .height = 224, .pixels = &m.bus.video.sgb.frame }
             else
                 .{ .width = 160, .height = 144, .pixels = &m.bus.video.pixels },
@@ -835,6 +841,14 @@ pub const Core = union(enum) {
         if (self.* == .gba) self.gba.bus.sio.gbp = null;
     }
 
+    /// Shows or hides the Super Game Boy border for SGB frames. Disabling it
+    /// makes `frame()` report the 160x144 Game Boy window; border rendering
+    /// state is still maintained so re-enabling is immediate. Host-local and
+    /// not serialized. Non-GB models ignore the call.
+    pub fn setSgbBorder(self: *Core, enabled: bool) void {
+        if (self.* == .gb) self.gb.bus.video.sgb_border = enabled;
+    }
+
     /// Selects independent BG/OBJ palettes (per-title colorization overrides).
     /// Host presentation setting.
     pub fn setDmgColors(self: *Core, colors: DmgColors) !void {
@@ -842,6 +856,14 @@ pub const Core = union(enum) {
             .gb => |*machine| machine.bus.video.dmg_palette = colors,
             .gba => return error.InvalidModel,
         }
+    }
+
+    /// Selects one of the 48 built-in GB color presets (uniform DMG tints or
+    /// the 44 GBC/SGB 12-shade sets) by case-insensitive name. Host presentation
+    /// setting; errors: `InvalidPalette`, `InvalidModel` on GBA.
+    pub fn setDmgColorsByName(self: *Core, name: []const u8) !void {
+        const preset = GbColorPresets.byName(name) orelse return error.InvalidPalette;
+        try self.setDmgColors(preset.colors);
     }
 };
 
@@ -1169,6 +1191,28 @@ test "runtime save width probes keep loaded bytes across grow and shrink" {
     try core.writeSave(flash, 0);
     try std.testing.expectEqualSlices(u8, &raw64, flash[0..65536]);
     try std.testing.expect(std.mem.allEqual(u8, flash[65536..], 0xff));
+}
+
+test "SGB border toggle selects a 160x144 window; built-in color presets apply 12 shades" {
+    const a = std.testing.allocator;
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    var rom: [0x8000]u8 = @splat(0);
+    try initTestCore(core, .sgb, &rom);
+    try std.testing.expect(core.gb.bus.video.sgb.enabled);
+    try std.testing.expectEqual(@as(usize, 256), core.frame().width);
+    try std.testing.expectEqual(@as(usize, 224), core.frame().height);
+    core.setSgbBorder(false);
+    try std.testing.expectEqual(@as(usize, 160), core.frame().width);
+    try std.testing.expectEqual(@as(usize, 144), core.frame().height);
+    try std.testing.expect(core.frame().pixels.ptr == &core.gb.bus.video.pixels);
+    core.setSgbBorder(true);
+    try std.testing.expectEqual(@as(usize, 256), core.frame().width);
+    const preset = GbColorPresets.byName("GBC Red \u{2191}A").?;
+    try core.setDmgColorsByName("gbc red \u{2191}a");
+    try std.testing.expectEqual(preset.colors, core.gb.bus.video.dmg_palette);
+    try std.testing.expectEqual(@as(u16, 0x36be), GbColorPresets.byName("SGB 4-A").?.colors[0]);
+    try std.testing.expectError(error.InvalidPalette, core.setDmgColorsByName("no such palette"));
 }
 
 test "setTiltNormalized drives GBA and MBC7 raw sensors" {

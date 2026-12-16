@@ -7,7 +7,7 @@ Miyu is split into a hardware layer, host-facing features, and thin command-line
 | Path | Responsibility |
 | --- | --- |
 | `src/core.zig`, `src/root.zig` | `miyu-core` machine union/snapshot facade; `miyu` package re-exports the optional features. |
-| `src/gb.zig`, `src/gb/` | GB/GBC bus facade and PPU, timer, serial, DMA, RTC, SGB blocks. |
+| `src/gb.zig`, `src/gb/` | GB/GBC bus facade and PPU, timer, serial, DMA, RTC, SGB blocks; `gb/color_presets.zig` holds the 48 built-in 12-shade color presets. |
 | `src/gba.zig`, `src/gba/` | GBA bus facade and peripheral blocks: BIOS HLE, DMA, timers, SIO, save hardware, audio, RTC, idle-loop policy, e-Reader card/scanner, video and `video/` compositors. `register_map.zig` holds the shared MMIO offsets and scanline geometry constants. |
 | `src/gba/cartridge/` | GBA cartridge implementations: VFame, 64 MiB multicart bank window, Matrix Memory remapping and the AGB Print ROM-tail ring. |
 | `src/cartridge/` | Mapper tables, header-CRC clock/huC3 helpers and cartridge devices: camera, GPIO sensors, MBC7 and printer. |
@@ -17,7 +17,7 @@ Miyu is split into a hardware layer, host-facing features, and thin command-line
 | `src/media/` | WAV audio and uncompressed AVI video recorders. |
 | `src/script/` | Optional Lua 5.4 host (`host.zig`), raw memory domains (`memory.zig`), embedded Lua preludes (`callbacks.lua`, `stdlib.lua`), and the translated C-header shim (`lua_c.h`). |
 | `src/features/` | Stateful host features built on `Core`: config, sessions, slots, rewind, cheats/cheat files, cipher tables (`cheat_crypto.zig`), input, link/multiplayer and search. |
-| `src/format/`, `src/state.zig` | File formats (patches, save exchange), the versioned snapshot wire format, and RTC battery trailer layouts in `gba/rtc.zig`/`gb/rtc.zig`. |
+| `src/format/`, `src/state.zig` | File formats (patches, save exchange, `gbx.zig` GBX v1.0 metadata footer), the versioned snapshot wire format, and RTC battery trailer layouts in `gba/rtc.zig`/`gb/rtc.zig`. |
 | `src/cli/` | Headless argument parsing, persistence helpers, regression/benchmark runners. |
 | `src/tests/` | Cross-module regression tests that need the public package entry (`integration.zig`, GBA probes in `gba_checks.zig`, devices, video and replay tests). |
 | `vendor/lua/` | Unmodified official Lua 5.4.8 sources used only by the `miyu` module, never by `miyu-core`. |

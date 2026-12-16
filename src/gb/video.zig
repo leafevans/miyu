@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-//! GB/GBC PPU with a pixel FIFO and per-dot LCD timing: owns VRAM, OAM, CGB
-//! palette RAM and the 160x144 BGR555 framebuffer. `tick` advances base-clock
-//! dots and returns pending VBlank/STAT IRQ bits.
+//! GB/GBC PPU with a pixel FIFO and per-dot LCD timing: owns VRAM, OAM, CGB palette
+//! RAM and the 160x144 BGR555 framebuffer. `tick` advances base-clock dots and returns
+//! pending VBlank/STAT IRQ bits.
 const Self = @This();
 const std = @import("std");
 const Sgb = @import("sgb.zig").Sgb;
@@ -16,13 +16,12 @@ pub const DmgColors = [12]u16;
 pub fn expandDmgPalette(colors: DmgPalette) DmgColors {
     return colors ++ colors ++ colors;
 }
-/// Grayscale output used unless the host selects another tint.
+/// Grayscale output unless the host selects another tint.
 pub const default_dmg_palette: DmgPalette = .{ 0x7fff, 0x56b5, 0x294a, 0 };
 pub const default_dmg_colors: DmgColors = expandDmgPalette(default_dmg_palette);
 /// A named DMG color preset and its BGR555 shades.
 pub const PalettePreset = struct { name: []const u8, colors: DmgPalette };
-/// DMG presets tint DMG output only; CGB palette RAM and SGB palette packets
-/// stay authoritative.
+/// DMG presets tint DMG output only; CGB palette RAM and SGB packets stay authoritative.
 pub const dmg_presets = [_]PalettePreset{
     .{ .name = "Grayscale", .colors = .{ 0x7fff, 0x56b5, 0x294a, 0x0000 } },
     .{ .name = "DMG Green", .colors = .{ 0x2691, 0x19a9, 0x1105, 0x04a3 } },
@@ -39,13 +38,17 @@ pub fn dmgPaletteByName(name: []const u8) ?DmgPalette {
 }
 
 cgb: bool = false,
-/// True on CGB hardware even when `cgb` (CGB mode) is off. A DMG-only cart in
-/// compat mode keeps CGB-only register behavior: VBK reads back bank 0, and
-/// BGPI/OBPI stay accessible with bit 6 reading as one.
+/// True on CGB hardware even when `cgb` (CGB mode) is off. A DMG-only cart in compat
+/// mode keeps CGB-only register behavior: VBK reads back bank 0, BGPI/OBPI stay
+/// accessible with bit 6 reading as one.
 cgb_hw: bool = false,
-/// DMG color set: host-selected tint or per-title override. Presentation
-/// option, not guest state, but snapshots preserve the live value.
+/// DMG color set: host tint or per-title override. Presentation option, not guest
+/// state, but snapshots preserve the live value.
 dmg_palette: DmgColors = default_dmg_colors,
+/// Host toggle for SGB border output. When false an SGB machine reports the 160x144
+/// Game Boy window instead of the 256x224 bordered frame; the border framebuffer
+/// still updates. Host-local (not snapshotted).
+sgb_border: bool = true,
 /// BGR555 framebuffer, 160x144, red in bits 0-4.
 pixels: [160 * 144]u16 = @splat(0x7fff),
 /// Two 8 KiB VRAM banks; DMG uses bank 0 only.
@@ -79,7 +82,7 @@ dot: u16 = 0,
 mode: u8 = 2,
 /// DMG startup quirk: the first line starts four dots in and reports mode 0.
 startup: bool = false,
-/// Dot where mode 3 ended, used to delay the DMG mode-0 report by one dot.
+/// Dot where mode 3 ended; delays the DMG mode-0 report by one dot.
 hblank: u16 = 0,
 /// Pixels emitted so far on the current line.
 x: u8 = 0,
