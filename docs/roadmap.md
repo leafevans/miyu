@@ -101,7 +101,7 @@ This page records what Miyu has built and what remains, ordered as a sequence of
 
 **Next, in order (M6):**
 1. Execution hooks for GSA/AR-style breakpoint codes, conditional ROM patches and per-set runtime toggling in the CLI.
-2. GB cheat file parsing for `.cheats`/libretro is implemented (auto-detected Game Genie/GameShark/CodeBreaker/VBA) and CLI `--cheats` accepts GB targets with pre-init Game Genie ROM patching; EZ Flash GBK→UTF-8 name conversion and sidecar autoload remain.
+2. GB cheat file parsing for `.cheats`/libretro is implemented (auto-detected Game Genie/GameShark/CodeBreaker/VBA) and CLI `--cheats` accepts GB targets with pre-init Game Genie ROM patching; EZ Flash GBK→UTF-8 name conversion is implemented (embedded CP936 table, U+FFFD on invalid bytes); sidecar autoload remains.
 3. Search: strings, guess, alignment and block selection, plus CLI and Lua exposure.
 
 ## Config, logging and overrides

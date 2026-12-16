@@ -363,11 +363,55 @@ fn parseBool(raw: []const u8) !bool {
     return error.MalformedLibretro;
 }
 
+const gbk_table = @embedFile("gbk_table.bin");
+
+/// Converts an EZ Flash CHT name from GBK/CP936 to UTF-8. Invalid or
+/// truncated double-byte sequences become U+FFFD. ASCII passes unchanged.
+fn gbkToUtf8(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var i: usize = 0;
+    while (i < input.len) {
+        const c = input[i];
+        if (c < 0x80) {
+            try out.append(allocator, c);
+            i += 1;
+            continue;
+        }
+        var cp: u16 = 0;
+        if (c >= 0x81 and c <= 0xfe and i + 1 < input.len) {
+            const trail = input[i + 1];
+            if (trail >= 0x40 and trail <= 0xfe and trail != 0x7f) {
+                const col: usize = trail - (if (trail < 0x7f) @as(u8, 0x40) else 0x41);
+                const idx = ((@as(usize, c - 0x81) * 190) + col) * 2;
+                cp = std.mem.readInt(u16, gbk_table[idx..][0..2], .little);
+                if (cp != 0) {
+                    i += 2;
+                    if (cp < 0x800) {
+                        try out.append(allocator, 0xc0 | @as(u8, @intCast(cp >> 6)));
+                        try out.append(allocator, 0x80 | @as(u8, @intCast(cp & 0x3f)));
+                    } else {
+                        try out.append(allocator, 0xe0 | @as(u8, @intCast(cp >> 12)));
+                        try out.append(allocator, 0x80 | @as(u8, @intCast((cp >> 6) & 0x3f)));
+                        try out.append(allocator, 0x80 | @as(u8, @intCast(cp & 0x3f)));
+                    }
+                    continue;
+                }
+            }
+        }
+        try out.appendSlice(allocator, "\xef\xbf\xbd");
+        i += 1;
+    }
+    return out.toOwnedSlice(allocator);
+}
+
 /// EZ Flash CHT: `[name]` sections, then `ON=addr,byte,...;...` or `OFF=...`.
-/// Addresses below 0x40000 map to EWRAM, others to IWRAM. `ON` starts enabled;
+/// Addresses < 0x40000 map to EWRAM, others to IWRAM. `ON` starts enabled;
 /// other prefixes become `section: prefix`, starting disabled. `[GameInfo]` ends the list.
 fn parseEzFlash(allocator: std.mem.Allocator, list: *std.ArrayList(Set), text: []const u8) !void {
     var tokens = std.mem.tokenizeAny(u8, text, "\r\n");
+    var section_buf: std.ArrayList(u8) = .empty;
+    defer section_buf.deinit(allocator);
     var section: []const u8 = "";
     while (tokens.next()) |raw| {
         const line = std.mem.trim(u8, raw, " \t");
@@ -376,7 +420,11 @@ fn parseEzFlash(allocator: std.mem.Allocator, list: *std.ArrayList(Set), text: [
             const end = std.mem.indexOfScalar(u8, line, ']') orelse return error.MalformedEzFlash;
             const name = std.mem.trim(u8, line[1..end], " \t");
             if (std.mem.eql(u8, name, "GameInfo")) break;
-            section = name;
+            const utf8 = try gbkToUtf8(allocator, name);
+            defer allocator.free(utf8);
+            section_buf.clearRetainingCapacity();
+            try section_buf.appendSlice(allocator, utf8);
+            section = section_buf.items;
             continue;
         }
         const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
@@ -640,6 +688,17 @@ test "libretro .cht malformed and unsupported input fails clearly" {
     try std.testing.expectError(error.MalformedLibretro, lib.load("cheats = 1\ncheat0_enable = maybe\n"));
     try std.testing.expectError(error.TooManySets, lib.load("cheats = 1001\n"));
     try std.testing.expectError(error.MalformedLibretro, lib.load("cheats = nope\n"));
+}
+
+test "EZ Flash CHT GBK section names convert to UTF-8 with replacement on invalid bytes" {
+    const a = std.testing.allocator;
+    // CP936 for 金钱 is BD F0 C7 AE. The second name ends in a truncated lead.
+    var lib = try parse(a, "[\xbd\xf0\xc7\xae]\r\nON=000000,01;\r\n[Bad\x81]\r\nON=000001,02;\r\n[GameInfo]\r\n");
+    defer lib.deinit();
+    try std.testing.expectEqual(Kind.ezflash, lib.kind);
+    try std.testing.expectEqualStrings("\xe9\x87\x91\xe9\x92\xb1", lib.sets[0].name);
+    try std.testing.expectEqualStrings("Bad\xef\xbf\xbd", lib.sets[1].name);
+    try std.testing.expect(lib.sets[0].cheats.len == 1 and lib.sets[1].cheats.len == 1);
 }
 
 test "EZ Flash CHT sections, address mapping and GameInfo stop" {
