@@ -6,6 +6,7 @@ Changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ### Added
 
+- Add minimal S-APU PCM mixing: the GB bus derives a square-wave sample from the existing SOUND envelope (`gain`, pitch/volume, mute) into `Audio.sgb_mix` before the GB high-pass filters; both stereo channels receive it, GBA path is unchanged. Phase/mix fields are transient (excluded from snapshots). Adds mixer injection and tick tests.
 - Implement SGB per-scanline transfer capture: `Sgb.noteScanline` freezes each visible row into `captured_lines` with a per-row `captured_mask` while the second post-command frame renders (PPU hook when a line reaches x=160); `captureTransfer` prefers captured rows and keeps the legacy `screen_indices` fallback for directly-driven tests. Snapshot v32 persists the new buffers. Adds a per-row freeze test.
 - Add HuC3 buzzer observability: `ClockMapper.buzzerTone()`/`Core.huc3BuzzerTone()` return the selected tone (0..3) while the speaker-enable nibble is 1 and null otherwise, without adding snapshot fields. Adds nibble/tone tests.
 - Align MBC3 RTC latch writes with the reference level state machine: the first write of 1 latches without a prior 0, repeated 1 or unrelated values while latched are ignored, and writing 0 releases the snapshot to live registers; writes to held clocks update live state only. Adds latch test coverage.

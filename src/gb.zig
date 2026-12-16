@@ -227,6 +227,8 @@ cart_bus_decay: u8 = 4,
 sram: [0x20000]u8 = @splat(0xff),
 /// Optional caller-owned flash buffer for MBC6; null when unattached.
 flash: ?*[maps.flash_size]u8 = null,
+/// Host-local SGB S-APU PCM oscillator phase; transient, excluded from snapshots.
+sgb_phase: u32 = 0,
 /// 32 KiB work RAM in eight 4 KiB banks; SVBK selects the D000-DFFF bank
 /// (0 maps bank 1).
 wram: [0x8000]u8 = @splat(0),
@@ -979,10 +981,34 @@ pub fn tick(self: *Self, cycles: u8) void {
     self.tickBase(dots, old_div, cycles);
 }
 
+fn updateSgbPcm(self: *Self, dots: u8) void {
+    if (!self.video.sgb.enabled) {
+        self.audio.sgb_mix = 0;
+        return;
+    }
+    const snd = self.video.sgb.sound;
+    const gain = snd.gain();
+    const pitch = @max(snd.pitch_a, snd.pitch_b);
+    const freq: u32 = switch (pitch) {
+        0 => 2048,
+        1 => 1024,
+        2 => 512,
+        else => 0,
+    };
+    if (gain == 0 or snd.mute or freq == 0) {
+        self.audio.sgb_mix = 0;
+        return;
+    }
+    self.sgb_phase +%= @as(u32, dots) * freq * 1024;
+    const amp: i32 = @as(i32, gain) * 256;
+    self.audio.sgb_mix = if (self.sgb_phase & 0x80000000 != 0) amp else -amp;
+}
+
 fn tickBase(self: *Self, dots: u8, old_div: u16, advance: u16) void {
-    // Split the audio tick at a DIV falling edge so the PSG frame sequencer
-    // clocks at the exact half-dot. Edges are 8192 dots apart (16384 in double
-    // speed), so at most one fits per bus tick.
+    self.updateSgbPcm(dots);
+    // Split the audio tick at a DIV falling edge so the frame sequencer clocks
+    // on the exact half-dot. Edges are 8192 dots apart (16384 in double speed),
+    // so ≤1 per bus tick.
     const speed_bit = self.speed();
     const period: u16 = @as(u16, 0x2000) << speed_bit;
     const total_units: u32 = @as(u32, dots) * 2;

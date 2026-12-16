@@ -149,6 +149,8 @@ lfsr: u16 = 0x7fff,
 noise_sum: i32 = 0,
 /// LFSR steps accumulated into `noise_sum` since the last average.
 noise_count: u32 = 0,
+/// Current host-derived SGB S-APU PCM sample injected before the high-pass filters.
+sgb_mix: i32 = 0,
 /// Absolute half-dot timestamp (wrapping).
 now: u32 = 0,
 /// Last frame-sequencer step executed (0-7).
@@ -843,8 +845,8 @@ inline fn mixValue(self: *Self, left: i32, right: i32, gba: ?*const Gba) [2]i16 
         // keeps running with every DAC disconnected: the −bias input still
         // drifts the capacitors, as on the reference.
         const bias: i32 = 8 * 8 * 12;
-        l = left +| self.highPass(0, l - bias * (1 + ((gain >> 4) & 7)));
-        r = right +| self.highPass(1, r - bias * (1 + (gain & 7)));
+        l = left +| self.sgb_mix +| self.highPass(0, l - bias * (1 + ((gain >> 4) & 7)));
+        r = right +| self.sgb_mix +| self.highPass(1, r - bias * (1 + (gain & 7)));
     }
     return .{
         @intCast(std.math.clamp(l, -32768, 32767)),
@@ -1027,6 +1029,16 @@ test "DMG step response decays over one millisecond at the output rate" {
     const remaining = apu.highPass(0, 10000);
     try expect(remaining >= 7120 and remaining <= 7170);
     try expectEqual(0, apu.highPass(1, 0));
+}
+
+test "SGB PCM contribution is injected into both audio channels" {
+    var plain: Self = .{};
+    var sgb: Self = .{};
+    sgb.sgb_mix = 2048;
+    plain.tick(88, 0, 0);
+    sgb.tick(88, 0, 0);
+    try expect(sgb.samples[0][0] != plain.samples[0][0]);
+    try expectEqual(sgb.samples[0][0], sgb.samples[0][1]);
 }
 
 test "DMG DAC bias decays through the high-pass filter" {

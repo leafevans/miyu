@@ -345,10 +345,10 @@ fn fields(io: anytype, ptr: anytype) !void {
             inline for (s.field_names) |name| {
                 // MBC6 flash is a borrowed, read-only cart image.
                 if (comptime T == GB and std.mem.eql(u8, name, "flash")) continue;
-                if (comptime T == GB and (std.mem.eql(u8, name, "rom") or std.mem.eql(u8, name, "firmware"))) continue;
+                if (comptime T == GB and (std.mem.eql(u8, name, "rom") or std.mem.eql(u8, name, "firmware") or std.mem.eql(u8, name, "sgb_phase"))) continue;
                 // DMG tint is a host presentation option, not guest state.
                 if (comptime T == GBVideo and (std.mem.eql(u8, name, "dmg_palette") or std.mem.eql(u8, name, "sgb_border"))) continue;
-                if (comptime T == Audio and std.mem.eql(u8, name, "samples")) continue;
+                if (comptime T == Audio and (std.mem.eql(u8, name, "samples") or std.mem.eql(u8, name, "sgb_mix"))) continue;
                 if (comptime T == GB and std.mem.eql(u8, name, "boot")) {
                     var mapped = if (writing) ptr.boot != null else false;
                     try fields(io, &mapped);
