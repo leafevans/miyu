@@ -202,8 +202,8 @@ test "parse --config as a source path" {
     try std.testing.expectEqualStrings("miyu.ini", opts.config_path.?);
     const conflict = [_][]const u8{ "miyu", "--config", "same.ini", "--save", "same.ini", "gba", "rom.gba" };
     try std.testing.expectError(error.ConflictingPaths, Options.parse(&conflict));
-    // `--config` is no longer GBA-only: GBA sections plus GB `[gb.override.*]`
-    // sections are parsed for every model, including auto selection.
+    // `--config` applies to every model, including auto selection: GBA sections
+    // plus GB `[gb.override.*]` sections are parsed.
     for ([_][]const u8{ "auto", "gb", "gbc", "gbc_auto", "sgb", "sgb2", "gba" }) |model| {
         const args_m = [_][]const u8{ "miyu", "--config", "miyu.ini", model, "rom.gb" };
         const parsed = try Options.parse(&args_m);

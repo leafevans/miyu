@@ -1,16 +1,13 @@
 # SPDX-License-Identifier: MPL-2.0
-"""Exercise third-party battery import/export in separate CLI processes."""
+"""Exercise battery container import/export in separate CLI processes."""
 
 import subprocess
-import tempfile
-from pathlib import Path
 
-from common import MIYU
+from common import MIYU, workspace_tempdir
 
 
 def main():
-    with tempfile.TemporaryDirectory() as folder:
-        root = Path(folder)
+    with workspace_tempdir("exchange-") as root:
         rom = root / "fixture.gba"
         image = bytearray(256)
         image[:4] = bytes.fromhex("fe ff ff ea")

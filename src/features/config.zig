@@ -14,8 +14,8 @@
 //! - `savetype`: SRAM, SRAM512, EEPROM, EEPROM512, FLASH512, FLASH1M, NONE or
 //!   AUTODETECT, mapped to `Core.SaveKind`.
 //! - `hardware`: decimal or `0x` hexadecimal hardware bitmask. RTC (1),
-//!   RUMBLE (2), LIGHT_SENSOR (4), GYRO (8), TILT (16) and EREADER (128) are
-//!   applied. GB_PLAYER (32), GB_PLAYER_DETECTION (64) and undefined bits are
+//!   RUMBLE (2), LIGHT_SENSOR (4), GYRO (8), TILT (16), GB_PLAYER (32),
+//!   GB_PLAYER_DETECTION (64) and EREADER (128) are applied. Undefined bits are
 //!   rejected with `error.UnsupportedHardware`, never approximated.
 //!   `HW_NO_OVERRIDE` (0x8000) suppresses hardware replacement entirely.
 //! - `idleLoop`: hexadecimal address applied as the GBA idle-loop override; an
@@ -23,14 +23,14 @@
 //!   automatic detection on). Reported through `ApplyResult.idle_loop_applied`.
 //!
 //! Recognized keys inside a GB override section:
-//! - `model`: `auto`, `dmg`, `gb`, `cgb`, `gbc`, `sgb` or `sgb2`
-//!   (case-insensitive). `.auto` keeps automatic selection. Known-but-
-//!   unsupported models (`mgb`, `agb`, `scgb`, `hgb`, `dmg0`, `cgb0`, `cgbe`)
-//!   fail with `error.UnsupportedModel`; any other value fails with
-//!   `error.InvalidConfigValue`. The model is informational: callers apply it
-//!   before construction and it never overrides an explicit CLI model.
+//! - `model`: `auto`, `dmg`/`gb`, `cgb`/`gbc`, `sgb`, `sgb2`, `mgb`, `agb`,
+//!   `scgb`, `dmg0`, `cgb0` or `cgbe` (case-insensitive). `.auto` keeps
+//!   automatic selection. `hgb` reports `error.UnsupportedModel`; any other
+//!   value fails with `error.InvalidConfigValue`. The model is informational:
+//!   callers apply it before construction and it never overrides an explicit
+//!   CLI model.
 //! - `pal[0]`..`pal[11]`: decimal or `0x` hexadecimal 24-bit RGB (0xRRGGBB).
-//!   The color is packed to 15-bit BGR555 the way the reference does:
+//!   The color is packed to 15-bit BGR555 as:
 //!   `((c & 0xF8) << 7) | ((c & 0xF800) >> 6) | ((c & 0xF80000) >> 19)`.
 //!   Writing `pal[i]` sets slot i, plus i+4 if i<8 and i+8 if i<4, so BG
 //!   entries propagate to OBJ palettes 0/1. Slots not written keep the default
@@ -40,7 +40,7 @@
 //!   `GbApplyResult.palette_applied` true and replaces the core's 12-color
 //!   palette via `Core.setDmgColors`.
 //! - `mbc`: decimal or `0x` hexadecimal u32 naming the cartridge mapper
-//!   override, mapped with the reference numeric table (`gbMbcFromValue`):
+//!   override, mapped with the shared numeric table (`gbMbcFromValue`):
 //!   0 NONE (`none`), 1 MBC1, 2 MBC2, 3 MBC3, 5 MBC5, 6 MBC6, 7 MBC7,
 //!   0x10 MMM01, 0x11 HuC1, 0x12 HuC3, 0x13 Pocket Camera, 0x14 TAMA5,
 //!   0x15 M161, 0x103 MBC3_RTC, 0x105 MBC5_RUMBLE, and the unlicensed ids
@@ -136,8 +136,8 @@ pub const Config = struct {
     ///
     /// Errors: `InvalidConfigEncoding` (non-UTF-8; a leading BOM is accepted),
     /// `InvalidConfigLine` (malformed line), `InvalidConfigValue` (recognized key,
-    /// bad value), `UnsupportedHardware` (hardware bits Miyu can't represent),
-    /// `UnsupportedModel` (known GB model name Miyu does not implement),
+    /// bad value), `UnsupportedHardware` (undefined hardware bits),
+    /// `UnsupportedModel` (recognised GB model name without a modeled revision),
     /// `UnsupportedMbc` (well-formed GB `mbc` number outside the supported table).
     /// Nothing leaked on error.
     pub noinline fn parse(allocator: std.mem.Allocator, text: []const u8) !Config {
@@ -483,15 +483,13 @@ const hw_gb_player_detection: u32 = 64;
 const hw_ereader: u32 = 128;
 const hw_no_override: u32 = 0x8000;
 const hw_supported: u32 = hw_rtc | hw_rumble | hw_light_sensor | hw_gyro | hw_tilt | hw_gb_player | hw_gb_player_detection | hw_ereader;
-const hw_unsupported: u32 = 0;
-const hw_known: u32 = hw_supported | hw_unsupported | hw_no_override;
+const hw_known: u32 = hw_supported | hw_no_override;
 
 // Returns null for `HW_NO_OVERRIDE`: no hardware replacement at all. An empty
 // `Hardware` is `hardware = 0`, which clears every flag.
 noinline fn parseHardware(value: []const u8) !?Hardware {
     const raw = try parseU32(value);
     if (raw & ~hw_known != 0) return error.UnsupportedHardware;
-    if (raw & hw_unsupported != 0) return error.UnsupportedHardware;
     if (raw & hw_no_override != 0) return null;
     return Hardware{
         .rtc = raw & hw_rtc != 0,
@@ -541,14 +539,14 @@ noinline fn parseU24(value: []const u8) !u32 {
     return raw;
 }
 
-// Reference packing: 0xRRGGBB -> BGR555 with red in bits 0..4, green in 5..9
-// and blue in 10..14 (matching `DmgColors`).
+// Packing: 0xRRGGBB -> BGR555 with red in bits 0..4, green in 5..9 and blue
+// in 10..14 (matching `DmgColors`).
 fn rgb24ToBgr555(rgb: u32) u16 {
     return @intCast(((rgb & 0xF8) << 7) | ((rgb & 0xF800) >> 6) | ((rgb & 0xF80000) >> 19));
 }
 
-// `pal[i]` sets slot i plus i+4 when i<8 and i+8 when i<4, mirroring the
-// reference per-index write: BG shades also fill OBJ palettes 0 and 1.
+// `pal[i]` sets slot i plus i+4 when i<8 and i+8 when i<4, so BG shades also
+// fill OBJ palettes 0 and 1.
 fn setDmgSlot(colors: *DmgColors, index: usize, color: u16) void {
     colors[index] = color;
     if (index < 8) colors[index + 4] = color;
@@ -568,16 +566,16 @@ fn parsePaletteKey(key: []const u8) !?usize {
     return index;
 }
 
-// `mbc` is the reference numeric mapper id (decimal or `0x` hex). Malformed
-// numbers are InvalidConfigValue from parseU32; well-formed ids outside the
-// supported table are UnsupportedMbc instead of being silently ignored.
+// `mbc` is a shared numeric mapper id (decimal or `0x` hex). Malformed numbers
+// are InvalidConfigValue from parseU32; well-formed ids outside the supported
+// table are UnsupportedMbc instead of being silently ignored.
 noinline fn parseGbMbc(value: []const u8) !GbMbc {
     return gbMbcFromValue(try parseU32(value)) orelse error.UnsupportedMbc;
 }
 
-// `model` maps supported names to the model used before construction. Names in
-// the reference's GB model set that Miyu doesn't implement are reported as
-// UnsupportedModel rather than approximated; anything else is malformed.
+// `model` maps supported names to the model used before construction. HGB is
+// the only recognised name without a modeled revision; it reports
+// UnsupportedModel rather than being approximated. Anything else is malformed.
 noinline fn parseGbModel(value: []const u8) !Model {
     const names = [_]struct { name: []const u8, model: Model }{
         .{ .name = "auto", .model = .auto },
@@ -1308,7 +1306,7 @@ test "gb override accepts revision models and rejects unknown names" {
     }
 }
 
-test "gb override palettes convert 24-bit RGB and expand per reference slots" {
+test "gb override palettes convert 24-bit RGB and expand to OBJ slots" {
     const a = testing.allocator;
     var rom = makeGbRom("MIYUPAL");
     const header = gbHeader(&rom, false);

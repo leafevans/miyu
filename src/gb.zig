@@ -305,8 +305,8 @@ fn headerRamSize(code: u8) usize {
     };
 }
 
-/// True when the cartridge type wires external RAM. Homebrew on RAM-capable
-/// boards may leave the RAM-size byte zero (e.g. blargg's tests write to A000).
+/// True when the cartridge type wires external RAM, even if the RAM-size header
+/// byte is zero (some homebrew still accesses A000-AFFF).
 pub fn typeHasRam(kind: u8) bool {
     return switch (kind) {
         0x02, 0x03, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x10, 0x12, 0x13, 0x1a, 0x1b, 0x1d, 0x1e, 0xfe, 0xff => true,
@@ -440,7 +440,7 @@ pub noinline fn initWithModesIntoMbc(self: *Self, rom: []const u8, cgb_hw: bool,
     }
     switch (mapper) {
         // Pocket Camera exposes cart RAM sized by the header, with an 8 KiB
-        // minimum (matching the reference when the header RAM byte is zero).
+        // minimum when the header RAM byte is zero.
         .camera => if (self.ram_size == 0) {
             self.ram_size = 0x2000;
         },
@@ -467,7 +467,7 @@ pub noinline fn initWithModesIntoMbc(self: *Self, rom: []const u8, cgb_hw: bool,
     if (!sgb) self.audio.voices[0].active = true;
     hw.initPostBoot(self, cgb_hw, cgb_mode);
     if (sgb) {
-        // SGB post-boot JOYP/DIV: first read after 33 NOPs sees 0xD9 (mooneye boot_div-S).
+        // SGB post-boot JOYP/DIV: the first read after 33 NOPs sees 0xD9.
         self.io[0] = 0x30;
         self.timer.divider = if (sgb2) 0xd84c else 0xd85c;
     }
@@ -621,12 +621,20 @@ fn select(self: *Self, addr: u16, v: u8) void {
     if (self.mapper == .plain) return;
     if (self.mapper == .mbc2) {
         if (addr < 0x4000) {
-            if (addr & 0x100 == 0) self.ram_enabled = v & 15 == 10 else self.rom_bank = @max(1, v & 15);
+            if (addr & 0x100 == 0) self.updateRamEnable(v & 0x0f) else self.rom_bank = @max(1, v & 15);
         }
         return;
     }
     switch (addr) {
-        0...0x1fff => self.ram_enabled = if (self.mapper == .huc1) v != 14 else v & 15 == 10,
+        0...0x1fff => switch (self.mapper) {
+            // MBC1/MBC5 ignore values other than 0x00/0x0A; MBC3 treats any
+            // non-0x0A write as disable.
+            .mbc1, .mbc1m => self.updateRamEnable(v & 0x0f),
+            .mbc5, .mbc5_rumble => self.updateRamEnable(v),
+            .mbc3, .mbc3_rtc => self.ram_enabled = v & 15 == 10,
+            .huc1 => self.ram_enabled = v != 14,
+            else => unreachable,
+        },
         0x2000...0x3fff => self.rom_bank = switch (self.mapper) {
             .mbc1 => @max(1, v & 31),
             .mbc1m => @max(1, v & 31) & 15,
@@ -645,6 +653,17 @@ fn select(self: *Self, addr: u16, v: u8) void {
         } else if (self.hasClock()) {
             self.rtc.latchWrite(v);
         },
+    }
+}
+
+/// MBC1/2/5 RAM-enable write: 0x00 clears the latch, 0x0A sets it, any
+/// other value leaves state untouched. Callers strip to decoder width
+/// (low nibble for MBC1/2, full byte for MBC5).
+fn updateRamEnable(self: *Self, value: u8) void {
+    if (value == 0) {
+        self.ram_enabled = false;
+    } else if (value == 0x0a) {
+        self.ram_enabled = true;
     }
 }
 
@@ -950,7 +969,7 @@ pub const Timed = struct {
     /// Reads through the bus after an idle cycle, landing the access at M-cycle end.
     pub fn read(t: *Timed, addr: u16) u8 {
         t.idle();
-        const value = if (t.pc) |pc| t.irq_bus.readAt(addr, pc.*) else t.irq_bus.read(addr);
+        const value = t.irq_bus.readAt(addr, if (t.pc) |pc| pc.* else null);
         // Also used for instruction fetches; the debugger filters those by
         // comparing this address with the CPU's live PC.
         hook.note(t.irq_bus, addr, 1, false, value);

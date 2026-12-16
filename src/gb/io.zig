@@ -30,11 +30,10 @@ pub const unk75_mask: u8 = 0x8f; // FF75: PCM12/34 latch bits, unused read 1
 
 /// Applies the post-boot I/O + HRAM image left by the boot ROM.
 ///
-/// DMG leaves IF=1 and the unused HDMA/SVBK defaults (0xFF/1). CGB also
-/// inits its exclusive regs + HRAM image: CGB mode sets DIV=0x2F with palette
-/// indices 0x80/0x00; DMG compat leaves DIV=0x26 with its phase (mooneye
-/// boot_div-cgbABCDE) and the boot ROM's faked 4-entry BG / 8-entry OBJ
-/// palette writes leave BGPI=0x88, OBPI=0x90.
+/// DMG leaves IF=1 and the unused HDMA/SVBK defaults (0xFF/1). CGB also installs
+/// its exclusive registers and HRAM: CGB mode has DIV=0x2F with palette
+/// indices 0x80/0x00; DMG compat has DIV=0x26 with its phase and BGPI=0x88 /
+/// OBPI=0x90 from the boot ROM's faked palette writes.
 pub fn initPostBoot(bus: anytype, cgb_hw: bool, cgb_mode: bool) void {
     bus.io[0x0f] = 1;
     bus.io[0x46] = 0xff;
@@ -59,8 +58,8 @@ pub fn initPostBoot(bus: anytype, cgb_hw: bool, cgb_mode: bool) void {
         bus.video.index[0] = 0x80;
         bus.video.index[1] = 0;
     } else {
-        // DMG compat: DIV=0x26 + phase (mooneye boot_div-cgbABCDE); faked
-        // 4-entry BG / 8-entry OBJ palette writes leave BGPI=0x88, OBPI=0x90.
+        // DMG compat: DIV=0x26 + phase; the boot ROM's faked 4-entry BG and
+        // 8-entry OBJ palette writes leave BGPI=0x88, OBPI=0x90.
         bus.timer.divider = 0x2674;
         bus.io[0x68] = 0x88;
         bus.io[0x6a] = 0x90;

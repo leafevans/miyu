@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Built-in GB color presets: four uniform DMG tints, then 44 non-DMG GBC/SGB presets
-//! (12 BGR555 shades: BG, OBJ0, OBJ1 palettes). Ported from the reference table; data only.
+//! Built-in GB color presets: four uniform DMG tints, then 44 non-DMG GBC/SGB
+//! presets (12 BGR555 shades: BG, OBJ0, OBJ1 palettes). Palette data only.
 const std = @import("std");
 
 pub const Preset = struct { name: []const u8, colors: [12]u16 };

@@ -88,15 +88,11 @@ pub const WavRecorder = @import("media/wav.zig").WavRecorder;
 pub const AviRecorder = @import("media/avi.zig").AviRecorder;
 /// Transport-agnostic GDB RSP stub and frame codec.
 pub const Gdb = @import("debugger/gdb.zig");
-/// Whether this build includes the optional Lua 5.4 scripting host.
-pub const scripting_enabled = build_options.lua;
 /// Lua scripting host (or a disabled stub for `-Dlua=false`).
 pub const Script = if (build_options.lua)
     @import("script/host.zig").Script
 else
     @import("script/disabled.zig").Script;
-/// Sample rate of Miyu's PCM output and WAV recordings.
-pub const wavSampleRate = @import("media/wav.zig").sample_rate;
 /// Cheat code parsing and per-frame application.
 pub const Cheats = @import("features/cheats.zig");
 /// `.cheats`, libretro `.cht` and EZ Flash CHT cheat-file parsing.

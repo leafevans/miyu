@@ -24,8 +24,6 @@ pub const ime = 0x208;
 /// DMA0 register block: SAD, DAD, CNT_L, CNT_H per channel, 12 bytes apart.
 pub const dma0 = 0x0b0;
 pub const dma_stride = 12;
-/// Control halfword offset within each DMA channel block.
-pub const dma_control = 10;
 
 /// CPU cycles per scanline (all lines, HBlank included).
 pub const cycles_per_line = 1232;

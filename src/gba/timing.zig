@@ -18,6 +18,10 @@ first: [3]u8 = @splat(5),
 seq: [3]u8 = .{ 3, 5, 9 },
 /// SRAM wait selected by WAITCNT bits 0-1.
 sram: u8 = 5,
+/// EWRAM wait states from the undocumented EXWAITCNT high byte: 16-bit
+/// accesses cost `wait + 1` clocks and 32-bit accesses `2 * wait + 2`,
+/// including the base clock. The reset default of 2 matches 3 and 6.
+ewram_wait: u8 = 2,
 prefetch: bool = false,
 
 /// Applies a write to WAITCNT: the SRAM and Game Pak 0-2 first and sequential
@@ -63,7 +67,7 @@ pub inline fn cost(t: *const Timing, addr: u32, width: u32, sequential: bool) u8
     const region = addr >> 24;
     const wide = width == 4;
     return switch (region) {
-        2 => if (wide) 6 else 3,
+        2 => if (wide) 2 * t.ewram_wait + 2 else t.ewram_wait + 1,
         5, 6 => if (wide) 2 else 1,
         8...13 => blk: {
             const i = (region - 8) / 2;
@@ -158,9 +162,9 @@ pub const Batch = struct {
     }
 };
 
-/// Timed bus view for the CPU only: charges wait states and pipeline refills,
-/// serves IO and open-bus reads, and carries cycles above 255 as timing debt.
-/// Bus internals, DMA and debugger reads use `*bus` untimed.
+/// Timed bus view for the CPU only: charges wait states and pipeline
+/// refills, serves IO and open-bus reads, carries cycles above 255 as
+/// timing debt. Bus internals, DMA and debugger reads use `*bus` untimed.
 pub fn View(comptime Bus: type) type {
     return struct {
         const Self = @This();
@@ -174,8 +178,8 @@ pub fn View(comptime Bus: type) type {
         next_data: u32 = 0,
         extra: u32 = 0,
 
-        /// Resets the per-instruction state. The next fetch overwrites
-        /// `fallthrough`, `thumb` and `extra`; `next_data` is only meaningful
+        /// Reset per-instruction state. The next fetch overwrites
+        /// `fallthrough`, `thumb`, `extra`; `next_data` is meaningful only
         /// once `data_count` records an earlier access.
         pub inline fn beginInstruction(self: *Self) void {
             self.swi_return = false;
@@ -230,7 +234,7 @@ pub fn View(comptime Bus: type) type {
             const region = addr >> 24;
             if (region == 2 or region == 3 or (region >= 5 and region <= 7)) {
                 const cycles: u8 = switch (region) {
-                    2 => if (width == 4) 6 else 3,
+                    2 => if (width == 4) 2 * t.ewram_wait + 2 else t.ewram_wait + 1,
                     5, 6 => if (width == 4) 2 else 1,
                     else => 1,
                 };
@@ -264,11 +268,6 @@ pub fn View(comptime Bus: type) type {
             } else if (t.prefetch) {
                 t.idle(cycles);
             } else t.interruptFetch();
-        }
-
-        /// Executes one instruction using the CPU's current instruction set.
-        pub fn execute(self: *Self, cpu: anytype) !u8 {
-            return self.executeMode(cpu, null);
         }
 
         /// Executes one instruction with the specialized `mode` decoder if non-null,
@@ -361,7 +360,7 @@ pub fn View(comptime Bus: type) type {
                 // Sound1-4 and SOUNDCNT_L read back zero while the master
                 // SOUNDCNT_X enable is clear.
                 0x60...0x80 => if (self.bus.read8(0x04000084) & 0x80 != 0) self.bus.read16(address) else 0,
-                0x00...0x0e, 0x48, 0x4a, 0x50, 0x52, 0x82...0x8a, 0x90...0x9e, 0x100...0x10e, 0x120...0x12a, 0x130...0x134, 0x140, 0x150...0x158, 0x200...0x204, 0x208, 0x300 => self.bus.read16(address),
+                0x00...0x0e, 0x48, 0x4a, 0x50, 0x52, 0x82...0x8a, 0x90...0x9e, 0x100...0x10e, 0x120...0x12a, 0x130...0x134, 0x140, 0x150...0x158, 0x200...0x204, 0x208, 0x300, 0x800, 0x802 => self.bus.read16(address),
                 0xb8, 0xc4, 0xd0, 0xdc, 0x136, 0x142, 0x15a, 0x206, 0x20a, 0x302 => 0,
                 0xba, 0xc6, 0xd2 => self.bus.read16(address) & 0xf7e0,
                 0xde => self.bus.read16(address) & 0xffe0,
@@ -370,19 +369,19 @@ pub fn View(comptime Bus: type) type {
         }
 
         fn protectedRead(self: *Self, comptime T: type, addr: u32) ?T {
-            // The first access is instruction fetch, not a CPU data read.
+            // First access is instruction fetch, not a CPU data read.
             if (self.data_count == 0) return null;
             const word = if (addr < 0x4000) blk: {
                 const pc = self.fallthrough -% @as(u32, if (self.thumb) 2 else 4);
                 if (pc < 0x4000) return null;
                 break :blk self.bus.bios_prefetch;
             } else self.openBus();
-            // Select the aligned lane; ARM rotates unaligned loads itself.
+            // Pick the aligned lane; ARM rotates unaligned loads itself.
             const lane = addr & (4 - @sizeOf(T));
             return @truncate(word >> @as(u5, @intCast(lane * 8)));
         }
 
-        /// Reads one byte through the timed bus and charges the access. A BIOS
+        /// Read one byte through the timed bus and charge the access. A BIOS
         /// read below 0x4000 returns the protected fetch value, not firmware.
         pub fn read8(self: *Self, addr: u32) u8 {
             self.noteIdleRead(addr);
@@ -403,7 +402,9 @@ pub fn View(comptime Bus: type) type {
             self.noteIdleWrite();
             self.access(addr, 1, false);
             self.bus.dma.cpu_write = true;
+            self.beginBiosWrite();
             self.bus.write8(addr, value);
+            self.endBiosWrite();
             self.bus.dma.cpu_write = false;
             hook.note(self.bus, addr, 1, true, value);
         }
@@ -428,7 +429,9 @@ pub fn View(comptime Bus: type) type {
             self.noteIdleWrite();
             self.access(addr, 2, false);
             self.bus.dma.cpu_write = true;
+            self.beginBiosWrite();
             self.bus.write16(addr, value);
+            self.endBiosWrite();
             self.bus.dma.cpu_write = false;
             hook.note(self.bus, addr, 2, true, value);
         }
@@ -451,14 +454,32 @@ pub fn View(comptime Bus: type) type {
             return value;
         }
 
-        /// Writes one word through the timed bus and charges the access.
+        /// Write one word through the timed bus and charge the access.
         pub inline fn write32(self: *Self, addr: u32, value: u32) void {
             self.noteIdleWrite();
             self.access(addr, 4, false);
             self.bus.dma.cpu_write = true;
+            self.beginBiosWrite();
             self.bus.write32(addr, value);
+            self.endBiosWrite();
             self.bus.dma.cpu_write = false;
             hook.note(self.bus, addr, 4, true, value);
+        }
+
+        /// Tag CPU stores with the writing instruction's region. BIOS-only
+        /// regs (POSTFLG/HALTCNT) use this instead of the post-store fetch,
+        /// so an instruction at ROM's end can't borrow BIOS region from a
+        /// following SWI/vector.
+        inline fn beginBiosWrite(self: *Self) void {
+            if (comptime @hasField(@TypeOf(self.bus.*), "cpu_bios_write")) {
+                const width: u32 = if (self.thumb) 2 else 4;
+                self.bus.cpu_bios_write = self.fallthrough -% width < 0x4000;
+            }
+        }
+
+        /// Host, DMA and peripheral stores leave the flag clear.
+        inline fn endBiosWrite(self: *Self) void {
+            if (comptime @hasField(@TypeOf(self.bus.*), "cpu_bios_write")) self.bus.cpu_bios_write = false;
         }
     };
 }
@@ -514,7 +535,7 @@ test "internal cycles break ROM continuity only without prefetch" {
         var cpu: Cpu = .{};
         _ = bus.timing.refill(cpu.r[15], 4);
         var view: View(TestBus) = .{ .bus = &bus };
-        try std.testing.expectEqual(8, try view.execute(&cpu));
+        try std.testing.expectEqual(8, try view.executeMode(&cpu, null));
         const expected: u8 = if (control == 0) 8 else 4;
         try std.testing.expectEqual(expected, bus.timing.fetch(0x0800000c, 4));
     }

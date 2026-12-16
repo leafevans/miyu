@@ -158,9 +158,9 @@ fn run(init: std.process.Init, suite: Suite, path: []const u8, limit: u32, resul
     const core = try arena.create(miyu.Core);
     core.* = try .init(result.model, rom);
     if (suite == .mgba) {
-        // The suite writes per-case PASS/FAIL through the debug console; report
-        // only failures so the JSON summary on stdout stays machine-readable and
-        // the failing case names reach stderr.
+        // Suite logs per-case PASS/FAIL via the debug console; report only
+        // failures so stdout's JSON summary stays machine-readable and failing
+        // case names reach stderr.
         core.gba.bus.debug_sink = debugFailSink;
         core.gba.bus.debug_sink_ctx = null;
     }
@@ -172,6 +172,7 @@ fn debugFailSink(_: ?*anyopaque, _: u8, text: []const u8) void {
     // The suite's savprintf lines end in ": FAIL"; report only those.
     if (std.mem.indexOf(u8, text, "FAIL") != null) std.debug.print("{s}\n", .{text});
 }
+
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     var buf: [4096]u8 = undefined;

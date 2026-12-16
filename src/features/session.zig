@@ -22,7 +22,7 @@ movie: Input.Movie,
 input: Input = .{},
 /// Cheat set applied to the core before each frame.
 cheats: Cheats = .{},
-/// While true, `tick` returns zero without running frames; `step` still runs one.
+/// While true, `refresh` returns zero without running frames; `step` still runs one.
 paused: bool = false,
 /// Index of the next frame to run.
 frame: u64 = 0,

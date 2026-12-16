@@ -9,6 +9,7 @@ const miyu = @import("miyu");
 const Options = @import("options.zig").Options;
 const persistence = @import("persistence.zig");
 const sidecar = @import("sidecar.zig");
+const cheat_cli = @import("cheats.zig");
 
 // Maps GBX mapper metadata onto the GB mapper override table. Special boards take
 // rumble/timer behavior from the GBX flags; unknown ids leave header detection as-is.
@@ -29,27 +30,6 @@ fn gbxMapper(meta: miyu.Gbx.Meta) ?miyu.Core.GbMbc {
         .unknown => null,
     };
 }
-
-/// Host-side per-instruction runner for a cheat set with a PC hook.
-const CheatHook = struct {
-    cheats: *const miyu.Cheats,
-    fn run(ctx: *anyopaque, core: *miyu.Core) void {
-        const self: *@This() = @ptrCast(@alignCast(ctx));
-        const pc = core.pc();
-        const primary = if (self.cheats.hook_pc) |start| blk: {
-            const end = self.cheats.hook_end orelse start;
-            break :blk pc >= start and pc <= end;
-        } else false;
-        var match = primary;
-        if (!match) for (self.cheats.extra_hooks[0..self.cheats.extra_hook_len]) |hook| {
-            if (pc >= hook.start and pc <= hook.end) {
-                match = true;
-                break;
-            }
-        };
-        if (match) self.cheats.apply(core);
-    }
-};
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
@@ -83,26 +63,26 @@ pub fn main(init: std.process.Init) !void {
     const config_path = opts.config_path;
     const replay = input != null;
     const cwd = std.Io.Dir.cwd();
-    // ROM-adjacent sidecars: explicit flags above always win. Discover the
-    // first existing same-stem patch/save/cheats/state beside the ROM.
+    // ROM-adjacent sidecars: explicit flags always win. Find the first existing
+    // same-stem patch/save/cheats/state beside the ROM.
     if (patch_path == null) patch_path = try sidecar.findFirst(init.io, cwd, arena, opts.rom_path, &sidecar.patch_extensions);
     if (save_path == null) save_path = try sidecar.findFirst(init.io, cwd, arena, opts.rom_path, &sidecar.save_extensions);
     if (cheats_path == null) cheats_path = try sidecar.findFirst(init.io, cwd, arena, opts.rom_path, &sidecar.cheats_extensions);
     if (state_in == null) state_in = try sidecar.findFirst(init.io, cwd, arena, opts.rom_path, &sidecar.state_extensions);
     if (symbols_path == null) symbols_path = try sidecar.findFirst(init.io, cwd, arena, opts.rom_path, &sidecar.symbols_extensions);
     const source = try cwd.readFileAlloc(init.io, opts.rom_path, arena, .limited(64 * 1024 * 1024 + 1));
-    // GBX images carry a 64-byte metadata footer after the ROM. Strip it before
-    // header/model detection and patching; plain GB images raise NotGbx and pass
-    // through unchanged, while an invalid footer is a hard error.
+    // GBX images append a 64-byte metadata footer. Strip it before header/model
+    // detection and patching; plain GB images raise NotGbx and pass through
+    // unchanged, while an invalid footer is a hard error.
     const gbx_meta: ?miyu.Gbx.Meta = miyu.Gbx.parse(source) catch |err| switch (err) {
         error.NotGbx => null,
         error.InvalidGbx => return err,
     };
     const rom_image = if (gbx_meta) |meta| meta.romBytes(source) else source;
     var rom: []const u8 = if (patch_path) |path| try miyu.Patch.apply(arena, rom_image, try cwd.readFileAlloc(init.io, path, arena, .limited(64 * 1024 * 1024))) else rom_image;
-    // The override INI is parsed once before construction: a GB section may
-    // pick the model and the `mbc` mapper override, and `applyGba`/`applyGb` run
-    // right after init, before save/RTC loading and `--save-kind`.
+    // Parse the override INI once before construction: a GB section can pick
+    // the model and `mbc` override; applyGba/applyGb run right after init,
+    // before save/RTC load and `--save-kind`.
     var config_opt: ?miyu.Config = null;
     defer if (config_opt) |*config| config.deinit();
     if (config_path) |path| {
@@ -112,12 +92,12 @@ pub fn main(init: std.process.Init) !void {
             return err;
         };
     }
-    // Firmware loads before model selection so known BIOS firmware resolves
-    // `auto`; the 16385-byte cap keeps the existing size validation.
+    // Load firmware before model selection so known BIOS resolves `auto`; the
+    // 16385-byte cap preserves the existing size validation.
     var bios_image: ?[]const u8 = null;
     if (bios_path) |path| bios_image = try cwd.readFileAlloc(init.io, path, arena, .limited(16385));
-    // Effective model: explicit CLI model > per-title GB override > known BIOS
-    // firmware > cartridge header. A config `model = auto` falls through.
+    // Effective model: CLI model > per-title GB override > known BIOS > header.
+    // A config `model = auto` falls through.
     const model: miyu.Model = if (requested_model != .auto)
         requested_model
     else blk: {
@@ -131,8 +111,9 @@ pub fn main(init: std.process.Init) !void {
         }
         break :blk miyu.autoModelForRom(rom);
     };
-    // Load cheats before construction so GB Game Genie static patches can alter
-    // the ROM copy used for header/model detection and Core.init.
+    // Load cheats before construction: static ROM patches (GB Game Genie + GBA
+    // ROM patches) alter the caller-owned ROM copy used for Core.init.
+    // prepareRom leaves the image untouched on platform mismatch.
     var cheats: miyu.Cheats = .{};
     if (cheats_path) |path| {
         const cheat_source = try cwd.readFileAlloc(init.io, path, arena, .limited(4 * 1024 * 1024));
@@ -140,16 +121,11 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print("Cheat file error: {s}\n", .{@errorName(err)});
             return err;
         };
-        if (cheats.gb and model != .gba) {
-            const patched = try arena.dupe(u8, rom);
-            cheats.patchRom(patched);
-            rom = patched;
-        }
+        rom = (try cheat_cli.prepareRom(arena, rom, &cheats, model)).rom;
     }
     const core = try arena.create(miyu.Core);
-    // GB mapper override priority: explicit `--mapper` > config `mbc` key >
-    // header/board detection. GBA keeps the old path, ignores GB sections; an
-    // explicit GBA mapper still fails in the core.
+    // GB mapper priority: `--mapper` > config `mbc` key > header/board detection.
+    // GBA keeps the old path, ignores GB sections; explicit GBA mapper still fails.
     const gb_mbc: ?miyu.Core.GbMbc = if (model == .gba or mapper != null)
         null
     else if (config_opt) |*config| config.gbMbcOverride(rom) orelse (if (gbx_meta) |meta| gbxMapper(meta) else null) else if (gbx_meta) |meta| gbxMapper(meta) else null;
@@ -158,8 +134,8 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("BIOS: {s}\n", .{if (known) "known" else "custom"});
         try core.bootIntoWithMbc(model, rom, image, mapper, gb_mbc);
     } else try core.initIntoWithMbc(model, rom, mapper, gb_mbc);
-    var cheat_hook: CheatHook = .{ .cheats = &cheats };
-    if (cheats.hook_pc != null) core.setStepHook(.{ .context = &cheat_hook, .callback = CheatHook.run });
+    var cheat_hook: cheat_cli.CheatHook = .{ .cheats = &cheats };
+    if (cheats.hook_pc != null) core.setStepHook(.{ .context = &cheat_hook, .callback = cheat_cli.CheatHook.run });
     if (gbx_meta) |meta| {
         if (isGb(core) and meta.ram_size > 0 and meta.ram_size <= core.gb.bus.sram.len)
             core.gb.bus.ram_size = @intCast(meta.ram_size);
@@ -170,9 +146,9 @@ pub fn main(init: std.process.Init) !void {
         @memset(flash, 0xff);
         core.gb.bus.flash = flash;
     }
-    // Both appliers are gated on the effective model (GB sections never touch
-    // GBA, and vice versa). `--palette` still wins over a configured palette;
-    // a GB `mbc` key was already resolved before construction above.
+    // Both appliers are gated on the effective model (GB never touches GBA, and
+    // vice versa). `--palette` still beats a configured palette; the GB `mbc`
+    // key was already resolved before construction.
     if (config_opt) |*config| {
         if (model == .gba) {
             _ = config.applyGba(core) catch |err| {
@@ -217,7 +193,8 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("Boot: pc=0x{x} cycles={d}\n", .{ core.pc(), elapsed });
     }
     // Live host sensors override initial/restored values. Fresh RTC starts from
-    // host wall clock (or --rtc-time); an existing battery trailer/snapshot keeps its persisted calendar.
+    // the host clock (or --rtc-time); an existing battery trailer/snapshot keeps
+    // its persisted calendar.
     if (tilt) |xy| core.setTilt(xy[0], xy[1]);
     if (gyro) |rate| core.setGyro(rate);
     if (solar) |light| core.setSolar(light);
@@ -278,7 +255,7 @@ pub fn main(init: std.process.Init) !void {
             if (at >= count) break;
             // Cinema samples input at the preceding VBlank, before line zero.
             if (model == .gba and at != 0) {
-                cheats.apply(core);
+                if (cheats.hook_pc == null) cheats.apply(core);
                 const cycle = origin + @as(u64, at - 1) * 280896 + 160 * 1232;
                 while (core.gba.cycles < cycle) _ = try core.step();
                 try captureAudio(core, &wav_recorder);

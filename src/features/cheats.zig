@@ -1,20 +1,22 @@
 // SPDX-License-Identifier: MPL-2.0
 //! GameShark, Game Genie, CodeBreaker and Action Replay cheat sets for GB/GBC
-//! and GBA. One platform per set; no code runs as an execution hook, and static
-//! patches reach a caller-owned ROM copy via patchRom before Core.init. GBA
-//! static IO writes go through the IO bus. Unsupported: PAR slowdown, disable
-//! commands, game ID checks, execution hooks, conditional ROM patches.
+//! and GBA. One platform per set; static patches reach a caller-owned ROM copy
+//! via `patchRom` before `Core.init`, and GBA static IO writes go through the IO
+//! bus. GBA PC-hit codes (CodeBreaker type 1, GameShark 0xF, PARv3 0xC4) install
+//! a host-only exact `hook_pc` instead of a runtime operation; the host drives
+//! it with a Core step hook so the set is applied only at a matching PC. A
+//! second conflicting hook fails with `error.MultipleHooks`. Unsupported: PAR
+//! slowdown, disable-type conditional actions, game ID checks, and conditional
+//! ROM patches whose operands are not readable from the ROM mirror during
+//! `patchRom` (those conditional bodies are skipped).
 const crypto = @import("cheat_crypto.zig");
 const std = @import("std");
 const Core = @import("../core.zig").Core;
 const Self = @This();
 
 /// Cheat text syntax, one format per line. `gb_*` formats decode GB; `_raw`
-/// variants skip TEA decryption; `vba` is GBA VisualBoyAdvance `AAAAAAAA:VV...`.
+/// variants skip TEA decryption; `vba` is the GBA `AAAAAAAA:VV...` line shape.
 pub const HookRange = struct { start: u32, end: u32 };
-
-/// Maximum hook ranges merged from enabled cheat sets.
-pub const max_hooks = 8;
 
 pub const Format = enum { gb_gameshark, game_genie, codebreaker, gameshark, gameshark_raw, action_replay, action_replay_raw, vba, gb_vba, gb_codebreaker };
 const Op = enum { write, add, bit_or, bit_and, eq, ne, gt, lt, le, ge, signed_lt, signed_gt, bits, keys, never, jump, pointer, patch, bank };
@@ -61,18 +63,46 @@ block: ?usize = null,
 /// Cipher format chosen by `addAuto` (or a file directive); null lets the next
 /// 32-bit GBA line probe GameShark, Action Replay and their raw variants.
 auto_format: ?Format = null,
-/// Optional host-only hook: apply this set only when the step PC equals
-/// this address, instead of once per frame.
+/// Optional PC hook: apply this set only when the pre-step PC equals this
+/// address (or lies in `hook_pc..hook_end`), instead of once per frame. Native
+/// PC-hit cheat codes install an exact hook here; a host directive may widen it
+/// to an inclusive range. See `addNativeHook` and `setHookRange`.
 hook_pc: ?u32 = null,
 /// Optional inclusive end PC for a hook range; null means exact `hook_pc`.
 hook_end: ?u32 = null,
-/// Additional merged hook ranges beyond the primary `hook_pc`/`hook_end` pair.
+/// Additional merged hook ranges beyond the primary `hook_pc`/`hook_end` pair,
+/// appended by `appendSet` for distinct hooks in other enabled sets.
 extra_hooks: [7]HookRange = undefined,
 extra_hook_len: usize = 0,
 
 /// Gates button-activated codes; they run only while the activator is held.
 pub fn setButton(self: *Self, pressed: bool) void {
     self.button = pressed;
+}
+
+/// Installs an exact native PC-hit hook. Repeating an address covered by the
+/// existing hook (or range) is accepted; a different existing hook fails with
+/// `error.MultipleHooks`.
+fn addNativeHook(self: *Self, address: u32) !void {
+    if (self.hook_pc) |first| {
+        const last = self.hook_end orelse first;
+        if (address >= first and address <= last) return;
+        return error.MultipleHooks;
+    }
+    self.hook_pc = address;
+    self.hook_end = null;
+}
+
+/// Installs a host PC hook range (inclusive; null `end` means exact). An exact
+/// duplicate is accepted; any other existing hook fails with
+/// `error.MultipleHooks`.
+pub fn setHookRange(self: *Self, first: u32, last: ?u32) !void {
+    if (self.hook_pc) |existing| {
+        if (existing == first and (self.hook_end orelse existing) == (last orelse first)) return;
+        return error.MultipleHooks;
+    }
+    self.hook_pc = first;
+    self.hook_end = last;
 }
 
 /// Replaces the set atomically. Blank lines and `#` comments are skipped; any
@@ -141,6 +171,7 @@ pub fn add(self: *Self, format: Format, text: []const u8) !void {
             try self.push(.{ .button = true, .address = a & 0x0f0fffff, .width = @intCast(width), .value = b });
         },
         14 => try self.push(.{ .op = .eq, .width = 2, .address = b & 0xfffffff, .value = a & 0xffff, .repeat = (a >> 16) & 255 }),
+        15 => try self.addNativeHook(0x08000000 | (a & 0x01ffffff)),
         else => try self.push(switch (a >> 28) {
             0...2 => .{ .address = address, .width = @as(u8, 1) << @intCast(a >> 28), .value = b },
             13 => .{ .address = address, .width = 2, .value = b & 0xffff, .op = switch (b >> 20) {
@@ -155,9 +186,9 @@ pub fn add(self: *Self, format: Format, text: []const u8) !void {
     }
 }
 
-/// Decodes one GBA VBA `AAAAAAAA:VV...` line (1, 2 or 4 value bytes). ROM
-/// addresses in 0x08000000..0x0DFFFFFF become static patches; other addresses
-/// go through the normal write path. Three-byte values are rejected.
+/// Decode one GBA VBA `AAAAAAAA:VV...` line (1/2/4 value bytes). ROM addrs
+/// in 0x08000000..0x0DFFFFFF become static patches; other addrs use the
+/// normal write path. Three-byte values are rejected.
 fn addVba(self: *Self, line: []const u8) !void {
     if (line.len < 11 or line[8] != ':') return error.InvalidCode;
     const address = try hex(line[0..8]);
@@ -167,26 +198,25 @@ fn addVba(self: *Self, line: []const u8) !void {
     const value = try hex(digits);
     if (address >= 0x08000000 and address < 0x0e000000) {
         if (self.block != null) return error.UnsupportedCode;
-        // ROM mirrors repeat every 32 MiB; patchRom addresses file offsets.
+        // ROM mirrors repeat every 32 MiB; patchRom takes file offsets.
         return self.push(.{ .address = (address - 0x08000000) & 0x01ffffff, .width = width, .value = value, .op = .patch });
     }
-    // VBA can also write the GBA IO page directly; the engine's static IO path
-    // supports 1/2/4-byte writes inside 0x04000000..0x040003FF.
+    // VBA can also write the GBA IO page directly; the engine's static IO
+    // path supports 1/2/4-byte writes within 0x04000000..0x040003FF.
     const io = address >= 0x04000000 and address < 0x04000400;
     try self.push(.{ .address = address, .width = width, .value = value, .io = io });
 }
 
 /// Parse one undirected GBA code line. VBA (`AAAAAAAA:VV`) and CodeBreaker
-/// (4-digit operand) shapes are matched first; 32-bit lines use the
-/// selected/detected cipher, or probe GameShark, Action Replay and both raw
-/// variants, scoring candidates by a probability heuristic. The first
-/// 32-bit decode locks the format for later lines in this set.
+/// (4-digit operand) shapes match first; 32-bit lines use the selected/
+/// detected cipher, or probe GameShark, Action Replay + both raw variants,
+/// scoring by a probability heuristic. First 32-bit decode locks the format.
 pub fn addAuto(self: *Self, text: []const u8) !void {
     const line = std.mem.trim(u8, text, " \t\r\n");
     if (line.len == 0) return error.InvalidCode;
-    // GB cheat lines: Game Genie AAA-BBB-CCC / AAA-BBB, CodeBreaker
-    // AAAAAA-VV, VBA AAA:VV, classic 8-hex GameShark. Disjoint from GBA
-    // VBA/CodeBreaker shapes, so text + libretro files mix sets free-form.
+    // GB lines: Game Genie AAA-BBB-CCC / AAA-BBB, CodeBreaker AAAAAA-VV,
+    // VBA AAA:VV, classic 8-hex GameShark. Disjoint from GBA VBA/CodeBreaker
+    // shapes, so text + libretro files mix sets free-form.
     if (line.len == 7 and line[3] == '-') return self.add(.game_genie, line);
     if (line.len == 11 and line[3] == '-' and line[7] == '-') return self.add(.game_genie, line);
     if (line.len == 9 and line[6] == '-') return self.add(.gb_codebreaker, line);
@@ -458,6 +488,11 @@ fn romPatch(self: *Self, a: u32, b: u32) !void {
 fn cb(self: *Self, a: u32, b: u32) !void {
     const address = a & 0xfffffff;
     switch (a >> 28) {
+        1 => {
+            // Executable hook: exact host hook at the decoded ROM address.
+            try self.addNativeHook(0x08000000 | (a & 0x01ffffff));
+            return;
+        },
         4, 5 => return self.start(.{ .format = .codebreaker, .kind = if (a >> 28 == 4) .slide else .list, .remaining = if (a >> 28 == 4) 1 else b, .code = .{ .address = address, .value = b, .width = 2 } }),
         9 => {
             self.breaker = crypto.Breaker.init(a, b);
@@ -507,6 +542,11 @@ fn replay(self: *Self, format: Format, a: u32, b: u32) !void {
             0x10, 0x12, 0x14, 0x80, 0x82, 0x84 => return self.start(.{ .format = format, .kind = if (tag < 0x80) .button else .slide, .code = .{ .address = parAddr(b), .value = 0, .width = @as(u8, 1) << @as(u2, @truncate(tag >> 1)) } }),
             else => return error.UnsupportedCode,
         }
+    }
+    if (a >> 24 == 0xC4) {
+        // PARv3 hook master: exact host hook at the masked ROM address.
+        try self.addNativeHook(0x08000000 | (a & 0x01fffffe));
+        return;
     }
     if (a & 0x01000000 != 0 and (a & 0xfe000000) != 0xc6000000) return error.UnsupportedCode;
     if (b == 0x001dc0de) return error.UnsupportedCode;
@@ -611,6 +651,13 @@ fn decodeGb(format: Format, line: []const u8) !Code {
     return .{ .address = address, .value = (a >> 16) & 255 };
 }
 
+/// True when at least one decoded operation is a static ROM patch. Hooks and
+/// runtime writes do not count.
+pub fn hasRomPatches(self: *const Self) bool {
+    for (self.codes[0..self.len]) |code| if (code.op == .patch) return true;
+    return false;
+}
+
 /// Applies static patch codes to a caller-owned writable ROM before Core.init.
 /// GBA patches write a little-endian halfword at the code's doubled address
 /// when it fits; GB patches write one byte per 16 KiB bank, below 0x4000 bank 0
@@ -699,9 +746,12 @@ pub fn patchRom(self: *const Self, rom: []u8) void {
 /// Appends every decoded operation and the cipher state of `other` to this
 /// set. Used by the cheat-file library to merge enabled named sets into one
 /// bounded `Cheats`; both sets must be complete and on the same platform.
+/// Hook-only sets are retained: a distinct hook from another set lands in
+/// `extra_hooks` (up to eight distinct ranges), while a set with neither
+/// operations nor a hook is a no-op.
 pub fn appendSet(self: *Self, other: *const Self) !void {
     if (self.pending != null or self.block != null or other.pending != null or other.block != null) return error.IncompleteCode;
-    if (other.len == 0) return;
+    if (other.len == 0 and other.hook_pc == null) return;
     if (self.len != 0 and self.gb != other.gb) return error.MixedPlatforms;
     if (self.len + other.len > self.codes.len) return error.TooManyCodes;
     @memcpy(self.codes[self.len..][0..other.len], other.codes[0..other.len]);
@@ -862,7 +912,7 @@ test "encrypted GSA and PAR writes, CB condition and rollback" {
     try set.add(.codebreaker, "82000008 FFFF");
     try set.add(.codebreaker, "72000004 0000");
     try set.add(.codebreaker, "32000008 0000");
-    try std.testing.expectError(error.UnsupportedCode, set.load(.codebreaker, "32000000 1234\r\n12000000 0000"));
+    try std.testing.expectError(error.UnsupportedCode, set.load(.codebreaker, "32000000 1234\r\n02000000 0000"));
     try std.testing.expectError(error.InvalidCode, set.add(.codebreaker, "G2000000 0000"));
     set.apply(&core);
     const bus = &core.gba.bus;
@@ -943,6 +993,90 @@ test "PAR v3 static IO opcodes write the GBA IO page and reject out-of-page offs
     set.apply(&core);
     try std.testing.expectEqual(@as(u16, 0x4018), core.gba.bus.read16(0x04000204));
     try std.testing.expectError(error.UnsupportedAddress, set.load(.action_replay_raw, "C6FFFFFC 00000001"));
+}
+
+fn teaEncrypt(a: *u32, b: *u32, k: crypto.Key) void {
+    var sum: u32 = 0;
+    for (0..32) |_| {
+        sum +%= 0x9e3779b9;
+        a.* +%= ((b.* << 4) +% k[0]) ^ (b.* +% sum) ^ ((b.* >> 5) +% k[1]);
+        b.* +%= ((a.* << 4) +% k[2]) ^ (a.* +% sum) ^ ((a.* >> 5) +% k[3]);
+    }
+}
+
+test "native PC-hit codes install an exact host hook without adding operations" {
+    var set: Self = .{};
+
+    // CodeBreaker type 1: exact hook in the ROM0 window.
+    try set.load(.codebreaker, "10000100 0000");
+    try std.testing.expectEqual(@as(?u32, 0x08000100), set.hook_pc);
+    try std.testing.expectEqual(@as(?u32, null), set.hook_end);
+    try std.testing.expectEqual(@as(usize, 0), set.len);
+    // Bits above the 25-bit window are masked; ordinary codes still load.
+    try set.load(.codebreaker, "12ab0100 0000\n82000000 FFFF");
+    try std.testing.expectEqual(@as(?u32, 0x08ab0100), set.hook_pc);
+    try std.testing.expectEqual(@as(usize, 1), set.len);
+
+    // GameShark 0xF: raw hook line, then an encrypted one through the cipher.
+    try set.load(.gameshark_raw, "F0000100 00000000");
+    try std.testing.expectEqual(@as(?u32, 0x08000100), set.hook_pc);
+    try std.testing.expectEqual(@as(usize, 0), set.len);
+    try set.load(.gameshark_raw, "F2ab0100 00000000");
+    try std.testing.expectEqual(@as(?u32, 0x08ab0100), set.hook_pc);
+
+    // PARv3 0xC4: raw hook master line; bit 0 and bit 25 are masked off.
+    try set.load(.action_replay_raw, "C4AB0101 00000000");
+    try std.testing.expectEqual(@as(?u32, 0x08ab0100), set.hook_pc);
+    try std.testing.expectEqual(@as(?u32, null), set.hook_end);
+    try std.testing.expectEqual(@as(usize, 0), set.len);
+}
+
+test "encrypted GameShark and Action Replay PC-hit codes reach the hook" {
+    var line: [64]u8 = undefined;
+
+    var a: u32 = 0xf0000100;
+    var b: u32 = 0;
+    teaEncrypt(&a, &b, crypto.gsa);
+    var gs: Self = .{};
+    try gs.load(.gameshark, try std.fmt.bufPrint(&line, "{x:0>8} {x:0>8}", .{ a, b }));
+    try std.testing.expectEqual(@as(?u32, 0x08000100), gs.hook_pc);
+    try std.testing.expectEqual(@as(usize, 0), gs.len);
+
+    a = 0xc4000200;
+    b = 0;
+    teaEncrypt(&a, &b, crypto.par);
+    var par: Self = .{};
+    try par.load(.action_replay, try std.fmt.bufPrint(&line, "{x:0>8} {x:0>8}", .{ a, b }));
+    try std.testing.expectEqual(@as(?u32, 0x08000200), par.hook_pc);
+    try std.testing.expectEqual(@as(usize, 0), par.len);
+}
+
+test "native hook codes reject a second conflicting hook" {
+    var set: Self = .{};
+    try std.testing.expectError(error.MultipleHooks, set.load(.codebreaker, "10000100 0000\n10000200 0000"));
+    try std.testing.expectEqual(@as(?u32, null), set.hook_pc);
+
+    // Repeating the same address is accepted and can be combined with codes.
+    try set.load(.codebreaker, "10000100 0000\n10000100 0000\n82000000 FFFF");
+    try std.testing.expectEqual(@as(?u32, 0x08000100), set.hook_pc);
+    try std.testing.expectEqual(@as(usize, 1), set.len);
+
+    // Another format's hook conflicts unless it names the same PC.
+    try std.testing.expectError(error.MultipleHooks, set.add(.gameshark_raw, "F0000200 00000000"));
+    try std.testing.expectEqual(@as(?u32, 0x08000100), set.hook_pc);
+    try std.testing.expectEqual(@as(usize, 1), set.len);
+    try set.add(.gameshark_raw, "F0000100 00000000");
+    try std.testing.expectEqual(@as(?u32, 0x08000100), set.hook_pc);
+
+    // A native hook inside an existing host range is covered by that range;
+    // a disjoint hook or a changed range is a conflict.
+    var host: Self = .{};
+    try host.setHookRange(0x08000100, 0x08000104);
+    try host.add(.codebreaker, "10000102 0000");
+    try std.testing.expectEqual(@as(?u32, 0x08000100), host.hook_pc);
+    try std.testing.expectEqual(@as(?u32, 0x08000104), host.hook_end);
+    try std.testing.expectError(error.MultipleHooks, host.add(.codebreaker, "10000200 0000"));
+    try std.testing.expectError(error.MultipleHooks, host.setHookRange(0x08000100, 0x08000108));
 }
 
 test {

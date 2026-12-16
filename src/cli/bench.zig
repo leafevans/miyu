@@ -32,9 +32,9 @@ fn loopRom() [32768]u8 {
     return rom;
 }
 
-// Small ARM encoders keep the in-memory workload ROMs readable. All offsets
-// are byte offsets into the 0x04000000 IO page or an ARM data-processing
-// immediate that is expressible in the rotated 8-bit encoding.
+// Small ARM encoders keep the workload ROMs readable. Offsets are byte
+// offsets into the 0x04000000 IO page, or an ARM data-processing immediate
+// expressible in the rotated 8-bit encoding.
 fn armMov8(rd: u4, imm: u8) u32 {
     return 0xe3a00000 | (@as(u32, rd) << 12) | imm;
 }

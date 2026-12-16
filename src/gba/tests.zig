@@ -1061,3 +1061,170 @@ test "AGB Print protects the ROM tail, mirrors context and flushes via SWI 0xFA"
     b.write16(0x08fe20f8, 0x1234);
     try expect(0x1234, b.read16(0x08fe20f8));
 }
+
+test "POSTFLG and HALTCNT ignore ROM stores" {
+    for ([_]u32{ 0x04000300, 0x04000301 }) |target| {
+        var image: [8]u8 = @splat(0);
+        std.mem.writeInt(u32, image[0..4], 0xe5c10000, .little); // strb r0, [r1]
+        std.mem.writeInt(u32, image[4..8], 0xe3a00001, .little); // mov r0, #1
+        var b = try init(&image);
+        var cpu: Cpu = .{};
+        cpu.r[0] = 0x80;
+        cpu.r[1] = target;
+        _ = try b.stepCpu(&cpu);
+        try expect(false, b.halted);
+        try expect(false, b.stopped);
+        try expect(1, b.read8(0x04000300));
+        try expect(0, b.read8(0x04000301));
+    }
+}
+
+test "POSTFLG and HALTCNT ignore EWRAM and IWRAM stores" {
+    for ([_]u32{ 0x02000000, 0x03000000 }) |base| {
+        for ([_]u32{ 0x04000300, 0x04000301 }) |target| {
+            var b = try init(&.{ 0, 0, 0, 0 });
+            b.write32(base, 0xe5c10000); // strb r0, [r1]
+            b.write32(base + 4, 0xe3a00001); // mov r0, #1
+            var cpu: Cpu = .{};
+            cpu.r[15] = base;
+            cpu.r[0] = 0x80;
+            cpu.r[1] = target;
+            _ = try b.stepCpu(&cpu);
+            try expect(false, b.halted);
+            try expect(false, b.stopped);
+            try expect(1, b.read8(0x04000300));
+            try expect(0, b.read8(0x04000301));
+        }
+    }
+}
+
+test "BIOS code triggers Halt and Stop through HALTCNT only when POSTFLG is set" {
+    var bios_image: [16]u8 = @splat(0);
+    std.mem.writeInt(u32, bios_image[0..4], 0xe5c10000, .little); // strb r0, [r1]
+    const Case = struct { value: u8, postflg: u8, halted: bool, stopped: bool };
+    for ([_]Case{
+        .{ .value = 0, .postflg = 1, .halted = true, .stopped = false },
+        .{ .value = 0x80, .postflg = 1, .halted = true, .stopped = true },
+        .{ .value = 0x85, .postflg = 0, .halted = false, .stopped = false },
+    }) |c| {
+        var b = try init(&.{ 0, 0, 0, 0 });
+        b.firmware = &bios_image;
+        b.io[0x300] = c.postflg;
+        var cpu: Cpu = .{};
+        cpu.r[15] = 0;
+        cpu.r[0] = c.value;
+        cpu.r[1] = 0x04000301;
+        _ = try b.stepCpu(&cpu);
+        try expect(c.halted, b.halted);
+        try expect(c.stopped, b.stopped);
+        // HALTCNT is write-only: readback stays zero and POSTFLG is untouched.
+        try expect(0, b.read8(0x04000301));
+        try expect(c.postflg, b.read8(0x04000300));
+    }
+}
+
+test "BIOS code may clear POSTFLG through its own store" {
+    var bios_image: [16]u8 = @splat(0);
+    std.mem.writeInt(u32, bios_image[0..4], 0xe5c10000, .little); // strb r0, [r1]
+    var b = try init(&.{ 0, 0, 0, 0 });
+    b.firmware = &bios_image;
+    var cpu: Cpu = .{};
+    cpu.r[15] = 0;
+    cpu.r[0] = 0;
+    cpu.r[1] = 0x04000300;
+    _ = try b.stepCpu(&cpu);
+    try expect(0, b.read8(0x04000300));
+    try expect(false, b.halted);
+}
+
+test "HLE SWI Halt and Stop stay available and respect POSTFLG" {
+    var b = try init(&.{ 0, 0, 0, 0 });
+    var regs: [4]u32 = @splat(0);
+    try expect(3, try b.swi(0x02, &regs));
+    try std.testing.expect(b.halted and !b.stopped);
+    b.halted = false;
+    b.stopped = false;
+    b.io[0x300] = 0;
+    try expect(3, try b.swi(0x02, &regs));
+    try std.testing.expect(!b.halted and !b.stopped);
+    b.io[0x300] = 1;
+    try expect(3, try b.swi(0x03, &regs));
+    try std.testing.expect(b.halted and b.stopped);
+    try expect(1, b.read8(0x04000300));
+    try expect(0, b.read8(0x04000301));
+}
+
+test "host and DMA stores to POSTFLG and HALTCNT are ignored" {
+    var b = try init(&.{ 0, 0, 0, 0 });
+    b.write16(0x04000300, 0);
+    b.write8(0x04000301, 0x80);
+    try expect(false, b.halted);
+    try expect(false, b.stopped);
+    try expect(1, b.read8(0x04000300));
+    try expect(0, b.read8(0x04000301));
+}
+
+test "EXWAITCNT exposes defaults and scales EWRAM waits" {
+    var b = try init(&.{ 0, 0, 0, 0 });
+    try expect(0x20, b.read16(0x04000800));
+    try expect(0x0d00, b.read16(0x04000802));
+    try expect(0x20, b.read8(0x04000800));
+    try expect(0, b.read8(0x04000801));
+    try expect(0, b.read8(0x04000802));
+    try expect(0x0d, b.read8(0x04000803));
+    try expect(0x0d000020, b.read32(0x04000800));
+    // CPU reads use the timed IO path and see the same words.
+    b.write32(0x03000000, 0xe1d100b0); // ldrh r0, [r1]
+    var cpu: Cpu = .{};
+    cpu.r[15] = 0x03000000;
+    cpu.r[1] = 0x04000802;
+    _ = try b.stepCpu(&cpu);
+    try expect(0x0d00, cpu.r[0]);
+    // The low word is writable and saved. High-word stores mask the low byte
+    // and select EWRAM waits as 15-n.
+    b.write16(0x04000800, 0x1234);
+    try expect(0x1234, b.read16(0x04000800));
+    b.write16(0x04000802, 0x0c55);
+    try expect(0x0c00, b.read16(0x04000802));
+    try expect(3, b.timing.ewram_wait);
+    try expect(4, b.timing.cost(0x02000000, 2, false));
+    try expect(8, b.timing.cost(0x02000000, 4, false));
+    // A CPU store through IWRAM takes the same path and EWRAM loads gain the
+    // selected wait clocks (base 3 + wide - 1, or base 3 + narrow - 1).
+    b.write32(0x03000000, 0xe1c100b0); // strh r0, [r1]
+    b.write32(0x03000004, 0xe5910000); // ldr r0, [r1]
+    b.write32(0x03000008, 0xe1d100b0); // ldrh r0, [r1]
+    cpu = .{};
+    cpu.r[15] = 0x03000000;
+    cpu.r[0] = 0x0e00;
+    cpu.r[1] = 0x04000802;
+    _ = try b.stepCpu(&cpu);
+    try expect(0x0e00, b.read16(0x04000802));
+    try expect(1, b.timing.ewram_wait);
+    try expect(2, b.timing.cost(0x02000000, 2, false));
+    try expect(4, b.timing.cost(0x02000000, 4, false));
+    cpu.r[15] = 0x03000004;
+    cpu.r[1] = 0x02000000;
+    try expect(6, try b.stepCpu(&cpu));
+    cpu.r[15] = 0x03000008;
+    try expect(4, try b.stepCpu(&cpu));
+    // n=15 selects zero waits, which is ignored for timing but still latches.
+    b.write16(0x04000802, 0x0f00);
+    try expect(0x0f00, b.read16(0x04000802));
+    try expect(1, b.timing.ewram_wait);
+    try expect(2, b.timing.cost(0x02000000, 2, false));
+    // A byte store to 0x04000803 updates only the high byte and applies its wait.
+    b.write8(0x04000803, 0x0c);
+    try expect(0x0c00, b.read16(0x04000802));
+    try expect(3, b.timing.ewram_wait);
+    // Default 2 waits mean 3 clocks for 16-bit and 6 for 32-bit EWRAM accesses.
+    var fresh = try init(&.{ 0, 0, 0, 0 });
+    fresh.write32(0x03000000, 0xe5910000); // ldr r0, [r1]
+    fresh.write32(0x03000004, 0xe1d100b0); // ldrh r0, [r1]
+    var fc: Cpu = .{};
+    fc.r[15] = 0x03000000;
+    fc.r[1] = 0x02000000;
+    try expect(8, try fresh.stepCpu(&fc));
+    fc.r[15] = 0x03000004;
+    try expect(5, try fresh.stepCpu(&fc));
+}

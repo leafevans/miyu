@@ -75,7 +75,7 @@ pub const Dma = struct {
                 self.remaining = 640;
             }
         }
-        if (self.remaining != 0 and self.remaining % 4 == 0) {
+        if (self.remaining != 0 and (self.remaining & 3) == 0) {
             const i = 160 - self.remaining / 4;
             const src = self.source | i;
             bus.video.oam[i] = if (src >= 0x8000 and src < 0xa000)

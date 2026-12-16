@@ -6,11 +6,11 @@ const std = @import("std");
 
 /// Board families emulated by `Mapper`.
 pub const Kind = enum {
-    /// Wisdom Tree: writes to 0x0000-0x3FFF select the bank pair by six address bits.
+    /// Wisdom Tree: 0x0000-0x3FFF writes select the bank pair via 6 address bits.
     wisdom_tree,
     /// Sachen MMC1: 0x0100-0x01FF overlay, dropped after 49 accesses.
     sachen_mmc1,
-    /// Sachen MMC2: as MMC1, but the overlay only applies in the CGB lock state.
+    /// Sachen MMC2: as MMC1, but the overlay applies only in the CGB lock state.
     sachen_mmc2,
     /// Sintax: bank permutation latched at 0x5x10; XOR keys at 0x7020-0x705F.
     sintax,
@@ -28,23 +28,23 @@ pub const Kind = enum {
     nt_old1,
     /// NT old2: 8-bit bank numbers, optional bank bit swapping and rumble.
     nt_old2,
-    /// NT new: a write to 0x1400 splits 0x4000-0x7FFF into independent halves.
+    /// NT new: a 0x1400 write splits 0x4000-0x7FFF into independent halves.
     nt_new,
 };
 
-/// Cartridge RAM size in bytes for `kind`: zero for boards with no save RAM,
-/// and never less than 0x2000 for the NT old multicarts.
+/// Cartridge RAM size in bytes for `kind`: 0 for boards with no save RAM,
+/// never below 0x2000 for NT old multicarts.
 pub fn ramSize(kind: Kind, header_size: usize) usize {
     return switch (kind) {
         .wisdom_tree, .sachen_mmc1, .sachen_mmc2 => 0,
-        // Reserve the optional multicart RAM before the game selects it.
+        // Reserve optional multicart RAM before the game selects it.
         .nt_old1, .nt_old2 => @max(header_size, 0x2000),
         else => header_size,
     };
 }
 
 /// Board family of `rom`, or null if none matches. Images under 32 KiB aren't
-/// examined. Heuristic: Wisdom Tree string, known header CRCs, Sachen logo bytes.
+/// examined. Heuristics: Wisdom Tree string, known header CRCs, Sachen logo.
 pub fn detect(rom: []const u8) ?Kind {
     if (rom.len < 0x8000) return null;
     if (rom[0x14d] == 0xe7 and std.mem.allEqual(u8, rom[0xf0..0x100], 0) and
@@ -85,13 +85,13 @@ fn reorder(value: u8, order: Order) u8 {
 /// call; owns no memory.
 pub const Mapper = struct {
     kind: Kind,
-    /// Bank mapped at 0x0000-0x3FFF; 0 when the board has no low-half register.
+    /// Bank mapped at 0x0000-0x3FFF; 0 if the board has no low-half register.
     fixed: u8 = 0,
     /// 16 KiB bank at 0x4000-0x7FFF; bit 8 extends Sintax bank numbers.
     bank: u16 = 1,
     /// Cart RAM bank at 0xA000-0xBFFF, or a PKJD coprocessor bank.
     ram_bank: u8 = 0,
-    /// RAM enable latch, normally set by 0x0A to 0x0000-0x1FFF.
+    /// RAM enable latch, normally set by writing 0x0A to 0x0000-0x1FFF.
     ram_enabled: bool = false,
     /// Index into the board's bank permutation table.
     bank_mode: u4 = 0,
@@ -105,7 +105,7 @@ pub const Mapper = struct {
     base: u8 = 0,
     /// Bank mask applied to the low bits of `fixed` and `bank`.
     mask: u8 = 0,
-    /// Sachen overlay state; MMC1 overlays in `dmg` and `cgb`, MMC2 only in `cgb`.
+    /// Sachen overlay state: MMC1 overlays in `dmg` and `cgb`, MMC2 only in `cgb`.
     lock: enum { dmg, cgb, unlocked } = .dmg,
     /// Accesses to 0x0100-0x01FF since the lock last changed.
     transitions: u8 = 0,

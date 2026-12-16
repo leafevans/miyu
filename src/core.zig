@@ -35,8 +35,6 @@ pub const GameBoyPlayer = @import("gba/gameboyplayer.zig").GameBoyPlayer;
 pub const dmgPresets = @import("gb/video.zig").dmg_presets;
 /// All 48 built-in GB color presets (four uniform DMG tints + 44 GBC/SGB).
 pub const GbColorPresets = @import("gb/color_presets.zig");
-/// One 12-shade GB color preset and its BGR555 colors.
-pub const GbColorPreset = GbColorPresets.Preset;
 /// Looks up a built-in 12-shade GB preset by name (case-insensitive).
 pub const gbColorPresetByName = GbColorPresets.byName;
 pub const dmgPaletteByName = @import("gb/video.zig").dmgPaletteByName;
@@ -287,10 +285,10 @@ pub const Core = union(enum) {
         return initWithMbc(model, rom, mapper, null);
     }
 
-    /// Like `initWithMapper`, and also forces the Game Boy cartridge mapper
-    /// from a config `mbc` override (`GbMbc`; see `gbMbcFromValue`). An explicit
+    /// Like `initWithMapper`, but also forces the GB cartridge mapper from a
+    /// config `mbc` override (`GbMbc`; see `gbMbcFromValue`). An explicit
     /// unlicensed `mapper` wins over `mbc`; both are ignored for `.auto`/GB
-    /// model selection. GBA returns `error.InvalidMapper` when either override
+    /// model selection. GBA returns `error.InvalidMapper` if either override
     /// is non-null.
     pub fn initWithMbc(model: Model, rom: []const u8, mapper: ?MapperKind, mbc: ?MbcOverride) !Core {
         // Return directly: a local Core would duplicate the machine on small stacks.

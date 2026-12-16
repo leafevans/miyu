@@ -2,8 +2,9 @@
 -- Persistent script storage shim installed by src/script/host.zig.
 --
 -- `storage:getBucket(name)` returns a bucket object whose properties map to
--- persistent values. Values may be nil, booleans, numbers, strings and nested
--- tables/lists, stored as JSON under `<script dir>/miyu-storage/<name>.json`.
+-- persistent values. Stored values are booleans, numbers, strings and nested
+-- tables/lists (assigning nil removes a key), persisted as JSON under
+-- `<script dir>/miyu-storage/<name>.json`.
 -- Bucket names are restricted to [A-Za-z0-9_-] so a script cannot escape the
 -- storage directory. When the Script has no script directory (plain
 -- `Script.init`), buckets work in memory only and no files are written.

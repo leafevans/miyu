@@ -262,11 +262,6 @@ pub const Idle = struct {
         return .execute;
     }
 
-    /// True while idle-loop parking is in effect (as opposed to guest HALT).
-    pub fn isWaiting(self: *const Idle) bool {
-        return self.waiting;
-    }
-
     /// Leaves the idle wait (called by a wake source or on reset/load).
     pub fn wake(self: *Idle) void {
         self.waiting = false;

@@ -108,35 +108,18 @@ pub fn requestFifo(self: *Dma, bus: anytype, dest: u32) void {
     }
 }
 
-/// True when DMA3 is enabled with video-capture timing (trigger 3) — the check
-/// made when latching a frame at VCOUNT 162.
-pub fn hasVideo(_: *const Dma, bus: anytype) bool {
-    const control = bus.read16(base(3) + 10);
-    return control & 0x8000 != 0 and (control >> 12) & 3 == @backingInt(Trigger.special);
-}
-
 /// Requests one scanline of DMA3 video capture, using channel 3's programmed
 /// count and width (unlike the FIFO specials on channels 1/2).
 pub fn triggerVideo(self: *Dma, bus: anytype) void {
     self.request(bus, 3, .special);
 }
 
-/// Stops DMA3 video capture: clear the enable bit, drop pending
-/// work/ownership, leave SAD/DAD/CNT so the game can observe or re-enable the
-/// channel.
-pub fn disableVideo(self: *Dma, bus: anytype) void {
-    bus.io[0xdf] &= 0x7f;
-    self.ready &= ~bit(3);
-    if (self.owner == 3) self.owner = null;
-}
-
-/// VCOUNT 162 hook: latch whether DMA3 is enabled for the next capture frame.
-/// A capture that already finished its final (line 161) beat clears its own
-/// enable bit there, matching the reference. A transfer still draining at
-/// VCOUNT 162 isn't cancelled: its final beat decides repeat/clear when it
-/// actually finishes, so long or slow capture tails complete intact.
+/// VCOUNT 162 hook: latch whether DMA3 is enabled with capture timing for the
+/// next frame. A capture that finished its line-161 beat clears its own enable
+/// bit there; a tail still draining at VCOUNT 162 completes normally.
 pub fn endVideo(self: *Dma, bus: anytype) void {
-    self.video_active = self.hasVideo(bus);
+    const control = bus.read16(base(3) + 10);
+    self.video_active = control & 0x8000 != 0 and (control >> 12) & 3 == @backingInt(Trigger.special);
 }
 
 fn request(self: *Dma, bus: anytype, ch: u2, event: Trigger) void {

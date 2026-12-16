@@ -51,12 +51,20 @@ timing: Timing = .{},
 /// Scanline state: BG2/BG3 affine refs, layer-enable pipeline, ref latches.
 affine: Video.Affine = .{},
 io: [0x400]u8 = @splat(0),
+/// Undocumented EXWAITCNT words at 0x04000800/0x04000802. The low word resets
+/// to 0x0020; bits 8..11 of the high word select EWRAM waits (see
+/// `Timing.ewram_wait`).
+exwaitcnt_lo: u16 = 0x0020,
+exwaitcnt_hi: u16 = 0x0d00,
 /// Position in the current scanline in CPU cycles: 1232/line, HBlank at 1008.
 dot: u16 = 0,
 /// Fallthrough address of the CPU's last fetched instruction; a transfer
 /// scheduled during it keeps data on the bus for the next sequential instruction
 /// (see `Timing.View.openBus`).
 cpu_fallthrough: u32 = 0,
+/// Transient: set by `Timing.View` around CPU stores when the storing
+/// instruction fetched from BIOS. POSTFLG/HALTCNT only accept such stores.
+cpu_bios_write: bool = false,
 halted: bool = false,
 stopped: bool = false,
 /// Cycles left before an interrupt already pending in IF is delivered.
@@ -95,11 +103,10 @@ pixels: [240 * 160]u16 = @splat(0),
 /// caches stay host-local. Kept at the end so its growth does not move the hot
 /// bus fields that precede it.
 idle: Idle = .{},
-/// Debug console. These registers sit outside the 0x400-byte
-/// IO block at 0x04FFF600 (text), 0x04FFF700 (flags) and 0x04FFF780 (enable).
-/// Enable, buffer and sink are host debug state: not guest hardware and not
-/// part of snapshots. The sink is called synchronously from the writing store
-/// with the written 3-bit level (0 fatal .. 4 debug) and text without NUL.
+/// Debug console outside the 0x400-byte IO block: text at 0x04FFF600, flags at
+/// 0x04FFF700 and enable at 0x04FFF780. Host debug state, not guest hardware
+/// or snapshot content. The sink receives the written level and NUL-free text
+/// synchronously from the writing store.
 debug_enabled: bool = false,
 debug_string: [0x100]u8 = @splat(0),
 debug_sink: ?DebugSink = null,
@@ -287,6 +294,10 @@ fn agbPrintRead16(self: *const Self, addr: u32) ?u16 {
 /// Reads one byte at `addr`. Unmapped areas return zero or open bus instead of
 /// faulting; save, cartridge and E-Reader reads may have side effects.
 pub fn read8(self: *Self, addr: u32) u8 {
+    if (addr >= 0x04000800 and addr < 0x04000804) {
+        const word: u16 = if (addr & 2 == 0) self.exwaitcnt_lo else self.exwaitcnt_hi;
+        return @truncate(word >> @as(u4, @intCast((addr & 1) * 8)));
+    }
     if (self.reader) |*reader| {
         if (addr >> 25 == 7 and addr & 0xff80 == 0xff80) return reader.readFlash(addr);
     }
@@ -421,7 +432,7 @@ fn consumeFlags(self: *Self, mask: u16) bool {
 pub fn swi(self: *Self, id: u8, regs: *[4]u32) !u32 {
     self.bios_prefetch = swi_prefetch;
     switch (id) {
-        0x02, 0x03 => self.write8(0x04000301, if (id == 3) 0x80 else 0),
+        0x02, 0x03 => self.haltControl(if (id == 3) 0x80 else 0, true),
         0x04, 0x05 => { // IntrWait, VBlankIntrWait
             const mask: u16 = if (id == 0x05) 1 else @truncate(regs[1]);
             self.io[reg.ime] = 1;
@@ -436,10 +447,31 @@ pub fn swi(self: *Self, id: u8, regs: *[4]u32) !u32 {
     return 3;
 }
 
-/// CPU-aware SWI entry. `SoftReset` (0x00) clears the low registers, installs
-/// the BIOS System/IRQ/Supervisor stacks with LR at the restart target, clears
-/// the 512 mirrored IWRAM bytes, then restarts at ROM unless the BIOS flag at
-/// 0x03fffffa requests an EWRAM entry point.
+/// POSTFLG/HALTCNT writes: only BIOS-region or HLE-SWI fetches may write;
+/// ROM/RAM stores are ignored. POSTFLG must be nonzero for HALTCNT's high
+/// bit to select Stop (else Halt).
+fn haltControl(self: *Self, value: u8, from_bios: bool) void {
+    if (!from_bios) return;
+    // HALTCNT is write-only (readback stays zero/open bus). POSTFLG is the
+    // low byte of the same halfword, never disturbed here.
+    if (self.io[0x300] == 0) return;
+    self.halted = true;
+    self.stopped = value & 0x80 != 0;
+}
+
+/// EXWAITCNT high-word store: bits 8..11 map to EWRAM wait states as 15-n.
+/// A zero-wait selection is ignored for timing, but the high byte still latches.
+fn writeExwaitcnt(self: *Self, value: u16) void {
+    const stored = value & 0xff00;
+    self.exwaitcnt_hi = stored;
+    const wait: u16 = 15 - (stored >> 8 & 0xf);
+    if (wait != 0) self.timing.ewram_wait = @intCast(wait);
+}
+
+/// CPU-aware SWI entry. SoftReset (0x00) clears low regs, sets up BIOS
+/// System/IRQ/Supervisor stacks with LR at the restart target, clears the
+/// 512 mirrored IWRAM bytes, then restarts at ROM unless the BIOS flag at
+/// 0x03fffffa selects an EWRAM entry.
 pub fn swiWithCpu(self: *Self, cpu: anytype, id: u8) !u32 {
     if (id != 0x00) return self.swi(id, cpu.r[0..4]);
     const target: u32 = if (self.iwram[0x7ffa] == 0) 0x08000000 else 0x02000000;
@@ -448,8 +480,8 @@ pub fn swiWithCpu(self: *Self, cpu: anytype, id: u8) !u32 {
     return 3;
 }
 
-/// Runs `cpu` for up to `budget` CPU cycles, advancing `cycles` by the time
-/// charged and servicing pending waits between instructions. Always stops at an
+/// Run `cpu` for up to `budget` cycles, advancing `cycles` by charged time
+/// and servicing pending waits between instructions. Always stops at an
 /// instruction boundary, so the last instruction may overshoot `budget`.
 pub fn runUntil(self: *Self, cpu: anytype, cycles: *u64, budget: u64) !void {
     var batch: Timing.Batch = .{};
@@ -567,7 +599,7 @@ pub fn servicePending(self: *Self, cpu: anytype) !?u8 {
     }
     if (self.stopped) {
         // Only serial, keypad and Game Pak interrupts restart the oscillator.
-        if (half(&self.io, 0x200) & half(&self.io, 0x202) & 0x3080 == 0) return 255;
+        if (half(&self.io, reg.ie) & half(&self.io, reg.iflag) & 0x3080 == 0) return 255;
         self.stopped = false;
     }
     if (self.dma.ready != 0) {
@@ -609,7 +641,7 @@ pub fn servicePending(self: *Self, cpu: anytype) !?u8 {
             } else self.halted = true;
         }
     }
-    const flags = half(&self.io, 0x200) & half(&self.io, 0x202);
+    const flags = half(&self.io, reg.ie) & half(&self.io, reg.iflag);
     // Once scheduled, the wake event survives IF acknowledgement.
     if (self.irq_delay == 7 and flags == 0) {
         return if (self.halted) self.nextEvent(255) else null;
@@ -639,7 +671,7 @@ pub fn servicePending(self: *Self, cpu: anytype) !?u8 {
 }
 
 inline fn irqPending(self: *const Self) bool {
-    return half(&self.io, 0x200) & half(&self.io, 0x202) != 0;
+    return half(&self.io, reg.ie) & half(&self.io, reg.iflag) != 0;
 }
 
 const shifts = [_]u5{ 0, 6, 8, 10 };
@@ -720,6 +752,17 @@ fn clampWindowH(io: *[0x400]u8, i: usize) void {
 }
 
 fn writeByte(self: *Self, addr: u32, v: u8) void {
+    if (addr >= 0x04000800 and addr < 0x04000804) {
+        // Halfword stores to 0x802 go through write16; these are byte lanes.
+        if (addr == 0x04000800) {
+            self.exwaitcnt_lo = (self.exwaitcnt_lo & 0xff00) | v;
+        } else if (addr == 0x04000801) {
+            self.exwaitcnt_lo = (self.exwaitcnt_lo & 0x00ff) | (@as(u16, v) << 8);
+        } else if (addr == 0x04000803) {
+            self.writeExwaitcnt(@as(u16, v) << 8);
+        }
+        return;
+    }
     if (self.reader) |*reader| {
         if (addr >> 25 == 7 and addr & 0xff80 == 0xff80) {
             reader.writeFlash(addr, v);
@@ -810,24 +853,25 @@ fn writeByte(self: *Self, addr: u32, v: u8) void {
                     }
                 },
                 0x201 => self.io[i] = v & 0x3f,
-                0x204, 0x205 => {
-                    self.io[i] = if (i == 0x205) v & 0x5f else v;
-                    self.timing.configure(half(&self.io, 0x204));
+                reg.waitcnt, reg.waitcnt + 1 => {
+                    self.io[i] = if (i == reg.waitcnt + 1) v & 0x5f else v;
+                    self.timing.configure(half(&self.io, reg.waitcnt));
                 },
                 0x208 => self.io[i] = v & 1,
                 0x209, 0x20a, 0x20b => {},
-                0x301 => {
-                    self.halted = true;
-                    self.stopped = v & 0x80 != 0;
+                // POSTFLG and HALTCNT are BIOS-only; HLE SWI uses haltControl.
+                0x300 => if (self.cpu_bios_write) {
+                    self.io[i] = v;
                 },
-                0x202, 0x203 => self.io[i] &= ~v,
+                0x301 => self.haltControl(v, self.cpu_bios_write),
+                reg.iflag, reg.iflag + 1 => self.io[i] &= ~v,
                 0xbb, 0xc7, 0xd3, 0xdf => {
                     self.io[i] = v;
                     if ((old ^ v) & 0x80 != 0) self.dma.configure(self, @intCast((i - 0xbb) / 12), v & 0x80 != 0);
                 },
                 else => self.io[i] = v,
             }
-            if (i >= 0x200 and i <= 0x203 and self.irq_delay == 0 and !self.irqPending()) self.irq_delay = 7;
+            if (i >= reg.ie and i <= reg.iflag + 1 and self.irq_delay == 0 and !self.irqPending()) self.irq_delay = 7;
         },
         5 => self.video_cache.paletteWrite(&self.palette, addr & 0x3ff, v),
         6 => self.video_cache.vramWrite(&self.vram, self.videoOffset(addr) orelse return, v),
@@ -862,6 +906,11 @@ pub fn write8(self: *Self, addr: u32, v: u8) void {
 /// Writes one halfword at `addr`. IO registers see two separate byte stores,
 /// so this does not behave like half of a 32-bit write.
 pub inline fn write16(self: *Self, addr: u32, v: u16) void {
+    if ((addr & ~@as(u32, 1)) == 0x04000802) return self.writeExwaitcnt(v);
+    if ((addr & ~@as(u32, 1)) == 0x04000800) {
+        self.exwaitcnt_lo = v;
+        return;
+    }
     if (addr >> 19 == 0x1bf) {
         @branchHint(.unlikely);
         if (self.reader) |*reader| return reader.write(addr, v);

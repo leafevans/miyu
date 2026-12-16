@@ -230,7 +230,7 @@ pub fn overflow(self: *Self, timer: usize, count: u32) u2 {
 inline fn mix(self: *const Self) [2]i32 {
     var stereo: [2]i32 = .{ 0, 0 };
     if (!self.enabled) return stereo;
-    for (self.fifo, 0..) |channel, i| {
+    for (&self.fifo, 0..) |*channel, i| {
         const route = self.routing >> @intCast(i * 4);
         const full = self.volume & (@as(u8, 4) << @intCast(i)) != 0;
         // (sample << 2) >> !volumeChA, added before SOUNDBIAS.
@@ -241,9 +241,9 @@ inline fn mix(self: *const Self) [2]i32 {
     return stereo;
 }
 
-/// Advances the audio clock by `cycles` GBA CPU cycles, emitting one 48 kHz
-/// stereo frame per sample boundary. Four CPU cycles = one PSG dot; the
-/// sub-4 remainder carries in `phase`.
+/// Advances the audio clock by `cycles` GBA CPU cycles, emitting one stereo
+/// frame at the configured rate per sample boundary. Four CPU cycles = one PSG
+/// dot; the sub-4 remainder carries in `phase`.
 pub inline fn tick(self: *Self, cycles: u8) void {
     const total = @as(u16, cycles) + self.phase;
     self.phase = @truncate(total);
@@ -259,12 +259,12 @@ pub inline fn tick(self: *Self, cycles: u8) void {
         return;
     }
     const pcm = self.mix();
-    // sampleLeft >>= (4 - audio->volume); volume = SOUNDCNT_H bits 0-1.
+    // PSG output is shifted right by 4 - SOUNDCNT_H volume bits 0-1.
     self.psg.psg_shift = 4 - @as(u3, @intCast(self.volume & 3));
     self.psg.tickGba(dots, pcm[0], pcm[1], &self.dac);
 }
 
-/// Copies queued 48 kHz stereo frames into `out` (oldest first); returns count.
+/// Copies queued stereo frames into `out` (oldest first); returns count.
 pub fn drain(self: *Self, out: [][2]i16) usize {
     return self.psg.drain(out);
 }

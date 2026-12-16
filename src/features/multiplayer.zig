@@ -23,10 +23,10 @@ pub const State = struct {
     /// In-flight transfer, when one has started and not yet completed.
     transfer: Transfer = .{},
 
-    /// Checks that the state fits `count` ports for the platform selected by
-    /// `gba` and that its clocks differ by at most 255 units. Returns
-    /// `error.InvalidLinkState` when the port count, platform or timeline does
-    /// not match.
+    /// Check that the state fits `count` ports for the platform selected by
+    /// `gba` and that its clocks differ by at most 255 units. Return
+    /// `error.InvalidLinkState` when the port count, platform or timeline
+    /// doesn't match.
     pub fn validate(self: State, count: usize, gba: bool) !void {
         if (self.count != count or self.gba != gba) return error.InvalidLinkState;
         const now = std.mem.min(u64, self.elapsed[0..count]);

@@ -95,10 +95,6 @@ pub const Server = struct {
         return self.listener.socket.address.getPort();
     }
 
-    pub fn isConnected(self: *const Server) bool {
-        return self.client != null;
-    }
-
     /// Stops listening, closes any client and joins the reader thread.
     pub fn deinit(self: *Server) void {
         self.dropClient();

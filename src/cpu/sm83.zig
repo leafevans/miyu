@@ -196,8 +196,8 @@ fn prefix(self: *Cpu, bus: anytype) u8 {
     return if (r == 6) 16 else 8;
 }
 
-/// Executes one instruction, HALT wait or interrupt dispatch, returning
-/// T-cycles. `error.IllegalOpcode` for undefined opcodes. The bus must expose
+/// Execute one instruction, HALT wait or interrupt dispatch, returning
+/// T-cycles. `error.IllegalOpcode` for undefined opcodes. Bus must expose
 /// `read`/`write`; `irq_bus`, `idle` and `stop` are optional.
 pub fn step(self: *Cpu, bus: anytype) !u8 {
     const irq_bus = if (@hasField(@TypeOf(bus.*), "irq_bus")) bus.irq_bus else bus;

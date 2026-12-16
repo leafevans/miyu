@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 //! GB timer: DIV/TIMA/TMA/TAC state, register writes and T-cycle ticking.
 //!
-//! The timer counts falling edges of a divider bit selected by TAC. TIMA
-//! overflow raises the timer interrupt (IF bit 2) and reloads TMA after a
-//! four-cycle delay; the exact cycle a reload, a TIMA write or a TAC enable
-//! lands on is observable (Mooneye timer tests), so the bus clocks the timer
-//! one T-cycle at a time whenever a falling edge, reload or OAM DMA is active.
+//! TIMA counts falling edges of the divider bit selected by TAC. Overflow
+//! raises IF bit 2 and reloads TMA four cycles later. The exact cycle a reload,
+//! TIMA/TMA write or TAC enable lands on is observable, so the bus steps one
+//! T-cycle at a time while the timer runs, a reload is pending or OAM DMA is
+//! active.
 const std = @import("std");
 
 /// Marks the last T-cycle of a TIMA reload, once TMA has been copied.
@@ -74,6 +74,7 @@ pub const Timer = struct {
         const tac = io[7];
         const timer_on = tac & 4 != 0;
         const mask = timer_masks[tac & 3];
+        const dma_active = bus.dma.remaining != 0 or bus.dma.delay != 0;
         for (0..cycles) |_| {
             if (self.reload == reloaded) {
                 self.reload = 0;
@@ -88,7 +89,7 @@ pub const Timer = struct {
             const was_high = timer_on and self.divider & mask != 0;
             self.divider +%= 1;
             if (was_high and self.divider & mask == 0) self.increment(io);
-            bus.dma.tickOam(bus);
+            if (dma_active) bus.dma.tickOam(bus);
         }
     }
 };

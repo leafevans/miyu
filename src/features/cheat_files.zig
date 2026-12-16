@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
-//! GBA cheat file ecosystem: `.cheats` text, libretro `.cht`, and EZ Flash CHT.
-//! Files parse into a bounded named `Library` with toggleable sets; `loadInto`
-//! merges all enabled sets into one `Cheats` for the single-set CLI path.
-//! `.cheats` and libretro text auto-detect GB Game Genie, GameShark, CodeBreaker
-//! and VBA line shapes plus GBA formats. EZ Flash GBK->UTF-8 name conversion and
-//! execution hooks are unimplemented.
+//! GBA and Game Boy cheat file ecosystem: `.cheats` text, libretro `.cht`, and
+//! EZ Flash CHT. Files parse into a bounded named `Library` with toggleable
+//! sets; `loadInto` merges all enabled sets into one `Cheats` for the single-set
+//! CLI path. `.cheats` and libretro text auto-detect GB Game Genie, GameShark,
+//! CodeBreaker and VBA line shapes plus GBA formats. EZ Flash section names are
+//! converted from GBK/CP936 to UTF-8. Native GBA PC-hit codes (CodeBreaker type
+//! 1, GameShark 0xF, PARv3 0xC4) and the `!hook` directive / libretro
+//! `cheatN_hook` key install the host step-hook PC; distinct hooks across sets
+//! merge into up to eight ranges, while a conflicting hook inside one set fails
+//! with `error.MultipleHooks`.
 const std = @import("std");
 const cheats = @import("cheats.zig");
 const crypto = @import("cheat_crypto.zig");
@@ -234,8 +238,7 @@ fn parseText(allocator: std.mem.Allocator, list: *std.ArrayList(Set), text: []co
             const name = std.mem.trim(u8, line[1..], " \t");
             const inherited: ?*const Cheats = if (current) |c| &c.cheats else null;
             current = try newSet(allocator, list, name, !next_disabled, inherited, override);
-            current.?.cheats.hook_pc = pending_hook;
-            current.?.cheats.hook_end = pending_hook_end;
+            if (pending_hook) |start| try current.?.cheats.setHookRange(start, pending_hook_end);
             pending_hook = null;
             pending_hook_end = null;
             next_disabled = false;
@@ -249,8 +252,7 @@ fn parseText(allocator: std.mem.Allocator, list: *std.ArrayList(Set), text: []co
                 const raw_pc = std.mem.trim(u8, directive[5..], " \t");
                 const range = try parseHookRange(raw_pc);
                 if (current) |c| {
-                    c.cheats.hook_pc = range.start;
-                    c.cheats.hook_end = range.end;
+                    try c.cheats.setHookRange(range.start, range.end);
                 } else {
                     pending_hook = range.start;
                     pending_hook_end = range.end;
@@ -273,8 +275,7 @@ fn parseText(allocator: std.mem.Allocator, list: *std.ArrayList(Set), text: []co
         if (current == null) {
             current = try newSet(allocator, list, "", !next_disabled, null, override);
             next_disabled = false;
-            current.?.cheats.hook_pc = pending_hook;
-            current.?.cheats.hook_end = pending_hook_end;
+            if (pending_hook) |start| try current.?.cheats.setHookRange(start, pending_hook_end);
             pending_hook = null;
             pending_hook_end = null;
         }
@@ -328,8 +329,7 @@ fn parseLibretro(allocator: std.mem.Allocator, list: *std.ArrayList(Set), text: 
             set.enabled = try parseBool(value);
         } else if (std.mem.eql(u8, key, "hook")) {
             const range = try parseHookRange(value);
-            set.cheats.hook_pc = range.start;
-            set.cheats.hook_end = range.end;
+            try set.cheats.setHookRange(range.start, range.end);
         } else if (std.mem.eql(u8, key, "code")) {
             const code = try decodeQuoted(allocator, value);
             defer if (code.len != 0) allocator.free(code);
@@ -880,4 +880,43 @@ test "GBA VBA format: load, widths, IO, ROM patches and invalid 3-byte values" {
     try set.load(.vba, "08000000:CAFE\n08000004:11223344\n0A000008:99");
     set.patchRom(&rom);
     try std.testing.expectEqualSlices(u8, "\xFE\xCA\x00\x00\x44\x33\x22\x11\x99\x00\x00\x00", &rom);
+}
+
+test "native PC-hit codes merge across sets and hook-only sets are retained" {
+    const a = std.testing.allocator;
+    // A hook-only first set must survive merging so its hook still gates the
+    // operations in the second set.
+    var solo = try parse(a, "!GSAv1 raw\n# Master\nF0000300 00000000\n# Ops\n02000000:12345678\n");
+    defer solo.deinit();
+    try std.testing.expectEqual(@as(usize, 1), solo.info().codes);
+    try std.testing.expectEqual(@as(?u32, 0x08000300), solo.sets[0].cheats.hook_pc);
+    var merged: Cheats = .{};
+    try solo.toCheats(&merged);
+    try std.testing.expectEqual(@as(?u32, 0x08000300), merged.hook_pc);
+    try std.testing.expectEqual(@as(usize, 1), merged.len);
+    try std.testing.expectEqual(@as(usize, 0), merged.extra_hook_len);
+
+    // Distinct hooks from two sets become a primary hook plus an extra range.
+    var two = try parse(a, "# First\n10000100 0000\n82000000 FFFF\n!PARv3 raw\n# Second\nC4000200 00000000\n02000004:87654321\n");
+    defer two.deinit();
+    try std.testing.expectEqual(@as(usize, 2), two.info().codes);
+    try std.testing.expectEqual(@as(usize, 2), two.info().sets);
+    var both: Cheats = .{};
+    try two.toCheats(&both);
+    try std.testing.expectEqual(@as(?u32, 0x08000100), both.hook_pc);
+    try std.testing.expectEqual(@as(?u32, null), both.hook_end);
+    try std.testing.expectEqual(@as(usize, 1), both.extra_hook_len);
+    try std.testing.expectEqual(@as(u32, 0x08000200), both.extra_hooks[0].start);
+    try std.testing.expectEqual(@as(u32, 0x08000200), both.extra_hooks[0].end);
+    try std.testing.expectEqual(@as(usize, 2), both.len);
+
+    // A host hook range plus a native hook in one set: a disjoint hook is a
+    // clear conflict, while a native hook inside the range is accepted.
+    try std.testing.expectError(error.MultipleHooks, parse(a, "# Bad\n!hook 08000400\n10000100 0000\n"));
+    var covered = try parse(a, "# Fine\n!hook 08000100-08000104\n10000102 0000\n");
+    defer covered.deinit();
+    var only_one: Cheats = .{};
+    try covered.toCheats(&only_one);
+    try std.testing.expectEqual(@as(?u32, 0x08000100), only_one.hook_pc);
+    try std.testing.expectEqual(@as(?u32, 0x08000104), only_one.hook_end);
 }

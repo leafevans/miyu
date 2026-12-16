@@ -359,6 +359,88 @@ test "MBC1 bank mapping, RAM gating and CGB echo" {
     try expect(bus.read(0xf000) == 0);
 }
 
+test "MBC1, MBC2 and MBC5 keep RAM enabled across non-standard enable writes" {
+    // MBC1 decodes the low nibble: 0 disables, 0xA enables, other values
+    // preserve the current latch in both directions.
+    var rom: [0x8000]u8 = @splat(0);
+    rom[0x147] = 1;
+    rom[0x149] = 3;
+    var bus = try init(&rom, false);
+    try expect(bus.mapper == .mbc1 and !bus.ram_enabled);
+    bus.write(0x1fff, 0x0b);
+    try expect(!bus.ram_enabled);
+    bus.write(0x0000, 0x0a);
+    try expect(bus.ram_enabled);
+    bus.write(0x1000, 0x0b);
+    bus.write(0x1fff, 0x5a);
+    try expect(bus.ram_enabled);
+    bus.write(0xa000, 0x42);
+    bus.write(0x0000, 0x10); // low nibble 0 disables
+    try expect(!bus.ram_enabled and bus.read(0xa000) == 0xff);
+    bus.write(0x0000, 0x1a); // low nibble 0xA enables
+    try expect(bus.ram_enabled and bus.read(0xa000) == 0x42);
+    bus.write(0x0000, 0x0f);
+    try expect(bus.ram_enabled);
+
+    // MBC2 uses the same nibble decoder at even addresses with bit 8 clear;
+    // odd addresses and bit-8-set writes still hit the ROM bank register.
+    @memset(&rom, 0);
+    rom[0x147] = 0x05;
+    var mbc2 = try init(&rom, false);
+    try expect(mbc2.mapper == .mbc2 and !mbc2.ram_enabled);
+    mbc2.write(0x0000, 0x0b);
+    try expect(!mbc2.ram_enabled);
+    mbc2.write(0x0000, 0x0a);
+    try expect(mbc2.ram_enabled);
+    mbc2.write(0x0100, 0x0b); // ROM bank register, not the enable latch
+    mbc2.write(0x1000, 0x5a); // enable mirrors still use the nibble rule
+    try expect(mbc2.ram_enabled);
+    mbc2.write(0x0fff, 0x1b);
+    try expect(mbc2.ram_enabled);
+    mbc2.write(0x0000, 0x10); // low nibble 0 disables
+    try expect(!mbc2.ram_enabled);
+    mbc2.write(0x1000, 0x0a);
+    try expect(mbc2.ram_enabled);
+
+    // MBC5 compares the whole byte, so low-nibble-only values change nothing.
+    @memset(&rom, 0);
+    rom[0x147] = 0x19;
+    rom[0x149] = 2;
+    var mbc5 = try init(&rom, false);
+    try expect(mbc5.mapper == .mbc5 and !mbc5.ram_enabled);
+    mbc5.write(0x0000, 0x0b);
+    mbc5.write(0x0000, 0x1a);
+    try expect(!mbc5.ram_enabled);
+    mbc5.write(0x1fff, 0x0a);
+    try expect(mbc5.ram_enabled);
+    mbc5.write(0xa000, 0x99);
+    mbc5.write(0x0000, 0x10);
+    mbc5.write(0x1000, 0x1a);
+    try expect(mbc5.ram_enabled and mbc5.read(0xa000) == 0x99);
+    mbc5.write(0x0000, 0x00);
+    try expect(!mbc5.ram_enabled and mbc5.read(0xa000) == 0xff);
+    mbc5.write(0x0000, 0x0a);
+    try expect(mbc5.ram_enabled and mbc5.read(0xa000) == 0x99);
+
+    // MBC1M shares the MBC1 decoder; MBC3 keeps its any-non-0xA-disables rule.
+    var mbc1m = try GB.initWithModesMbc(&rom, false, false, false, false, null, .mbc1m);
+    try expect(mbc1m.mapper == .mbc1m and !mbc1m.ram_enabled);
+    mbc1m.write(0x0000, 0x0a);
+    mbc1m.write(0x0000, 0x1b);
+    try expect(mbc1m.ram_enabled);
+    mbc1m.write(0x0000, 0x10);
+    try expect(!mbc1m.ram_enabled);
+
+    @memset(&rom, 0);
+    rom[0x147] = 0x13;
+    rom[0x149] = 2;
+    var mbc3 = try init(&rom, false);
+    mbc3.write(0x0000, 0x0a);
+    try expect(mbc3.ram_enabled);
+    mbc3.write(0x0000, 0x1b);
+    try expect(!mbc3.ram_enabled);
+}
+
 test "DMA bypasses CPU video locks" {
     const rom: [0x8000]u8 = @splat(0);
     var bus = try init(&rom, true);
@@ -980,7 +1062,7 @@ test "MBC7 access latches, live tilt reads, A/B mirror and masked sample latch" 
     bus.write(0x4000, 0xc0); // bit 6 alone is not the 0x40 latch
     try expect(bus.read(0xa020) == 0xff);
     bus.write(0x4000, 0x40);
-    // No host reading attached: reference fallback low 0xff, high 0x07.
+    // No host reading attached: no-sensor fallback low 0xff, high 0x07.
     try expect(!bus.mbc7.has_tilt);
     try expect(bus.read(0xa020) == 0xff and bus.read(0xa030) == 0x07);
     try expect(bus.read(0xa040) == 0xff and bus.read(0xa050) == 0x07);

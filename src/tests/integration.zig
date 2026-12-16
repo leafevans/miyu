@@ -18,8 +18,8 @@ test "boot image sizes and irreversible CGB overlay with cartridge header gap" {
     const bus = &core.gb.bus;
     try expect(core.pc() == 0 and bus.read(0) == 7 and bus.read(0x100) == 42);
     try expect(bus.read(0x200) == 7 and bus.read(0x8ff) == 7 and bus.read(0x900) == 0);
-    // The first FF50 write unmaps the boot ROM regardless of value; with no CGB
-    // request latched in KEY0 the machine drops to DMG mode and later writes are ignored.
+    // First FF50 write unmaps the boot ROM regardless of value; with no CGB
+    // request latched in KEY0 the machine drops to DMG mode, later writes ignored.
     try expect(bus.key0 == 0 and bus.cgb_hw and bus.video.cgb);
     bus.write(0xff50, 0);
     try expect(bus.read(0) == 0 and bus.read(0x200) == 0);
@@ -421,7 +421,8 @@ test "masked IRQ wakes HALT without taking the exception" {
         if (ime == 1) core.gba.cpu.cpsr |= 0x80;
         bus.write8(0x04000208, @intCast(ime));
         bus.write32(0x04000100, 0x00c0ffff);
-        bus.write8(0x04000301, 0);
+        var regs: [4]u32 = @splat(0);
+        _ = try bus.swi(0x02, &regs);
         _ = try core.step();
         _ = try core.step();
         try expect(bus.halted);
@@ -455,7 +456,8 @@ test "timer wakes HALT, dispatches IRQ and restores ARM and Thumb contexts" {
         bus.write16(0x04000200, 8);
         bus.write16(0x04000208, 1);
         bus.write32(0x04000100, 0x00c0ff80);
-        bus.write8(0x04000301, 0);
+        var regs: [4]u32 = @splat(0);
+        _ = try bus.swi(0x02, &regs);
         try std.testing.expectEqual(128, try core.step());
         try std.testing.expectEqual(7, try core.step());
         try expect(bus.halted and cpu.r[15] == before.r[15]);
@@ -964,7 +966,7 @@ test "GB forced MBC1 override uses standard MBC1, RAM enable and survives reset"
     const a = std.testing.allocator;
     // 1 MiB image repeating the multicart logo: header detection picks MBC1M,
     // but the forced override must build standard MBC1 (5-bit ROM bank reg,
-    // not the 4-bit multicart mask).
+    // not MBC1M's 4-bit multicart mask).
     const rom = try a.alloc(u8, 0x100000);
     defer a.free(rom);
     @memset(rom, 0);
@@ -978,7 +980,7 @@ test "GB forced MBC1 override uses standard MBC1, RAM enable and survives reset"
     const core = try a.create(Core);
     defer a.destroy(core);
     core.* = undefined;
-    // Baseline: no override → multicart heuristic wins; reset re-detects from header.
+    // Baseline: no override -> multicart heuristic wins; reset re-detects from header.
     try core.initInto(.gb, rom, null);
     try expect(core.gb.bus.mapper == .mbc1m);
     try core.reset(a, 1_700_000_000);

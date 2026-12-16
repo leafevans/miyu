@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
-//! 48 kHz stereo i16 PCM recording and canonical RIFF/WAVE encoding. The
-//! recorder owns its sample buffer; `take`/`encode` return caller-owned bytes.
+//! PCM recording (48 kHz default) and canonical 16-bit stereo RIFF/WAVE
+//! encoding. The recorder owns its sample buffer; `encode` returns a
+//! caller-owned slice.
 const std = @import("std");
 
 pub const default_sample_rate: u32 = 48000;
-/// Backwards-compatible default rate constant for the WAV recorder.
-pub const sample_rate = default_sample_rate;
 
 pub const WavRecorder = struct {
     allocator: std.mem.Allocator,
@@ -37,11 +36,6 @@ pub const WavRecorder = struct {
             try self.samples.append(self.allocator, frame[0]);
             try self.samples.append(self.allocator, frame[1]);
         }
-    }
-
-    /// Number of interleaved i16 samples currently stored.
-    pub fn sampleCount(self: *const WavRecorder) usize {
-        return self.samples.items.len;
     }
 
     pub fn frameCount(self: *const WavRecorder) usize {

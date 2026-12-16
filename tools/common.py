@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: MPL-2.0
-"""Shared paths and executable names for the scripts in tools/."""
+"""Shared paths, executable names and temporary directories for tools/."""
 
+from contextlib import contextmanager
 import os
+import shutil
+import uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -11,6 +14,23 @@ BIN = ROOT / "zig-out" / "bin"
 def executable(name: str) -> Path:
     """Return the built CLI/helper path for the current platform."""
     return BIN / (name + (".exe" if os.name == "nt" else ""))
+
+
+@contextmanager
+def workspace_tempdir(prefix: str = "tmp-"):
+    """Yield a fresh directory under the workspace cache and remove it afterwards.
+
+    Keeping fixtures out of the OS temp directory avoids restricted ACLs on some
+    Windows sandboxes while staying ignored by git and easy to clean up.
+    """
+    cache = ROOT / ".cache"
+    cache.mkdir(exist_ok=True)
+    path = cache / f"{prefix}{uuid.uuid4().hex}"
+    path.mkdir()
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
 
 
 MIYU = executable("miyu")

@@ -79,26 +79,19 @@ pub fn build(b: *std.Build) void {
     }
 
     const all_tests = b.addTest(.{ .root_module = miyu, .use_llvm = llvm });
-    const suite_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/cli/suite.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{.{ .name = "miyu", .module = miyu }},
-        }),
-        .use_llvm = llvm,
-    });
-    const option_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/cli/options.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{.{ .name = "miyu", .module = miyu }},
-        }),
-        .use_llvm = llvm,
-    });
     const test_step = b.step("test", "Test the core and CLI helpers");
     test_step.dependOn(&b.addRunArtifact(all_tests).step);
-    test_step.dependOn(&b.addRunArtifact(suite_tests).step);
-    test_step.dependOn(&b.addRunArtifact(option_tests).step);
+    // CLI modules are tested with the same package import the executables use.
+    for ([_][]const u8{ "src/cli/suite.zig", "src/cli/options.zig", "src/cli/cheats.zig" }) |source| {
+        const tests = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(source),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "miyu", .module = miyu }},
+            }),
+            .use_llvm = llvm,
+        });
+        test_step.dependOn(&b.addRunArtifact(tests).step);
+    }
 }

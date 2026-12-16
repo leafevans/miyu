@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 //! MBC3 real-time clock registers, latch handling and host-clock persistence.
 //!
-//! The RTC advances one second every 4194304 base-clock cycles while the day
-//! counter halt flag (reg 4 bit 6) is clear. A 0-to-1 write to the MBC3 latch
-//! register snapshots the five registers; writing 0 releases the snapshot so
-//! reads return the live values again. HuC3/TAMA5 clocks live in the cartridge
-//! `clock_mapper`; this state belongs to MBC3 timer boards.
+//! Seconds tick every 4194304 base-clock cycles while the day-counter halt flag
+//! (reg 4 bit 6) is clear. A 0-to-1 write to the MBC3 latch register snapshots
+//! the five registers; writing 0 releases the snapshot so reads see live values
+//! again. HuC3/TAMA5 clocks live in the cartridge `clock_mapper`.
 const std = @import("std");
 
 /// Bytes of the MBC3 battery trailer: five u32 LE live registers, five u32 LE

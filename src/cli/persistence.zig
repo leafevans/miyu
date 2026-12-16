@@ -19,13 +19,13 @@ pub fn load(io: std.Io, arena: std.mem.Allocator, core: *miyu.Core, path: []cons
     return data.len;
 }
 
-// Unmarked GBA carts start in the lazy `.auto` state. If a battery image is loaded
-// before the game touches a save register, its length is the only clue, so adopt the
-// matching chip (letting the file be restored and later rewritten with the standard
+// Unmarked GBA carts start in the lazy `.auto` state. If a battery image is
+// loaded before the game touches a save register, its length is the only clue,
+// so adopt the matching chip (file restores, later rewritten with the standard
 // trailer). A 64 KiB image is ambiguous: it starts as Flash64 with a host-local
-// `ambiguous` hint, and the first save-window store selects SRAM64 unless it is the
-// 0xAA flash-unlock write. `inferred` records that the chip came from the image
-// length, so `save` may follow a later DMA/bank width probe instead of rejecting it.
+// `ambiguous` hint, and the first save-window store picks SRAM64 unless it's
+// the 0xAA flash-unlock write. `inferred` marks the chip came from image
+// length, so `save` may follow a later DMA/bank width probe instead of rejecting.
 fn inferUnmarkedSaveKind(core: *miyu.Core, data_len: usize) void {
     switch (core.*) {
         .gb => {},
@@ -55,12 +55,13 @@ fn inferUnmarkedSaveKind(core: *miyu.Core, data_len: usize) void {
     }
 }
 
-/// Replaces the battery image at `path`. A runtime probe may widen an inferred chip
-/// after load (for example a 512-byte EEPROM widened by a 14-bit DMA, or Flash64 to
-/// Flash128). For host-inferred kinds the current chip image is written with loaded
-/// bytes preserved: growth keeps the erased 0xFF tail and narrowing writes only the
-/// detected part's bytes. Hardware-marker kinds still reject a mismatched original
-/// with `InvalidSaveSize`, so a wrong-sized external save is not silently resized.
+/// Replace the battery image at `path`. A runtime probe may widen an inferred
+/// chip after load (e.g. a 512-byte EEPROM widened by a 14-bit DMA, or
+/// Flash64 -> Flash128). Host-inferred kinds write the current chip image with
+/// loaded bytes preserved: growth keeps the erased 0xFF tail, narrowing writes
+/// only the detected part. Hardware-marker kinds still reject a mismatched
+/// original with `InvalidSaveSize`, so a wrong-sized external save isn't
+/// silently resized.
 pub fn save(io: std.Io, arena: std.mem.Allocator, core: *miyu.Core, path: []const u8, loaded_size: ?usize, now: i64) !void {
     const size = core.saveSize();
     if (loaded_size) |original| {

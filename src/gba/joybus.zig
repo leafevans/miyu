@@ -57,11 +57,11 @@ pub fn write(self: *Self, offset: u16, v: u8) void {
     }
 }
 
-/// Handles one complete Dolphin packet, without the separate clock stream, and
-/// returns the adapter reply or null for a malformed or unsupported command.
-/// Only 0x00/0xff (status/reset), 0x14 (read) and 0x15 (write) are recognised;
-/// 0x15 must carry four payload bytes and the others only an opcode. `irq`
-/// follows JOYCNT bit 6 except for command 0x00, which never raises it.
+/// Handle one complete Dolphin packet (no separate clock stream), returning
+/// the adapter reply or null for a malformed/unsupported command. Only
+/// 0x00/0xff (status/reset), 0x14 (read), 0x15 (write) are recognised: 0x15
+/// carries four payload bytes, the others only an opcode. `irq` follows
+/// JOYCNT bit 6 except for 0x00, which never raises it.
 pub fn command(self: *Self, packet: []const u8) ?Reply {
     if (packet.len == 0) return null;
     const cmd = packet[0];

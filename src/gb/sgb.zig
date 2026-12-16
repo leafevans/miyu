@@ -52,8 +52,7 @@ frame: [256 * 224]u16 = @splat(0x7fff),
 /// the 4 KiB VRAM transfers (palette-mapped DMG colours after BGP/OBP).
 screen_indices: [160 * 144]u8 = @splat(0),
 /// Per-scanline capture buffer filled while the captured frame renders.
-/// Rows whose mask bit is set override `screen_indices` at frame end; rows
-/// without one keep the legacy whole-frame fallback for direct tests.
+/// Set mask bits override `screen_indices` at frame end; other rows fall back.
 captured_lines: [160 * 144]u8 = @splat(0),
 captured_mask: [18]u8 = @splat(0),
 
@@ -543,8 +542,8 @@ fn applyCommand(self: *Sgb) void {
 }
 
 /// Records one completed visible scanline into the in-flight transfer's capture
-/// buffer while the second frame after the command renders. Called from the PPU
-/// at the end of each visible line; other lines keep the legacy fallback.
+/// buffer while the second frame after the command renders. Called by the PPU
+/// at the end of each visible line; unrecorded rows fall back at frame end.
 pub fn noteScanline(self: *Sgb, line: usize) void {
     if (!self.enabled or !self.transfer_active or self.transfer_frames != 1 or line >= 144) return;
     const start = line * 160;

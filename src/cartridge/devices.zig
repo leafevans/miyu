@@ -36,8 +36,8 @@ pub const Gpio = struct {
     /// Host tilt readings, normalised to 12 bits around 0x3A0.
     tilt_input_x: u16 = 0x3a0,
     tilt_input_y: u16 = 0x3a0,
-    /// Latched tilt values returned via the register window; power-on defaults
-    /// match the reference before the first 0x55/0xAA latch (0xFFF = no source).
+    /// Tilt values returned via the register window; power-on defaults before
+    /// the first 0x55/0xAA latch (0xFFF = no source).
     tilt_x: u16 = 0x0fff,
     tilt_y: u16 = 0x0fff,
     /// Set by 0x55 at 0x8000, consumed by 0xAA at 0x8100.
@@ -60,11 +60,11 @@ pub const Gpio = struct {
         self.solar_level = level;
     }
 
-    /// Runs device pin handlers on the shared pins: gyro (bit 0 samples,
-    /// pin 1 falling edges shift data onto bit 2), rumble (bit 3), light
-    /// sensor (pin 2 low selects; pin 1 high resets+samples host level;
-    /// pin 0 rising pulses count toward the bit 3 comparator). Outputs land
-    /// on input pins only; CPU-driven bits are unchanged.
+    /// Run device pin handlers on the shared pins: gyro (bit 0 samples, pin 1
+    /// falling edge shifts data onto bit 2), rumble (bit 3), light sensor
+    /// (pin 2 low selects; pin 1 high resets+samples host level; pin 0 rising
+    /// pulses count toward the bit 3 comparator). Outputs reach input pins
+    /// only; CPU-driven bits are unchanged.
     pub fn readPins(self: *Gpio, pins: *u8, direction: u8) void {
         if (self.gyro) {
             var do_output = self.gyro_edge and pins.* & 2 == 0;
@@ -93,7 +93,7 @@ pub const Gpio = struct {
         }
     }
 
-    /// Reads tilt registers at byte offsets 0x8200-0x8500 in the cart SRAM
+    /// Read tilt registers at byte offsets 0x8200-0x8500 in the cart SRAM
     /// window; high nibbles carry sensor values, unused bits read as 1,
     /// like the GPIO chip.
     pub fn tiltRead(self: *const Gpio, offset: u16) u8 {

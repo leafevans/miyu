@@ -4,11 +4,10 @@
 import argparse
 import struct
 import subprocess
-import tempfile
 import time
 from pathlib import Path
 
-from common import MIYU
+from common import MIYU, workspace_tempdir
 
 
 def gba(marker, code, literals):
@@ -191,12 +190,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--miyu", type=Path, default=MIYU)
     miyu = parser.parse_args().miyu.resolve()
-    with tempfile.TemporaryDirectory() as tmp:
+    with workspace_tempdir("battery-") as tmp:
         for size in (65536, 131072):
-            check(miyu, Path(tmp), "flash", size, flash(size))
+            check(miyu, tmp, "flash", size, flash(size))
         for size in (512, 8192):
-            check(miyu, Path(tmp), "eeprom", size, eeprom(size))
-        check(miyu, Path(tmp), "mbc3", 8192, mbc3())
+            check(miyu, tmp, "eeprom", size, eeprom(size))
+        check(miyu, tmp, "mbc3", 8192, mbc3())
 
 
 if __name__ == "__main__":

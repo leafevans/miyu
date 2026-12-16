@@ -29,6 +29,7 @@ jobs:
       - run: python tools/test_save.py
       - run: python tools/test_battery.py
       - run: python tools/test_exchange.py
+      - run: python tools/test_cli_cheats.py
       - run: zig build test-core
       - run: zig build test
       - run: zig build test -Doptimize=ReleaseFast

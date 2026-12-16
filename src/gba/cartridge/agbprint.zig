@@ -12,7 +12,6 @@ pub const base: u32 = 0x00fd0000;
 pub const top: u32 = 0x00fe0000;
 pub const protect_addr: u32 = 0x00fe2ffe;
 pub const struct_addr: u32 = 0x00fe20f8;
-pub const flush_addr: u32 = 0x00fe209c;
 pub const size: u32 = 0x10000;
 
 /// Callback used for flushed text (matches Gba.DebugSink); level 0.
@@ -73,9 +72,9 @@ fn store(self: *Self, address: u32, value: u16) void {
     }
 }
 
-/// Returns the halfword a ROM-tail read should see, or null to leave the
-/// ordinary out-of-range ROM fallback in charge. Only reads outside the
-/// cartridge image (or while the print buffer is active) reach this path.
+/// Return the halfword a ROM-tail read should see, or null to defer to the
+/// ordinary out-of-range ROM fallback. Only reads past the cartridge image
+/// (or while the print buffer is active) reach this path.
 pub fn load16(self: *const Self, address: u32) ?u16 {
     const low = address & 0x00ffffff;
     if (low < base) return null;
@@ -130,6 +129,7 @@ test "AGB Print protect, buffer, context and flush" {
 
 var captured: [256]u8 = undefined;
 var captured_len: usize = 0;
+
 fn testSink(_: ?*anyopaque, level: u8, text: []const u8) void {
     _ = level;
     captured_len = @min(text.len, captured.len);

@@ -29,10 +29,9 @@ fn hasLogoAt(rom: []const u8, base: usize) bool {
     return rom.len >= base + 0x134 and crc(rom[base + 0x104 ..][0..48]) == 0x46195417;
 }
 
-/// True when `rom` is >= 0xC4000 bytes and carries valid full cart headers
-/// (Nintendo logo, like the reference GBIsROM check) at 0x40000 and at 0x80000
-/// or 0xC0000 — the MBC1M multicart layout. A bare 4-byte logo prefix is not
-/// enough.
+/// True when `rom` is >= 0xC4000 bytes and carries valid full cartridge headers
+/// (complete Nintendo logo) at 0x40000 and at 0x80000 or 0xC0000 — the MBC1M
+/// multicart layout. A bare 4-byte logo prefix is not enough.
 pub fn isMulticart(rom: []const u8) bool {
     return rom.len >= 0xc4000 and hasLogoAt(rom, 0x40000) and
         (hasLogoAt(rom, 0x80000) or hasLogoAt(rom, 0xc0000));
@@ -110,7 +109,7 @@ pub const Banks = struct {
     pub fn readMbc6(self: *const Banks, image: []const u8, flash_data: []const u8, addr: u16) u8 {
         const half = (addr >> 13) & 1;
         // Flash reads replace the ROM half; hosts keep that chip after the SRAM
-        // bytes in saves. Programming isn't modeled.
+        // bytes in saves. Programming lives in `GB.flashWrite`.
         const chip = if (self.flash[half]) flash_data else image;
         if (chip.len == 0) return 0xff;
         const index = @as(usize, self.rom[half]) * 0x2000 + (addr & 0x1fff);

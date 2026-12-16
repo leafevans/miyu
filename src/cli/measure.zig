@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Measure one ROM: emit JSON with per-frame timing, audio levels and an RGB555
-//! digest for comparison against another core.
+//! digest.
 //!
 //! Input events use `FRAME:KEYS` pairs with a hexadecimal key mask and must be
 //! strictly increasing. Analysis stays outside the timed section.
@@ -60,7 +60,7 @@ pub fn main(init: std.process.Init) !void {
         _ = try core.runFrame();
         const n = core.drainAudio(&pcm);
         ns += start.durationTo(.now(init.io, .awake)).toNanoseconds();
-        // Keep analysis outside the timed section, as on the reference side.
+        // Analysis stays outside the timed section.
         samples += n;
         for (pcm[0..n]) |pair| {
             for (pair) |v| {

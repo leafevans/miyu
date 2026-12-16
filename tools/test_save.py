@@ -4,10 +4,9 @@
 import argparse
 import struct
 import subprocess
-import tempfile
 from pathlib import Path
 
-from common import MIYU
+from common import MIYU, workspace_tempdir
 
 
 def gb_rom(color):
@@ -70,8 +69,8 @@ def check(miyu, root, model):
 
 
 def check_gba_inferred(miyu, root):
-    # An unmarked 64 KiB SRAM cart: a full-size image starts as ambiguous Flash64
-    # but its first ordinary save-window write switches to SRAM64.
+    # Unmarked 64 KiB SRAM cart: a full image starts as ambiguous Flash64, but
+    # its first ordinary save-window write switches to SRAM64.
     rom = root / "ambiguous64.gba"
     save = root / "ambiguous64.sav"
     rom.write_bytes(gba_rom())
@@ -90,12 +89,12 @@ def check_gba_inferred(miyu, root):
             f"ambiguous 64 KiB image was not treated as SRAM64: {len(out)} bytes"
         )
 
-    # An unmarked EEPROM cart with an inferred 512-byte image: a later 14-bit DMA
-    # probe widens the chip and the writer follows it instead of failing.
+    # Unmarked EEPROM cart, inferred 512-byte image: a later 14-bit DMA probe
+    # widens the chip and the writer follows it instead of failing.
     import test_battery
 
     data = bytearray(test_battery.eeprom(8192))
-    data[0xE0:0xEC] = b"\x00" * 12  # remove the EEPROM_V marker so length is the clue
+    data[0xE0:0xEC] = b"\x00" * 12  # drop the EEPROM_V marker so length is the clue
     rom2 = root / "inferred-eeprom.gba"
     save2 = root / "inferred-eeprom.sav"
     rom2.write_bytes(data)
@@ -119,11 +118,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--miyu", type=Path, default=MIYU)
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory() as tmp:
+    with workspace_tempdir("save-") as tmp:
         for model in ("gb", "gbc", "gba"):
-            check(args.miyu.resolve(), Path(tmp), model)
+            check(args.miyu.resolve(), tmp, model)
             print(f"{model}: save OK")
-        check_gba_inferred(args.miyu.resolve(), Path(tmp))
+        check_gba_inferred(args.miyu.resolve(), tmp)
 
 
 if __name__ == "__main__":

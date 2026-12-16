@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! GBA SIIRTC_V real-time clock on cartridge GPIO registers at
 //! 0x080000C4, 0x080000C6 and 0x080000C8: bit-serial command protocol,
-//! seven date-time fields and battery-backed save trailer. Detection
-//! relies on "SIIRTC_V" library string; cartridges without it see no clock.
+//! seven date-time fields and battery-backed save trailer. Card detection
+//! uses the "SIIRTC_V" library string; known-title overrides may also enable it.
 const std = @import("std");
 const Self = @This();
 const Gpio = @import("../cartridge/devices.zig").Gpio;
@@ -79,13 +79,13 @@ pub fn init(rom: []const u8) Self {
     return .{ .enabled = std.mem.find(u8, rom, "SIIRTC_V") != null };
 }
 
-/// Returns GPIO register value at `addr`, or null if clock disabled,
-/// readback locked, no GPIO write has happened yet, or `addr` is not a GPIO
-/// register/mirror. Data returns the shared pin levels (driven outputs plus
-/// device inputs); direction returns the direction latch.
+/// Return the GPIO register value at `addr`, or null if the clock is disabled,
+/// readback is locked, no GPIO write has happened yet, or `addr` isn't a GPIO
+/// register/mirror. Data returns shared pin levels (driven outputs + device
+/// inputs); direction returns the direction latch.
 pub fn read(self: *Self, addr: u32) ?u16 {
     if (!self.enabled or !self.readable or !self.touched) return null;
-    // Mask bits 25..26 so 0x0A000000 ROM mirror reaches same registers.
+    // Mask bits 25..26 so the 0x0A000000 ROM mirror reaches the same registers.
     return switch (addr & ~@as(u32, 0x06000000)) {
         data_reg => self.pin_state,
         dir_reg => self.direction,
@@ -102,10 +102,10 @@ pub fn write(self: *Self, addr: u32, v: u16) void {
     self.refresh(addr, null, false);
 }
 
-/// Writes one GPIO register: updates the write latch, direction, readback
-/// control and shared pins, then runs RTC pin logic and device handlers when a
-/// DATA or (non-compat) DIR write recomputes pins. With `compat`, the raw data
-/// latch is kept as-is and DIR writes skip pin recompute and device edge logic.
+/// Write one GPIO register: update the latch, direction, readback control and
+/// shared pins, then run RTC pin logic and device handlers when a DATA or
+/// (non-compat) DIR write recomputes pins. With `compat`, the raw data latch
+/// stays as-is and DIR writes skip pin recompute and device edge logic.
 pub fn gpioWrite(self: *Self, addr: u32, v: u16, compat: bool, gpio: *Gpio) void {
     self.writeReg(addr, v, compat);
     self.refresh(addr, gpio, compat);
