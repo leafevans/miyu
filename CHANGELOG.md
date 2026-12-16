@@ -6,6 +6,8 @@ Changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ### Added
 
+- Implement GBA Matrix Memory remapping for >32 MiB cartridges whose 0xAC byte is 'M': reset/remap 16 visible 512-byte pages, 32-bit command/paddr/vaddr/size writes plus halfword register writes preserving upper halves, ROM-offset 0x800100 window and page-translated ROM reads without patching the borrowed image. Adds mapper and GBA bus tests; snapshot v29 serializes the mapping state.
+- Implement the AGB Print ROM-tail protocol: lazy 64 KiB ring at 0xFD0000, protect at 0xFE2FFE, request/bank/get/put context at 0xFE20F8, protect-gated 16-bit stores, tail reads, and SWI 0xFA flushing get..put text through the debug sink. The ring is heap-allocated and only serialized when allocated; snapshot v29 adds protect/context/ring state and tests cover gating, context mirroring and flush.
 - Implement GBA HLE SWI 0x2A `SoundDriverGetJumpList`: write 36 callable `bx lr` stub pointers (144 bytes) to `r0`, advance `r0` by 144, set `r1 = 0` and leave the pointer in `r3`; the stub is a synthetic `bx lr` at BIOS `0x00003FFC` so it executes without firmware. Adds HLE and ARM-execution tests.
 - Model the Game Boy Player 3-frame key pattern: while the GBP key callback is active, KEYINPUT reports 0xF0 pressed on every third matching logo frame and nothing otherwise (host keys ignored); matching VBlanks advance `inputs_posted` mod 3 and reset `tx_position`, a non-matching frame restores host keys. Snapshot **v28** serializes `host_keys`, `inputs_posted` and `keys_active`, rejects `inputs_posted > 2`, and adds key-pattern and round-trip tests. Auto-detection remains always-on (no host-force gate yet).
 - Fix GBA NR50 readback at sound register 0x80: return the live PSG NR50 register (masked to 0x77) instead of a hardcoded 0x77, so a SOUNDCNT_X power-off/on clear reads 0 until NR50 is rewritten. Adds an `gba.audio` write/read/power-cycle test; no snapshot format change.
@@ -112,6 +114,7 @@ Changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ### Changed
 
+- Bump the snapshot version from 28 to 29: GBA Matrix Memory mappings and AGB Print state (including the ring only once allocated) are now persistent, and v29 rejects older snapshots. Update README/verification/roadmap/performance version references.
 - Bump the snapshot version from 27 to 28: the GBA Game Boy Player key pattern and retained host keys are now persistent, and v28 rejects older snapshots. Update README/verification/roadmap/performance version references.
 - Bump the snapshot version from 26 to 27: the GB PSG noise coalescing accumulators (`noise_sum`, `noise_count`) are now persistent, and v27 rejects older snapshots. Update README/verification/roadmap/performance version references.
 - Bump the snapshot version from 25 to 26: the GB MBC7 latch and host-reading flag are now persistent, and v26 rejects older snapshots. Update README/verification/roadmap/performance version references.
