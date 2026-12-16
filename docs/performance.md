@@ -2,7 +2,7 @@
 
 [Miyu](../README.md)
 
-This page records reproducible Miyu-internal workload anchors for the emulation core. The former cross-emulator comparison baselines and their scripts were removed in the Phase 1 cleanup; only Miyu-internal anchors remain here. Run benchmarks with `-Doptimize=ReleaseFast`; a debug build is only useful for correctness. The headline table below is a historical snapshot from before snapshot v14–v22; re-run the benchmarks for current numbers rather than quoting its byte sizes or timings as present-day results.
+This page records reproducible Miyu-internal workload anchors for the emulation core. The former cross-emulator comparison baselines and their scripts were removed in the Phase 1 cleanup; only Miyu-internal anchors remain here. Run benchmarks with `-Doptimize=ReleaseFast`; a debug build is only useful for correctness. The headline table below is a historical snapshot from before snapshot v14–v23; re-run the benchmarks for current numbers rather than quoting its byte sizes or timings as present-day results.
 
 ```sh
 zig build bench -Doptimize=ReleaseFast
@@ -15,7 +15,7 @@ Measured on `x86_64-windows` with Zig 0.17.1 `fast` mode, 60 frames per sample a
 
 ## Historical anchors (pre-v14 tree, not re-measured)
 
-These anchors were recorded on an earlier tree after the audio fast paths, SGB and the VRAM halfword merge, before snapshot v14–v22 added VFame, multicart, Battle Chip, Game Boy Player, SGB2, the sample-rate/high-pass audio state, and the save auto/vbaBugCompat state. Treat them as order-of-magnitude history, not as current measurements: in particular the snapshot and structure sizes from that run are stale and are not quoted here. Re-run `zig build bench -Doptimize=ReleaseFast` to measure the present tree.
+These anchors were recorded on an earlier tree after the audio fast paths, SGB and the VRAM halfword merge, before snapshot v14–v23 added VFame, multicart, Battle Chip, Game Boy Player, SGB2, the sample-rate/high-pass audio state, and the save auto/vbaBugCompat state. Treat them as order-of-magnitude history, not as current measurements: in particular the snapshot and structure sizes from that run are stale and are not quoted here. Re-run `zig build bench -Doptimize=ReleaseFast` to measure the present tree.
 
 | Anchor | Typical time |
 | --- | ---: |
@@ -35,7 +35,7 @@ These anchors were recorded on an earlier tree after the audio fast paths, SGB a
 | `gba` snapshot save | 388,962 ns (historical; serialized size not current, re-measure) |
 | `gba` snapshot load | 599,225 ns |
 
-Structure and snapshot sizes have changed since snapshot v14–v22 (VFame, multicart, Battle Chip, Game Boy Player, SGB2, the sample-rate/high-pass fields and the save auto/vbaBugCompat fields), so the earlier byte counts and the inline-size comparison with the v12 baseline are deliberately omitted; re-run `zig build bench` to measure them. The design tradeoff is unchanged: SGB state lives inline in the GB video block (256×224 frame, CHR/map/palette RAM, attribute files and SGB sound state), so it is part of every Game Boy value even though SGB is opt-in via `Model.sgb`. A future size optimization could move the SGB-only buffers behind a bounded pool or an SGB-specific state overlay; that would require another snapshot version.
+Structure and snapshot sizes have changed since snapshot v14–v23 (VFame, multicart, Battle Chip, Game Boy Player, SGB2, the sample-rate/high-pass fields and the save auto/vbaBugCompat fields), so the earlier byte counts and the inline-size comparison with the v12 baseline are deliberately omitted; re-run `zig build bench` to measure them. The design tradeoff is unchanged: SGB state lives inline in the GB video block (256×224 frame, CHR/map/palette RAM, attribute files and SGB sound state), so it is part of every Game Boy value even though SGB is opt-in via `Model.sgb`. A future size optimization could move the SGB-only buffers behind a bounded pool or an SGB-specific state overlay; that would require another snapshot version.
 
 Snapshot save timing includes the caller-owned buffer allocation and BLAKE3; load includes the temporary core allocation and validation. Loads are slower than saves; the 0.7–1.0 ms pair figure comes from the historical run above and has not been re-measured since.
 
