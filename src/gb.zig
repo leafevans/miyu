@@ -760,7 +760,9 @@ pub fn idleFrame(self: *Self, budget: u64) u8 {
     // IE bit 1 only enables the STAT source; it cannot wake the CPU unless
     // the STAT register also enables at least one source (bits 6..3). Ignore
     // the stale IE bit so a VBlank-only HALT loop can still be batched.
-    const stat_can_wake = self.io[255] & 2 != 0 and self.io[0x41] & 0x78 != 0;
+    // STAT lives in `video.stat`; the `io` mirror is never written for LCD
+    // registers, so reading io[0x41] here would permanently report no source.
+    const stat_can_wake = self.io[255] & 2 != 0 and self.video.stat & 0x78 != 0;
     if (self.stopped or self.switch_wait != 0 or self.serial.remaining != 0 or self.io[7] & 4 != 0 or
         self.timer.reload != 0 or self.dma.remaining != 0 or self.dma.delay != 0 or self.dma.left != 0 or
         self.io[0x55] < 128 or stat_can_wake or self.video.pending != 0 or

@@ -175,7 +175,14 @@ pub fn write(s: *Self, addr: u16, value: u8) void {
             }
             s.lcdc = value;
         },
-        0xff41 => s.stat = (value & 0x78) | (s.stat & 4),
+        0xff41 => {
+            const was_high = s.stat_high;
+            s.stat = (value & 0x78) | (s.stat & 4);
+            // Writing STAT on DMG selects every STAT source for one cycle: with
+            // the line low, LCDSTAT fires when the PPU is in mode 0/1 or the LYC
+            // coincidence flag is set, regardless of the written enable bits.
+            if (s.lcdc & 0x80 != 0 and !s.cgb_hw and !was_high and (s.mode < 2 or s.stat & 4 != 0)) s.pending |= 2;
+        },
         0xff42 => s.scy = value,
         0xff43 => s.scx = value,
         0xff45 => s.lyc = value,
@@ -337,7 +344,7 @@ fn color(s: *const Self, obj: bool, attr: u8, id: u8) u16 {
 }
 
 /// SGB window colour for a palette-mapped DMG colour index (0..3): the 8x8
-/// tile's 2-bit attribute selects one of the four SGB BG palettes.
+/// tile's 2-bit attribute picks one of the four SGB BG palettes.
 fn sgbColor(s: *const Self, x: u8, idx: u8) u16 {
     const tile_col: usize = x >> 3;
     const row: usize = @as(usize, s.line) >> 3;
@@ -347,7 +354,7 @@ fn sgbColor(s: *const Self, x: u8, idx: u8) u16 {
     return s.sgb.paletteColor(pal, idx);
 }
 
-// Expands the bits of one plane into the low bit of each FIFO byte.
+// Expands one plane's bits into the low bit of each FIFO byte.
 const plane = blk: {
     @setEvalBranchQuota(5000);
     var table: [256]u64 = undefined;
@@ -624,6 +631,41 @@ test "CGB hardware raises the OAM STAT source four dots before VBlank" {
             try expect(s.tick(4) == 3 and s.line == 144 and s.dot == 0);
         }
     }
+}
+
+test "DMG STAT writes pulse LCDSTAT for one cycle" {
+    // Mode 2 + LYC flag set: a STAT write with no sources enabled still raises
+    // LCDSTAT on DMG hardware.
+    var dmg: Self = .{};
+    try expect(dmg.mode == 2 and dmg.stat & 4 != 0 and dmg.pending == 0);
+    dmg.write(0xff41, 0x00);
+    try expect(dmg.pending == 2 and dmg.stat_high == false);
+    var cgb: Self = .{ .cgb_hw = true };
+    cgb.write(0xff41, 0x00);
+    try expect(cgb.pending == 0);
+
+    // Mode 0 (< 2) fires even without a coincidence match.
+    var mode0: Self = .{};
+    mode0.write(0xff45, 1);
+    while (mode0.mode != 0) _ = mode0.tick(1);
+    mode0.pending = 0;
+    mode0.write(0xff41, 0x00);
+    try expect(mode0.pending == 2);
+
+    // A line already held high by an enabled source does not pulse again.
+    mode0.write(0xff41, 0x08);
+    mode0.pending = 0;
+    try expect(mode0.stat_high);
+    mode0.write(0xff41, 0x00);
+    try expect(mode0.pending == 0 and !mode0.stat_high);
+
+    // Mode 3 with no LYC match does not fire.
+    var mode3: Self = .{};
+    mode3.write(0xff45, 1);
+    _ = mode3.tick(80);
+    try expect(mode3.mode == 3 and mode3.pending == 0);
+    mode3.write(0xff41, 0x00);
+    try expect(mode3.pending == 0);
 }
 
 test "DMG tint palette maps all four shades and accepts named presets" {

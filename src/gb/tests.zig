@@ -736,22 +736,25 @@ test "per-title GB color overrides apply to DMG/CGB-compat and SGB modes" {
     try std.testing.expectEqualSlices(u16, &@import("video.zig").default_dmg_colors, &plain.video.dmg_palette);
 }
 
-test "HALT batching ignores stale IE STAT bit when no STAT source is enabled" {
+test "HALT batching ignores IE STAT only when the video STAT block enables no source" {
     const rom: [0x8000]u8 = @splat(0);
     // IE bit 1 set but STAT enables no source: a VBlank-only HALT can batch.
     var bus = try init(&rom, false);
     bus.io[15] = 0;
     bus.io[7] = 0;
-    bus.io[0x41] = 0;
+    bus.video.stat = 0;
     bus.io[0xff] = 2;
     bus.io[0x55] = 0xff;
     bus.video.pending = 0;
     try expect(bus.idleFrame(100) > 0);
     // Enabling HBlank STAT does create a possible STAT wake: no batching.
+    // STAT lives in the video block; the io[0x41] mirror is stale and must
+    // not hide that source (dmg-acid2 regressed when it did).
     var bus2 = try init(&rom, false);
     bus2.io[15] = 0;
     bus2.io[7] = 0;
-    bus2.io[0x41] = 0x08;
+    bus2.video.stat = 0x08;
+    bus2.io[0x41] = 0;
     bus2.io[0xff] = 2;
     bus2.io[0x55] = 0xff;
     bus2.video.pending = 0;
