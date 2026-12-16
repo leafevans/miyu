@@ -27,6 +27,8 @@ rom: []const u8,
 keypad: @import("gba/keypad.zig") = .{},
 /// Host-pressed keys retained while a Game Boy Player drives its synthetic pattern.
 host_keys: u16 = 0,
+/// Host config: enable Game Boy Player logo auto-detection at VBlank.
+gbp_detection: bool = false,
 firmware: ?[]const u8 = null,
 bios_prefetch: u32 = 0xe129f000, // Last BIOS fetch after boot.
 /// VBA bug compatibility (on for unknown Pokémon Gen III hacks): LZ77 streams
@@ -1043,7 +1045,7 @@ inline fn advance(self: *Self, cycles: u8) void {
             const matched = gbp_mod.checkScreen(self.palette[0..128], self.vram[0x4000..0x8000]);
             gbp.update(matched);
             self.applyKeys();
-        } else if (!self.sio.linked and self.sio.battlechip == null and
+        } else if (self.gbp_detection and !self.sio.linked and self.sio.battlechip == null and
             gbp_mod.checkScreen(self.palette[0..128], self.vram[0x4000..0x8000]))
         {
             self.sio.gbp = .{ .keys_active = true };

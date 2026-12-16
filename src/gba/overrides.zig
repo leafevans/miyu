@@ -13,7 +13,8 @@ pub const Hardware = packed struct(u8) {
     tilt: bool = false,
     rumble: bool = false,
     ereader: bool = false,
-    _reserved: u2 = 0,
+    gb_player: bool = false,
+    gb_player_detection: bool = false,
 };
 
 /// Save device selected by an override; `auto` keeps marker-based detection.
@@ -156,10 +157,9 @@ const pokemon_crcs = [_]u32{
     0xbb640df7, 0xdd88761c, 0x61641576, 0xaeac73e6, 0xf0815ee7,
 };
 
-/// True for Pokémon Gen III ROM hacks recognized by stock FireRed/Emerald
-/// title or Ruby's ``AXVE`` code. Such hacks usually retain the stock save
-/// library while writing beyond 64 KiB, so Miyu selects 128 KiB Flash and
-/// RTC even when static table has no CRC entry.
+/// True for Pokémon Gen III ROM hacks recognized by stock FireRed/Emerald title
+/// or Ruby's ``AXVE`` code. These hacks keep the stock save library yet write
+/// past 64 KiB, so Miyu picks 128 KiB Flash + RTC even with no static-table CRC.
 pub fn isPokemonHack(rom: []const u8) bool {
     if (rom.len < 0xb0 or rom.len < 0x11c) return false;
     const stock_title = std.mem.eql(u8, rom[0x108..0x11c], "pokemon red version\x00") or

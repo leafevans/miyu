@@ -36,9 +36,10 @@ pub const Gpio = struct {
     /// Host tilt readings, normalised to 12 bits around 0x3A0.
     tilt_input_x: u16 = 0x3a0,
     tilt_input_y: u16 = 0x3a0,
-    /// Latched tilt values returned by the register window.
-    tilt_x: u16 = 0x3a0,
-    tilt_y: u16 = 0x3a0,
+    /// Latched tilt values returned via the register window; power-on defaults
+    /// match the reference before the first 0x55/0xAA latch (0xFFF = no source).
+    tilt_x: u16 = 0x0fff,
+    tilt_y: u16 = 0x0fff,
     /// Set by 0x55 at 0x8000, consumed by 0xAA at 0x8100.
     tilt_armed: bool = false,
 

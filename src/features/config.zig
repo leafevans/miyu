@@ -318,6 +318,8 @@ noinline fn applyGbaInner(config: *const Config, core: *Core) !ApplyResult {
         bus.gpio.gyro = hw.gyro;
         bus.gpio.tilt = hw.tilt;
         bus.gpio.rumble = hw.rumble;
+        bus.gbp_detection = hw.gb_player_detection;
+        if (hw.gb_player) bus.sio.gbp = .{ .keys_active = true };
         if (hw.ereader) {
             bus.reader = .{};
             // Default eReader carts to 128 KiB flash unless save type was set.
@@ -480,8 +482,8 @@ const hw_gb_player: u32 = 32;
 const hw_gb_player_detection: u32 = 64;
 const hw_ereader: u32 = 128;
 const hw_no_override: u32 = 0x8000;
-const hw_supported: u32 = hw_rtc | hw_rumble | hw_light_sensor | hw_gyro | hw_tilt | hw_ereader;
-const hw_unsupported: u32 = hw_gb_player | hw_gb_player_detection;
+const hw_supported: u32 = hw_rtc | hw_rumble | hw_light_sensor | hw_gyro | hw_tilt | hw_gb_player | hw_gb_player_detection | hw_ereader;
+const hw_unsupported: u32 = 0;
 const hw_known: u32 = hw_supported | hw_unsupported | hw_no_override;
 
 // Returns null for `HW_NO_OVERRIDE`: no hardware replacement at all. An empty
@@ -498,6 +500,8 @@ noinline fn parseHardware(value: []const u8) !?Hardware {
         .tilt = raw & hw_tilt != 0,
         .rumble = raw & hw_rumble != 0,
         .ereader = raw & hw_ereader != 0,
+        .gb_player = raw & hw_gb_player != 0,
+        .gb_player_detection = raw & hw_gb_player_detection != 0,
     };
 }
 
@@ -607,6 +611,8 @@ noinline fn expectHardware(expected: Hardware, actual: Hardware) !void {
     try testing.expectEqual(expected.tilt, actual.tilt);
     try testing.expectEqual(expected.rumble, actual.rumble);
     try testing.expectEqual(expected.ereader, actual.ereader);
+    try testing.expectEqual(expected.gb_player, actual.gb_player);
+    try testing.expectEqual(expected.gb_player_detection, actual.gb_player_detection);
 }
 
 fn makeRom(code: []const u8) [0xb0]u8 {
@@ -713,7 +719,7 @@ test "invalid savetype reports InvalidConfigValue" {
     }
 }
 
-test "hardware masks map to RTC, rumble, light sensor, gyro, tilt and eReader" {
+test "hardware masks map to RTC, rumble, light sensor, gyro, tilt, Game Boy Player and eReader" {
     const a = testing.allocator;
     const cases = [_]struct { value: []const u8, hardware: Hardware }{
         .{ .value = "0", .hardware = .{} },
@@ -723,6 +729,10 @@ test "hardware masks map to RTC, rumble, light sensor, gyro, tilt and eReader" {
         .{ .value = "4", .hardware = .{ .solar = true } },
         .{ .value = "8", .hardware = .{ .gyro = true } },
         .{ .value = "16", .hardware = .{ .tilt = true } },
+        .{ .value = "32", .hardware = .{ .gb_player = true } },
+        .{ .value = "64", .hardware = .{ .gb_player_detection = true } },
+        .{ .value = "96", .hardware = .{ .gb_player = true, .gb_player_detection = true } },
+        .{ .value = "0xc0", .hardware = .{ .gb_player_detection = true, .ereader = true } },
         .{ .value = "128", .hardware = .{ .ereader = true } },
         .{ .value = "0x07", .hardware = .{ .rtc = true, .rumble = true, .solar = true } },
         .{ .value = "0X1E", .hardware = .{ .rumble = true, .solar = true, .gyro = true, .tilt = true } },
@@ -741,14 +751,14 @@ test "hardware masks map to RTC, rumble, light sensor, gyro, tilt and eReader" {
     }
 }
 
-test "hardware rejects GB Player, detection and undefined bits; 0x8000 is no override" {
+test "hardware rejects undefined bits; 0x8000 is no override" {
     const a = testing.allocator;
-    for ([_][]const u8{ "32", "0x20", "64", "0x40", "33", "0xc0", "0x8020", "0x8040", "256", "0x100", "0x4000", "65536" }) |value| {
+    for ([_][]const u8{ "256", "0x100", "0x4000", "65536" }) |value| {
         var buffer: [96]u8 = undefined;
         const text = try std.fmt.bufPrint(&buffer, "[override.BPRE]\nhardware = {s}\n", .{value});
         try testing.expectError(error.UnsupportedHardware, Config.parse(a, text));
     }
-    for ([_][]const u8{ "0x8000", "32768", "0X8000", "0x8001" }) |value| {
+    for ([_][]const u8{ "0x8000", "32768", "0X8000", "0x8020", "0x8040" }) |value| {
         var buffer: [96]u8 = undefined;
         const text = try std.fmt.bufPrint(&buffer, "[override.BPRE]\nhardware = {s}\n", .{value});
         var config = try Config.parse(a, text);
@@ -763,6 +773,22 @@ test "hardware rejects GB Player, detection and undefined bits; 0x8000 is no ove
     }
 }
 
+test "applyGba maps Game Boy Player hardware bits to detection and attach" {
+    const a = testing.allocator;
+    var rom = makeRom("BPRE");
+    const core = try newGba(a, &rom);
+    defer a.destroy(core);
+    try testing.expect(!core.gba.bus.gbp_detection and core.gba.bus.sio.gbp == null);
+    var detect_config = try Config.parse(a, "[override.BPRE]\nhardware = 0x40\n");
+    defer detect_config.deinit();
+    _ = try detect_config.applyGba(core);
+    try testing.expect(core.gba.bus.gbp_detection and core.gba.bus.sio.gbp == null);
+    var attach_config = try Config.parse(a, "[override.BPRE]\nhardware = 0x20\n");
+    defer attach_config.deinit();
+    _ = try attach_config.applyGba(core);
+    try testing.expect(!core.gba.bus.gbp_detection and core.gba.bus.sio.gbp != null);
+    try testing.expect(core.gba.bus.sio.gbp.?.keys_active);
+}
 test "applyGba sets savetype and replaces hardware flags before the first step" {
     const a = testing.allocator;
     var rom = makeRom("BPRE");

@@ -569,6 +569,7 @@ pub const Core = union(enum) {
         const gpio = m.bus.gpio;
         const rtc = m.bus.rtc;
         const gbp = m.bus.sio.gbp;
+        const gbp_detection = m.bus.gbp_detection;
         const gate = m.bus.sio.battlechip;
         const firmware = m.bus.firmware;
         const idle_override = m.bus.idle.override_addr;
@@ -584,6 +585,7 @@ pub const Core = union(enum) {
         m.bus.debug_sink = debug_sink;
         m.bus.debug_sink_ctx = debug_sink_ctx;
         m.bus.sio.gbp = gbp;
+        m.bus.gbp_detection = gbp_detection;
         m.bus.sio.battlechip = gate;
         if (firmware) |image| {
             m.bus.firmware = image;
@@ -733,6 +735,13 @@ pub const Core = union(enum) {
     /// Removes an attached Battle Chip Gate.
     pub fn detachBattleChipGate(self: *Core) void {
         if (self.* == .gba) self.gba.bus.sio.battlechip = null;
+    }
+
+    /// Enables or disables Game Boy Player logo auto-detection at VBlank.
+    /// Disabled by default (matching the reference's non-forced mode); host
+    /// config `hardware=0x40` or this call enables the detection path.
+    pub fn setGbpDetection(self: *Core, enabled: bool) void {
+        if (self.* == .gba) self.gba.bus.gbp_detection = enabled;
     }
 
     /// Attaches a Game Boy Player on the GBA normal-32 serial port using the

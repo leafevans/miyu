@@ -306,7 +306,8 @@ fn fields(io: anytype, ptr: anytype) !void {
                 // fields (enable, string, sink, context). Idle wake state
                 // appended explicitly below; its probe/failure caches +
                 // counters stay host-local.
-                if (s.field_names.len != gba_fields.len + 8) @compileError("Review GBA snapshot fields");
+                // Host-local: gbp_detection (config, not guest state) is omitted.
+                if (s.field_names.len != gba_fields.len + 9) @compileError("Review GBA snapshot fields");
                 inline for (gba_fields) |name| try fields(io, &@field(ptr.*, name));
                 var wake: GbaIdle.Wake = if (writing) ptr.idle.wakeState() else .{};
                 try fields(io, &wake);
