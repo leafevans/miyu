@@ -5,6 +5,8 @@
 //! shouldn't be copied repeatedly. ROM, firmware and battery buffers stay
 //! borrowed; `Frame.pixels` is valid only until the next step.
 const std = @import("std");
+const GbaRtc = @import("gba/rtc.zig");
+const GbaIdle = @import("gba/idle.zig").Idle;
 /// Cartridge mapper override for boards with a missing or wrong header.
 pub const MapperKind = @import("cartridge/unlicensed.zig").Kind;
 /// Supported Game Boy cartridge mapper override (`mbc` in a GB override INI
@@ -402,7 +404,7 @@ pub const Core = union(enum) {
     pub fn saveSize(self: *Core) usize {
         return switch (self.*) {
             .gb => |*m| m.bus.ram_size + m.bus.clockSize() + m.bus.flashSize(),
-            .gba => |*m| m.bus.save.bytes().len + @as(usize, if (m.bus.rtc.enabled) @import("gba/rtc.zig").trailer_size else 0),
+            .gba => |*m| m.bus.save.bytes().len + @as(usize, if (m.bus.rtc.enabled) GbaRtc.trailer_size else 0),
         };
     }
 
@@ -494,7 +496,7 @@ pub const Core = union(enum) {
                 const base = save.bytes().len;
                 const eeprom512 = save.kind == .eeprom512;
                 if (m.bus.rtc.enabled) {
-                    const trailer = @import("gba/rtc.zig").trailer_size;
+                    const trailer = GbaRtc.trailer_size;
                     if (data.len == base + trailer) {
                         try m.bus.rtc.load(data[base..], now);
                         @memcpy(save.bytes(), data[0..base]);
@@ -587,7 +589,7 @@ pub const Core = union(enum) {
         const debug_sink_ctx = m.bus.debug_sink_ctx;
         m.cpu = .{};
         try m.bus.initInto(rom);
-        m.bus.idle.configure(if (idle_override == @import("gba/idle.zig").Idle.none) null else idle_override);
+        m.bus.idle.configure(if (idle_override == GbaIdle.none) null else idle_override);
         m.bus.save.kind = save_kind;
         m.bus.save.inferred = save_inferred;
         m.bus.save.ambiguous = save_ambiguous;
@@ -743,7 +745,7 @@ pub const Core = union(enum) {
     }
 
     /// Callback type for the optional host wall-clock RTC source.
-    pub const RtcHostClock = @import("gba/rtc.zig").HostClock;
+    pub const RtcHostClock = GbaRtc.HostClock;
 
     /// Enables, replaces or clears (`null`) the host wall-clock RTC source.
     /// While active, date/time latches sample the callback's UTC Unix seconds

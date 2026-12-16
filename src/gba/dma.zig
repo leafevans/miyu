@@ -4,6 +4,7 @@
 //! lower channels win arbitration. DMA can't read BIOS, and EEPROM transfers
 //! update the save device's transfer count.
 const Dma = @This();
+const reg = @import("register_map.zig");
 /// Start condition from the channel's control register: immediate write,
 /// VBlank, HBlank, sound FIFO request or DMA3 video capture.
 pub const Trigger = enum(u2) { immediate, vblank, hblank, special };
@@ -65,7 +66,7 @@ pub fn completionTail(src: u32, dst: u32) u8 {
 }
 
 fn base(ch: u2) u32 {
-    return 0x040000b0 + 12 * @as(u32, ch);
+    return 0x04000000 + reg.dma0 + reg.dma_stride * @as(u32, ch);
 }
 
 /// Applies a control-register write: reloads addresses from IO and requests an
@@ -295,7 +296,7 @@ fn beat(self: *Dma, bus: anytype, ch: u2, sequential: bool, exclusive: bool) u8 
     cycles +|= completionTail(src, dst);
     // A repeat video-capture transfer ends after its final beat on VCOUNT 161;
     // later lines have no display-start trigger. Don't clear other repeat modes.
-    const video_last_line = ch == 3 and (control >> 12) & 3 == @backingInt(Trigger.special) and bus.io[6] == 161;
+    const video_last_line = ch == 3 and (control >> 12) & 3 == @backingInt(Trigger.special) and bus.io[reg.vcount] == reg.capture_last_line;
     if (control & 0x3000 == 0 or control & 0x200 == 0 or video_last_line) {
         bus.io[(base(ch) & 0x3ff) + 11] &= 0x7f;
     } else if (dst_mode == 3) c.dst = c.reload;

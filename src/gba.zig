@@ -12,6 +12,18 @@ const VFame = @import("gba/cartridge/vfame.zig").VFame;
 const Multicart = @import("gba/cartridge/multicart.zig").Multicart;
 const Matrix = @import("gba/cartridge/matrix.zig");
 const AgbPrint = @import("gba/cartridge/agbprint.zig");
+const Video = @import("gba/video.zig");
+const VideoCache = @import("gba/video/cache.zig");
+const Keypad = @import("gba/keypad.zig");
+const Sio = @import("gba/sio.zig");
+const Dma = @import("gba/dma.zig");
+const Save = @import("gba/save.zig");
+const Devices = @import("cartridge/devices.zig");
+const GbaRtc = @import("gba/rtc.zig");
+const GbaAudio = @import("gba/audio.zig");
+const Idle = @import("gba/idle.zig").Idle;
+const GameBoyPlayer = @import("gba/gameboyplayer.zig");
+const reg = @import("gba/register_map.zig");
 const Self = @This();
 // Frequently accessed execution state precedes the large backing stores.
 reader: ?EReader = null,
@@ -24,7 +36,7 @@ matrix: ?Matrix = null,
 /// AGB Print ROM-tail protocol state (64 KiB buffer allocated on first protect write).
 agb_print: AgbPrint = .{},
 rom: []const u8,
-keypad: @import("gba/keypad.zig") = .{},
+keypad: Keypad = .{},
 /// Host-pressed keys retained while a Game Boy Player drives its synthetic pattern.
 host_keys: u16 = 0,
 /// Host config: enable Game Boy Player logo auto-detection at VBlank.
@@ -37,7 +49,7 @@ bios_prefetch: u32 = 0xe129f000, // Last BIOS fetch after boot.
 vba_bug_compat: bool = false,
 timing: Timing = .{},
 /// Scanline state: BG2/BG3 affine refs, layer-enable pipeline, ref latches.
-affine: @import("gba/video.zig").Affine = .{},
+affine: Video.Affine = .{},
 io: [0x400]u8 = @splat(0),
 /// Position in the current scanline in CPU cycles: 1232/line, HBlank at 1008.
 dot: u16 = 0,
@@ -64,25 +76,25 @@ timer_reloaded: u8 = 0,
 /// One-cycle first-tick delay for a timer enabled from stopped (non-cascade).
 /// Rendered as a prescaler-phase offset so `nextEvent` and `tickTimers` agree.
 timer_offset: [4]u1 = @splat(0),
-sio: @import("gba/sio.zig") = .{},
-dma: @import("gba/dma.zig") = .{},
+sio: Sio = .{},
+dma: Dma = .{},
 
 ewram: [0x40000]u8 = @splat(0),
 iwram: [0x8000]u8 = @splat(0),
-save: @import("gba/save.zig"),
-gpio: @import("cartridge/devices.zig").Gpio = .{},
-rtc: @import("gba/rtc.zig"),
-audio: @import("gba/audio.zig") = .{},
+save: Save,
+gpio: Devices.Gpio = .{},
+rtc: GbaRtc,
+audio: GbaAudio = .{},
 vram: [0x18000]u8 = @splat(0),
 palette: [0x400]u8 = @splat(0),
 oam: [0x400]u8 = @splat(0),
-video_cache: @import("gba/video/cache.zig") = .{},
+video_cache: VideoCache = .{},
 pixels: [240 * 160]u16 = @splat(0),
 /// Idle-loop policy and wake state. Armed loops and the park phase are
 /// serialized in snapshot v23; the configured override, probe state and failure
 /// caches stay host-local. Kept at the end so its growth does not move the hot
 /// bus fields that precede it.
-idle: @import("gba/idle.zig").Idle = .{},
+idle: Idle = .{},
 /// Debug console. These registers sit outside the 0x400-byte
 /// IO block at 0x04FFF600 (text), 0x04FFF700 (flags) and 0x04FFF780 (enable).
 /// Enable, buffer and sink are host debug state: not guest hardware and not
@@ -173,8 +185,8 @@ pub noinline fn initInto(self: *Self, rom: []const u8) !void {
         self.gpio.tilt = false;
         self.gpio.rumble = false;
     }
-    self.io[0] = 0x80;
-    self.io[4] = 4;
+    self.io[reg.dispcnt] = 0x80;
+    self.io[reg.dispstat] = 4;
     for ([_]usize{ 0x21, 0x27, 0x31, 0x37, 0x300 }) |i| self.io[i] = 1;
     self.setKeys(0);
 }
@@ -226,22 +238,22 @@ fn applyKeys(self: *Self) void {
 fn videoOffset(self: *Self, addr: u32) ?usize {
     const i = addr & 0x1ffff;
     if (i < 0x18000) return i;
-    if (self.io[0] & 7 >= 3 and i < 0x1c000) return null;
+    if (self.io[reg.dispcnt] & 7 >= 3 and i < 0x1c000) return null;
     return i - 0x8000;
 }
 
 /// Delivers one received UART frame. Raises the serial IRQ (IF bit 7) when
 /// the SIO unit reports a completed frame.
 pub fn uartReceive(self: *Self, byte: u8) void {
-    if (self.sio.uartReceive(byte)) self.io[0x202] |= 0x80;
+    if (self.sio.uartReceive(byte)) self.io[reg.iflag] |= 0x80;
 }
 
 /// Runs one JoyBus command packet against the SIO port and returns the reply,
 /// or null when RCNT doesn't select JoyBus mode. Replies requesting an
 /// interrupt raise the serial IRQ.
-pub fn joyCommand(self: *Self, packet: []const u8) ?@import("gba/sio.zig").JoyBus.Reply {
+pub fn joyCommand(self: *Self, packet: []const u8) ?Sio.JoyBus.Reply {
     const reply = self.sio.joyCommand(packet) orelse return null;
-    if (reply.irq) self.io[0x202] |= 0x80;
+    if (reply.irq) self.io[reg.iflag] |= 0x80;
     return reply;
 }
 
@@ -412,7 +424,7 @@ pub fn swi(self: *Self, id: u8, regs: *[4]u32) !u32 {
         0x02, 0x03 => self.write8(0x04000301, if (id == 3) 0x80 else 0),
         0x04, 0x05 => { // IntrWait, VBlankIntrWait
             const mask: u16 = if (id == 0x05) 1 else @truncate(regs[1]);
-            self.io[0x208] = 1;
+            self.io[reg.ime] = 1;
             if (self.consumeFlags(mask) and id == 0x04 and regs[0] == 0) return 3;
             self.wait_mask = mask;
             self.halted = true;
@@ -590,7 +602,7 @@ pub fn servicePending(self: *Self, cpu: anytype) !?u8 {
     if (self.wait_mask) |mask| {
         // Let the handler finish before resuming the suspended call.
         if (!self.halted and cpu.cpsr & 31 != 0x12) {
-            self.io[0x208] = 1;
+            self.io[reg.ime] = 1;
             if (self.consumeFlags(mask)) {
                 self.wait_mask = null;
                 self.bios_prefetch = swi_prefetch;
@@ -621,7 +633,7 @@ pub fn servicePending(self: *Self, cpu: anytype) !?u8 {
         self.irq_delay = 7;
         return if (waking and self.wait_mask != null) 1 else null;
     }
-    if (self.io[0x208] == 0 or cpu.cpsr & 0x80 != 0) return if (waking and self.wait_mask != null) 1 else null;
+    if (self.io[reg.ime] == 0 or cpu.cpsr & 0x80 != 0) return if (waking and self.wait_mask != null) 1 else null;
     try cpu.irq();
     return @as(u8, if (!waking and timer_irq) 5 else 3) + self.timing.refill(cpu.r[15], 4);
 }
@@ -637,7 +649,7 @@ const hle_intr_wait_wake: u8 = 43;
 const hle_halt_sio_wake: u8 = 26;
 
 inline fn nextEvent(self: *const Self, limit: u8) u8 {
-    const edge: u16 = if (self.dot < 1008) 1008 else 1232;
+    const edge: u16 = if (self.dot < reg.hblank_start) reg.hblank_start else reg.cycles_per_line;
     var left: u32 = @min(limit, edge - self.dot);
     if (self.sio.remaining != 0) left = @min(left, self.sio.remaining);
     if (self.multicart) |mc| {
@@ -711,7 +723,7 @@ fn writeByte(self: *Self, addr: u32, v: u8) void {
     if (self.reader) |*reader| {
         if (addr >> 25 == 7 and addr & 0xff80 == 0xff80) {
             reader.writeFlash(addr, v);
-            if (reader.tick(0)) self.io[0x203] |= 0x20;
+            if (reader.tick(0)) self.io[reg.iflag + 1] |= 0x20;
             return;
         }
     }
@@ -839,7 +851,7 @@ pub fn write8(self: *Self, addr: u32, v: u8) void {
     switch (addr >> 24) {
         5 => self.write16(addr, @as(u16, v) * 0x101),
         6 => {
-            const obj: u32 = if (self.io[0] & 7 >= 3) 0x14000 else 0x10000;
+            const obj: u32 = if (self.io[reg.dispcnt] & 7 >= 3) 0x14000 else 0x10000;
             if (addr & 0x1ffff < obj) self.write16(addr, @as(u16, v) * 0x101);
         },
         7 => {},
@@ -938,10 +950,10 @@ pub inline fn write32(self: *Self, addr: u32, v: u32) void {
 }
 
 fn compareLine(self: *Self) void {
-    if (self.io[6] == self.io[5]) {
-        if (self.io[4] & 0x24 == 0x20) self.io[0x202] |= 4;
-        self.io[4] |= 4;
-    } else self.io[4] &= ~@as(u8, 4);
+    if (self.io[reg.vcount] == self.io[reg.dispstat + 1]) {
+        if (self.io[reg.dispstat] & 0x24 == 0x20) self.io[reg.iflag] |= 4;
+        self.io[reg.dispstat] |= 4;
+    } else self.io[reg.dispstat] &= ~@as(u8, 4);
 }
 
 inline fn tickTimers(self: *Self, cycles: u8) void {
@@ -983,7 +995,7 @@ inline fn tickTimers(self: *Self, cycles: u8) void {
                 if (requests & 2 != 0) self.dma.requestFifo(self, 0x040000a4);
             }
             value = reload + extra % period;
-            if (control & 0x40 != 0) self.io[0x202] |= @as(u8, 8) << @as(u3, @intCast(ch));
+            if (control & 0x40 != 0) self.io[reg.iflag] |= @as(u8, 8) << @as(u3, @intCast(ch));
         }
         self.io[i] = @truncate(value);
         self.io[i + 1] = @truncate(value >> 8);
@@ -1012,8 +1024,9 @@ pub fn tick(self: *Self, cycles: u8) void {
     if (self.dma.ready == 0) self.dma.overlap = false;
     // Final beat must finish before its IRQ propagates.
     if (self.dma.completion_irq != 0) {
-        self.io[0x202] |= @truncate(self.dma.completion_irq);
-        self.io[0x203] |= @truncate(self.dma.completion_irq >> 8);
+        @branchHint(.unlikely);
+        self.io[reg.iflag] |= @truncate(self.dma.completion_irq);
+        self.io[reg.iflag + 1] |= @truncate(self.dma.completion_irq >> 8);
         self.dma.completion_irq = 0;
     }
 }
@@ -1021,35 +1034,35 @@ pub fn tick(self: *Self, cycles: u8) void {
 inline fn advance(self: *Self, cycles: u8) void {
     if (self.multicart) |*mc| mc.tick(cycles);
     if (self.reader) |*reader| {
-        if (reader.tick(cycles)) self.io[0x203] |= 0x20;
+        if (reader.tick(cycles)) self.io[reg.iflag + 1] |= 0x20;
     }
-    if (self.sio.remaining != 0 and self.sio.tick(cycles)) self.io[0x202] |= 0x80;
+    if (self.sio.remaining != 0 and self.sio.tick(cycles)) self.io[reg.iflag] |= 0x80;
     self.audio.tick(cycles);
     if (self.rtc.enabled) self.rtc.tick(cycles);
     self.save.tick(cycles);
     self.tickTimers(cycles);
     const prev = self.dot;
     self.dot += cycles;
-    if (prev < 1008 and self.dot >= 1008) {
-        self.io[4] |= 2;
-        if (self.io[4] & 0x10 != 0) self.io[0x202] |= 2;
-        if (self.io[6] < 160) {
-            @import("gba/video.zig").draw(self, self.io[6]);
+    if (prev < reg.hblank_start and self.dot >= reg.hblank_start) {
+        self.io[reg.dispstat] |= 2;
+        if (self.io[reg.dispstat] & 0x10 != 0) self.io[reg.iflag] |= 2;
+        if (self.io[reg.vcount] < reg.visible_lines) {
+            Video.draw(self, self.io[reg.vcount]);
             self.dma.trigger(self, .hblank);
         }
     }
-    if (self.dot < 1232) return;
-    self.dot -= 1232;
-    self.io[6] = (self.io[6] + 1) % 228;
+    if (self.dot < reg.cycles_per_line) return;
+    self.dot -= reg.cycles_per_line;
+    self.io[reg.vcount] = (self.io[reg.vcount] + 1) % reg.lines_per_frame;
     if (self.idle.pollsVcount()) {
         self.halted = false;
         self.idle.wake();
     }
-    self.io[4] &= 0xfd;
+    self.io[reg.dispstat] &= 0xfd;
     self.compareLine();
-    if (self.io[6] == 0) {
+    if (self.io[reg.vcount] == 0) {
         self.keypad.check(&self.io);
-        const gbp_mod = @import("gba/gameboyplayer.zig");
+        const gbp_mod = GameBoyPlayer;
         if (self.sio.gbp) |*gbp| {
             const matched = gbp_mod.checkScreen(self.palette[0..128], self.vram[0x4000..0x8000]);
             gbp.update(matched);
@@ -1061,19 +1074,19 @@ inline fn advance(self: *Self, cycles: u8) void {
             self.applyKeys();
         }
     }
-    if (self.io[6] == 160) {
-        self.io[4] |= 1;
-        if (self.io[4] & 8 != 0) self.io[0x202] |= 1;
+    if (self.io[reg.vcount] == reg.vblank_start) {
+        self.io[reg.dispstat] |= 1;
+        if (self.io[reg.dispstat] & 8 != 0) self.io[reg.iflag] |= 1;
         self.dma.trigger(self, .vblank);
-    } else if (self.io[6] == 227) self.io[4] &= 0xfe;
+    } else if (self.io[reg.vcount] == reg.lines_per_frame - 1) self.io[reg.dispstat] &= 0xfe;
 
     // DMA3 video capture: VCOUNT 2..161 requests one DMA3 transfer per line
-    // (the 3-cycle startup puts the first beat after line start). At VCOUNT 162
-    // an active capture stops and the next frame's latch is read; a capture
-    // lasts one frame only.
-    if (self.io[6] == 162) {
+    // (the 3-cycle startup puts the first beat after the line start). A repeat
+    // capture clears on its final beat at VCOUNT 161; VCOUNT 162 only refreshes
+    // the next frame's latch, so a capture tail still draining can complete.
+    if (self.io[reg.vcount] == reg.capture_latch_line) {
         self.dma.endVideo(self);
-    } else if (self.io[6] >= 2 and self.io[6] < 162 and self.dma.video_active) {
+    } else if (self.io[reg.vcount] >= reg.capture_first_line and self.io[reg.vcount] < reg.capture_latch_line and self.dma.video_active) {
         self.dma.triggerVideo(self);
     }
 }

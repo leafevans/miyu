@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Battery and snapshot file helpers shared by the CLI binaries.
 //!
-//! All writes replace their target atomically; all reads use the arena that the
-//! caller passes in.
+//! All writes replace their target atomically; all reads use the caller-supplied arena.
 const std = @import("std");
 const miyu = @import("miyu");
 
-/// Read a battery image into `core` and return its size. A missing file is not
-/// an error: the caller receives `null` and may create the image on exit.
+/// Read a battery image into `core`, returning its size. A missing file isn't an error:
+/// the caller gets `null` and may create the image on exit.
 pub fn load(io: std.Io, arena: std.mem.Allocator, core: *miyu.Core, path: []const u8, now: i64) !?usize {
-    // Allow room for RTC metadata and saves larger than the autodetected default.
+    // Room for RTC metadata and saves larger than the autodetected default.
     const data = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(2 * 1024 * 1024)) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => return err,
@@ -20,15 +19,13 @@ pub fn load(io: std.Io, arena: std.mem.Allocator, core: *miyu.Core, path: []cons
     return data.len;
 }
 
-// Unmarked GBA carts start in the lazy `.auto` state. When an existing battery
-// image is loaded before the game touches a save register, its length is the
-// only clue; adopt the matching chip so the file can be restored (and rewritten
-// with the standard trailer). A 64 KiB image is ambiguous: it starts as Flash64
-// (the historical default, still forcing --save-kind sram64 explicitly if
-// wanted) but keeps a provisional hint; the first save-window store selects
-// SRAM64 when it is not the 0xAA flash-unlock write. Runtime chip probes may
-// still change the final size; `save` writes the current chip image instead of
-// rejecting that valid refinement.
+// Unmarked GBA carts start in the lazy `.auto` state. If a battery image is loaded
+// before the game touches a save register, its length is the only clue, so adopt the
+// matching chip (letting the file be restored and later rewritten with the standard
+// trailer). A 64 KiB image is ambiguous: it starts as Flash64 with a host-local
+// `ambiguous` hint, and the first save-window store selects SRAM64 unless it is the
+// 0xAA flash-unlock write. `inferred` records that the chip came from the image
+// length, so `save` may follow a later DMA/bank width probe instead of rejecting it.
 fn inferUnmarkedSaveKind(core: *miyu.Core, data_len: usize) void {
     switch (core.*) {
         .gb => {},
@@ -58,15 +55,12 @@ fn inferUnmarkedSaveKind(core: *miyu.Core, data_len: usize) void {
     }
 }
 
-/// Replace the battery image at `path`. A runtime save-type probe may change
-/// the chip width after an image chosen by length was loaded (for example an
-/// inferred 512-byte EEPROM widened by a 14-bit DMA command, or an inferred
-/// Flash64 widened to Flash128). For those host-inferred kinds the current
-/// chip image is written with the already loaded bytes preserved; growth keeps
-/// the backing store's erased 0xFF tail, while narrowing writes the bytes used
-/// by the detected part. Hardware-marker kinds still reject a mismatched
-/// original image with `InvalidSaveSize` so a wrong-sized external save is not
-/// silently resized.
+/// Replaces the battery image at `path`. A runtime probe may widen an inferred chip
+/// after load (for example a 512-byte EEPROM widened by a 14-bit DMA, or Flash64 to
+/// Flash128). For host-inferred kinds the current chip image is written with loaded
+/// bytes preserved: growth keeps the erased 0xFF tail and narrowing writes only the
+/// detected part's bytes. Hardware-marker kinds still reject a mismatched original
+/// with `InvalidSaveSize`, so a wrong-sized external save is not silently resized.
 pub fn save(io: std.Io, arena: std.mem.Allocator, core: *miyu.Core, path: []const u8, loaded_size: ?usize, now: i64) !void {
     const size = core.saveSize();
     if (loaded_size) |original| {
@@ -85,8 +79,8 @@ pub fn save(io: std.Io, arena: std.mem.Allocator, core: *miyu.Core, path: []cons
     try writeAtomic(io, path, data);
 }
 
-/// Write `data` through a temporary file and rename it over `path`, so a crash
-/// never leaves a half-written image behind.
+/// Write `data` via a temp file renamed over `path`, so a crash never leaves a
+/// half-written image.
 pub fn writeAtomic(io: std.Io, path: []const u8, data: []const u8) !void {
     var tmp = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true });
     defer tmp.deinit(io);

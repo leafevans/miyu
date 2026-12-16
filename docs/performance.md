@@ -13,6 +13,32 @@ zig build measure -Doptimize=ReleaseFast -- gba game.gba 60 600
 
 Measured on `x86_64-windows` with Zig 0.17.1 `fast` mode, 60 frames per sample and 5 samples per anchor. The host has shared background load; earlier 7-run baselines showed CV of 6–27% and min–max nearly 2×. Treat single-run numbers as order-of-magnitude anchors. For optimization claims use alternating base/optimized binaries, report medians and ranges, and keep the same bench program on both sides.
 
+## Current anchors (2026-12-16, snapshot v30, post-refactor)
+
+Measured with `zig build bench -Doptimize=ReleaseFast` on x86_64-windows (Zig 0.17.1, fast mode), three runs on a shared host before/after the register-map/naming/branch-hint cleanup. The host showed large run-to-run noise (one run was roughly 1.4× slower across unrelated anchors), so the median is shown with the full min–max range and no speedup is claimed from the cleanup itself. Serialized sizes are deterministic: `Core` 727,752 B, GBA machine 727,744 B, GB/C machine 443,496 B, GB snapshot 429,152 B, GBA snapshot 621,521 B.
+
+| Anchor | Median (ns) | Min–max (ns) |
+| --- | ---: | ---: |
+| `auto` synthetic frame | 475,840 | 465,310–680,776 |
+| `gb` synthetic frame | 474,405 | 467,748–758,395 |
+| `gbc` synthetic frame | 691,778 | 493,371–962,826 |
+| `gbc_auto` synthetic frame | 756,135 | 472,701–910,235 |
+| `sgb` synthetic frame | 683,016 | 573,196–794,663 |
+| `sgb2` synthetic frame | 603,315 | 552,643–607,580 |
+| `gba` synthetic frame | 602,301 | 589,418–730,501 |
+| `gba` frame + audio drain | 607,355 | 594,380–643,348 |
+| `gb` APU 4ch + audio drain | 416,305 | 416,135–421,020 |
+| `gba` PSG+FIFO + audio drain | 1,693,613 | 1,562,678–1,735,656 |
+| `gba` DMA3 VBlank repeat | 50,625 | 48,833–53,145 |
+| `gb HALT` scalar | 398,460 | 393,526–399,928 |
+| `gb HALT` batched | 98,803 | 96,670–101,316 |
+| `gb` snapshot save | 387,125 | 375,987–428,912 |
+| `gb` snapshot load | 313,400 | 308,425–331,812 |
+| `gba` snapshot save | 390,712 | 387,112–450,850 |
+| `gba` snapshot load | 374,462 | 359,887–537,337 |
+
+These supersede the pre-v14 table below as the current reference. The structural cleanup (named register offsets/geometry in `gba/register_map.zig`, module aliases, helper rename `features/cheat_crypto.zig`) was behavior-preserving; the new `@branchHint(.unlikely)` sites on GB OAM-DMA blocking and GBA DMA-completion are code-generation intent only and are not presented as a measured win.
+
 ## Historical anchors (pre-v14 tree, not re-measured)
 
 These anchors were recorded on an earlier tree after the audio fast paths, SGB and the VRAM halfword merge, before snapshot v14–v29 added VFame, multicart, Battle Chip, Game Boy Player, SGB2, the sample-rate/high-pass audio state, and the save auto/vbaBugCompat state. Treat them as order-of-magnitude history, not as current measurements: in particular the snapshot and structure sizes from that run are stale and are not quoted here. Re-run `zig build bench -Doptimize=ReleaseFast` to measure the present tree.

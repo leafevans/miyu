@@ -4,7 +4,7 @@
 //! patches reach a caller-owned ROM copy via patchRom before Core.init. GBA
 //! static IO writes go through the IO bus. Unsupported: PAR slowdown, disable
 //! commands, game ID checks, execution hooks, conditional ROM patches.
-const cipher = @import("codes.zig");
+const crypto = @import("cheat_crypto.zig");
 const std = @import("std");
 const Core = @import("../core.zig").Core;
 const Self = @This();
@@ -44,11 +44,11 @@ gb: bool = false,
 /// Host activator state for button-activated codes (see setButton).
 button: bool = false,
 /// Current GBA GameShark key; replaced by a DEADFACE master code.
-gsa: cipher.Key = cipher.gsa,
+gsa: crypto.Key = crypto.gsa,
 /// Current GBA Action Replay key; replaced by a DEADFACE master code.
-par: cipher.Key = cipher.par,
+par: crypto.Key = crypto.par,
 /// CodeBreaker cipher state, installed by a type-9 master code.
-breaker: ?cipher.Breaker = null,
+breaker: ?crypto.Breaker = null,
 /// A multi-line code awaiting its remaining lines.
 pending: ?Pending = null,
 /// Index of the open conditional block, or null outside one.
@@ -104,8 +104,8 @@ pub fn add(self: *Self, format: Format, text: []const u8) !void {
     var b = try hex(operand);
     const is_par = format == .action_replay or format == .action_replay_raw;
     switch (format) {
-        .gameshark => cipher.tea(&a, &b, self.gsa),
-        .action_replay => cipher.tea(&a, &b, self.par),
+        .gameshark => crypto.tea(&a, &b, self.gsa),
+        .action_replay => crypto.tea(&a, &b, self.par),
         .codebreaker => if (self.breaker) |*key| key.decrypt(&a, &b),
         else => {},
     }
@@ -113,7 +113,7 @@ pub fn add(self: *Self, format: Format, text: []const u8) !void {
     if (format == .codebreaker) return self.cb(a, b);
     // DEADFACE is the master-code hook: the low half of the value reseeds the key.
     if (a == 0xdeadface) {
-        const key = cipher.reseed(is_par, @truncate(b));
+        const key = crypto.reseed(is_par, @truncate(b));
         if (is_par) self.par = key else self.gsa = key;
         return;
     }
@@ -192,7 +192,7 @@ pub fn addAuto(self: *Self, text: []const u8) !void {
     var best_score: i32 = std.math.minInt(i32);
     var o1 = a;
     var o2 = b;
-    cipher.tea(&o1, &o2, cipher.gsa);
+    crypto.tea(&o1, &o2, crypto.gsa);
     var score = gamesharkScore(o1, o2);
     if (score > best_score) {
         best_score = score;
@@ -200,7 +200,7 @@ pub fn addAuto(self: *Self, text: []const u8) !void {
     }
     o1 = a;
     o2 = b;
-    cipher.tea(&o1, &o2, cipher.par);
+    crypto.tea(&o1, &o2, crypto.par);
     score = actionReplayScore(o1, o2);
     if (score > best_score) {
         best_score = score;
@@ -435,7 +435,7 @@ fn cb(self: *Self, a: u32, b: u32) !void {
     switch (a >> 28) {
         4, 5 => return self.start(.{ .format = .codebreaker, .kind = if (a >> 28 == 4) .slide else .list, .remaining = if (a >> 28 == 4) 1 else b, .code = .{ .address = address, .value = b, .width = 2 } }),
         9 => {
-            self.breaker = cipher.Breaker.init(a, b);
+            self.breaker = crypto.Breaker.init(a, b);
             return;
         },
         13 => {
@@ -806,8 +806,8 @@ test "DEADFACE wraps both tables and keeps device keys independent" {
     var set: Self = .{};
     try set.add(.gameshark_raw, "deadface 0000ffff");
     try set.add(.action_replay_raw, "deadface 0000ffff");
-    try std.testing.expectEqual(cipher.Key{ 0xdcbda8af, 0x2809f4fb, 0xb5968188, 0x54352027 }, set.gsa);
-    try std.testing.expectEqual(cipher.Key{ 0xfc9ccb86, 0xda7aa964, 0xdf7fae69, 0x20c0efaa }, set.par);
+    try std.testing.expectEqual(crypto.Key{ 0xdcbda8af, 0x2809f4fb, 0xb5968188, 0x54352027 }, set.gsa);
+    try std.testing.expectEqual(crypto.Key{ 0xfc9ccb86, 0xda7aa964, 0xdf7fae69, 0x20c0efaa }, set.par);
     try std.testing.expectError(error.InvalidRange, set.load(.codebreaker, "52fffffe 0002"));
 }
 

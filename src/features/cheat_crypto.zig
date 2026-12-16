@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
-//! GameShark and Action Replay TEA keys and reseed tables, plus the CodeBreaker
+//! GameShark / Action Replay TEA keys and reseed tables, plus the CodeBreaker
 //! bit-permutation cipher. No module state: keys and cipher state are owned and
 //! passed in by the caller.
 const std = @import("std");
 
-/// Four 32-bit TEA key words, in the order the cipher consumes them.
+/// Four 32-bit TEA key words, in cipher-consumption order.
 pub const Key = [4]u32;
 
 /// Default GBA GameShark key; a DEADFACE master code reseeds the caller's copy.
@@ -13,8 +13,8 @@ pub const gsa: Key = .{ 0x09f4fbbd, 0x9681884a, 0x352027e9, 0xf3dee5a7 };
 /// Default GBA Action Replay key; a DEADFACE master code reseeds the caller's copy.
 pub const par: Key = .{ 0x7aa9648f, 0x7fae6994, 0xc0efaad5, 0x42712c57 };
 
-/// Decrypts `a` and `b` in place with the 32-round TEA schedule run backwards.
-/// The caller supplies the encrypted address and value words; `k` is unchanged.
+/// Decrypts `a`/`b` in place with the 32-round TEA schedule run backwards. Caller
+/// supplies the encrypted address/value words; `k` is unchanged.
 pub fn tea(a: *u32, b: *u32, k: Key) void {
     var sum: u32 = 0xc6ef3720;
     for (0..32) |_| {
@@ -24,9 +24,9 @@ pub fn tea(a: *u32, b: *u32, k: Key) void {
     }
 }
 
-/// Derives a key from a 16-bit master-code seed. Uses the GameShark table pair
-/// when `is_par` is false and the Action Replay pair otherwise; each output
-/// word is assembled from four table bytes selected by the seed.
+/// Derives a key from a 16-bit master-code seed, using the GameShark table pair
+/// when `is_par` is false and the Action Replay pair otherwise. Each output word
+/// is built from four table bytes selected by the seed.
 pub fn reseed(is_par: bool, seed: u16) Key {
     const i: usize = if (is_par) 2 else 0;
     var k: Key = @splat(0);
@@ -40,7 +40,7 @@ pub fn reseed(is_par: bool, seed: u16) Key {
 }
 
 fn roll(state: *u32) u32 {
-    // Three LCG steps per call; each contributes 15 high bits, earliest step most significant.
+    // Three LCG steps per call; each adds 15 high bits, earliest step most significant.
     var result: u32 = 0;
     for (0..3) |_| {
         state.* = state.* *% 0x41c64e6d +% 0x3039;
@@ -56,10 +56,10 @@ fn mask(initial: u32, rounds: u32) u48 {
     return high << 16 | (roll(&state) & 0xffff);
 }
 
-/// CodeBreaker cipher state seeded by a type-9 master code: a 48-bit bit
-/// permutation and two XOR masks around a byte-wise diffusion step.
+/// CodeBreaker cipher state from a type-9 master code: a 48-bit bit permutation
+/// and two XOR masks around a byte-wise diffusion step.
 pub const Breaker = struct {
-    /// Bit permutation of the 48-bit block, built from 80 PRNG-driven swaps.
+    /// 48-bit block permutation, built from 80 PRNG-driven swaps.
     swaps: [48]u6,
     /// XOR mask applied before the byte-wise diffusion.
     before: u48,
@@ -68,9 +68,9 @@ pub const Breaker = struct {
     /// Low 16 bits of the master address word, mixed into alternate data bytes.
     master: u16,
 
-    /// Derives the permutation and masks from the two words of a type-9 master
-    /// code. The low byte of `b` seeds the shuffle; the remaining bits select
-    /// the mask seeds and their round counts.
+    /// Derives the permutation and masks from a type-9 master code's two words.
+    /// The low byte of `b` seeds the shuffle; the remaining bits pick the mask
+    /// seeds and their round counts.
     pub fn init(a: u32, b: u32) Breaker {
         var state = (b & 255) ^ 0x1111;
         var swaps: [48]u6 = undefined;
@@ -83,8 +83,8 @@ pub const Breaker = struct {
         return .{ .swaps = swaps, .before = mask((b >> 8) ^ 0xf254, b >> 8), .after = mask(0x4efad1c3, (a >> 24) & 15), .master = @truncate(a) };
     }
 
-    /// Decrypts one CodeBreaker address/value pair in place for this seed. The
-    /// caller supplies the words and they are overwritten; `self` is unchanged.
+    /// Decrypts one CodeBreaker address/value pair in place for this seed. Caller
+    /// supplies the words (overwritten); `self` is unchanged.
     pub fn decrypt(self: *const Breaker, a: *u32, b: *u32) void {
         // Bit indices start at the low bit of the first wire byte. The block is
         // byte-swapped into a u48 so index 0 addresses that bit directly.

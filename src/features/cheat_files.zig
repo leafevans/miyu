@@ -6,7 +6,7 @@
 //! and execution hooks are not implemented.
 const std = @import("std");
 const cheats = @import("cheats.zig");
-const cipher = @import("codes.zig");
+const crypto = @import("cheat_crypto.zig");
 const Core = @import("../core.zig").Core;
 
 pub const Cheats = cheats;
@@ -201,8 +201,8 @@ fn newSet(
     if (explicit) |format| {
         set.cheats.auto_format = format;
         switch (format) {
-            .gameshark, .gameshark_raw => set.cheats.gsa = cipher.gsa,
-            .action_replay, .action_replay_raw => set.cheats.par = cipher.par,
+            .gameshark, .gameshark_raw => set.cheats.gsa = crypto.gsa,
+            .action_replay, .action_replay_raw => set.cheats.par = crypto.par,
             else => {},
         }
     }
@@ -488,7 +488,7 @@ test "text .cheats sets, directives, disabled, VBA and raw" {
     try std.testing.expectEqual(Format.gameshark_raw, lib.sets[0].cheats.auto_format.?);
     try std.testing.expectEqual(Format.action_replay_raw, lib.sets[2].cheats.auto_format.?);
     try std.testing.expectEqual(Format.gameshark_raw, lib.sets[3].cheats.auto_format.?);
-    // A 4-digit CodeBreaker line does not change the inherited 32-bit cipher.
+    // A 4-digit CodeBreaker line does not change the inherited 32-bit crypto.
     try std.testing.expectEqual(Format.gameshark_raw, lib.sets[4].cheats.auto_format.?);
     var merged: Cheats = .{};
     try lib.toCheats(&merged);

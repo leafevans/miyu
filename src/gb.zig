@@ -644,7 +644,10 @@ pub fn read(self: *Self, addr: u16) u8 {
 /// Reads the bus as the CPU sees it at `pc`: OAM DMA blocking, boot ROM mapping
 /// and cartridge open-bus decay.
 pub fn readAt(self: *Self, addr: u16, pc: ?u16) u8 {
-    if (self.dma.blocked(self, addr, false)) return 0xff;
+    if (self.dma.blocked(self, addr, false)) {
+        @branchHint(.unlikely);
+        return 0xff;
+    }
     return self.readMappedAt(addr, pc);
 }
 
@@ -740,7 +743,10 @@ fn disableCgbMode(self: *Self) void {
 /// Writes to `addr` through the CPU bus, applying mapper, boot ROM and I/O
 /// side effects.
 pub fn write(self: *Self, addr: u16, v: u8) void {
-    if (self.dma.blocked(self, addr, true)) return;
+    if (self.dma.blocked(self, addr, true)) {
+        @branchHint(.unlikely);
+        return;
+    }
     if (addr == 0xff50) {
         // First write unmaps the boot ROM and latches FF50; later writes
         // ignored. Without a CGB request in KEY0, drops to DMG.
