@@ -35,10 +35,19 @@ const CheatHook = struct {
     cheats: *const miyu.Cheats,
     fn run(ctx: *anyopaque, core: *miyu.Core) void {
         const self: *@This() = @ptrCast(@alignCast(ctx));
-        const start = self.cheats.hook_pc orelse return;
         const pc = core.pc();
-        const in_range = if (self.cheats.hook_end) |end| pc >= start and pc <= end else pc == start;
-        if (in_range) self.cheats.apply(core);
+        const primary = if (self.cheats.hook_pc) |start| blk: {
+            const end = self.cheats.hook_end orelse start;
+            break :blk pc >= start and pc <= end;
+        } else false;
+        var match = primary;
+        if (!match) for (self.cheats.extra_hooks[0..self.cheats.extra_hook_len]) |hook| {
+            if (pc >= hook.start and pc <= hook.end) {
+                match = true;
+                break;
+            }
+        };
+        if (match) self.cheats.apply(core);
     }
 };
 

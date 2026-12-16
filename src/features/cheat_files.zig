@@ -588,6 +588,18 @@ test "text .cheats sets, directives, disabled, VBA and raw" {
     try std.testing.expectEqual(@as(u8, 0xCA), rom[3]);
 }
 
+test "merged cheat sets retain up to eight distinct PC hook ranges" {
+    const a = std.testing.allocator;
+    var lib = try parse(a, "# A\n!hook C100\n015A34C1\n# B\n!hook C200-C2FF\n015A34C1\n");
+    defer lib.deinit();
+    var merged: Cheats = .{};
+    try lib.toCheats(&merged);
+    try std.testing.expectEqual(@as(?u32, 0xC100), merged.hook_pc);
+    try std.testing.expectEqual(@as(usize, 1), merged.extra_hook_len);
+    try std.testing.expectEqual(@as(u32, 0xC200), merged.extra_hooks[0].start);
+    try std.testing.expectEqual(@as(u32, 0xC2FF), merged.extra_hooks[0].end);
+}
+
 test "text and libretro hook directives accept exact and inclusive ranges" {
     const a = std.testing.allocator;
     var lib = try parse(a, "# Walk\n!hook C134-C140\n015A34C1\n");

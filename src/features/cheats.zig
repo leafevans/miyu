@@ -11,6 +11,11 @@ const Self = @This();
 
 /// Cheat text syntax, one format per line. `gb_*` formats decode GB; `_raw`
 /// variants skip TEA decryption; `vba` is GBA VisualBoyAdvance `AAAAAAAA:VV...`.
+pub const HookRange = struct { start: u32, end: u32 };
+
+/// Maximum hook ranges merged from enabled cheat sets.
+pub const max_hooks = 8;
+
 pub const Format = enum { gb_gameshark, game_genie, codebreaker, gameshark, gameshark_raw, action_replay, action_replay_raw, vba, gb_vba, gb_codebreaker };
 const Op = enum { write, add, bit_or, bit_and, eq, ne, gt, lt, le, ge, signed_lt, signed_gt, bits, keys, never, jump, pointer, patch, bank };
 const Code = struct {
@@ -61,6 +66,9 @@ auto_format: ?Format = null,
 hook_pc: ?u32 = null,
 /// Optional inclusive end PC for a hook range; null means exact `hook_pc`.
 hook_end: ?u32 = null,
+/// Additional merged hook ranges beyond the primary `hook_pc`/`hook_end` pair.
+extra_hooks: [7]HookRange = undefined,
+extra_hook_len: usize = 0,
 
 /// Gates button-activated codes; they run only while the activator is held.
 pub fn setButton(self: *Self, pressed: bool) void {
@@ -704,9 +712,21 @@ pub fn appendSet(self: *Self, other: *const Self) !void {
     self.breaker = other.breaker;
     self.auto_format = other.auto_format;
     if (other.hook_pc) |pc| {
-        if (self.hook_pc) |existing| if (existing != pc or self.hook_end != other.hook_end) return error.MultipleHooks;
-        self.hook_pc = pc;
-        self.hook_end = other.hook_end;
+        const range: HookRange = .{ .start = pc, .end = other.hook_end orelse pc };
+        const same = self.hook_pc != null and self.hook_pc.? == pc and (self.hook_end orelse pc) == range.end;
+        if (self.hook_pc == null) {
+            self.hook_pc = pc;
+            self.hook_end = other.hook_end;
+        } else if (!same) {
+            if (self.extra_hook_len >= self.extra_hooks.len) return error.TooManyHooks;
+            self.extra_hooks[self.extra_hook_len] = range;
+            self.extra_hook_len += 1;
+        }
+        for (other.extra_hooks[0..other.extra_hook_len]) |extra| {
+            if (self.extra_hook_len >= self.extra_hooks.len) return error.TooManyHooks;
+            self.extra_hooks[self.extra_hook_len] = extra;
+            self.extra_hook_len += 1;
+        }
     }
 }
 
