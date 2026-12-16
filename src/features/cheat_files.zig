@@ -210,10 +210,21 @@ fn newSet(
     return &list.items[list.items.len - 1];
 }
 
+fn parseHookRange(raw: []const u8) !struct { start: u32, end: ?u32 } {
+    if (std.mem.indexOfScalar(u8, raw, '-')) |dash| {
+        const start = std.fmt.parseInt(u32, std.mem.trim(u8, raw[0..dash], " \t"), 16) catch return error.InvalidConfigValue;
+        const end = std.fmt.parseInt(u32, std.mem.trim(u8, raw[dash + 1 ..], " \t"), 16) catch return error.InvalidConfigValue;
+        if (end < start) return error.InvalidConfigValue;
+        return .{ .start = start, .end = end };
+    }
+    return .{ .start = std.fmt.parseInt(u32, raw, 16) catch return error.InvalidConfigValue, .end = null };
+}
+
 fn parseText(allocator: std.mem.Allocator, list: *std.ArrayList(Set), text: []const u8) !void {
     var tokens = std.mem.tokenizeAny(u8, text, "\r\n");
     var override: ?Format = null;
     var pending_hook: ?u32 = null;
+    var pending_hook_end: ?u32 = null;
     var next_disabled = false;
     var current: ?*Set = null;
     while (tokens.next()) |raw| {
@@ -224,7 +235,9 @@ fn parseText(allocator: std.mem.Allocator, list: *std.ArrayList(Set), text: []co
             const inherited: ?*const Cheats = if (current) |c| &c.cheats else null;
             current = try newSet(allocator, list, name, !next_disabled, inherited, override);
             current.?.cheats.hook_pc = pending_hook;
+            current.?.cheats.hook_end = pending_hook_end;
             pending_hook = null;
+            pending_hook_end = null;
             next_disabled = false;
             continue;
         }
@@ -234,9 +247,14 @@ fn parseText(allocator: std.mem.Allocator, list: *std.ArrayList(Set), text: []co
                 next_disabled = true;
             } else if (std.mem.startsWith(u8, directive, "hook ")) {
                 const raw_pc = std.mem.trim(u8, directive[5..], " \t");
-                const pc = std.fmt.parseInt(u32, raw_pc, 16) catch return error.InvalidConfigValue;
-                pending_hook = pc;
-                if (current) |c| c.cheats.hook_pc = pc;
+                const range = try parseHookRange(raw_pc);
+                if (current) |c| {
+                    c.cheats.hook_pc = range.start;
+                    c.cheats.hook_end = range.end;
+                } else {
+                    pending_hook = range.start;
+                    pending_hook_end = range.end;
+                }
             } else if (std.ascii.eqlIgnoreCase(directive, "reset")) {
                 override = null;
             } else if (std.ascii.eqlIgnoreCase(directive, "GSAv1")) {
@@ -256,7 +274,9 @@ fn parseText(allocator: std.mem.Allocator, list: *std.ArrayList(Set), text: []co
             current = try newSet(allocator, list, "", !next_disabled, null, override);
             next_disabled = false;
             current.?.cheats.hook_pc = pending_hook;
+            current.?.cheats.hook_end = pending_hook_end;
             pending_hook = null;
+            pending_hook_end = null;
         }
         try current.?.cheats.addAuto(line);
     }
@@ -306,6 +326,10 @@ fn parseLibretro(allocator: std.mem.Allocator, list: *std.ArrayList(Set), text: 
             set.name = desc;
         } else if (std.mem.eql(u8, key, "enable")) {
             set.enabled = try parseBool(value);
+        } else if (std.mem.eql(u8, key, "hook")) {
+            const range = try parseHookRange(value);
+            set.cheats.hook_pc = range.start;
+            set.cheats.hook_end = range.end;
         } else if (std.mem.eql(u8, key, "code")) {
             const code = try decodeQuoted(allocator, value);
             defer if (code.len != 0) allocator.free(code);
@@ -562,6 +586,19 @@ test "text .cheats sets, directives, disabled, VBA and raw" {
     merged.patchRom(&rom);
     try std.testing.expectEqual(@as(u8, 0xFE), rom[2]);
     try std.testing.expectEqual(@as(u8, 0xCA), rom[3]);
+}
+
+test "text and libretro hook directives accept exact and inclusive ranges" {
+    const a = std.testing.allocator;
+    var lib = try parse(a, "# Walk\n!hook C134-C140\n015A34C1\n");
+    defer lib.deinit();
+    try std.testing.expectEqual(@as(?u32, 0xC134), lib.sets[0].cheats.hook_pc);
+    try std.testing.expectEqual(@as(?u32, 0xC140), lib.sets[0].cheats.hook_end);
+    var lr = try parse(a, "cheats = 1\ncheat0_desc = \"R\"\ncheat0_code = \"015A34C1\"\ncheat0_hook = C100-C1FF\n");
+    defer lr.deinit();
+    try std.testing.expectEqual(@as(?u32, 0xC100), lr.sets[0].cheats.hook_pc);
+    try std.testing.expectEqual(@as(?u32, 0xC1FF), lr.sets[0].cheats.hook_end);
+    try std.testing.expectError(error.InvalidConfigValue, parse(a, "# Bad\n!hook C140-C100\n015A34C1\n"));
 }
 
 test "text cheat files accept a host PC hook directive" {

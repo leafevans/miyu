@@ -35,8 +35,10 @@ const CheatHook = struct {
     cheats: *const miyu.Cheats,
     fn run(ctx: *anyopaque, core: *miyu.Core) void {
         const self: *@This() = @ptrCast(@alignCast(ctx));
-        const pc = self.cheats.hook_pc orelse return;
-        if (core.pc() == pc) self.cheats.apply(core);
+        const start = self.cheats.hook_pc orelse return;
+        const pc = core.pc();
+        const in_range = if (self.cheats.hook_end) |end| pc >= start and pc <= end else pc == start;
+        if (in_range) self.cheats.apply(core);
     }
 };
 

@@ -59,6 +59,8 @@ auto_format: ?Format = null,
 /// Optional host-only hook: apply this set only when the step PC equals
 /// this address, instead of once per frame.
 hook_pc: ?u32 = null,
+/// Optional inclusive end PC for a hook range; null means exact `hook_pc`.
+hook_end: ?u32 = null,
 
 /// Gates button-activated codes; they run only while the activator is held.
 pub fn setButton(self: *Self, pressed: bool) void {
@@ -702,8 +704,9 @@ pub fn appendSet(self: *Self, other: *const Self) !void {
     self.breaker = other.breaker;
     self.auto_format = other.auto_format;
     if (other.hook_pc) |pc| {
-        if (self.hook_pc) |existing| if (existing != pc) return error.MultipleHooks;
+        if (self.hook_pc) |existing| if (existing != pc or self.hook_end != other.hook_end) return error.MultipleHooks;
         self.hook_pc = pc;
+        self.hook_end = other.hook_end;
     }
 }
 

@@ -6,6 +6,7 @@ Changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ### Added
 
+- Extend cheat PC hooks with optional inclusive ranges (`!hook START-END`, `hook_pc` + `hook_end`), libretro `.cht` `cheatN_hook = START[-END]` support, and range matching in `CheatHook`; invalid reversed ranges fail `InvalidConfigValue`. Adds range, libretro and invalid-range tests.
 - Wire cheat PC hooks into CLI and `Core.runFrame`: when a host step hook is installed, `runFrame` bypasses instruction batching/idle skipping and loops `Core.step` to the frame boundary (GB/GBA) so hooks fire per instruction; CLI installs `CheatHook` from a merged `!hook` cheat set (matching PC applies the set) and skips the normal once-per-frame apply. Adds build/full-suite coverage.
 - Extend cheat sets with host-only `hook_pc` and text `!hook HEX` directive parsing; merged `Cheats` carries one hook (conflicting hooks error `MultipleHooks`). This defines the hook file syntax and storage; installing it in the CLI run loop is still pending.
 - Add host-only execution hook infrastructure: `Core.StepHook`/`Core.setStepHook` invokes a callback before every GB or GBA step with the opaque context and `*Core` (so hosts can inspect PC and mutate guest state), survives reset, and is excluded from snapshots/field byte comparisons. Adds callback timing, reset-survival and snapshot-exclusion tests.
