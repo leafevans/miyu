@@ -760,3 +760,48 @@ test "HALT batching ignores IE STAT only when the video STAT block enables no so
     bus2.video.pending = 0;
     try expect(bus2.idleFrame(100) == 0);
 }
+
+test "cartridge bus open-bus latch decays with PC distance" {
+    var rom: [0x8000]u8 = @splat(0);
+    rom[0x0100] = 0x7e;
+    var b = try init(&rom, false);
+    // Direct reads have no PC context: no latch, unmapped RAM stays 0xFF.
+    try expect(b.read(0x0100) == 0x7e);
+    try expect(b.cart_bus == 0xff and b.cart_bus_pc == 0);
+    try expect(b.read(0xa000) == 0xff);
+    // A CPU read latches the value and the PC.
+    try expect(b.readAt(0x0100, 0x0100) == 0x7e);
+    try expect(b.cart_bus == 0x7e and b.cart_bus_pc == 0x0100);
+    // Disabled/unmapped cart space returns the latch while within decay.
+    try expect(b.readAt(0xa000, 0x0102) == 0x7e);
+    try expect(b.cart_bus_pc == 0x0102);
+    // Returns 0xFF once the PC is four bytes past the last cart access.
+    try expect(b.readAt(0xa000, 0x0106) == 0xff);
+    try expect(b.cart_bus == 0xff);
+    // A ROM read refreshes the latch; a read outside cart space clears it.
+    try expect(b.readAt(0x0200, 0x0108) == 0);
+    try expect(b.cart_bus == 0 and b.cart_bus_pc == 0x0108);
+    _ = b.readAt(0x8000, 0x0109);
+    try expect(b.cart_bus == 0xff);
+    try expect(b.readAt(0xbfff, 0x0200) == 0xff);
+}
+
+test "cartridge ROM reads past the image return 0xFF while banks wrap by span" {
+    var small: [0x4000]u8 = @splat(0);
+    small[0] = 0x11;
+    var b = try init(&small, false);
+    try expect(b.read(0) == 0x11);
+    try expect(b.read(0x4000) == 0xff);
+    try expect(b.readAt(0x4000, 0x0040) == 0xff);
+    try expect(b.cart_bus == 0xff);
+    // MBC1 on a 32 KiB image wraps an invalid bank to the next power-of-two span.
+    var rom: [0x8000]u8 = @splat(0);
+    rom[0x147] = 1;
+    rom[0x0000] = 0xa0;
+    rom[0x4000] = 0xb1;
+    var m = try init(&rom, false);
+    m.write(0x2000, 2);
+    try expect(m.read(0x4000) == 0xa0);
+    m.write(0x2000, 3);
+    try expect(m.read(0x4000) == 0xb1);
+}

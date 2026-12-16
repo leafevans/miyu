@@ -170,6 +170,12 @@ ram_mode: bool = false,
 ram_enabled: bool,
 /// Active cart RAM size in bytes; zero means no RAM.
 ram_size: usize,
+/// Last data value read from the cartridge bus (ROM or mapped cart RAM), and
+/// the CPU PC when it was latched. Unmapped cart reads return this value
+/// while the PC is within `cart_bus_decay` bytes, then 0xFF.
+cart_bus: u8 = 0xff,
+cart_bus_pc: u16 = 0,
+cart_bus_decay: u8 = 4,
 /// Cart RAM; sized by `ram_size`, initialised to 0xff.
 sram: [0x20000]u8 = @splat(0xff),
 /// Optional caller-owned flash buffer for MBC6; null when unattached.
@@ -401,7 +407,7 @@ pub fn flashSize(self: *const Self) usize {
     return if (self.mapper == .mbc6) maps.flash_size else 0;
 }
 
-/// Serialises the cartridge clock into caller-owned `out` (needs `clockSize()` bytes).
+/// Serialises the cart clock into caller-owned `out` (needs `clockSize()` bytes).
 /// `now` (Unix seconds) is stored for the next load. MBC3 writes a 48-byte
 /// trailer; HuC3/TAMA5 keep their 40/136-byte packed images.
 pub fn writeClock(self: *const Self, out: []u8, now: i64) void {
@@ -502,47 +508,57 @@ fn select(self: *Self, addr: u16, v: u8) void {
     }
 }
 
-fn cartRam(self: *Self, addr: u16, value: ?u8) u8 {
-    if (self.mapper == .huc3 or self.mapper == .tama5)
-        return self.clock_mapper.access(addr, value, self.sram[0..self.ram_size], &self.rom_bank, self.ram_bank);
+fn cartRam(self: *Self, addr: u16, value: ?u8, pc: ?u16) u8 {
+    if (self.mapper == .huc3 or self.mapper == .tama5) {
+        const v = self.clock_mapper.access(addr, value, self.sram[0..self.ram_size], &self.rom_bank, self.ram_bank);
+        return if (value == null) self.finishCartRead(v, pc) else v;
+    }
     if (self.mapper == .unlicensed) {
         const ram = self.sram[0..self.ram_size];
         if (value) |v| {
             self.unlicensed.write(ram, addr, v);
             return v;
         }
-        return self.unlicensed.read(self.rom, ram, addr);
+        return self.finishCartRead(self.unlicensed.read(self.rom, ram, addr), pc);
     }
     if (self.mapper == .camera and self.ram_bank >= 16) {
         if (value) |v| self.camera.write(addr, v, self.sram[0..0x20000]);
-        return if (addr & 0x7f == 0) self.camera.registers[0] else 0;
+        const v: u8 = if (addr & 0x7f == 0) self.camera.registers[0] else 0;
+        return if (value == null) self.finishCartRead(v, pc) else v;
     }
     if (self.mapper == .huc1 and !self.ram_enabled) {
         if (value) |v| self.ir_output = v & 1 != 0;
-        return 0xc0 | @as(u8, @intFromBool(self.ir_input));
+        const v: u8 = 0xc0 | @as(u8, @intFromBool(self.ir_input));
+        return if (value == null) self.finishCartRead(v, pc) else v;
     }
-    if (!self.ram_enabled) return 0xff;
+    if (!self.ram_enabled) return if (value != null) 0xff else self.openBusRam(pc);
     if (self.mapper == .mbc7) {
-        if (self.ram_bank == 0 or addr >= 0xb000) return 0xff;
+        if (self.ram_bank == 0 or addr >= 0xb000) return if (value != null) 0xff else self.openBusRam(pc);
         if (value) |v| self.mbc7.write(addr, v, self.sram[0..256]);
-        return self.mbc7.read(addr);
+        return if (value != null) 0 else self.finishCartRead(self.mbc7.read(addr), pc);
     }
     if (self.mapper == .mbc6) {
         const ptr = &self.sram[self.banks.ramIndex(addr) % self.ram_size];
-        if (value) |v| ptr.* = v;
-        return ptr.*;
+        if (value) |v| {
+            ptr.* = v;
+            return v;
+        }
+        return self.finishCartRead(ptr.*, pc);
     }
     const bank: usize = if ((self.mapper == .mbc1 or self.mapper == .mbc1m) and !self.ram_mode) 0 else self.ram_bank;
     if ((self.mapper == .mbc3 or self.mapper == .mbc3_rtc) and bank >= (if (self.extended()) @as(usize, 8) else 4)) {
-        if (!self.hasClock() or bank < 8 or bank > 12) return 0xff;
+        if (!self.hasClock() or bank < 8 or bank > 12) return if (value != null) 0xff else self.openBusRam(pc);
         const i = bank - 8;
         if (value) |v| self.rtc.writeReg(i, v);
-        return self.rtc.readReg(i);
+        return if (value != null) 0 else self.finishCartRead(self.rtc.readReg(i), pc);
     }
-    if (self.ram_size == 0) return 0xff;
+    if (self.ram_size == 0) return if (value != null) 0xff else self.openBusRam(pc);
     const ptr = &self.sram[(bank * 0x2000 + (addr & 0x1fff)) % self.ram_size];
-    if (value) |v| ptr.* = if (self.mapper == .mbc2) v | 0xf0 else v;
-    return ptr.*;
+    if (value) |v| {
+        ptr.* = if (self.mapper == .mbc2) v | 0xf0 else v;
+        return v;
+    }
+    return self.finishCartRead(ptr.*, pc);
 }
 
 fn workRam(self: *Self, addr: u16) *u8 {
@@ -580,22 +596,51 @@ fn updateKeys(self: *Self, keys: u8, lines: u8) void {
     }
 }
 
-/// Sets the active-high button mask and raises the joypad interrupt on a new press.
+/// Sets the active-high button mask; raises the joypad interrupt on a new press.
 pub fn setKeys(self: *Self, keys: u8) void {
     self.updateKeys(keys, self.io[0]);
 }
 
-/// Reads the bus as the CPU sees it, including OAM DMA blocking and boot-ROM mapping.
+/// Reads the bus without CPU PC context (debugger/tests): no open-bus latch
+/// read or written.
 pub fn read(self: *Self, addr: u16) u8 {
+    return self.readAt(addr, null);
+}
+
+/// Reads the bus as the CPU sees it at `pc`: OAM DMA blocking, boot ROM mapping
+/// and cartridge open-bus decay.
+pub fn readAt(self: *Self, addr: u16, pc: ?u16) u8 {
     if (self.dma.blocked(self, addr)) return 0xff;
-    return self.readMapped(addr);
+    return self.readMappedAt(addr, pc);
 }
 
 pub fn readMapped(self: *Self, addr: u16) u8 {
+    return self.readMappedAt(addr, null);
+}
+
+fn finishCartRead(self: *Self, value: u8, pc: ?u16) u8 {
+    if (pc) |p| {
+        self.cart_bus = value;
+        self.cart_bus_pc = p;
+    }
+    return value;
+}
+
+fn openBusRam(self: *Self, pc: ?u16) u8 {
+    const p = pc orelse return 0xff;
+    if (p -% self.cart_bus_pc >= self.cart_bus_decay) self.cart_bus = 0xff;
+    self.cart_bus_pc = p;
+    return self.cart_bus;
+}
+
+fn readMappedAt(self: *Self, addr: u16, pc: ?u16) u8 {
     if (self.boot) |image| {
         if (addr < 0x100 or (addr >= 0x200 and addr < image.len)) return image[addr];
         if (addr == 0xff50) return 0xfe;
     }
+    // Reading outside the cart address space moves the active bus region off
+    // the cart, dropping the latched cart bus value.
+    if (pc != null and ((addr >= 0x8000 and addr < 0xa000) or addr >= 0xc000)) self.cart_bus = 0xff;
     if (addr >= 0xc000 and self.mapper == .unlicensed and self.unlicensed.kind == .sachen_mmc2)
         _ = self.unlicensed.read(self.rom, self.sram[0..self.ram_size], addr);
     return switch (addr) {
@@ -609,15 +654,20 @@ pub fn readMapped(self: *Self, addr: u16) u8 {
                 .mmm01 => if (addr < 0x4000) {
                     bank = if (self.banks.locked) self.banks.base else self.rom.len / 0x4000 -| 2;
                 },
-                .mbc6 => if (addr >= 0x4000) return self.banks.readMbc6(self.rom, if (self.flash) |flash| flash else &.{}, addr),
-                .unlicensed => return self.unlicensed.read(self.rom, self.sram[0..self.ram_size], addr),
+                .mbc6 => if (addr >= 0x4000) return self.finishCartRead(self.banks.readMbc6(self.rom, if (self.flash) |flash| flash else &.{}, addr), pc),
+                .unlicensed => return self.finishCartRead(self.unlicensed.read(self.rom, self.sram[0..self.ram_size], addr), pc),
                 else => {},
             }
-            const index = bank * 0x4000 + (addr & 0x3fff);
-            break :blk self.rom[if (index < self.rom.len) index else index % self.rom.len];
+            if (addr >= self.rom.len) break :blk self.finishCartRead(0xff, pc);
+            // Invalid banks wrap modulo the next power-of-two ROM span, like the
+            // cartridge bank switch; bytes beyond a non-power-of-two image are 0xFF.
+            var span: usize = 0x4000;
+            while (span < self.rom.len) span <<= 1;
+            const index = (bank * 0x4000 + (addr & 0x3fff)) & (span - 1);
+            break :blk self.finishCartRead(if (index < self.rom.len) self.rom[index] else 0xff, pc);
         },
         0x8000...0x9fff, 0xfe00...0xfe9f, 0xff40...0xff45, 0xff47...0xff4b, 0xff4f, 0xff68...0xff6b => self.video.read(addr),
-        0xa000...0xbfff => self.cartRam(addr, null),
+        0xa000...0xbfff => self.cartRam(addr, null, pc),
         0xc000...0xfdff => self.workRam(addr).*,
         0xff00 => self.joypad(),
         0xff02 => self.io[2] | hw.sc_mask,
@@ -655,7 +705,7 @@ pub fn write(self: *Self, addr: u16, v: u8) void {
             self.video.write(addr, v);
             if (addr == 0xff40 or addr == 0xff41 or addr == 0xff45) self.io[15] |= self.video.tick(0);
         },
-        0xa000...0xbfff => _ = self.cartRam(addr, v),
+        0xa000...0xbfff => _ = self.cartRam(addr, v, null),
         0xc000...0xfdff => self.workRam(addr).* = v,
         0xff00 => {
             self.updateKeys(self.keys, v);
@@ -695,13 +745,15 @@ pub fn write(self: *Self, addr: u16, v: u8) void {
 
 const Cpu = @import("cpu/sm83.zig");
 
-// Interrupt arbitration is internal. Instruction accesses, including stack
-// writes, sample the external bus at the end of their own M-cycle.
+// IRQ arbitration is internal. Instruction accesses, including stack writes,
+// sample the external bus at the end of their own M-cycle.
 pub const Timed = struct {
     irq_bus: *Self,
     elapsed: u8 = 0,
+    /// Live CPU PC for cart open-bus latching; null for direct/test uses.
+    pc: ?*const u16 = null,
 
-    /// Spends one four-T-cycle machine cycle on the bus and records it.
+    /// Spends one 4-T-cycle machine cycle on the bus and records it.
     pub fn idle(t: *Timed) void {
         t.irq_bus.tick(4);
         t.elapsed += 4;
@@ -710,17 +762,17 @@ pub const Timed = struct {
     /// Reads through the bus after an idle cycle, landing the access at M-cycle end.
     pub fn read(t: *Timed, addr: u16) u8 {
         t.idle();
-        const value = t.irq_bus.read(addr);
-        // Also called for instruction-stream fetches; the debugger filters
-        // those by comparing this address with the CPU's live PC.
+        const value = if (t.pc) |pc| t.irq_bus.readAt(addr, pc.*) else t.irq_bus.read(addr);
+        // Also used for instruction fetches; the debugger filters those by
+        // comparing this address with the CPU's live PC.
         hook.note(t.irq_bus, addr, 1, false, value);
         return value;
     }
 
-    /// Writes through the bus after an idle cycle; TAC writes instead straddle the
-    /// divider edge because the register latches on the final T-cycle.
+    /// Writes through the bus after an idle cycle; TAC writes straddle the divider
+    /// edge instead, since the register latches on the final T-cycle.
     pub fn write(t: *Timed, addr: u16, value: u8) void {
-        // TAC gates the divider edge on the last T-cycle of the write.
+        // TAC gates the divider edge on the write's last T-cycle.
         if (addr == 0xff07) {
             t.irq_bus.tick(3);
             t.irq_bus.write(addr, value);
@@ -754,14 +806,13 @@ pub fn speed(self: *const Self) u1 {
 }
 
 /// Advances in one batch only when VBlank is the sole possible wake event.
-/// Returns 0 if another source could fire within `budget`; otherwise the
-/// base-clock dots skipped, which the caller adds to its cycle count.
+/// Returns 0 if another source could fire within `budget`; else the base-clock
+/// dots skipped, which the caller adds to its cycle count.
 pub fn idleFrame(self: *Self, budget: u64) u8 {
-    // IE bit 1 only enables the STAT source; it cannot wake the CPU unless
-    // the STAT register also enables at least one source (bits 6..3). Ignore
-    // the stale IE bit so a VBlank-only HALT loop can still be batched.
-    // STAT lives in `video.stat`; the `io` mirror is never written for LCD
-    // registers, so reading io[0x41] here would permanently report no source.
+    // IE bit 1 only enables the STAT source; it can't wake the CPU unless STAT
+    // also enables a source (bits 6..3). Ignore the stale IE bit so a
+    // VBlank-only HALT loop still batches. STAT lives in `video.stat`; the `io`
+    // mirror is never written for LCD regs, so io[0x41] here reads no source.
     const stat_can_wake = self.io[255] & 2 != 0 and self.video.stat & 0x78 != 0;
     if (self.stopped or self.switch_wait != 0 or self.serial.remaining != 0 or self.io[7] & 4 != 0 or
         self.timer.reload != 0 or self.dma.remaining != 0 or self.dma.delay != 0 or self.dma.left != 0 or
@@ -776,7 +827,7 @@ pub fn idleFrame(self: *Self, budget: u64) u8 {
 }
 
 /// Advances one instruction or wait step, returning base-clock dots (not CPU
-/// T-cycles). The bus advances devices as each memory access consumes cycles.
+/// T-cycles). Devices advance as each memory access consumes cycles.
 pub fn step(self: *Self, cpu: *Cpu) !u8 {
     const shift = self.speed();
     if (self.stopped) {
@@ -793,7 +844,7 @@ pub fn step(self: *Self, cpu: *Cpu) !u8 {
         self.tick(4);
         return @as(u8, 4) >> shift;
     }
-    var bus: Timed = .{ .irq_bus = self };
+    var bus: Timed = .{ .irq_bus = self, .pc = &cpu.pc };
     const cycles = try cpu.step(&bus);
     if (cycles > bus.elapsed) self.tick(cycles - bus.elapsed);
     return cycles >> shift;
