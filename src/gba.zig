@@ -69,8 +69,9 @@ palette: [0x400]u8 = @splat(0),
 oam: [0x400]u8 = @splat(0),
 video_cache: @import("gba/video/cache.zig") = .{},
 pixels: [240 * 160]u16 = @splat(0),
-/// Idle-loop policy and transient probe state. Host timing state, not serialized
-/// into guest snapshots. Kept at the end so its growth does not move the hot
+/// Idle-loop policy and wake state. Armed loops and the park phase are
+/// serialized in snapshot v23; the configured override, probe state and failure
+/// caches stay host-local. Kept at the end so its growth does not move the hot
 /// bus fields that precede it.
 idle: @import("gba/idle.zig").Idle = .{},
 /// Debug console. These registers sit outside the 0x400-byte

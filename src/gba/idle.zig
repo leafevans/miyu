@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 //! GBA idle-loop optimization: detect register-stable polling loops or use a
-//! configured address, then halt the CPU until an interrupt or a relevant event
-//! instead of running the loop body each cycle. This is host timing policy, not
-//! guest state, so snapshots don't serialize it.
+//! configured address, then halt the CPU until an interrupt or relevant event
+//! instead of running the loop body each cycle. Host timing policy: snapshots
+//! keep only the armed loops and park wake subset (`Wake`, v23+); the configured
+//! override, probe state, failure caches and halt counters stay host-local.
 const std = @import("std");
 
 pub const Idle = struct {
@@ -12,11 +13,11 @@ pub const Idle = struct {
     /// VBlank wait + inner scanline wait in one polling routine).
     pub const max_loops = 4;
 
-    /// Host/config-supplied addr; `none` enables auto-detection.
+    /// Host/config addr; `none` enables auto-detection.
     override_addr: u32 = none,
     /// Primary idle addr (explicit or first detected); `none` = not armed.
     loop_addr: u32 = none,
-    /// Additional auto-detected loops in the same code region.
+    /// Extra auto-detected loops in the same code region.
     extra_loops: [max_loops - 1]u32 = @splat(none),
     extra_vcount: [max_loops - 1]bool = @splat(false),
     extra_keypad: [max_loops - 1]bool = @splat(false),
@@ -26,7 +27,7 @@ pub const Idle = struct {
     /// Diagnostic halt-decision count (not snapshot state).
     halts: u64 = 0,
 
-    // Auto-detect: watch one iteration from a backward branch target. Clean
+    // Auto-detect: watch one iteration from a backward branch target. A clean
     // iteration (GP regs unchanged, no side-effect accesses) arms the loop.
     probe_active: bool = false,
     probe_started: bool = false,
@@ -34,25 +35,25 @@ pub const Idle = struct {
     probe_steps: u16 = 0,
     probe_dirty: bool = false,
     probe_regs: [16]u32 = @splat(0),
-    /// Last failed probe target (visible to diagnostics/tests) plus a small
-    /// direct-mapped cache so hot ordinary loops aren't re-probed when another
-    /// loop runs between iterations. O(1) lookup keeps the backward-branch fast
-    /// path cheap for probe-heavy code (e.g. test harness).
+    /// Last failed probe target (diag/tests-visible) plus a small direct-mapped
+    /// cache, so hot ordinary loops aren't re-probed when another loop runs
+    /// between iterations. O(1) lookup keeps the backward-branch fast path cheap
+    /// for probe-heavy code (e.g. test harness).
     failed_addr: u32 = none,
     failed_slots: [32]u32 = @splat(none),
     failed_count: u32 = 0,
-    /// Volatile IO regs read by current probe / armed loops. VCOUNT poll wakes
-    /// per scanline; KEYINPUT poll wakes on host key change. All other IO reads
-    /// still veto detection.
+    /// Volatile IO regs read by the current probe / armed loops. VCOUNT poll
+    /// wakes per scanline; KEYINPUT poll wakes on host key change. All other IO
+    /// reads still veto detection.
     probe_vcount: bool = false,
     probe_keypad: bool = false,
     poll_vcount: bool = false,
     poll_keypad: bool = false,
-    /// True while the CPU is halted by idle-loop detection (not guest HALT).
+    /// True while halted by idle-loop detection (not guest HALT).
     /// Volatile-poll wakes clear this.
     waiting: bool = false,
     /// Volatile read may differ across a probe iteration (scanline/key edge);
-    /// allow a few retries, then mark target failed.
+    /// allow a few retries, then mark the target failed.
     probe_retries: u8 = 0,
     retry_addr: u32 = none,
 
@@ -310,7 +311,89 @@ pub const Idle = struct {
         self.probe_dirty = false;
         self.probe_steps = 0;
     }
+
+    /// Armed loops + park phase that snapshots keep. Transient probing,
+    /// failure caches and halt counters stay host-local.
+    pub fn wakeState(self: *const Idle) Wake {
+        return .{
+            .loop_addr = self.loop_addr,
+            .extra_loops = self.extra_loops,
+            .extra_vcount = self.extra_vcount,
+            .extra_keypad = self.extra_keypad,
+            .extra_count = self.extra_count,
+            .halt_pending = self.halt_pending,
+            .poll_vcount = self.poll_vcount,
+            .poll_keypad = self.poll_keypad,
+            .waiting = self.waiting,
+        };
+    }
+
+    /// Restores wake state after validation, keeping this core's override
+    /// policy and clearing probe/failure history. A configured loop adopts the
+    /// snapshot's park phase only if the snapshot parked on that same loop;
+    /// otherwise the local config wins.
+    pub fn restoreWake(self: *Idle, saved: Wake) void {
+        const override = self.override_addr;
+        if (override != none and saved.loop_addr != override) {
+            self.afterReset();
+            return;
+        }
+        self.* = .{};
+        self.override_addr = override;
+        self.loop_addr = saved.loop_addr;
+        self.extra_loops = saved.extra_loops;
+        self.extra_vcount = saved.extra_vcount;
+        self.extra_keypad = saved.extra_keypad;
+        self.extra_count = saved.extra_count;
+        self.halt_pending = saved.halt_pending;
+        self.poll_vcount = saved.poll_vcount;
+        self.poll_keypad = saved.poll_keypad;
+        self.waiting = saved.waiting;
+    }
 };
+
+/// Wake-relevant idle state kept in snapshots (v23+).
+pub const Wake = struct {
+    loop_addr: u32 = Idle.none,
+    extra_loops: [Idle.max_loops - 1]u32 = @splat(Idle.none),
+    extra_vcount: [Idle.max_loops - 1]bool = @splat(false),
+    extra_keypad: [Idle.max_loops - 1]bool = @splat(false),
+    extra_count: u8 = 0,
+    halt_pending: bool = false,
+    poll_vcount: bool = false,
+    poll_keypad: bool = false,
+    waiting: bool = false,
+};
+
+/// Snapshot wire validation for the idle wake subset: even loop targets,
+/// contiguous extra-loop slots, consistent poll flags, parked phase only with
+/// an armed loop. Waiting-while-not-halted is rejected by the caller.
+pub fn validWake(wake: Wake) bool {
+    if (wake.extra_count > Idle.max_loops - 1) return false;
+    if (wake.waiting and wake.halt_pending) return false;
+    if (wake.loop_addr == Idle.none) {
+        if (wake.extra_count != 0 or wake.waiting or wake.halt_pending or wake.poll_vcount or wake.poll_keypad) return false;
+        for (wake.extra_loops) |addr| if (addr != Idle.none) return false;
+        return true;
+    }
+    if (wake.loop_addr & 1 != 0) return false;
+    var extra_vcount = false;
+    var extra_keypad = false;
+    for (0..Idle.max_loops - 1) |i| {
+        if (i < wake.extra_count) {
+            const addr = wake.extra_loops[i];
+            if (addr == Idle.none or addr & 1 != 0 or addr == wake.loop_addr) return false;
+            for (0..i) |j| if (wake.extra_loops[j] == addr) return false;
+            extra_vcount = extra_vcount or wake.extra_vcount[i];
+            extra_keypad = extra_keypad or wake.extra_keypad[i];
+        } else if (wake.extra_loops[i] != Idle.none or wake.extra_vcount[i] or wake.extra_keypad[i]) {
+            return false;
+        }
+    }
+    if (extra_vcount and !wake.poll_vcount) return false;
+    if (extra_keypad and !wake.poll_keypad) return false;
+    return true;
+}
 
 pub const Action = enum { execute, halt };
 
@@ -356,7 +439,7 @@ test "idle probe accepts VCOUNT and KEYINPUT polling and exposes wake sources" {
     var idle: Idle = .{};
     var regs: [16]u32 = @splat(0);
     const loop: u32 = 0x0800000c;
-    // VCOUNT poll: ldreh reads 0x04000006, registers unchanged.
+    // VCOUNT poll: ldreh reads 0x04000006, regs unchanged.
     idle.after(0x08000012, loop);
     try std.testing.expectEqual(Action.execute, idle.before(loop, &regs));
     idle.noteRead(0x04000006);
@@ -368,8 +451,8 @@ test "idle probe accepts VCOUNT and KEYINPUT polling and exposes wake sources" {
     try std.testing.expect(idle.pollsVcount() and !idle.pollsKeypad());
     try std.testing.expectEqual(@as(u64, 1), idle.halts);
 
-    // A second loop in the same polling routine is remembered without
-    // replacing the primary loop address.
+    // A 2nd loop in the same polling routine is remembered without replacing
+    // the primary loop addr.
     const loop2 = loop + 0x10;
     idle.after(0x08000030, loop2);
     _ = idle.before(loop2, &regs);
@@ -446,4 +529,61 @@ test "auto-probe quiesces after its failure budget and reset restores it" {
     idle.after(loop + 2, loop);
     try std.testing.expectEqual(Action.halt, idle.before(loop, &regs));
     try std.testing.expectEqual(@as(u32, loop), idle.loop_addr);
+}
+
+test "idle wake state validation rejects inconsistent park state" {
+    const good: Wake = .{
+        .loop_addr = 0x0800000c,
+        .extra_loops = .{ 0x08000020, Idle.none, Idle.none },
+        .extra_vcount = .{ true, false, false },
+        .extra_count = 1,
+        .poll_vcount = true,
+        .waiting = true,
+    };
+    try std.testing.expect(validWake(good));
+    try std.testing.expect(validWake(.{}));
+    var bad = good;
+    bad.extra_count = 4;
+    try std.testing.expect(!validWake(bad));
+    bad = good;
+    bad.halt_pending = true;
+    try std.testing.expect(!validWake(bad));
+    bad = good;
+    bad.loop_addr = 0x0800000d;
+    try std.testing.expect(!validWake(bad));
+    bad = good;
+    bad.poll_vcount = false;
+    try std.testing.expect(!validWake(bad));
+    bad = good;
+    bad.extra_loops[1] = 0x08000030;
+    try std.testing.expect(!validWake(bad));
+    bad = good;
+    bad.extra_vcount[1] = true;
+    try std.testing.expect(!validWake(bad));
+    bad = good;
+    bad.extra_loops[0] = bad.loop_addr;
+    try std.testing.expect(!validWake(bad));
+    bad = .{ .waiting = true };
+    try std.testing.expect(!validWake(bad));
+}
+
+test "idle wake restore keeps local override and restores detected loops" {
+    var idle: Idle = .{};
+    idle.configure(0x08000008);
+    idle.restoreWake(.{ .loop_addr = 0x0800000c, .waiting = true, .poll_vcount = true });
+    try std.testing.expectEqual(@as(u32, 0x08000008), idle.override_addr);
+    try std.testing.expectEqual(@as(u32, 0x08000008), idle.loop_addr);
+    try std.testing.expect(!idle.waiting and !idle.pollsVcount());
+
+    idle.configure(0x08000008);
+    idle.restoreWake(.{ .loop_addr = 0x08000008, .waiting = true, .poll_vcount = true });
+    try std.testing.expectEqual(@as(u32, 0x08000008), idle.loop_addr);
+    try std.testing.expect(idle.waiting and idle.pollsVcount());
+
+    var auto: Idle = .{};
+    auto.failed_count = 16;
+    auto.restoreWake(.{ .loop_addr = 0x0800000c, .poll_vcount = true, .waiting = true });
+    try std.testing.expectEqual(@as(u32, 0x0800000c), auto.loop_addr);
+    try std.testing.expect(auto.waiting and auto.pollsVcount());
+    try std.testing.expectEqual(@as(u32, 0), auto.failed_count);
 }

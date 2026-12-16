@@ -14,6 +14,8 @@ const uart_baud = [4]u32{ 9600, 38400, 57600, 115200 };
 const multi_cycles = [4]u16{ 63427, 16241, 10998, 5755 };
 // Multi-mode transfer cycles with no connected device, indexed by baud.
 const multi_dummy_cycles = [4]u16{ 31976, 8378, 5750, 3140 };
+/// Upper bound for an active transfer countdown (slowest no-device multi delay).
+pub const max_remaining: u16 = 31976;
 
 /// True while a local multiplayer cable owns this port; multi-mode reads and
 /// writes then go through the cable scheduler.

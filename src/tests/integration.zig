@@ -723,6 +723,104 @@ test "GBA idle-loop skips KEYINPUT polling and wakes on setKeys" {
     try std.testing.expectEqual(@as(u8, 0x5A), core.gba.bus.iwram[0]);
 }
 
+test "GBA snapshot restores VCOUNT idle-park wake state" {
+    const a = std.testing.allocator;
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    var rom: [0x200]u8 = @splat(0);
+    putThumbEntry(&rom);
+    // r0 = 0x04000006, r1 = 0x03000000; poll VCOUNT until > 0x9F, then store 0x5A.
+    putThumb(&rom, 0x08, 0x4804); // ldr r0,[pc,#16] -> 0x1C
+    putThumb(&rom, 0x0A, 0x4905); // ldr r1,[pc,#20] -> 0x20
+    putThumb(&rom, 0x0C, 0x8802); // loop: ldrh r2,[r0]
+    putThumb(&rom, 0x0E, 0x2A9F); // cmp r2,#0x9F
+    putThumb(&rom, 0x10, 0xD801); // bhi 0x16
+    putThumb(&rom, 0x12, 0xE7FB); // b 0x0C
+    putThumb(&rom, 0x14, 0x46C0); // nop
+    putThumb(&rom, 0x16, 0x235A); // movs r3,#0x5A
+    putThumb(&rom, 0x18, 0x600B); // str r3,[r1]
+    putThumb(&rom, 0x1A, 0xE7FE); // b .
+    std.mem.writeInt(u32, rom[0x1C..][0..4], 0x04000006, .little);
+    std.mem.writeInt(u32, rom[0x20..][0..4], 0x03000000, .little);
+    try core.initInto(.gba, &rom, null);
+    // Tiny runUntil slices enter the idle loop but stop before a scanline
+    // boundary can wake the park, leaving the CPU halted in place.
+    const g = &core.gba;
+    var guard: usize = 0;
+    while (!g.bus.idle.waiting and guard < 5000) : (guard += 1) {
+        try g.bus.runUntil(&g.cpu, &g.cycles, 1);
+    }
+    const parked = &core.gba.bus;
+    try std.testing.expect(parked.idle.waiting and parked.halted);
+    try std.testing.expect(parked.idle.poll_vcount and !parked.idle.poll_keypad);
+    try std.testing.expectEqual(@as(u32, 0x0800000C), parked.idle.loop_addr);
+    try std.testing.expectEqual(@as(u8, 0), parked.iwram[0]);
+    const snapshot = try core.saveState(a);
+    defer a.free(snapshot);
+
+    const restored = try a.create(Core);
+    defer a.destroy(restored);
+    restored.* = try .init(.gba, &rom);
+    try restored.loadState(a, snapshot);
+    const rb = &restored.gba.bus;
+    try std.testing.expect(rb.idle.waiting and rb.halted);
+    try std.testing.expect(rb.idle.poll_vcount and !rb.idle.poll_keypad);
+    try std.testing.expectEqual(@as(u32, 0x0800000C), rb.idle.loop_addr);
+    try std.testing.expectEqual(@as(u8, 0), rb.iwram[0]);
+    // The restored park resumes on the same scanline wake and ends the frame.
+    _ = try core.runFrame();
+    _ = try restored.runFrame();
+    try std.testing.expectEqual(@as(u8, 0x5A), parked.iwram[0]);
+    try std.testing.expectEqual(@as(u8, 0x5A), rb.iwram[0]);
+}
+
+test "GBA snapshot restores KEYINPUT idle-park wake state and wakes on setKeys" {
+    const a = std.testing.allocator;
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    var rom: [0x200]u8 = @splat(0);
+    putThumbEntry(&rom);
+    // Wait until KEYINPUT low byte != 0xFF (A pressed), then store 0x5A.
+    putThumb(&rom, 0x08, 0x4804); // ldr r0,[pc,#16] -> 0x1C
+    putThumb(&rom, 0x0A, 0x4905); // ldr r1,[pc,#20] -> 0x20
+    putThumb(&rom, 0x0C, 0x7802); // loop: ldrb r2,[r0]
+    putThumb(&rom, 0x0E, 0x2AFF); // cmp r2,#0xFF
+    putThumb(&rom, 0x10, 0xD0FC); // beq 0x0C
+    putThumb(&rom, 0x12, 0x235A); // movs r3,#0x5A
+    putThumb(&rom, 0x14, 0x600B); // str r3,[r1]
+    putThumb(&rom, 0x16, 0xE7FE); // b .
+    putThumb(&rom, 0x18, 0x46C0); // nop
+    std.mem.writeInt(u32, rom[0x1C..][0..4], 0x04000130, .little);
+    std.mem.writeInt(u32, rom[0x20..][0..4], 0x03000000, .little);
+    try core.initInto(.gba, &rom, null);
+    // Scanline wakes never release a KEYINPUT poll, so the frame ends parked.
+    _ = try core.runFrame();
+    const parked = &core.gba.bus;
+    try std.testing.expect(parked.idle.waiting and parked.halted);
+    try std.testing.expect(parked.idle.poll_keypad and !parked.idle.poll_vcount);
+    try std.testing.expectEqual(@as(u32, 0x0800000C), parked.idle.loop_addr);
+    try std.testing.expectEqual(@as(u8, 0), parked.iwram[0]);
+    const snapshot = try core.saveState(a);
+    defer a.free(snapshot);
+
+    const restored = try a.create(Core);
+    defer a.destroy(restored);
+    restored.* = try .init(.gba, &rom);
+    try restored.loadState(a, snapshot);
+    const rb = &restored.gba.bus;
+    try std.testing.expect(rb.idle.waiting and rb.halted);
+    try std.testing.expect(rb.idle.poll_keypad and !rb.idle.poll_vcount);
+    try std.testing.expectEqual(@as(u32, 0x0800000C), rb.idle.loop_addr);
+    core.setKeys(1);
+    restored.setKeys(1);
+    try std.testing.expect(!parked.halted and !parked.idle.waiting);
+    try std.testing.expect(!rb.halted and !rb.idle.waiting);
+    _ = try core.runFrame();
+    _ = try restored.runFrame();
+    try std.testing.expectEqual(@as(u8, 0x5A), parked.iwram[0]);
+    try std.testing.expectEqual(@as(u8, 0x5A), rb.iwram[0]);
+}
+
 test "GBA idle-loop HALT wakes on a timer IRQ and resumes the loop" {
     const a = std.testing.allocator;
     const core = try a.create(Core);
@@ -857,7 +955,7 @@ test "GB forced MBC1 override uses standard MBC1, RAM enable and survives reset"
     try std.testing.expectEqual(@as(u8, 1), b.read(0x4000)); // default bank 1
     b.write(0x2000, 0x10); // bank 16: 5-bit MBC1, masked to 0 by MBC1M
     try std.testing.expectEqual(@as(u8, 16), b.read(0x4000));
-    // Cart RAM stays disabled until the 0x0A enable write.
+    // Cart RAM stays off until the 0x0A enable write.
     try std.testing.expectEqual(@as(u8, 0xff), b.read(0xa000));
     b.write(0xa000, 0x42);
     try std.testing.expectEqual(@as(u8, 0xff), b.read(0xa000));
@@ -865,7 +963,7 @@ test "GB forced MBC1 override uses standard MBC1, RAM enable and survives reset"
     try expect(b.ram_enabled);
     b.write(0xa000, 0x42);
     try std.testing.expectEqual(@as(u8, 0x42), b.read(0xa000));
-    // Reset rebuilds forced MBC1 (no header re-detect) and keeps RAM.
+    // Reset rebuilds forced MBC1 (no header re-detect), keeping RAM.
     try core.reset(a, 1_700_000_000);
     try expect(core.gb.bus.mapper == .mbc1);
     try expect(!core.gb.bus.ram_enabled);

@@ -9,12 +9,15 @@ const GB = @import("gb.zig");
 const GBA = @import("gba.zig");
 const GBVideo = @import("gb/video.zig");
 const GbaSave = @import("gba/save.zig");
+const GbaIdle = @import("gba/idle.zig");
+const GbaSio = @import("gba/sio.zig");
 
 // Layout: MIYU | version (LE16) | model | ROM/fw digests (0 if absent) |
 // machine fields | BLAKE3 of all prior bytes. v13 hashes live audio slots only
 // (not borrowed images). Bump `version` on any change to field order, width,
 // enum tag or meaning.
 //
+// v23: GBA idle-loop armed/park wake state (configured override stays host-local).
 // v22: GBA GPIO write latch, shared pin state and device edge state.
 // v21: GBA save flash/EEPROM settling countdown + settling sector.
 // v20: GBA vbaBugCompat flag + Save.Kind.auto pending tag.
@@ -22,7 +25,7 @@ const GbaSave = @import("gba/save.zig");
 // v18: optional GBA Game Boy Player SIO state.
 // v17: optional Battle Chip Gate state.
 // v16: SGB2 tag 5 + flag.
-const version = 22;
+const version = 23;
 const header = 71;
 const Digest = [32]u8;
 
@@ -66,7 +69,7 @@ pub fn encode(allocator: std.mem.Allocator, core: *const Core) ![]u8 {
 }
 
 /// Restores a snapshot from `encode` (same version, model, ROM, firmware).
-/// Decodes into a scratch machine first; `core` is untouched on failure.
+/// Decodes into a scratch machine first; `core` stays untouched on failure.
 /// Errors: `InvalidState`, `UnsupportedStateVersion`, `StateModelMismatch`,
 /// `StateImageMismatch`, `OutOfMemory`.
 pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void {
@@ -83,8 +86,8 @@ pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void
     @memcpy(std.mem.asBytes(next), std.mem.asBytes(core));
     var reader: Reader = .{ .rest = data[header..end] };
     // Single switch only. Debug builds materialize a full Core copy per switch
-    // or per `core.gb`/`next.gba` access; validations thus capture the small
-    // original metadata before `fields`, and don't touch `core` again until the
+    // or per `core.gb`/`next.gba` access; validations thus grab the small
+    // original metadata before `fields`, + don't touch `core` again until the
     // final byte copy. Keeps Lua loadStateBuffer within a 1 MiB stack.
     switch (next.*) {
         .gb => |*m| {
@@ -122,13 +125,19 @@ pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void
             const b = &m.bus;
             if ((b.reader != null) != orig_reader) return error.InvalidState;
             if (b.reader) |*device| {
-                if (device.queued > device.cards.len) return error.InvalidState;
+                // Scan window bounds: x starts at -24 or 0, steps by 210 up to 4200;
+                // y covers sensor rows 0..129 within a card.
+                if (device.queued > device.cards.len or device.x < -24 or device.x > 4200 or device.y > 129)
+                    return error.InvalidState;
             }
             if (b.dot >= 1232 or b.save.block >= 1024 or (b.save.bank != 0 and b.save.bank != 65536) or
                 b.save.settle_cycles > GbaSave.eeprom_settle_cycles or b.save.settling_sector > 15 or
                 b.rtc.direction > 15 or b.rtc.write_latch > 15 or b.rtc.pin_state > 15 or
                 (b.rtc.sio != 0 and b.rtc.sio != 2) or
                 b.rtc.index > b.rtc.length or b.rtc.length > b.rtc.buffer.len) return error.InvalidState;
+            if (b.sio.rx.len > b.sio.rx.bytes.len or b.sio.tx.len > b.sio.tx.bytes.len or
+                b.sio.output.len > b.sio.output.bytes.len or b.sio.remaining > GbaSio.max_remaining)
+                return error.InvalidState;
             for (b.audio.fifo) |fifo| if (fifo.remaining > 4) return error.InvalidState;
             if (b.pending) |t| {
                 if (t.remaining == 0 or (t.width != 2 and t.width != 4) or
@@ -136,9 +145,6 @@ pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void
             }
             if (reader.rest.len != 0) return error.InvalidState;
             b.video_cache = .{};
-            // Idle-loop state is host timing policy, not guest state: drop
-            // transient probes/loops on restore, keep config.
-            m.bus.idle.afterReset();
         },
     }
     @memcpy(std.mem.asBytes(core), std.mem.asBytes(next));
@@ -263,10 +269,18 @@ fn fields(io: anytype, ptr: anytype) !void {
         },
         .@"struct" => |s| {
             if (T == GBA) {
-                // Not serialized: rom, firmware, video_cache, idle, and the debug-console
-                // fields (enable, string, sink, context).
+                // Not serialized: rom, firmware, video_cache, debug-console
+                // fields (enable, string, sink, context). Idle wake state
+                // appended explicitly below; its probe/failure caches +
+                // counters stay host-local.
                 if (s.field_names.len != gba_fields.len + 8) @compileError("Review GBA snapshot fields");
                 inline for (gba_fields) |name| try fields(io, &@field(ptr.*, name));
+                var wake: GbaIdle.Wake = if (writing) ptr.idle.wakeState() else .{};
+                try fields(io, &wake);
+                if (!writing) {
+                    if (!GbaIdle.validWake(wake) or (wake.waiting and !ptr.halted)) return error.InvalidState;
+                    ptr.idle.restoreWake(wake);
+                }
                 return;
             }
             inline for (s.field_names) |name| {
@@ -431,7 +445,7 @@ test "snapshot restores SGB protocol, palette, attribute and sound state" {
     try std.testing.expectError(error.StateModelMismatch, decode(a, core, bytes));
 }
 
-test "host DMG tint is not part of the v22 snapshot wire" {
+test "host DMG tint is not part of the v23 snapshot wire" {
     const a = std.testing.allocator;
     var rom: [0x150]u8 = @splat(0);
     const core = try a.create(Core);
@@ -502,7 +516,7 @@ test "v17 snapshot round trips Battle Chip Gate SIO state" {
     try std.testing.expectEqual(@as(u16, 0xabcd), restored.battlechip.?.chip_id);
 }
 
-test "v22 snapshot round trips Game Boy Player state" {
+test "v23 snapshot round trips Game Boy Player state" {
     const a = std.testing.allocator;
     const rom = [_]u8{ 0, 0, 0, 0 };
     const core = try a.create(Core);
@@ -523,7 +537,7 @@ test "v22 snapshot round trips Game Boy Player state" {
     try std.testing.expect(core.rumble());
 }
 
-test "v22 snapshot round trips host audio sample rate" {
+test "v23 snapshot round trips host audio sample rate" {
     const a = std.testing.allocator;
     var rom: [0x150]u8 = @splat(0);
     var core = try Core.init(.gb, &rom);
@@ -539,7 +553,7 @@ noinline fn initGbaTestCore(core: *Core, rom: []const u8) !void {
     try core.initInto(.gba, rom, null);
 }
 
-test "v22 snapshot round trips pending auto save kind" {
+test "v23 snapshot round trips pending auto save kind" {
     const Save = @import("gba/save.zig");
     const a = std.testing.allocator;
     var rom: [0x200]u8 = @splat(0);
@@ -562,7 +576,7 @@ test "v22 snapshot round trips pending auto save kind" {
     try std.testing.expectEqual(Save.Kind.sram, core.gba.bus.save.kind);
 }
 
-test "v22 snapshot round trips vbaBugCompat" {
+test "v23 snapshot round trips vbaBugCompat" {
     const Save = @import("gba/save.zig");
     const a = std.testing.allocator;
     var rom: [0x200]u8 = @splat(0);
@@ -578,7 +592,8 @@ test "v22 snapshot round trips vbaBugCompat" {
     try std.testing.expect(core.gba.bus.vba_bug_compat);
     try std.testing.expectEqual(Save.Kind.flash128, core.gba.bus.save.kind);
 }
-test "v22 snapshot round trips GBA flash/EEPROM settling state" {
+
+test "v23 snapshot round trips GBA flash/EEPROM settling state" {
     const a = std.testing.allocator;
     const rom: [512]u8 = @splat(0);
     const core = try a.create(Core);
@@ -612,7 +627,7 @@ test "v22 snapshot round trips GBA flash/EEPROM settling state" {
     try std.testing.expectError(error.InvalidState, decode(a, restored, bad_sector));
 }
 
-test "v22 snapshot round trips GBA GPIO latch, shared pins and device edges" {
+test "v23 snapshot round trips GBA GPIO latch, shared pins and device edges" {
     const a = std.testing.allocator;
     const rom: [512]u8 = @splat(0);
     const core = try a.create(Core);
@@ -673,4 +688,113 @@ test "v22 snapshot round trips GBA GPIO latch, shared pins and device edges" {
     const bad_sio = try encode(a, core);
     defer a.free(bad_sio);
     try std.testing.expectError(error.InvalidState, decode(a, restored, bad_sio));
+}
+
+test "v23 snapshot round trips idle wake state and rejects malformed idle, SIO and e-Reader state" {
+    const a = std.testing.allocator;
+    var rom: [512]u8 = @splat(0);
+    @memcpy(rom[0xac..0xb0], "PSAE"); // e-Reader cart so the reader state is present
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    try core.initInto(.gba, &rom, null);
+    const bus = &core.gba.bus;
+    const restored = try a.create(Core);
+    defer a.destroy(restored);
+    try restored.initInto(.gba, &rom, null);
+
+    bus.idle.loop_addr = 0x0800000c;
+    bus.idle.extra_loops[0] = 0x08000020;
+    bus.idle.extra_vcount[0] = true;
+    bus.idle.extra_count = 1;
+    bus.idle.poll_vcount = true;
+    bus.idle.halt_pending = true;
+    const idle_snapshot = try encode(a, core);
+    defer a.free(idle_snapshot);
+    try decode(a, restored, idle_snapshot);
+    try std.testing.expectEqual(@as(u32, 0x0800000c), restored.gba.bus.idle.loop_addr);
+    try std.testing.expectEqual(@as(u32, 0x08000020), restored.gba.bus.idle.extra_loops[0]);
+    try std.testing.expect(restored.gba.bus.idle.extra_vcount[0] and restored.gba.bus.idle.extra_count == 1);
+    try std.testing.expect(restored.gba.bus.idle.poll_vcount and restored.gba.bus.idle.halt_pending);
+    try std.testing.expect(!restored.gba.bus.idle.waiting and !restored.gba.bus.idle.poll_keypad);
+
+    // A parked idle loop requires the guest halted flag.
+    bus.idle.halt_pending = false;
+    bus.idle.waiting = true;
+    const bad_waiting = try encode(a, core);
+    defer a.free(bad_waiting);
+    try std.testing.expectError(error.InvalidState, decode(a, restored, bad_waiting));
+    // Waiting and halt_pending are mutually exclusive.
+    bus.halted = true;
+    bus.idle.halt_pending = true;
+    const bad_both = try encode(a, core);
+    defer a.free(bad_both);
+    try std.testing.expectError(error.InvalidState, decode(a, restored, bad_both));
+    // Four extra loops exceed the fixed three-slot table.
+    bus.idle.waiting = false;
+    bus.idle.halt_pending = false;
+    bus.idle.extra_count = 4;
+    const bad_count = try encode(a, core);
+    defer a.free(bad_count);
+    try std.testing.expectError(error.InvalidState, decode(a, restored, bad_count));
+    bus.idle = .{};
+    bus.halted = false;
+
+    // SIO FIFO lengths and the transfer countdown have hard upper bounds.
+    bus.sio.rx.len = 5;
+    const bad_rx = try encode(a, core);
+    defer a.free(bad_rx);
+    try std.testing.expectError(error.InvalidState, decode(a, restored, bad_rx));
+    bus.sio.rx.len = 0;
+    bus.sio.tx.len = 5;
+    const bad_tx = try encode(a, core);
+    defer a.free(bad_tx);
+    try std.testing.expectError(error.InvalidState, decode(a, restored, bad_tx));
+    bus.sio.tx.len = 0;
+    bus.sio.output.len = 5;
+    const bad_output = try encode(a, core);
+    defer a.free(bad_output);
+    try std.testing.expectError(error.InvalidState, decode(a, restored, bad_output));
+    bus.sio.output.len = 0;
+    bus.sio.remaining = 31977;
+    const bad_remaining = try encode(a, core);
+    defer a.free(bad_remaining);
+    try std.testing.expectError(error.InvalidState, decode(a, restored, bad_remaining));
+    bus.sio.remaining = 31976;
+    const max_remaining = try encode(a, core);
+    defer a.free(max_remaining);
+    try decode(a, restored, max_remaining);
+    try std.testing.expectEqual(@as(u16, 31976), restored.gba.bus.sio.remaining);
+    bus.sio.remaining = 0;
+
+    // e-Reader queue size and scan window position are validated together.
+    try std.testing.expect(bus.reader != null and restored.gba.bus.reader != null);
+    bus.reader.?.queued = 17;
+    const bad_queued = try encode(a, core);
+    defer a.free(bad_queued);
+    try std.testing.expectError(error.InvalidState, decode(a, restored, bad_queued));
+    bus.reader.?.queued = 0;
+    bus.reader.?.x = 4201;
+    const bad_x = try encode(a, core);
+    defer a.free(bad_x);
+    try std.testing.expectError(error.InvalidState, decode(a, restored, bad_x));
+    bus.reader.?.x = -25;
+    const bad_neg_x = try encode(a, core);
+    defer a.free(bad_neg_x);
+    try std.testing.expectError(error.InvalidState, decode(a, restored, bad_neg_x));
+    bus.reader.?.x = 0;
+    bus.reader.?.y = 130;
+    const bad_y = try encode(a, core);
+    defer a.free(bad_y);
+    try std.testing.expectError(error.InvalidState, decode(a, restored, bad_y));
+    bus.reader.?.y = 129;
+    bus.reader.?.x = -24;
+    bus.reader.?.queued = 16;
+    bus.reader.?.head = 15;
+    const good_reader = try encode(a, core);
+    defer a.free(good_reader);
+    try decode(a, restored, good_reader);
+    try std.testing.expectEqual(@as(i32, -24), restored.gba.bus.reader.?.x);
+    try std.testing.expectEqual(@as(u32, 129), restored.gba.bus.reader.?.y);
+    try std.testing.expectEqual(@as(u4, 15), restored.gba.bus.reader.?.head);
+    try std.testing.expectEqual(@as(u8, 16), restored.gba.bus.reader.?.queued);
 }
