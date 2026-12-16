@@ -31,13 +31,17 @@ pub const Options = struct {
     mp4_preset: ?[]const u8 = null,
     mp4_crf: ?u8 = null,
     mp4_audio_bitrate: ?u16 = null,
+    webm_path: ?[]const u8 = null,
+    webm_crf: ?u8 = null,
+    webm_cpu_used: ?u8 = null,
+    webm_audio_bitrate: ?u16 = null,
     script_path: ?[]const u8 = null,
     cheats_path: ?[]const u8 = null,
     symbols_path: ?[]const u8 = null,
     gdb_port: ?u16 = null,
     config_path: ?[]const u8 = null,
 
-    pub const usage = "miyu [--bios FILE] [--patch FILE] [--card FILE] [--mapper TYPE] [--import-save FILE] [--export-save FILE.sps|FILE.gsv] [--input FRAME:KEYS,...] [--save FILE] [--state-in FILE] [--state-out FILE] [--save-kind TYPE] [--rtc-time UNIX] [--tilt X,Y] [--gyro RATE] [--solar LEVEL] [--palette NAME] [--wav FILE] [--avi FILE] [--mp4 FILE] [--mp4-preset NAME] [--mp4-crf 0..51] [--mp4-audio-bitrate KBPS] [--script FILE] [--cheats FILE] [--symbols FILE] [--gdb PORT] [--config FILE] auto|gb|gbc|gbc_auto|sgb|sgb2|gba ROM [frames] [output.ppm]\n";
+    pub const usage = "miyu [--bios FILE] [--patch FILE] [--card FILE] [--mapper TYPE] [--import-save FILE] [--export-save FILE.sps|FILE.gsv] [--input FRAME:KEYS,...] [--save FILE] [--state-in FILE] [--state-out FILE] [--save-kind TYPE] [--rtc-time UNIX] [--tilt X,Y] [--gyro RATE] [--solar LEVEL] [--palette NAME] [--wav FILE] [--avi FILE] [--mp4 FILE] [--mp4-preset NAME] [--mp4-crf 0..51] [--mp4-audio-bitrate KBPS] [--webm FILE] [--webm-crf 0..63] [--webm-cpu-used 0..5] [--webm-audio-bitrate KBPS] [--script FILE] [--cheats FILE] [--symbols FILE] [--gdb PORT] [--config FILE] auto|gb|gbc|gbc_auto|sgb|sgb2|gba ROM [frames] [output.ppm]\n";
 
     /// Parse `args` (including argv[0]) and validate model/path constraints.
     pub fn parse(args: []const []const u8) !Options {
@@ -100,6 +104,20 @@ pub const Options = struct {
                 const bitrate = std.fmt.parseInt(u16, value, 10) catch return error.InvalidMp4AudioBitrate;
                 if (bitrate < 8 or bitrate > 512) return error.InvalidMp4AudioBitrate;
                 opts.mp4_audio_bitrate = bitrate;
+            } else if (std.mem.eql(u8, option, "--webm")) {
+                opts.webm_path = value;
+            } else if (std.mem.eql(u8, option, "--webm-crf")) {
+                const crf = std.fmt.parseInt(u8, value, 10) catch return error.InvalidWebmCrf;
+                if (crf > 63) return error.InvalidWebmCrf;
+                opts.webm_crf = crf;
+            } else if (std.mem.eql(u8, option, "--webm-cpu-used")) {
+                const cpu = std.fmt.parseInt(u8, value, 10) catch return error.InvalidWebmCpuUsed;
+                if (cpu > 5) return error.InvalidWebmCpuUsed;
+                opts.webm_cpu_used = cpu;
+            } else if (std.mem.eql(u8, option, "--webm-audio-bitrate")) {
+                const bitrate = std.fmt.parseInt(u16, value, 10) catch return error.InvalidWebmAudioBitrate;
+                if (bitrate < 8 or bitrate > 512) return error.InvalidWebmAudioBitrate;
+                opts.webm_audio_bitrate = bitrate;
             } else if (std.mem.eql(u8, option, "--script")) {
                 opts.script_path = value;
             } else if (std.mem.eql(u8, option, "--cheats")) {
@@ -135,10 +153,13 @@ pub const Options = struct {
         if (opts.gdb_port != null and opts.model != .gba) return error.GdbRequiresGba;
         if (opts.imported != null and (opts.state_in != null or opts.save_path != null)) return error.ConflictingSaveSources;
         if (opts.state_in != null and opts.save_path != null) return error.ConflictingSaveSources;
-        if (opts.mp4_path != null and (opts.wav_path != null or opts.avi_path != null)) return error.ConflictingMediaOutputs;
+        if (opts.mp4_path != null and opts.webm_path != null) return error.ConflictingMediaOutputs;
+        if ((opts.mp4_path != null or opts.webm_path != null) and (opts.wav_path != null or opts.avi_path != null)) return error.ConflictingMediaOutputs;
         if (opts.mp4_path == null and (opts.mp4_preset != null or opts.mp4_crf != null or opts.mp4_audio_bitrate != null))
             return error.Mp4OptionsRequireMp4;
-        const outputs = [_]?[]const u8{ opts.output, opts.state_out, opts.save_path, opts.exported, opts.wav_path, opts.avi_path, opts.mp4_path };
+        if (opts.webm_path == null and (opts.webm_crf != null or opts.webm_cpu_used != null or opts.webm_audio_bitrate != null))
+            return error.WebmOptionsRequireWebm;
+        const outputs = [_]?[]const u8{ opts.output, opts.state_out, opts.save_path, opts.exported, opts.wav_path, opts.avi_path, opts.mp4_path, opts.webm_path };
         const sources = [_]?[]const u8{ opts.rom_path, opts.bios_path, opts.patch_path, opts.imported, opts.card, opts.script_path, opts.cheats_path, opts.symbols_path, opts.config_path };
         for (outputs, 0..) |maybe, n| {
             const dest = maybe orelse continue;
@@ -153,7 +174,7 @@ pub const Options = struct {
 };
 
 fn isMp4Preset(value: []const u8) bool {
-    for (miyu.Mp4Recorder.presets) |preset| {
+    for (miyu.MovieRecorder.mp4_presets) |preset| {
         if (std.mem.eql(u8, value, preset)) return true;
     }
     return false;
@@ -295,5 +316,30 @@ test "parse --mp4 and reject combined or colliding media outputs" {
     const with_avi = [_][]const u8{ "miyu", "--mp4", "clip.mp4", "--avi", "clip.avi", "gb", "rom.gb" };
     try std.testing.expectError(error.ConflictingMediaOutputs, Options.parse(&with_avi));
     const collision = [_][]const u8{ "miyu", "--mp4", "out.ppm", "gb", "rom.gb", "1", "out.ppm" };
+    try std.testing.expectError(error.ConflictingPaths, Options.parse(&collision));
+}
+
+test "parse --webm and reject conflicts or out-of-range WebM tuning" {
+    const tuned = [_][]const u8{ "miyu", "--webm", "clip.webm", "--webm-crf", "36", "--webm-cpu-used", "4", "--webm-audio-bitrate", "128", "gba", "rom.gba" };
+    const opts = try Options.parse(&tuned);
+    try std.testing.expectEqualStrings("clip.webm", opts.webm_path.?);
+    try expect(36, opts.webm_crf.?);
+    try expect(4, opts.webm_cpu_used.?);
+    try expect(128, opts.webm_audio_bitrate.?);
+    const bad_crf = [_][]const u8{ "miyu", "--webm", "clip.webm", "--webm-crf", "64", "gba", "rom.gba" };
+    try std.testing.expectError(error.InvalidWebmCrf, Options.parse(&bad_crf));
+    const bad_cpu = [_][]const u8{ "miyu", "--webm", "clip.webm", "--webm-cpu-used", "6", "gba", "rom.gba" };
+    try std.testing.expectError(error.InvalidWebmCpuUsed, Options.parse(&bad_cpu));
+    const bad_bitrate = [_][]const u8{ "miyu", "--webm", "clip.webm", "--webm-audio-bitrate", "513", "gba", "rom.gba" };
+    try std.testing.expectError(error.InvalidWebmAudioBitrate, Options.parse(&bad_bitrate));
+    const orphan = [_][]const u8{ "miyu", "--webm-crf", "30", "gba", "rom.gba" };
+    try std.testing.expectError(error.WebmOptionsRequireWebm, Options.parse(&orphan));
+    const both = [_][]const u8{ "miyu", "--mp4", "a.mp4", "--webm", "b.webm", "gba", "rom.gba" };
+    try std.testing.expectError(error.ConflictingMediaOutputs, Options.parse(&both));
+    const with_wav = [_][]const u8{ "miyu", "--webm", "clip.webm", "--wav", "clip.wav", "gba", "rom.gba" };
+    try std.testing.expectError(error.ConflictingMediaOutputs, Options.parse(&with_wav));
+    const with_avi = [_][]const u8{ "miyu", "--webm", "clip.webm", "--avi", "clip.avi", "gba", "rom.gba" };
+    try std.testing.expectError(error.ConflictingMediaOutputs, Options.parse(&with_avi));
+    const collision = [_][]const u8{ "miyu", "--webm", "out.ppm", "gba", "rom.gba", "1", "out.ppm" };
     try std.testing.expectError(error.ConflictingPaths, Options.parse(&collision));
 }

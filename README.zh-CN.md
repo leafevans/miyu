@@ -19,7 +19,7 @@ zig build run -Doptimize=ReleaseFast -- gbc game.gbc 30 frame.ppm
 
 `auto` 根据卡带头或已知启动 BIOS 选择 Game Boy 家族；`gb`/`gbc` 强制对应模式，`gbc_auto` 在 CGB 与 DMG 兼容模式间选择，`sgb`/`sgb2` 启用 Super Game Boy ICD2（256×224），`gba` 选择 Game Boy Advance。修订型号 `mgb`、`agb`、`scgb`、`dmg0`、`cgb0`、`cgbe` 也可用。`auto` 不会选择 GBA（无固件时请显式用 `gba`），`gbc_auto` 不会选择 SGB。
 
-CLI 共 **27 个选项**：
+CLI 共 **31 个选项**：
 
 | 参数 | 用途 |
 | --- | --- |
@@ -45,13 +45,17 @@ CLI 共 **27 个选项**：
 | `--mp4-preset NAME` | `--mp4` 的 x264 速度预设（默认 `veryfast`；`ultrafast`…`placebo`）。 |
 | `--mp4-crf N` | `--mp4` 的 H.264 质量，0–51（默认 `18`，越小越好）。 |
 | `--mp4-audio-bitrate KBPS` | `--mp4` 的 AAC 码率，8–512 kbps（默认 `192`）。 |
+| `--webm FILE` | 经外部编码器录制带音轨的 VP9/Opus WebM（PATH 中的 `ffmpeg` 或 `MIYU_ENCODER`）；不可与 `--mp4`/`--wav`/`--avi` 同用。 |
+| `--webm-crf N` | `--webm` 的 VP9 质量，0–63（默认 `32`，越小越好）。 |
+| `--webm-cpu-used N` | `--webm` 的 VP9 速度，0–5（默认 `2`，越大越快）。 |
+| `--webm-audio-bitrate KBPS` | `--webm` 的 Opus 码率，8–512 kbps（默认 `128`）。 |
 | `--script FILE` | 运行 Lua 5.4 脚本；每完成一帧调用 `on_frame`。 |
 | `--cheats FILE` | 载入 `.cheats`、libretro `.cht` 或 EZ Flash CHT；合并启用集合（GBA 与 GB/GBC/SGB；ROM 补丁在构造前应用）。 |
 | `--symbols FILE` | 将文本或 ELF 符号表附加到 GDB 调试器（优先于 sidecar）。 |
 | `--gdb PORT` | 在 `127.0.0.1:PORT` 提供 GDB RSP，等待一个客户端后运行（仅 GBA）。 |
 | `--config FILE` | 覆盖 INI：GBA `[override.XXXX]`（`savetype`、`hardware`、`idleLoop`）与 GB `[gb.override.CRC32]`（`model`、`pal[0..11]`、`mbc`）；显式参数优先。 |
 
-仅 GBA：`--card`、`--import-save`、`--export-save`、`--save-kind`、`--rtc-time`、`--tilt`、`--gyro`、`--solar`、`--gdb`。`--cheats` 接受 GBA 与 GB/GBC/SGB；`--config` 适用于两家族；`--palette` 在 GBA 上被拒绝。`--state-in`、`--save`、`--import-save` 是互斥的存档来源；任何输出路径不得复用输入或另一输出。`--mp4` 自带音轨，不可与 `--wav`/`--avi` 同用；三个 `--mp4-*` 调参项需要搭配 `--mp4`。WAV/AVI 保持零依赖路径。快照需要相同 ROM、固件与型号。
+仅 GBA：`--card`、`--import-save`、`--export-save`、`--save-kind`、`--rtc-time`、`--tilt`、`--gyro`、`--solar`、`--gdb`。`--cheats` 接受 GBA 与 GB/GBC/SGB；`--config` 适用于两家族；`--palette` 在 GBA 上被拒绝。`--state-in`、`--save`、`--import-save` 是互斥的存档来源；任何输出路径不得复用输入或另一输出。`--mp4` 与 `--webm` 自带音轨，彼此不能同用，也不能与 `--wav`/`--avi` 同用；`--mp4-*`/`--webm-*` 调参项需要搭配对应容器参数。WAV/AVI 保持零依赖路径。快照需要相同 ROM、固件与型号。
 
 显式参数缺省时自动加载 ROM 同目录 sidecar：同名 `.ips`/`.ups`/`.bps`、`.sav`/`.srm`、`.cheats`、`.state`、`.sym`/`.elf`（显式参数优先；每类取首个；缺失忽略）。RTC 存档只有一种布局；旧 `--save-format` 已移除。
 
@@ -60,7 +64,7 @@ CLI 共 **27 个选项**：
 `miyu-core` 提供模拟与快照；`miyu` 额外提供会话、作弊、调试与联机。两者都是 Zig 模块；格式与详细限制见[验证文档](docs/verification.md)。
 
 - **Core。** `Core.init(model, rom)` 借用 ROM；`step()` 推进一步，`runFrame()` 推进到下一帧边界。`Frame.pixels` 借用 BGR555（`rgb24(out)` 展开）；画面为 160×144（GB/GBC）、240×160（GBA）或 256×224（SGB，Game Boy 窗口位于 (48, 40)）。`setKeys(mask)` 高有效位依次为 A/B/Select/Start/Right/Left/Up/Down/R/L。`Core.reset(allocator, now)` 保留 ROM、电池/RTC、附件与宿主提供的 GB 设备状态。
-- **音频与录制。** `drainAudio(out)` 按当前采样率输出双声道 `i16`（默认 48 kHz；`setAudioSampleRate` 接受 8,000–192,000 Hz）。GBA PSG/FIFO 在 SOUNDBIAS 相关的内部 DAC 网格（32.768–262.144 kHz）上混合并重采样。`WavRecorder`/`AviRecorder` 写出 WAV 与未压缩 24-bit BGR、60 fps AVI；`Mp4Recorder` 把 RGB24/PCM 流式写入临时 raw 文件，再把 H.264/AAC MP4 编码交给外部编码器（`ffmpeg` 或 `MIYU_ENCODER`），不把编解码库链入核心。CLI `--wav`/`--avi`/`--mp4` 驱动它们；`--mp4` 自带音轨，不可与 `--wav`/`--avi` 同用；`--mp4-preset`/`--mp4-crf`/`--mp4-audio-bitrate` 默认 `veryfast`/`18`/`192`。
+- **音频与录制。** `drainAudio(out)` 按当前采样率输出双声道 `i16`（默认 48 kHz；`setAudioSampleRate` 接受 8,000–192,000 Hz）。GBA PSG/FIFO 在 SOUNDBIAS 相关的内部 DAC 网格（32.768–262.144 kHz）上混合并重采样。`WavRecorder`/`AviRecorder` 写出 WAV 与未压缩 24-bit BGR、60 fps AVI；`MovieRecorder` 把 RGB24/PCM 流式写入临时 raw 文件，再把编码交给外部编码器（`ffmpeg` 或 `MIYU_ENCODER`），不把编解码库链入核心：`--mp4` 用 H.264/AAC（默认 `veryfast`/CRF `18`/192 kbps），`--webm` 用 VP9/Opus（默认 CRF `32`/`cpu-used 2`/128 kbps）。CLI `--wav`/`--avi`/`--mp4`/`--webm` 驱动它们；`--mp4` 与 `--webm` 彼此不能同用，也不能与 `--wav`/`--avi` 同用。
 - **传感器、RTC 与存档。** `setTilt(x, y)`/`setTiltNormalized(x, y)` 驱动 GBA 12 位倾斜或 GB/MBC7 16 位读数；`setGyro(rate)`/`setSolar(level)` 仅 GBA；`rumble()` 返回电机状态。`setRtcTime(unix)`、`setRtcHostClock`、`setRtcUtcOffsetMinutes` 控制 GBA RTC（均为宿主本地）；`Core.init` 保持 2000-01-01，CLI 默认用宿主墙钟初始化。`saveSize()`/`writeSave(out, now)`/`loadSave(data, now)` 使用原始电池字节加标准 16 字节 GBA 或 48 字节 GB MBC3 尾数据；`batterySize()`/`readBattery()`/`writeBattery()` 处理原始电池字节；`setSaveKind` 选择 GBA 芯片。
 - **外设与配色。** `attachBattleChipGate`/`detachBattleChipGate` 与 `attachGameBoyPlayer`/`detachGameBoyPlayer` 覆盖 GBA 串行设备（`setGbpDetection`/硬件 `0x40` 开启 Logo 检测，`0x20` 强制挂载）。e-Reader 使用 `queueEreaderCard`/`queueEreaderScan`；GB 相机、MBC7 倾斜与打印机使用 `setCameraImage`、`setTilt`、`setPrinterEnabled`/`printerPages`/`printerPixel`。`setDmgPalette`/`setDmgColors`、48 个预设（`GbColorPresets`）与 `Core.setSgbBorder(bool)` 控制显示。
 - **作弊与钩子。** `CheatFiles` 将 `.cheats`、libretro `.cht` 与 EZ Flash CHT 解析为命名 `Library`（`.text`/`.libretro`/`.ezflash`）；`Cheats` 是执行引擎。`--cheats` 合并启用集合（GBA 与 GB/GBC/SGB），在 `Core.init` 前对 ROM 副本应用 GBA 静态 ROM 补丁与 GB Game Genie 类补丁，保守跳过依赖运行时的条件体。原生 PC 命中码（CodeBreaker 类型 1、GameShark `0xF`、PARv3 `0xC4`）与 `!hook START[-END]`/`.cht` `cheatN_hook` 使用宿主步进钩子（`Core.StepHook`/`setStepHook`；合并后最多 8 段），仅当 PC 命中时应用。EZ Flash CHT 段名从 GBK/CP936 转 UTF-8。仅运行时才能判定的条件 ROM 补丁仍待实现。
@@ -92,7 +96,7 @@ CLI 共 **27 个选项**：
 | 存档交换 | 仅 SPS/GSV；无 XPS（`.xps` 导出按 SPS 写出）。 |
 | 作弊码文件 | `.cheats`、libretro `.cht`、EZ Flash CHT；GB 格式自动识别；GBK 名称转换；静态补丁、原生 PC 命中钩子、sidecar `.cheats`。 |
 | ROM 补丁 | 经 `--patch` 或 sidecar 应用 IPS、UPS（可逆）、BPS；GBA 静态补丁也可经 `--cheats`；无仅运行时条件补丁。 |
-| 压缩包 / 截图 / 视频 | 无压缩包、PNG 截图/状态或 `.mvl`；CLI 输出 PPM/WAV/AVI，以及经外部 H.264/AAC 编码器的可选 MP4。 |
+| 压缩包 / 截图 / 视频 | 无压缩包、PNG 截图/状态或 `.mvl`；CLI 输出 PPM/WAV/AVI，以及经外部 H.264/AAC 或 VP9/Opus 编码器的可选 MP4/WebM。 |
 | e-Reader | 原始卡（`--card`，8 种大小）、`queueEreaderCard`、亮度扫描 `queueEreaderScan`/`EReaderScan`；无 PNG 解码器。 |
 | GBX | v1.0 尾数据读取（mapper id、标志、大端 ROM/RAM 大小、mapper 变量）；CLI 去尾并应用覆盖；无写入器；未知 id 回退卡带头检测。 |
 

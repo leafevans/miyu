@@ -57,6 +57,7 @@ pub fn main(init: std.process.Init) !void {
     const wav_path = opts.wav_path;
     const avi_path = opts.avi_path;
     const mp4_path = opts.mp4_path;
+    const webm_path = opts.webm_path;
     const script_path = opts.script_path;
     var cheats_path = opts.cheats_path;
     var symbols_path = opts.symbols_path;
@@ -245,20 +246,29 @@ pub fn main(init: std.process.Init) !void {
     if (wav_path != null) wav_recorder = miyu.WavRecorder.init(arena);
     var avi_recorder: ?miyu.AviRecorder = null;
     if (avi_path != null) avi_recorder = miyu.AviRecorder.init(arena);
-    var mp4_recorder: ?miyu.Mp4Recorder = null;
-    if (mp4_path) |path| mp4_recorder = try miyu.Mp4Recorder.init(arena, init.io, cwd, path);
-    defer if (mp4_recorder) |*recorder| recorder.deinit();
-    const mp4_options = miyu.Mp4Recorder.EncodeOptions{
-        .preset = opts.mp4_preset orelse miyu.Mp4Recorder.default_preset,
-        .crf = opts.mp4_crf orelse miyu.Mp4Recorder.default_crf,
-        .audio_bitrate_kbps = opts.mp4_audio_bitrate orelse miyu.Mp4Recorder.default_audio_bitrate,
-    };
+    const movie_container: ?miyu.MovieRecorder.Container = if (mp4_path != null) .mp4 else if (webm_path != null) .webm else null;
+    const movie_path = mp4_path orelse webm_path;
+    var movie_recorder: ?miyu.MovieRecorder = null;
+    if (movie_path) |path| movie_recorder = try miyu.MovieRecorder.init(arena, init.io, cwd, movie_container.?, path);
+    defer if (movie_recorder) |*recorder| recorder.deinit();
+    const movie_options: ?miyu.MovieRecorder.EncodeOptions = if (movie_container) |container| switch (container) {
+        .mp4 => .{ .mp4 = .{
+            .preset = opts.mp4_preset orelse miyu.MovieRecorder.default_mp4_preset,
+            .crf = opts.mp4_crf orelse miyu.MovieRecorder.default_mp4_crf,
+            .audio_bitrate_kbps = opts.mp4_audio_bitrate orelse miyu.MovieRecorder.default_mp4_audio_bitrate,
+        } },
+        .webm => .{ .webm = .{
+            .crf = opts.webm_crf orelse miyu.MovieRecorder.default_webm_crf,
+            .cpu_used = opts.webm_cpu_used orelse miyu.MovieRecorder.default_webm_cpu_used,
+            .audio_bitrate_kbps = opts.webm_audio_bitrate orelse miyu.MovieRecorder.default_webm_audio_bitrate,
+        } },
+    } else null;
     const encoder = blk: {
         if (init.environ_map.get("MIYU_ENCODER")) |configured| {
             const trimmed = std.mem.trim(u8, configured, " \t\r\n");
             if (trimmed.len != 0) break :blk trimmed;
         }
-        break :blk miyu.Mp4Recorder.default_encoder;
+        break :blk miyu.MovieRecorder.default_encoder;
     };
     const origin = if (model == .gba) core.gba.cycles / 280896 * 280896 else 0;
     var next: u32 = 0;
@@ -274,9 +284,9 @@ pub fn main(init: std.process.Init) !void {
                 if (cheats.hook_pc == null) cheats.apply(core);
                 const cycle = origin + @as(u64, at - 1) * 280896 + 160 * 1232;
                 while (core.gba.cycles < cycle) _ = try core.step();
-                try captureAudio(core, &wav_recorder, &mp4_recorder);
+                try captureAudio(core, &wav_recorder, &movie_recorder);
             } else for (next..at) |_| {
-                try stepFrame(core, &cheats, &avi_recorder, &wav_recorder, &mp4_recorder, &script);
+                try stepFrame(core, &cheats, &avi_recorder, &wav_recorder, &movie_recorder, &script);
             }
             core.setKeys(try std.fmt.parseInt(u16, event[sep + 1 ..], 16));
             next = at;
@@ -284,13 +294,13 @@ pub fn main(init: std.process.Init) !void {
     }
     if (replay and model == .gba) {
         while (core.gba.cycles < origin + @as(u64, count) * 280896) {
-            try stepFrame(core, &cheats, &avi_recorder, &wav_recorder, &mp4_recorder, &script);
+            try stepFrame(core, &cheats, &avi_recorder, &wav_recorder, &movie_recorder, &script);
         }
     } else for (next..count) |_| {
-        try stepFrame(core, &cheats, &avi_recorder, &wav_recorder, &mp4_recorder, &script);
+        try stepFrame(core, &cheats, &avi_recorder, &wav_recorder, &movie_recorder, &script);
     }
     if (wav_recorder) |*recorder| {
-        try captureAudio(core, &wav_recorder, &mp4_recorder);
+        try captureAudio(core, &wav_recorder, &movie_recorder);
         const wav = try recorder.encode(arena);
         try cwd.writeFile(init.io, .{ .sub_path = wav_path.?, .data = wav });
     }
@@ -298,11 +308,11 @@ pub fn main(init: std.process.Init) !void {
         const avi = try recorder.encode(arena);
         try cwd.writeFile(init.io, .{ .sub_path = avi_path.?, .data = avi });
     }
-    if (mp4_recorder) |*recorder| {
-        recorder.encode(encoder, mp4_options) catch |err| {
+    if (movie_recorder) |*recorder| {
+        recorder.encode(encoder, movie_options.?) catch |err| {
             if (err == error.EncoderUnavailable) std.debug.print(
-                "MP4 encoder not found: set MIYU_ENCODER or install {s} on PATH\n",
-                .{miyu.Mp4Recorder.default_encoder},
+                "{s} encoder not found: set MIYU_ENCODER or install {s} on PATH\n",
+                .{ if (movie_container.? == .mp4) "MP4" else "WebM", miyu.MovieRecorder.default_encoder },
             );
             return err;
         };
@@ -340,30 +350,30 @@ fn isGba(core: *const miyu.Core) bool {
     return !isGb(core);
 }
 
-fn stepFrame(core: *miyu.Core, cheats: *const miyu.Cheats, video: *?miyu.AviRecorder, audio: *?miyu.WavRecorder, mp4: *?miyu.Mp4Recorder, script: *?miyu.Script) !void {
+fn stepFrame(core: *miyu.Core, cheats: *const miyu.Cheats, video: *?miyu.AviRecorder, audio: *?miyu.WavRecorder, movie: *?miyu.MovieRecorder, script: *?miyu.Script) !void {
     if (cheats.hook_pc == null) cheats.apply(core);
     _ = try core.runFrame();
-    try captureFrame(core, video, audio, mp4, script);
+    try captureFrame(core, video, audio, movie, script);
 }
 
-fn captureFrame(core: *miyu.Core, video: *?miyu.AviRecorder, audio: *?miyu.WavRecorder, mp4: *?miyu.Mp4Recorder, script: *?miyu.Script) !void {
+fn captureFrame(core: *miyu.Core, video: *?miyu.AviRecorder, audio: *?miyu.WavRecorder, movie: *?miyu.MovieRecorder, script: *?miyu.Script) !void {
     if (video.*) |*recorder| try recorder.append(core.frame());
-    if (mp4.*) |*recorder| try recorder.append(core.frame());
-    try captureAudio(core, audio, mp4);
+    if (movie.*) |*recorder| try recorder.append(core.frame());
+    try captureAudio(core, audio, movie);
     if (script.*) |*host| host.frame() catch |err| {
         std.debug.print("Script error: {s}\n", .{host.lastError() orelse @errorName(err)});
         return err;
     };
 }
 
-fn captureAudio(core: *miyu.Core, wav: *?miyu.WavRecorder, mp4: *?miyu.Mp4Recorder) !void {
-    if (wav.* == null and mp4.* == null) return;
+fn captureAudio(core: *miyu.Core, wav: *?miyu.WavRecorder, movie: *?miyu.MovieRecorder) !void {
+    if (wav.* == null and movie.* == null) return;
     var buffer: [4096][2]i16 = undefined;
     while (true) {
         const frames = core.drainAudio(&buffer);
         if (frames == 0) break;
         if (wav.*) |*recorder| try recorder.append(buffer[0..frames]);
-        if (mp4.*) |*recorder| try recorder.appendAudio(buffer[0..frames]);
+        if (movie.*) |*recorder| try recorder.appendAudio(buffer[0..frames]);
         if (frames < buffer.len) break;
     }
 }

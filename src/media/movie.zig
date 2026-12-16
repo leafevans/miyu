@@ -1,42 +1,60 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Optional MP4 capture: streams RGB24 frames and stereo PCM into temp raw files,
-//! then delegates H.264/AAC encoding and muxing to an external encoder.
+//! Optional MP4/WebM capture: streams RGB24 frames and stereo PCM into temp raw
+//! files, then delegates encoding/muxing to an external encoder.
 //!
-//! WAV/AVI remain the zero-dependency path; this module never links a codec into
-//! the core. Temp files live beside the output and are removed once the encoder
-//! exits.
+//! MP4 = H.264 + AAC; WebM = VP9 + Opus. WAV/AVI stay the zero-dependency path;
+//! this module never links a codec into the core. Temp files sit beside the
+//! output and are removed once the encoder exits.
 const std = @import("std");
 const Frame = @import("../core.zig").Frame;
 
-/// Streaming RGB24/PCM recorder that delegates H.264/AAC MP4 encoding to an
+/// Streaming RGB24/PCM recorder that delegates compressed movie encoding to an
 /// external encoder. Raw frames never stay in memory.
-pub const Mp4Recorder = struct {
-    /// Executable looked up on PATH when `MIYU_ENCODER` is unset.
+pub const MovieRecorder = struct {
+    /// Output container and codec family.
+    pub const Container = enum { mp4, webm };
+
+    /// Encoder executable looked up on PATH when `MIYU_ENCODER` is unset.
     pub const default_encoder = "ffmpeg";
     /// Captured video runs at a fixed 60 fps, matching the AVI recorder.
     pub const default_rate: u32 = 60;
     /// Default PCM rate; use `initWithSampleRate` for a custom Core rate.
     pub const default_sample_rate: u32 = 48000;
-    /// Default H.264 encoder settings; all are overridable per capture.
-    pub const default_preset = "veryfast";
-    pub const default_crf: u8 = 18;
-    pub const default_audio_bitrate: u16 = 192;
-    /// Supported x264 presets for `--mp4-preset`.
-    pub const presets = [_][]const u8{
+    /// MP4 (H.264/AAC) defaults; `mp4_presets` lists supported x264 presets.
+    pub const default_mp4_preset = "veryfast";
+    pub const default_mp4_crf: u8 = 18;
+    pub const default_mp4_audio_bitrate: u16 = 192;
+    pub const mp4_presets = [_][]const u8{
         "ultrafast", "superfast", "veryfast", "faster",   "fast",
         "medium",    "slow",      "slower",   "veryslow", "placebo",
     };
+    /// WebM (VP9/Opus) defaults.
+    pub const default_webm_crf: u8 = 32;
+    pub const default_webm_cpu_used: u8 = 2;
+    pub const default_webm_audio_bitrate: u16 = 128;
 
-    /// Encoder quality controls. Defaults: veryfast / CRF 18 / AAC 192 kbps.
-    pub const EncodeOptions = struct {
-        preset: []const u8 = default_preset,
-        crf: u8 = default_crf,
-        audio_bitrate_kbps: u16 = default_audio_bitrate,
+    pub const Mp4Options = struct {
+        preset: []const u8 = default_mp4_preset,
+        crf: u8 = default_mp4_crf,
+        audio_bitrate_kbps: u16 = default_mp4_audio_bitrate,
+    };
+
+    pub const WebmOptions = struct {
+        crf: u8 = default_webm_crf,
+        cpu_used: u8 = default_webm_cpu_used,
+        audio_bitrate_kbps: u16 = default_webm_audio_bitrate,
+    };
+
+    /// Encoder controls; the active tag must match the recorder container.
+    pub const EncodeOptions = union(Container) {
+        mp4: Mp4Options,
+        webm: WebmOptions,
     };
 
     allocator: std.mem.Allocator,
     io: std.Io,
     cwd: std.Io.Dir,
+    container: Container,
     output_path: []const u8,
     video_path: []u8,
     audio_path: []u8,
@@ -50,12 +68,12 @@ pub const Mp4Recorder = struct {
     audio_bytes: u64 = 0,
 
     /// Open temp raw video/audio files beside `output_path` for streaming.
-    pub fn init(allocator: std.mem.Allocator, io: std.Io, cwd: std.Io.Dir, output_path: []const u8) !Mp4Recorder {
-        return initWithSampleRate(allocator, io, cwd, output_path, default_sample_rate);
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, cwd: std.Io.Dir, container: Container, output_path: []const u8) !MovieRecorder {
+        return initWithSampleRate(allocator, io, cwd, container, output_path, default_sample_rate);
     }
 
     /// Use when the Core runs at a non-default output sample rate.
-    pub fn initWithSampleRate(allocator: std.mem.Allocator, io: std.Io, cwd: std.Io.Dir, output_path: []const u8, sample_rate: u32) !Mp4Recorder {
+    pub fn initWithSampleRate(allocator: std.mem.Allocator, io: std.Io, cwd: std.Io.Dir, container: Container, output_path: []const u8, sample_rate: u32) !MovieRecorder {
         const video_path = try std.fmt.allocPrint(allocator, "{s}.miyu-video.tmp", .{output_path});
         errdefer allocator.free(video_path);
         const audio_path = try std.fmt.allocPrint(allocator, "{s}.miyu-audio.tmp", .{output_path});
@@ -74,6 +92,7 @@ pub const Mp4Recorder = struct {
             .allocator = allocator,
             .io = io,
             .cwd = cwd,
+            .container = container,
             .output_path = output_path,
             .video_path = video_path,
             .audio_path = audio_path,
@@ -84,7 +103,7 @@ pub const Mp4Recorder = struct {
     }
 
     /// Close raw files if still open and remove temp files. Safe after `encode`.
-    pub fn deinit(self: *Mp4Recorder) void {
+    pub fn deinit(self: *MovieRecorder) void {
         self.closeFiles();
         self.cwd.deleteFile(self.io, self.video_path) catch {};
         self.cwd.deleteFile(self.io, self.audio_path) catch {};
@@ -94,7 +113,7 @@ pub const Mp4Recorder = struct {
         self.* = undefined;
     }
 
-    fn closeFiles(self: *Mp4Recorder) void {
+    fn closeFiles(self: *MovieRecorder) void {
         if (self.video_file) |file| {
             file.close(self.io);
             self.video_file = null;
@@ -105,9 +124,9 @@ pub const Mp4Recorder = struct {
         }
     }
 
-    /// Append one displayed frame as top-down RGB24. The first frame fixes the
+    /// Append one displayed frame as top-down RGB24. The first frame sets the
     /// output dimensions; later frames must match.
-    pub fn append(self: *Mp4Recorder, frame: Frame) !void {
+    pub fn append(self: *MovieRecorder, frame: Frame) !void {
         if (frame.width == 0 or frame.height == 0 or frame.pixels.len != @as(usize, frame.width) * frame.height)
             return error.InvalidFrame;
         if (self.frame_count == 0) {
@@ -126,7 +145,7 @@ pub const Mp4Recorder = struct {
     }
 
     /// Append stereo PCM frames as little-endian interleaved s16le.
-    pub fn appendAudio(self: *Mp4Recorder, samples: []const [2]i16) !void {
+    pub fn appendAudio(self: *MovieRecorder, samples: []const [2]i16) !void {
         if (samples.len == 0) return;
         const file = self.audio_file orelse return error.RecorderClosed;
         var pcm: [4096 * 4]u8 = undefined;
@@ -144,15 +163,22 @@ pub const Mp4Recorder = struct {
         self.audio_bytes += samples.len * 4;
     }
 
-    /// Encode the streamed raw files to MP4 using `encoder` (a path or a name
-    /// resolved through PATH) and remove the temp files. Relative paths use the
-    /// `cwd` passed to `init`, which is also the encoder working directory.
+    /// Encode streamed raw files to the recorder container using `encoder`
+    /// (a path or a name resolved via PATH) and remove the temp files.
+    /// Relative paths use the `cwd` passed to `init`, also the encoder's
+    /// working dir.
     ///
     /// Errors: `NoFrames`, `InvalidFrame`, `FrameSizeMismatch`, `RecorderClosed`,
-    /// `EncoderUnavailable` (missing/unstartable encoder), `EncoderFailed`
-    /// (non-zero exit or diagnostic overflow), plus I/O and allocation errors.
-    pub fn encode(self: *Mp4Recorder, encoder: []const u8, options: EncodeOptions) !void {
+    /// `ContainerMismatch`, `InvalidEncodeOptions`, `EncoderUnavailable`
+    /// (missing/unstartable encoder), `EncoderFailed` (non-zero exit or
+    /// diagnostic overflow), plus I/O and alloc errors.
+    pub fn encode(self: *MovieRecorder, encoder: []const u8, options: EncodeOptions) !void {
         if (self.frame_count == 0) return error.NoFrames;
+        if (std.meta.activeTag(options) != self.container) return error.ContainerMismatch;
+        switch (options) {
+            .mp4 => |o| if (o.crf > 51 or o.audio_bitrate_kbps < 8 or o.audio_bitrate_kbps > 512) return error.InvalidEncodeOptions,
+            .webm => |o| if (o.crf > 63 or o.cpu_used > 5 or o.audio_bitrate_kbps < 8 or o.audio_bitrate_kbps > 512) return error.InvalidEncodeOptions,
+        }
         self.closeFiles();
         defer {
             self.cwd.deleteFile(self.io, self.video_path) catch {};
@@ -163,12 +189,11 @@ pub const Mp4Recorder = struct {
         const video_size = try std.fmt.bufPrint(&size_buf, "{d}x{d}", .{ self.width, self.height });
         var fps_buf: [8]u8 = undefined;
         const fps_text = try std.fmt.bufPrint(&fps_buf, "{d}", .{default_rate});
-        var crf_buf: [8]u8 = undefined;
-        const crf_text = try std.fmt.bufPrint(&crf_buf, "{d}", .{options.crf});
         var rate_buf: [16]u8 = undefined;
         const rate_text = try std.fmt.bufPrint(&rate_buf, "{d}", .{self.sample_rate});
+        var crf_buf: [8]u8 = undefined;
+        var cpu_buf: [8]u8 = undefined;
         var audio_rate_buf: [16]u8 = undefined;
-        const audio_rate_text = try std.fmt.bufPrint(&audio_rate_buf, "{d}k", .{options.audio_bitrate_kbps});
 
         var args: std.ArrayList([]const u8) = .empty;
         defer args.deinit(self.allocator);
@@ -181,14 +206,35 @@ pub const Mp4Recorder = struct {
         if (has_audio) try args.appendSlice(self.allocator, &.{
             "-f", "s16le", "-ar", rate_text, "-ac", "2", "-i", self.audio_path,
         });
-        try args.appendSlice(self.allocator, &.{
-            "-c:v",     "libx264", "-preset", options.preset, "-crf", crf_text,
-            "-pix_fmt", "yuv420p",
-        });
-        if (has_audio) try args.appendSlice(self.allocator, &.{
-            "-c:a", "aac", "-b:a", audio_rate_text, "-shortest",
-        });
-        try args.appendSlice(self.allocator, &.{ "-movflags", "+faststart", "-f", "mp4", self.output_path });
+        const label = switch (self.container) {
+            .mp4 => "MP4",
+            .webm => "WebM",
+        };
+        switch (options) {
+            .mp4 => |o| {
+                const crf_text = try std.fmt.bufPrint(&crf_buf, "{d}", .{o.crf});
+                const audio_rate_text = try std.fmt.bufPrint(&audio_rate_buf, "{d}k", .{o.audio_bitrate_kbps});
+                try args.appendSlice(self.allocator, &.{
+                    "-c:v", "libx264", "-preset", o.preset, "-crf", crf_text, "-pix_fmt", "yuv420p",
+                });
+                if (has_audio) try args.appendSlice(self.allocator, &.{
+                    "-c:a", "aac", "-b:a", audio_rate_text, "-shortest",
+                });
+                try args.appendSlice(self.allocator, &.{ "-movflags", "+faststart", "-f", "mp4", self.output_path });
+            },
+            .webm => |o| {
+                const crf_text = try std.fmt.bufPrint(&crf_buf, "{d}", .{o.crf});
+                const cpu_text = try std.fmt.bufPrint(&cpu_buf, "{d}", .{o.cpu_used});
+                const audio_rate_text = try std.fmt.bufPrint(&audio_rate_buf, "{d}k", .{o.audio_bitrate_kbps});
+                try args.appendSlice(self.allocator, &.{
+                    "-c:v", "libvpx-vp9", "-b:v", "0", "-crf", crf_text, "-deadline", "good", "-cpu-used", cpu_text, "-row-mt", "1", "-pix_fmt", "yuv420p",
+                });
+                if (has_audio) try args.appendSlice(self.allocator, &.{
+                    "-c:a", "libopus", "-b:a", audio_rate_text, "-shortest",
+                });
+                try args.appendSlice(self.allocator, &.{ "-f", "webm", self.output_path });
+            },
+        }
 
         const result = std.process.run(self.allocator, self.io, .{
             .argv = args.items,
@@ -204,18 +250,18 @@ pub const Mp4Recorder = struct {
         defer self.allocator.free(result.stderr);
         if (!result.term.success()) {
             const detail = std.mem.trimEnd(u8, result.stderr, "\r\n");
-            if (detail.len != 0) std.debug.print("MP4 encoder failed: {s}\n", .{detail});
+            if (detail.len != 0) std.debug.print("{s} encoder failed: {s}\n", .{ label, detail });
             return error.EncoderFailed;
         }
     }
 };
 
-test "MP4 recorder streams RGB24 frames and little-endian stereo PCM" {
+test "movie recorder streams RGB24 frames and little-endian stereo PCM" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var recorder = try Mp4Recorder.init(allocator, io, tmp.dir, "capture.mp4");
+    var recorder = try MovieRecorder.init(allocator, io, tmp.dir, .mp4, "capture.mp4");
     defer recorder.deinit();
     const pixels = [_]u16{ 0x001f, 0x03e0, 0x7c00, 0x7fff };
     try recorder.append(.{ .width = 2, .height = 2, .pixels = &pixels });
@@ -234,17 +280,26 @@ test "MP4 recorder streams RGB24 frames and little-endian stereo PCM" {
     try std.testing.expectEqual(@as(u16, 2), recorder.height);
 }
 
-test "MP4 encode rejects empty captures and cleans raw files when the encoder is missing" {
+test "movie encode rejects empty/mismatched captures and cleans raw files when the encoder is missing" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var recorder = try Mp4Recorder.init(allocator, io, tmp.dir, "capture.mp4");
+    var recorder = try MovieRecorder.init(allocator, io, tmp.dir, .mp4, "capture.mp4");
     defer recorder.deinit();
-    try std.testing.expectError(error.NoFrames, recorder.encode("missing-encoder", .{}));
+    try std.testing.expectError(error.NoFrames, recorder.encode("missing-encoder", .{ .mp4 = .{} }));
     const pixels = [_]u16{0x001f};
     try recorder.append(.{ .width = 1, .height = 1, .pixels = &pixels });
-    try std.testing.expectError(error.EncoderUnavailable, recorder.encode("miyu-no-such-encoder", .{}));
+    try std.testing.expectError(error.ContainerMismatch, recorder.encode("missing-encoder", .{ .webm = .{} }));
+    try std.testing.expectError(error.EncoderUnavailable, recorder.encode("miyu-no-such-encoder", .{ .mp4 = .{} }));
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "capture.mp4.miyu-video.tmp", .{}));
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "capture.mp4.miyu-audio.tmp", .{}));
+
+    var webm = try MovieRecorder.init(allocator, io, tmp.dir, .webm, "capture.webm");
+    defer webm.deinit();
+    try webm.append(.{ .width = 1, .height = 1, .pixels = &pixels });
+    try std.testing.expectError(error.InvalidEncodeOptions, webm.encode("miyu-no-such-encoder", .{ .webm = .{ .crf = 64 } }));
+    try std.testing.expectError(error.EncoderUnavailable, webm.encode("miyu-no-such-encoder", .{ .webm = .{} }));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "capture.webm.miyu-video.tmp", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "capture.webm.miyu-audio.tmp", .{}));
 }
