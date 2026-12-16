@@ -139,7 +139,10 @@ fn writeFifoByte(self: *Self, channel: usize, lane: u2, value: u8) void {
 
 pub fn write(self: *Self, offset: u16, v: u8) void {
     switch (offset) {
-        0x82 => self.volume = v & 0x0f,
+        0x82 => {
+            self.volume = v & 0x0f;
+            self.dac.dac_valid = false;
+        },
         0x83 => {
             self.routing = v & 0x77;
             // Only the FIFO read/write indices are reset; the partial word
@@ -152,6 +155,7 @@ pub fn write(self: *Self, offset: u16, v: u8) void {
                 self.fifo[1].write = 0;
                 self.fifo[1].read = 0;
             }
+            self.dac.dac_valid = false;
         },
         0x84 => {
             self.enabled = v & 0x80 != 0;
@@ -161,10 +165,23 @@ pub fn write(self: *Self, offset: u16, v: u8) void {
                 self.dac.select(&self.psg, 0);
                 self.dac.volume = 0;
             }
+            self.dac.dac_valid = false;
         },
-        0x88 => self.dac.bias = (self.dac.bias & 0xff00) | (v & 0xfe),
-        0x89 => self.dac.bias = (self.dac.bias & 0xff) | (@as(u16, v & 0xc3) << 8),
-        0x90...0x9f => self.dac.cpu_wave[offset - 0x90] = v,
+        0x88, 0x89 => {
+            const old_res = self.dac.resolution();
+            if (offset == 0x88) {
+                self.dac.bias = (self.dac.bias & 0xff00) | (v & 0xfe);
+            } else {
+                self.dac.bias = (self.dac.bias & 0xff) | (@as(u16, v & 0xc3) << 8);
+            }
+            // A bias change takes effect at the next tick's current-time sample;
+            // a resolution change also renormalizes the internal grid phase.
+            if (self.dac.resolution() != old_res) self.dac.resolutionChanged() else self.dac.dac_valid = false;
+        },
+        0x90...0x9f => {
+            self.dac.cpu_wave[offset - 0x90] = v;
+            self.dac.dac_valid = false;
+        },
         0xa0...0xa7 => {
             const ch: usize = if (offset >= 0xa4) 1 else 0;
             self.writeFifoByte(ch, @truncate(offset & 3), v);
@@ -185,6 +202,7 @@ pub fn write(self: *Self, offset: u16, v: u8) void {
             } else {
                 self.psg.write(addr, if (offset == 0x80) v & 0x77 else v);
             }
+            self.dac.dac_valid = false;
         },
     }
 }
@@ -237,16 +255,13 @@ pub inline fn tick(self: *Self, cycles: u8) void {
     // together on every SOUNDCNT_X write).
     if (!self.enabled and !self.psg.powered) {
         self.psg.tickSilentGba(dots);
-        return;
-    }
-    if (!self.psg.sampleDue(dots)) {
-        self.psg.tickNoSample(dots, &self.dac);
+        self.dac.advanceSilent(dots);
         return;
     }
     const pcm = self.mix();
     // sampleLeft >>= (4 - audio->volume); volume = SOUNDCNT_H bits 0-1.
     self.psg.psg_shift = 4 - @as(u3, @intCast(self.volume & 3));
-    self.psg.tickWithGba(dots, pcm[0], pcm[1], &self.dac);
+    self.psg.tickGba(dots, pcm[0], pcm[1], &self.dac);
 }
 
 /// Copies queued 48 kHz stereo frames into `out` (oldest first); returns count.
@@ -333,14 +348,68 @@ test "SOUNDBIAS applies bias clamp and 48x scaling" {
     const n = a.drain(&out);
     try std.testing.expectEqual(@as(usize, 1), n);
     try std.testing.expectEqual([2]i16{ 1344, -1344 }, out[0]);
-    // Resolution bits re-rate the hardware DAC; this 48 kHz model keeps the
-    // same per-sample value while they are set.
+    // Resolution bits re-rate the internal DAC grid; a held FIFO value still
+    // yields the same value at the next host sample.
     a.write(0x89, 0xc0);
     a.tick(176);
     a.tick(176);
     const m = a.drain(&out);
     try std.testing.expectEqual(@as(usize, 1), m);
     try std.testing.expectEqual([2]i16{ 1344, -1344 }, out[0]);
+}
+
+test "SOUNDBIAS resolution selects the internal DAC grid rate" {
+    var a: Self = .{};
+    a.write(0x84, 0x80);
+    a.write(0x83, 0x03); // FIFO A feeds both outputs, timer 0.
+    a.write(0x82, 0x0c); // Both FIFOs at 100%, PSG at 25% but silent.
+    a.write(0x88, 0x00);
+    a.write(0x89, 0x02); // Bias 0x200, resolution 0 (32.768 kHz grid).
+    try std.testing.expectEqual(@as(u2, 0), a.dac.resolution());
+    try std.testing.expectEqual(@as(u16, 256), a.dac.sampleInterval());
+    a.fifo[0].sample = 7;
+    a.dac.dac_valid = false;
+    a.tick(4); // First tick samples the current state at time zero.
+    try std.testing.expectEqual(@as(i16, 1344), a.dac.dac_left);
+    // Changing the held byte is not visible until the next internal grid point.
+    a.fifo[0].sample = -7;
+    a.tick(255);
+    try std.testing.expectEqual(@as(i16, 1344), a.dac.dac_left);
+    a.tick(255); // Carries the fractional phase over the 256-half-dot boundary.
+    try std.testing.expectEqual(@as(i16, -1344), a.dac.dac_left);
+    // Resolution 3 runs the grid every 32 half-dots (262.144 kHz).
+    a.write(0x89, 0xc2); // resolution bits 11-10 set, bias still 0x200
+    try std.testing.expectEqual(@as(u2, 3), a.dac.resolution());
+    try std.testing.expectEqual(@as(u16, 32), a.dac.sampleInterval());
+    a.fifo[0].sample = 7;
+    a.dac.dac_valid = false;
+    a.tick(4);
+    try std.testing.expectEqual(@as(i16, 1344), a.dac.dac_left);
+    a.fifo[0].sample = -7;
+    a.tick(60); // +30 half-dots crosses the 32-half-dot grid boundary.
+    try std.testing.expectEqual(@as(i16, -1344), a.dac.dac_left);
+}
+
+test "SOUNDBIAS resolution changes keep the host sample rate and resync the grid" {
+    var a: Self = .{};
+    a.write(0x84, 0x80);
+    a.write(0x83, 0x11); // FIFO A left, FIFO B right.
+    a.write(0x82, 0x0c);
+    a.fifo[0].sample = 1;
+    a.fifo[1].sample = -1;
+    var out: [64][2]i16 = undefined;
+    for ([_]u8{ 0x00, 0x40, 0x80, 0xc0, 0x00, 0x80, 0x40, 0x00 }) |high| {
+        a.write(0x89, high);
+        var total: usize = 0;
+        for (0..32) |_| {
+            a.tick(255);
+            a.tick(1);
+            total += a.drain(&out);
+        }
+        // 32 * 256 CPU cycles is about 0.488 ms, or 23.4 host samples at
+        // 48 kHz, independent of the internal resolution.
+        try std.testing.expect(total >= 23 and total <= 24);
+    }
 }
 
 test "GBA FIFO word ring requests DMA and overwrites when full" {

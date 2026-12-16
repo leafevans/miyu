@@ -53,6 +53,12 @@ pub const Multiplayer = @import("features/multiplayer.zig");
 pub const SharkPort = @import("format/sharkport.zig");
 /// e-Reader card and dot-code strip emulation.
 pub const EReader = @import("gba/ereader.zig").EReader;
+/// Rectified luminance-image scanner producing e-Reader dot strips.
+pub const EReaderScan = core.EReaderScan;
+/// Borrowed luminance image for `Core.queueEreaderScan`.
+pub const EReaderImage = core.EReaderImage;
+/// Scanner options for `Core.queueEreaderScan`.
+pub const EReaderScanOptions = core.EReaderScanOptions;
 /// One machine plus rewind, slots, movies, cheats and speed control.
 pub const Session = @import("features/session.zig");
 /// Bounded snapshot history for frame-accurate rewind.
@@ -101,6 +107,7 @@ test {
     _ = Multiplayer;
     _ = SharkPort;
     _ = EReader;
+    _ = EReaderScan;
     _ = Session;
     _ = Rewind;
     _ = Input;

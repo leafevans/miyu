@@ -42,6 +42,45 @@ pub const Gba = struct {
     volume: u8 = 0,
     /// SOUNDBIAS: resolution in bits 14-15, signed bias in bits 1-9.
     bias: u16 = 0x200,
+    /// Half-dot phase since the last internal DAC grid sample (0..interval-1).
+    /// The grid runs at 32768 << resolution Hz, independent of the host rate.
+    dac_phase: u16 = 0,
+    /// Latest internal DAC stereo sample, held until the next grid point.
+    dac_left: i16 = 0,
+    dac_right: i16 = 0,
+    /// False until the first grid sample (or after silence/resolution changes),
+    /// so a fresh SOUNDBIAS/FIFO value is visible at the current time.
+    dac_valid: bool = false,
+
+    /// SOUNDBIAS resolution field: 0..3 selects 32.768, 65.536, 131.072 or
+    /// 262.144 kHz for the internal DAC grid.
+    pub fn resolution(self: *const Gba) u2 {
+        return @truncate(self.bias >> 14);
+    }
+
+    /// Half-dots between internal DAC samples: 256 >> resolution (the PSG
+    /// half-dot clock is 8,388,608 Hz, so res 0 gives 32,768 Hz).
+    pub fn sampleInterval(self: *const Gba) u16 {
+        return @as(u16, 256) >> @intCast(self.resolution());
+    }
+
+    /// Advances the DAC grid phase while the mixer is powered down without
+    /// walking each internal sample. The next active tick resynchronizes.
+    pub fn advanceSilent(self: *Gba, cycles: u16) void {
+        const interval: u32 = self.sampleInterval();
+        const units: u32 = @as(u32, cycles) * 2;
+        self.dac_phase = @intCast((@as(u32, self.dac_phase) + units) % interval);
+        self.dac_left = 0;
+        self.dac_right = 0;
+        self.dac_valid = false;
+    }
+
+    /// Normalizes the grid phase after a SOUNDBIAS resolution change.
+    pub fn resolutionChanged(self: *Gba) void {
+        const interval: u32 = self.sampleInterval();
+        if (self.dac_phase >= interval) self.dac_phase = @intCast(self.dac_phase % interval);
+        self.dac_valid = false;
+    }
 
     /// Applies SOUND3CNT_H, swapping wave banks when bit 6 changes. `psg` is
     /// borrowed and must outlive the Gba.
@@ -768,7 +807,7 @@ pub fn applyBias(sample: i32, bias: u16) i16 {
     return @truncate((dac - b) * 48);
 }
 
-inline fn mix(self: *Self, left: i32, right: i32, gba: ?*const Gba) void {
+inline fn mixValue(self: *Self, left: i32, right: i32, gba: ?*const Gba) [2]i16 {
     var l: i32 = 0;
     var r: i32 = 0;
     const gain = self.regs[20];
@@ -807,7 +846,15 @@ inline fn mix(self: *Self, left: i32, right: i32, gba: ?*const Gba) void {
         l = left +| self.highPass(0, l - bias * (1 + ((gain >> 4) & 7)));
         r = right +| self.highPass(1, r - bias * (1 + (gain & 7)));
     }
-    self.pushSample(l, r);
+    return .{
+        @intCast(std.math.clamp(l, -32768, 32767)),
+        @intCast(std.math.clamp(r, -32768, 32767)),
+    };
+}
+
+inline fn mix(self: *Self, left: i32, right: i32, gba: ?*const Gba) void {
+    const out = self.mixValue(left, right, gba);
+    self.pushSample(out[0], out[1]);
 }
 
 /// Queues one stereo frame, evicting the oldest when full.
@@ -837,6 +884,70 @@ pub fn tick(self: *Self, cycles: u16, left: i32, right: i32) void {
 /// by `gba` and routes output through its SOUNDBIAS stage.
 pub inline fn tickWithGba(self: *Self, cycles: u16, left: i32, right: i32, gba: ?*Gba) void {
     self.tickUnits(@as(u32, cycles) * 2, left, right, gba, true);
+}
+
+/// GBA mixer clocked on the SOUNDBIAS-dependent internal DAC grid. `cycles`
+/// are PSG dots (half-dots are `cycles * 2`). Internal samples are produced
+/// every `256 >> resolution` half-dots; host samples at the configured output
+/// rate repeat the latest internal value (zero-order resampling). FIFO PCM,
+/// PSG levels and bias/clamp all evaluate at each internal grid point, so
+/// transitions line up with the hardware DAC rate rather than the host rate.
+pub fn tickGba(self: *Self, cycles: u16, left: i32, right: i32, gba: *Gba) void {
+    const units: u32 = @as(u32, cycles) * 2;
+    if (units == 0) return;
+    if (!gba.dac_valid) {
+        if (self.powered) {
+            self.run(0x1F, gba);
+            const first = self.mixValue(left, right, gba);
+            gba.dac_left = first[0];
+            gba.dac_right = first[1];
+        } else {
+            gba.dac_left = 0;
+            gba.dac_right = 0;
+        }
+        gba.dac_valid = true;
+    }
+    var remaining = units;
+    while (remaining != 0) {
+        const interval: u32 = gba.sampleInterval();
+        if (@as(u32, gba.dac_phase) >= interval) gba.dac_phase = 0;
+        const to_host: u32 = (clock_units - self.sample_phase + self.sample_rate - 1) / self.sample_rate;
+        const to_dac: u32 = interval - @as(u32, gba.dac_phase);
+        const to_frame: u32 = frame_units - self.frame_cycles;
+        var step: u32 = remaining;
+        if (to_host < step) step = to_host;
+        if (to_dac < step) step = to_dac;
+        if (to_frame < step) step = to_frame;
+        self.now +%= step;
+        self.sample_phase += step * self.sample_rate;
+        gba.dac_phase += @intCast(step);
+        self.frame_cycles += step;
+        remaining -= step;
+        // Frame-sequencer edges take effect before samples at the same time.
+        if (self.frame_cycles >= frame_units) {
+            self.frame_cycles = 0;
+            self.frameEdgeGba(gba);
+        }
+        if (@as(u32, gba.dac_phase) >= interval) {
+            gba.dac_phase = 0;
+            if (self.powered) {
+                self.run(0x1F, gba);
+                const out = self.mixValue(left, right, gba);
+                gba.dac_left = out[0];
+                gba.dac_right = out[1];
+            } else {
+                gba.dac_left = 0;
+                gba.dac_right = 0;
+            }
+        }
+        if (self.sample_phase >= clock_units) {
+            self.sample_phase -= clock_units;
+            self.pushSample(gba.dac_left, gba.dac_right);
+        }
+    }
+    // Settle voices at the end of every tick even without a host sample, so
+    // visible state such as the requested wave-bank swap stays timely.
+    if (self.powered and !self.voicesIdle(self.now)) self.run(0x1F, gba);
 }
 
 /// Advances PSG state when `sampleDue` proved no sample falls in `cycles` dots.

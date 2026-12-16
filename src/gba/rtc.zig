@@ -22,6 +22,13 @@ pub const trailer_size: usize = 16;
 /// Trailer size written by `save` and expected by `Core.saveSize`.
 pub const save_size: usize = trailer_size;
 
+/// Host wall-clock callback. `now` returns Unix seconds in UTC; `context` is
+/// borrowed for the lifetime of the source and is never serialized.
+pub const HostClock = struct {
+    context: ?*anyopaque = null,
+    now: *const fn (context: ?*anyopaque) i64,
+};
+
 /// Set when ROM contains SIIRTC_V marker.
 enabled: bool = false,
 /// Control register bit 0; register reads fail while clear.
@@ -56,6 +63,15 @@ status: u8 = 0x40,
 fraction: u32 = 0,
 /// Binary year, month, day, weekday, hour, minute, second (2000-01-01 Saturday).
 clock: [7]u8 = .{ 0, 1, 1, 6, 0, 0, 0 },
+/// Optional host clock source. When set, calendar reads sample this clock
+/// instead of advancing by emulated cycles, so the RTC stays independent of
+/// emulation speed. Host-local configuration: never serialized.
+host_clock: ?HostClock = null,
+/// Minutes east of UTC applied when converting a Unix timestamp to the
+/// calendar fields. Default 0 keeps the deterministic UTC default. Host-local.
+utc_offset_minutes: i32 = 0,
+/// Difference added to the host clock after `setUnix`, pinning it in host mode.
+host_bias: i64 = 0,
 
 /// Returns clock enabled only if `rom` contains "SIIRTC_V" marker.
 /// ROM slice borrowed for this call only.
@@ -208,6 +224,9 @@ fn begin(self: *Self, raw: u8) void {
         0x66, 0x67 => 3,
         else => return, // No cartridge IRQ line.
     };
+    // Date/time read commands latch the calendar atomically. In host mode the
+    // shared RTC calibrates its calendar from the host clock at this point.
+    if (cmd == 0x64 or cmd == 0x65 or cmd == 0x66 or cmd == 0x67) self.syncHost();
     self.phase = if (cmd & 1 != 0) .output else .input;
     if (self.phase != .output) return;
     if (self.length == 1) {
@@ -274,8 +293,21 @@ pub const unix_limit: i64 = 4_102_444_800;
 /// Sub-second fraction reset. Dates outside 2000..2099 rejected.
 pub fn setUnix(self: *Self, unix_seconds: i64) !void {
     if (!self.enabled) return error.RtcUnavailable;
+    if (self.host_clock) |host| {
+        // Remember the requested instant relative to the live host clock so
+        // subsequent latches keep advancing at host pace from the pinned time.
+        self.host_bias = unix_seconds -| host.now(host.context);
+    }
+    try self.setCalendar(unix_seconds);
+}
+
+/// Calendar conversion from a UTC Unix timestamp, with the configured local
+/// offset. The deterministic default (offset 0) is plain UTC.
+fn setCalendar(self: *Self, unix_seconds: i64) !void {
     if (unix_seconds < unix_epoch or unix_seconds >= unix_limit) return error.InvalidRtcTime;
-    const since = unix_seconds - unix_epoch;
+    const local = unix_seconds + @as(i64, self.utc_offset_minutes) * 60;
+    if (local < unix_epoch or local >= unix_limit) return error.InvalidRtcTime;
+    const since = local - unix_epoch;
     var days: u32 = @intCast(@divTrunc(since, 86400));
     const rem: u32 = @intCast(@mod(since, 86400));
     var year: u8 = 0;
@@ -304,10 +336,39 @@ pub fn setUnix(self: *Self, unix_seconds: i64) !void {
     self.fraction = 0;
 }
 
+/// Enables, replaces or clears the host clock source. Passing null returns to
+/// the deterministic emulated-cycle clock, continuing from the last calendar.
+/// A new source clears any time pinned by `setUnix` and samples immediately.
+pub fn setHostClock(self: *Self, clock: ?HostClock) void {
+    self.host_clock = clock;
+    self.host_bias = 0;
+    if (clock != null) self.syncHost();
+}
+
+/// Sets the local offset in minutes east of UTC (-720..+840). Applies to host
+/// sourced time and to subsequent `setUnix` conversions; synchronizes at once
+/// when a host clock is active.
+pub fn setUtcOffsetMinutes(self: *Self, minutes: i32) !void {
+    if (minutes < -720 or minutes > 840) return error.InvalidRtcOffset;
+    self.utc_offset_minutes = minutes;
+    if (self.host_clock != null) self.syncHost();
+}
+
+// Samples the host clock into the calendar. Invalid or out-of-range host
+// readings leave the calendar untouched.
+fn syncHost(self: *Self) void {
+    const host = self.host_clock orelse return;
+    const unix = host.now(host.context) +| self.host_bias;
+    self.setCalendar(unix) catch return;
+}
+
 /// Advances the clock by `cycles` CPU cycles. The clock runs at the CPU rate,
 /// so 1<<24 cycles make one second and `fraction` carries the remainder.
 pub fn tick(self: *Self, cycles: u8) void {
     if (!self.enabled) return;
+    // The host source is independent of emulated speed: the calendar is
+    // sampled on latch instead of being advanced by CPU cycles.
+    if (self.host_clock != null) return;
     self.fraction += cycles;
     if (self.fraction >= hz) {
         self.fraction -= hz;
@@ -339,7 +400,8 @@ fn advance(self: *Self, seconds: u64) void {
 /// Writes battery-backed state into caller-owned `out` buffer, which must hold
 /// `trailer_size` bytes: seven BCD clock fields (24-hour), control register
 /// and `now` as last-latch timestamp. Protocol state not saved.
-pub fn save(self: *const Self, out: []u8, now: i64) void {
+pub fn save(self: *Self, out: []u8, now: i64) void {
+    self.syncHost();
     for (self.clock, 0..) |n, i| out[i] = bcd(n);
     out[7] = self.status;
     std.mem.writeInt(u64, out[8..16], @intCast(@max(now, 0)), .little);
@@ -370,7 +432,15 @@ pub fn load(self: *Self, data: []const u8, now: i64) !void {
     }
     if (!valid(c)) return error.InvalidRtc;
     const last_latch = std.mem.readInt(u64, data[8..16], .little);
-    self.* = .{ .enabled = self.enabled, .status = status, .clock = c, .fraction = 0 };
+    self.* = .{
+        .enabled = self.enabled,
+        .status = status,
+        .clock = c,
+        .fraction = 0,
+        .host_clock = self.host_clock,
+        .utc_offset_minutes = self.utc_offset_minutes,
+        .host_bias = self.host_bias,
+    };
     self.advanceTo(last_latch, now);
 }
 
@@ -531,4 +601,63 @@ test "RTC trailer writes BCD clock, control and lastLatch" {
     // Only the 16-byte trailer is accepted; any other length is rejected.
     try std.testing.expectError(error.InvalidRtc, rtc.load(data[0..15], 1_700_000_000));
     try std.testing.expectError(error.InvalidRtc, rtc.load(data[0..8], 1_700_000_000));
+}
+
+fn testHostNow(context: ?*anyopaque) i64 {
+    return @as(*const i64, @ptrCast(@alignCast(context.?))).*;
+}
+
+test "host RTC source samples wall time independent of emulated cycles" {
+    var now: i64 = 1_700_000_000; // 2023-11-14 22:13:20 UTC, Tuesday
+    var rtc = init("SIIRTC_V");
+    rtc.setHostClock(.{ .context = &now, .now = &testHostNow });
+    try std.testing.expectEqual([7]u8{ 23, 11, 14, 2, 22, 13, 20 }, rtc.clock);
+    // Emulated seconds passing must not move a host-sourced calendar.
+    for (0..10) |_| rtc.tick(255);
+    rtc.tick(1);
+    try std.testing.expectEqual([7]u8{ 23, 11, 14, 2, 22, 13, 20 }, rtc.clock);
+    // The game's serial time latch samples the callback again.
+    now += 3600;
+    start(&rtc, 0x67);
+    for ([_]u8{ 0x23, 0x13, 0x20 }) |v| try std.testing.expectEqual(v, receive(&rtc));
+    // Saving samples the live host time into the trailer and stores UTC now.
+    now += 60;
+    var trailer: [16]u8 = undefined;
+    rtc.save(&trailer, now);
+    try std.testing.expectEqualSlices(u8, &.{ 0x23, 0x11, 0x14, 0x02, 0x23, 0x14, 0x20, 0x40 }, trailer[0..8]);
+    try std.testing.expectEqual(@as(u64, @intCast(now)), std.mem.readInt(u64, trailer[8..16], .little));
+    // Clearing the source resumes deterministic ticking from the frozen time.
+    rtc.setHostClock(null);
+    const before = rtc.clock;
+    for (0..2) |_| rtc.tick(255);
+    rtc.tick(1);
+    try std.testing.expectEqual(before, rtc.clock);
+    rtc.fraction = hz - 1;
+    rtc.tick(2);
+    try std.testing.expectEqual(before[6] + 1, rtc.clock[6]);
+}
+
+test "host RTC local offset and setUnix pinning" {
+    var now: i64 = 1_700_000_000; // 22:13:20 UTC
+    var rtc = init("SIIRTC_V");
+    try rtc.setUtcOffsetMinutes(8 * 60);
+    // Without a host source the stored calendar is left as it was.
+    try std.testing.expectEqual([7]u8{ 0, 1, 1, 6, 0, 0, 0 }, rtc.clock);
+    rtc.setHostClock(.{ .context = &now, .now = &testHostNow });
+    // +08:00 rolls into the next local day and weekday.
+    try std.testing.expectEqual([7]u8{ 23, 11, 15, 3, 6, 13, 20 }, rtc.clock);
+    now += 86_400;
+    start(&rtc, 0x65);
+    for ([_]u8{ 0x23, 0x11, 0x16, 0x04, 0x06, 0x13, 0x20 }) |v| try std.testing.expectEqual(v, receive(&rtc));
+    try std.testing.expectError(error.InvalidRtcOffset, rtc.setUtcOffsetMinutes(-721));
+    try std.testing.expectError(error.InvalidRtcOffset, rtc.setUtcOffsetMinutes(841));
+    // Pinning keeps the requested UTC instant while advancing at host pace.
+    rtc.setHostClock(.{ .context = &now, .now = &testHostNow });
+    try rtc.setUnix(1_700_000_000);
+    try std.testing.expectEqual([7]u8{ 23, 11, 15, 3, 6, 13, 20 }, rtc.clock);
+    now += 7200;
+    start(&rtc, 0x67);
+    for ([_]u8{ 0x08, 0x13, 0x20 }) |v| try std.testing.expectEqual(v, receive(&rtc));
+    try rtc.setUtcOffsetMinutes(0);
+    try std.testing.expectEqual([7]u8{ 23, 11, 15, 3, 0, 13, 20 }, rtc.clock);
 }

@@ -115,9 +115,18 @@ pub const EReader = struct {
     /// valid card size or all 16 slots are full. The image is decoded now, so
     /// `data` is borrowed only for the duration of the call.
     pub fn queueCard(self: *EReader, data: []const u8) bool {
-        if (!dot.valid(data.len) or self.queued == self.cards.len) return false;
+        if (!dot.valid(data.len)) return false;
+        var strip: dot.Strip = undefined;
+        strip.load(data);
+        return self.queueStrip(strip);
+    }
+
+    /// Queues an already-decoded dot strip, as produced by the photo scanner.
+    /// Returns false when all 16 slots are full. The strip is copied.
+    pub fn queueStrip(self: *EReader, strip: dot.Strip) bool {
+        if (self.queued == self.cards.len) return false;
         const tail: u4 = @truncate(self.queued + self.head);
-        self.cards[tail].load(data);
+        self.cards[tail] = strip;
         self.queued += 1;
         return true;
     }

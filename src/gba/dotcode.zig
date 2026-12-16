@@ -28,7 +28,7 @@ pub const Strip = struct {
     }
 
     // Sets one dot at column `x` and row `y`; callers stay inside the raster.
-    fn mark(self: *Strip, x: usize, y: usize) void {
+    pub fn mark(self: *Strip, x: usize, y: usize) void {
         self.rows[y][x / 8] |= @as(u8, 0x80) >> @intCast(x % 8);
     }
 
@@ -98,6 +98,23 @@ pub const Strip = struct {
         const blocks = if (data.len == count * 104) data else encode(&raw, data, long);
         for (0..count + 1) |i| self.boundary(i * 35, start + i);
         for (0..count) |i| self.draw(i * 35, blocks[i * 104 ..][0..104]);
+    }
+
+    /// Packs the strip back into a raw scanner bitmap: 44 rows with two blank
+    /// rows above and below the 40 dot rows. `out.len` must be 5456 (full
+    /// 124-byte rows) or 3520 (short 80-byte rows); returns false otherwise.
+    /// `load` reverses this for both sizes.
+    pub fn writeRaw(self: *const Strip, out: []u8) bool {
+        if (out.len != 5456 and out.len != 3520) return false;
+        @memset(out, 0);
+        const width = out.len / 44;
+        const copy = @min(width, self.rows[0].len);
+        for (&self.rows, 2..) |*row, y| {
+            @memcpy(out[y * width ..][0..copy], row[0..copy]);
+            // Match `load`: raw rows use only the upper three bits of byte 123.
+            if (width == 124) out[y * width + 123] &= 0xe0;
+        }
+        return true;
     }
 };
 

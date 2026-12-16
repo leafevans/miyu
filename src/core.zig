@@ -18,6 +18,12 @@ pub const DmgPalette = @import("gb/video.zig").DmgPalette;
 pub const DmgColors = @import("gb/video.zig").DmgColors;
 /// Host luminance frame for the Game Boy Camera (112 rows x 128 samples).
 pub const CameraImage = @import("cartridge/camera.zig").Image;
+/// e-Reader photo scanner: rectified luminance image -> dot strip -> queue.
+pub const EReaderScan = @import("gba/ereader_scan.zig");
+/// Borrowed luminance image accepted by `Core.queueEreaderScan`.
+pub const EReaderImage = EReaderScan.Image;
+/// Scanner tuning for `Core.queueEreaderScan`.
+pub const EReaderScanOptions = EReaderScan.Options;
 /// Battle Chip Gate / Progress / Beast Link accessory protocol.
 pub const BattleChip = @import("gba/battlechip.zig").BattleChip;
 /// Game Boy Player normal-32 serial protocol and rumble state.
@@ -633,6 +639,30 @@ pub const Core = union(enum) {
         }
     }
 
+    /// Queues a raw pre-decoded e-Reader card dump (5456, 3520, 2912, 2112,
+    /// 2076, 1872, 1344 or 1308 bytes). Returns `ExpectedEReader` on non-e-Reader
+    /// machines, `InvalidCard` for unsupported sizes and `CardQueueFull` when
+    /// the 16-slot queue is full.
+    pub fn queueEreaderCard(self: *Core, data: []const u8) !void {
+        if (self.* != .gba) return error.ExpectedEReader;
+        const reader = if (self.gba.bus.reader) |*r| r else return error.ExpectedEReader;
+        if (reader.queueCard(data)) return;
+        if (reader.queued == reader.cards.len) return error.CardQueueFull;
+        return error.InvalidCard;
+    }
+
+    /// Scans a host luminance image into dots and queues the result on an
+    /// attached e-Reader. The image must cover the 992x40 dot grid in the
+    /// chosen region (whole image by default); see `EReaderScan`. The image is
+    /// borrowed only for this call. Errors: `ExpectedEReader`, `InvalidImage`,
+    /// `InvalidRegion`, `ImageTooSmall`, `InvalidInkPercent`, `CardQueueFull`.
+    pub fn queueEreaderScan(self: *Core, image: EReaderImage, options: EReaderScanOptions) !void {
+        if (self.* != .gba) return error.ExpectedEReader;
+        const reader = if (self.gba.bus.reader) |*r| r else return error.ExpectedEReader;
+        const strip = try EReaderScan.scan(image, options);
+        if (!reader.queueStrip(strip)) return error.CardQueueFull;
+    }
+
     /// Enables or disables a host-attached Game Boy Printer on the serial
     /// link. GB only, else `error.InvalidModel`.
     pub fn setPrinterEnabled(self: *Core, enabled: bool) !void {
@@ -689,6 +719,30 @@ pub const Core = union(enum) {
     pub fn setRtcTime(self: *Core, unix_seconds: i64) !void {
         if (self.* != .gba or !self.gba.bus.rtc.enabled) return error.RtcUnavailable;
         try self.gba.bus.rtc.setUnix(unix_seconds);
+    }
+
+    /// Callback type for the optional host wall-clock RTC source.
+    pub const RtcHostClock = @import("gba/rtc.zig").HostClock;
+
+    /// Enables, replaces or clears (`null`) the host wall-clock RTC source.
+    /// While active, date/time latches sample the callback's UTC Unix seconds
+    /// instead of advancing with emulated cycles, so the clock stays correct
+    /// under fast-forward and pause. `setRtcTime` pins the displayed time even
+    /// in host mode. Passing null resumes deterministic emulated ticking from
+    /// the current calendar. Host-local: not part of snapshots. GBA RTC only;
+    /// errors: `RtcUnavailable`.
+    pub fn setRtcHostClock(self: *Core, clock: ?RtcHostClock) !void {
+        if (self.* != .gba or !self.gba.bus.rtc.enabled) return error.RtcUnavailable;
+        self.gba.bus.rtc.setHostClock(clock);
+    }
+
+    /// Sets the RTC local offset in minutes east of UTC (-720..+840). Applied
+    /// to host-sourced and pinned calendars; the battery trailer still stores
+    /// the local BCD calendar and a UTC last-latch timestamp. Host-local and
+    /// not snapshotted. Errors: `RtcUnavailable`, `InvalidRtcOffset`.
+    pub fn setRtcUtcOffsetMinutes(self: *Core, minutes: i32) !void {
+        if (self.* != .gba or !self.gba.bus.rtc.enabled) return error.RtcUnavailable;
+        try self.gba.bus.rtc.setUtcOffsetMinutes(minutes);
     }
 
     /// Current rumble motor level (GBA GPIO, or GB MBC5/unlicensed motor).
@@ -800,6 +854,43 @@ test "e-Reader maps registers and restores the queued strip" {
     b.reader.?.queued = 0;
     try core.loadState(a, snapshot);
     try std.testing.expectEqual(1, b.reader.?.queued);
+}
+
+test "e-Reader public APIs queue raw cards and scanned luminance images" {
+    const a = std.testing.allocator;
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    var rom: [256]u8 = @splat(0);
+    rom[0xac..0xb0].* = "PSAE".*;
+    try initTestCore(core, .gba, &rom);
+    var plain: [512]u8 = @splat(0);
+    try std.testing.expectError(error.InvalidCard, core.queueEreaderCard(&plain));
+    const card: [1308]u8 = @splat(0);
+    try core.queueEreaderCard(&card);
+    try std.testing.expectEqual(@as(u8, 1), core.gba.bus.reader.?.queued);
+    try std.testing.expectError(error.InvalidCard, core.queueEreaderCard(plain[0..100]));
+
+    var input: [1308]u8 = undefined;
+    for (&input, 0..) |*v, i| v.* = @truncate(i * 31 + 3);
+    var expected: EReaderScan.Strip = undefined;
+    expected.load(&input);
+    var pixels: [EReaderScan.dot_width * EReaderScan.dot_height]u8 = undefined;
+    for (0..EReaderScan.dot_height) |y| {
+        for (0..EReaderScan.dot_width) |x| {
+            pixels[y * EReaderScan.dot_width + x] = if (expected.get(x, y) != 0) 15 else 240;
+        }
+    }
+    try core.queueEreaderScan(.{ .pixels = &pixels, .width = EReaderScan.dot_width, .height = EReaderScan.dot_height }, .{});
+    try std.testing.expectEqual(@as(u8, 2), core.gba.bus.reader.?.queued);
+    // cards[1] is the scanned strip, queued behind the raw zero card.
+    try std.testing.expectEqualDeep(expected, core.gba.bus.reader.?.cards[1]);
+    try std.testing.expectError(error.ImageTooSmall, core.queueEreaderScan(.{ .pixels = &pixels, .width = 16, .height = 16 }, .{}));
+
+    // The API rejects non-e-Reader machines.
+    var rom_gb: [512]u8 = @splat(0);
+    try initTestCore(core, .gb, &rom_gb);
+    try std.testing.expectError(error.ExpectedEReader, core.queueEreaderCard(&card));
+    try std.testing.expectError(error.ExpectedEReader, core.queueEreaderScan(.{ .pixels = &pixels, .width = EReaderScan.dot_width, .height = EReaderScan.dot_height }, .{}));
 }
 
 test "manual mapper overrides an unknown cartridge header" {
