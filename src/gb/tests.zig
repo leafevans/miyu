@@ -805,3 +805,79 @@ test "cartridge ROM reads past the image return 0xFF while banks wrap by span" {
     m.write(0x2000, 3);
     try expect(m.read(0x4000) == 0xb1);
 }
+
+test "OAM DMA bus-class blocking matches DMG and CGB tables" {
+    var rom: [0x8000]u8 = @splat(0);
+    for ([_]bool{ false, true }) |cgb| {
+        var bus = try init(&rom, cgb);
+        bus.dma.remaining = 640;
+        for ([_]u16{ 0x4000, 0x8000, 0xa000, 0xc000 }) |src| {
+            bus.dma.source = src;
+            for ([_]u16{ 0x0100, 0x8000, 0xa000, 0xc000, 0xe000 }) |addr| {
+                const expected = switch (addr) {
+                    0x8000 => src == 0x8000,
+                    0xc000 => if (cgb) src == 0xc000 else src != 0x8000,
+                    0xe000 => false,
+                    else => src != 0x8000 and !(cgb and src == 0xc000),
+                };
+                try expect(bus.dma.blocked(&bus, addr, false) == expected);
+                try expect(bus.dma.blocked(&bus, addr, true) == expected);
+            }
+        }
+        // OAM reads block FE00-FEFF; writes block only FE00-FE9F.
+        try expect(bus.dma.blocked(&bus, 0xfe00, false) and bus.dma.blocked(&bus, 0xfe9f, false));
+        try expect(bus.dma.blocked(&bus, 0xfea0, false) and bus.dma.blocked(&bus, 0xfeff, false));
+        try expect(bus.dma.blocked(&bus, 0xfe00, true) and bus.dma.blocked(&bus, 0xfe9f, true));
+        try expect(!bus.dma.blocked(&bus, 0xfea0, true) and !bus.dma.blocked(&bus, 0xfeff, true));
+        try expect(!bus.dma.blocked(&bus, 0xff00, false) and !bus.dma.blocked(&bus, 0xff80, true));
+        bus.dma.remaining = 0;
+        try expect(!bus.dma.blocked(&bus, 0x4000, false));
+    }
+}
+
+test "OAM DMA keeps VRAM and CGB WRAM accessible during a ROM-sourced transfer" {
+    var rom: [0x8000]u8 = @splat(0);
+    rom[0x147] = 0x03;
+    rom[0x149] = 0x03;
+    rom[0x0200] = 0x11;
+    var bus = try init(&rom, true);
+    bus.write(0xff40, 0); // LCD off keeps VRAM readable while ticks advance
+    bus.write(0x0000, 0x0a);
+    bus.write(0xa000, 0x33);
+    bus.write(0x8000, 0x22);
+    bus.write(0xc000, 0x44);
+    bus.write(0xff46, 0x40); // source 0x4000: MAIN class
+    bus.tick(8);
+    try expect(bus.dma.remaining != 0);
+    // MAIN is blocked: ROM and cart SRAM; CGB WRAM is the separate RAM class.
+    try expect(bus.read(0x0200) == 0xff);
+    try expect(bus.read(0xa000) == 0xff);
+    bus.write(0xa000, 0x55); // dropped while blocked
+    try expect(bus.read(0xc000) == 0x44);
+    // VRAM and WRAM stay accessible, and echo RAM is CPU class.
+    try expect(bus.read(0x8000) == 0x22);
+    bus.write(0x8000, 0x77);
+    try expect(bus.read(0x8000) == 0x77);
+    bus.write(0xc000, 0x66);
+    try expect(bus.read(0xc000) == 0x66);
+    try expect(bus.read(0xe000) == 0x66);
+    try expect(bus.read(0xfe00) == 0xff);
+    for (0..3) |_| bus.tick(212);
+    bus.tick(4);
+    try expect(bus.dma.remaining == 0);
+    try expect(bus.read(0xa000) == 0x33); // blocked write was dropped
+
+    // Source WRAM: only the CGB RAM class is blocked.
+    bus.write(0xff46, 0xc0);
+    bus.tick(8);
+    try expect(bus.dma.remaining != 0);
+    try expect(bus.read(0xc000) == 0xff);
+    bus.write(0xc000, 0x88);
+    try expect(bus.read(0x0200) == 0x11);
+    try expect(bus.read(0xa000) == 0x33);
+    try expect(bus.read(0x8000) == 0x77);
+    try expect(bus.read(0xe000) == 0x66);
+    for (0..3) |_| bus.tick(212);
+    bus.tick(4);
+    try expect(bus.read(0xc000) == 0x66); // blocked WRAM write was dropped
+}

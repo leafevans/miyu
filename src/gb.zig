@@ -610,7 +610,7 @@ pub fn read(self: *Self, addr: u16) u8 {
 /// Reads the bus as the CPU sees it at `pc`: OAM DMA blocking, boot ROM mapping
 /// and cartridge open-bus decay.
 pub fn readAt(self: *Self, addr: u16, pc: ?u16) u8 {
-    if (self.dma.blocked(self, addr)) return 0xff;
+    if (self.dma.blocked(self, addr, false)) return 0xff;
     return self.readMappedAt(addr, pc);
 }
 
@@ -694,7 +694,7 @@ fn readMappedAt(self: *Self, addr: u16, pc: ?u16) u8 {
 /// Writes `addr` through the CPU bus, applying mapper, boot-ROM and I/O side
 /// effects.
 pub fn write(self: *Self, addr: u16, v: u8) void {
-    if (self.dma.blocked(self, addr)) return;
+    if (self.dma.blocked(self, addr, true)) return;
     if (addr == 0xff50 and v != 0) self.boot = null;
     if (addr >= 0xc000 and addr < 0xe000 and self.mapper == .unlicensed and self.unlicensed.kind == .sachen_mmc2)
         self.unlicensed.write(self.sram[0..self.ram_size], addr, v);

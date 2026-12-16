@@ -26,18 +26,32 @@ pub const Dma = struct {
     /// True while a block is actively being copied (GDMA or an HDMA block).
     on: bool = false,
 
-    /// True while the CPU is denied `addr` by an active OAM DMA. OAM always
-    /// belongs to the PPU; VRAM is blocked only when the DMA source is not VRAM,
-    /// and on CGB only the opposite half of the bus from the source is blocked.
-    pub fn blocked(self: *const Dma, bus: anytype, addr: u16) bool {
-        if (self.remaining == 0 or addr >= 0xff00) return false;
-        if (addr >= 0xfe00) return true;
-        const vram = addr >= 0x8000 and addr < 0xa000;
-        const source_vram = self.source >= 0x8000 and self.source < 0xa000;
-        if (vram or source_vram) return vram and source_vram;
-        return !bus.video.cgb or (addr >= 0xc000) == (self.source >= 0xc000);
+    /// Bus class used by OAM DMA conflicts: MAIN covers ROM/SRAM (and WRAM on
+    /// DMG), VRAM, RAM is the CGB-separated WRAM range, CPU covers echo/IO/HRAM.
+    const BusClass = enum { main, vram, ram, cpu };
+
+    fn busClass(cgb: bool, addr: u16) BusClass {
+        return switch (addr >> 13) {
+            0, 1, 2, 3, 5 => .main,
+            4 => .vram,
+            6 => if (cgb) .ram else .main,
+            else => .cpu,
+        };
     }
 
+    /// True while an active OAM DMA denies this CPU access. OAM reads block
+    /// 0xFE00-0xFEFF and writes block 0xFE00-0xFE9F; elsewhere the DMA source
+    /// and access must share the same non-CPU bus class (MAIN / VRAM / RAM).
+    /// On DMG, WRAM is part of MAIN; on CGB, WRAM is the separate RAM class.
+    /// Echo RAM and IO/HRAM are the CPU class and are never blocked.
+    pub fn blocked(self: *const Dma, bus: anytype, addr: u16, write: bool) bool {
+        if (self.remaining == 0 or addr >= 0xff00) return false;
+        if (addr >= 0xfe00) return if (write) addr < 0xfea0 else true;
+        const cgb = bus.cgb_hw;
+        const dma_class = busClass(cgb, self.source);
+        const access_class = busClass(cgb, addr);
+        return dma_class != .cpu and dma_class == access_class;
+    }
     /// Handles an FF46 write: latches the page and arms the two-machine-cycle
     /// delay before the new source takes over. The old transfer keeps running
     /// until then (the new page is only sampled when the delay expires).
