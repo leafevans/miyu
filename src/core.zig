@@ -8,6 +8,7 @@ const std = @import("std");
 const GbaRtc = @import("gba/rtc.zig");
 const GbHardware = @import("gb.zig").HardwareModel;
 const GbaIdle = @import("gba/idle.zig").Idle;
+const Png = @import("format/png.zig");
 /// Cartridge mapper override for boards with a missing or wrong header.
 pub const MapperKind = @import("cartridge/unlicensed.zig").Kind;
 /// Supported Game Boy cartridge mapper override (`mbc` in a GB override INI
@@ -797,6 +798,18 @@ pub const Core = union(enum) {
         if (!reader.queueStrip(strip)) return error.CardQueueFull;
     }
 
+    /// Decodes a PNG card image (RGBA/RGB/grayscale/palette), converts to page
+    /// luminance, scans into dots for an attached e-Reader. See
+    /// `EReaderScan.scanPng`; `allocator` owns only temporary image buffers.
+    /// Errors: `ExpectedEReader`, `InvalidPng`, `UnsupportedPng`, `OutOfMemory`,
+    /// `InvalidRegion`, `ImageTooSmall`, `InvalidInkPercent`, `CardQueueFull`.
+    pub fn queueEreaderPng(self: *Core, allocator: std.mem.Allocator, png_bytes: []const u8, options: EReaderScanOptions) !void {
+        if (self.* != .gba) return error.ExpectedEReader;
+        const reader = if (self.gba.bus.reader) |*r| r else return error.ExpectedEReader;
+        const strip = try EReaderScan.scanPng(allocator, png_bytes, options);
+        if (!reader.queueStrip(strip)) return error.CardQueueFull;
+    }
+
     /// Enables or disables a host-attached Game Boy Printer on the serial
     /// link. GB only, else `error.InvalidModel`.
     pub fn setPrinterEnabled(self: *Core, enabled: bool) !void {
@@ -1060,11 +1073,22 @@ test "e-Reader public APIs queue raw cards and scanned luminance images" {
     try std.testing.expectEqualDeep(expected, core.gba.bus.reader.?.cards[1]);
     try std.testing.expectError(error.ImageTooSmall, core.queueEreaderScan(.{ .pixels = &pixels, .width = 16, .height = 16 }, .{}));
 
+    // PNG input goes through the same scanner; test allocator buffers are freed.
+    var rgb: [EReaderScan.dot_width * EReaderScan.dot_height * 3]u8 = undefined;
+    for (pixels, 0..) |v, i| rgb[i * 3 ..][0..3].* = .{ v, v, v };
+    const png_bytes = try Png.encode(a, &rgb, EReaderScan.dot_width, EReaderScan.dot_height, .rgb);
+    defer a.free(png_bytes);
+    try core.queueEreaderPng(a, png_bytes, .{});
+    try std.testing.expectEqual(@as(u8, 3), core.gba.bus.reader.?.queued);
+    try std.testing.expectEqualDeep(expected, core.gba.bus.reader.?.cards[2]);
+    try std.testing.expectError(error.InvalidPng, core.queueEreaderPng(a, "not a png", .{}));
+
     // The API rejects non-e-Reader machines.
     var rom_gb: [512]u8 = @splat(0);
     try initTestCore(core, .gb, &rom_gb);
     try std.testing.expectError(error.ExpectedEReader, core.queueEreaderCard(&card));
     try std.testing.expectError(error.ExpectedEReader, core.queueEreaderScan(.{ .pixels = &pixels, .width = EReaderScan.dot_width, .height = EReaderScan.dot_height }, .{}));
+    try std.testing.expectError(error.ExpectedEReader, core.queueEreaderPng(a, png_bytes, .{}));
 }
 
 test "manual mapper overrides an unknown cartridge header" {

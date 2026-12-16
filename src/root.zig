@@ -105,6 +105,8 @@ pub const Config = @import("features/config.zig").Config;
 pub const Devices = @import("cartridge/devices.zig");
 /// Per-title GBA save and cartridge hardware overrides.
 pub const GbaOverrides = @import("gba/overrides.zig");
+/// Zero-dependency PNG codec for host images (RGBA8 decode, RGB/RGBA encode).
+pub const Png = @import("format/png.zig");
 
 test {
     _ = Multiplayer;
@@ -131,6 +133,7 @@ test {
     _ = Config;
     _ = Devices;
     _ = GbaOverrides;
+    _ = Png;
     _ = @import("tests/devices.zig");
     _ = @import("tests/integration.zig");
     _ = @import("tests/gba_checks.zig");

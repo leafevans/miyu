@@ -205,7 +205,10 @@ pub fn main(init: std.process.Init) !void {
         try core.setRtcTime(rtc_time orelse host_now);
     if (card) |path| {
         const reader = if (core.gba.bus.reader) |*device| device else return error.ExpectedEReader;
-        if (!reader.queueCard(try cwd.readFileAlloc(init.io, path, arena, .limited(5457)))) return error.InvalidCard;
+        const card_data = try cwd.readFileAlloc(init.io, path, arena, .limited(32 * 1024 * 1024));
+        if (miyu.Png.isPng(card_data)) {
+            try core.queueEreaderPng(arena, card_data, .{});
+        } else if (!reader.queueCard(card_data)) return error.InvalidCard;
     }
     var script: ?miyu.Script = null;
     defer if (script) |*s| s.deinit();

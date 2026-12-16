@@ -13,7 +13,7 @@ Miyu is split into a hardware layer, host-facing features and thin command-line 
 | `src/cpu/`, `src/audio.zig` | SM83 and ARM7TDMI interpreters; shared PSG plus GBA FIFO, SOUNDBIAS DAC grid and PCM ring (8,000–192,000 Hz, default 48 kHz). |
 | `src/debugger/`, `src/media/`, `src/script/` | Debugger, ELF symbols, GDB RSP and loopback server; WAV/AVI recorders and optional external-encoder MP4/WebM capture; optional Lua 5.4 host, memory domains, preludes and C shim. |
 | `src/features/` | Stateful host features on `Core`: config, sessions/slots/rewind, cheats and cheat files, cipher tables, input, link/multiplayer, search. |
-| `src/format/`, `src/state.zig` | Patches, save exchange, GBX v1.0 footer; versioned snapshot wire format; RTC battery trailer layouts in `gba/rtc.zig`/`gb/rtc.zig`. |
+| `src/format/`, `src/state.zig` | Patches, save exchange, GBX v1.0 footer, zero-dependency PNG codec; versioned snapshot wire format; RTC battery trailer layouts in `gba/rtc.zig`/`gb/rtc.zig`. |
 | `src/cli/` | Headless argument parsing, cheat preparation, persistence helpers, benchmark/regression/suite runners. |
 | `src/tests/` | Cross-module regression tests that use the public package entry (integration, GBA probes, devices, video, replay). |
 | `vendor/lua/` | Unmodified Lua 5.4.8 sources, linked only by `miyu`, never by `miyu-core`. |

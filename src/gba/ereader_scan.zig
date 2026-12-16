@@ -8,6 +8,7 @@
 //! same path.
 const std = @import("std");
 const dot = @import("dotcode.zig");
+const png = @import("../format/png.zig");
 
 /// One decoded card strip (40 rows of 992 dots).
 pub const Strip = dot.Strip;
@@ -51,9 +52,9 @@ pub const Region = struct {
 };
 
 /// Scanner tuning. `region` defaults to the whole image. `threshold` is the
-/// luminance cut-off: pixels strictly darker are ink. A dot is set when ink
-/// covers at least `ink_percent` percent (1-100) of the cell; 50 is a plain
-/// majority and tolerates antialiasing or a stray flipped pixel.
+/// luminance cutoff: strictly darker pixels are ink. A dot sets when ink covers
+/// ≥`ink_percent` percent (1-100) of the cell; 50 is a plain majority and
+/// tolerates antialiasing or a stray flipped pixel.
 pub const Options = struct {
     region: ?Region = null,
     threshold: u8 = 128,
@@ -68,10 +69,9 @@ pub const Scan = struct {
     ink_dots: u32,
 };
 
-/// Samples `image` into a dot strip. The whole image is used unless `region`
-/// marks a pre-aligned rectangle. The region must be at least 992x40 pixels
-/// so every dot has at least one source sample; larger rectangles are box
-/// filtered by counting ink coverage over the whole cell.
+/// Samples `image` into a dot strip. Uses the whole image unless `region` marks
+/// a pre-aligned rectangle. Region must be ≥992x40 so every dot has ≥1 source
+/// sample; larger rects are box-filtered by ink coverage over the whole cell.
 pub fn scanDots(image: Image, options: Options) Error!Scan {
     try image.validate();
     if (options.ink_percent == 0 or options.ink_percent > 100) return error.InvalidInkPercent;
@@ -108,6 +108,25 @@ pub fn scanDots(image: Image, options: Options) Error!Scan {
 /// Convenience wrapper returning only the decoded strip.
 pub fn scan(image: Image, options: Options) Error!Strip {
     return (try scanDots(image, options)).strip;
+}
+
+/// Decodes a PNG to RGBA, converts it to page luminance, scans it into a dot
+/// strip. Image may be an exact 992x40 strip, an integer upscale, or a wider
+/// card photo with `options.region` selecting the rectified dot block.
+/// `allocator` owns only temporary decode/luminance buffers.
+pub fn scanPng(allocator: std.mem.Allocator, bytes: []const u8, options: Options) !Strip {
+    return (try scanPngDots(allocator, bytes, options)).strip;
+}
+
+/// Like `scanPng`, but also reports the number of ink dots found.
+pub fn scanPngDots(allocator: std.mem.Allocator, bytes: []const u8, options: Options) !Scan {
+    var image = try png.decode(allocator, bytes);
+    defer image.deinit();
+    const count = @as(usize, image.width) * image.height;
+    const luma = try allocator.alloc(u8, count);
+    defer allocator.free(luma);
+    try image.luminance(luma);
+    return scanDots(.{ .pixels = luma, .width = image.width, .height = image.height }, options);
 }
 
 fn countInk(strip: *const Strip) u32 {
@@ -223,4 +242,58 @@ test "strip raw packing round trips full and short scanner bitmaps" {
         try std.testing.expectEqualDeep(strip, again);
         try std.testing.expect(!strip.writeRaw(raw_copy[0..100]));
     }
+}
+
+test "PNG card scan recovers a strip from RGB and scaled RGBA images" {
+    const a = std.testing.allocator;
+    var input: [1308]u8 = undefined;
+    for (&input, 0..) |*b, i| b.* = @truncate(i * 57 + i / 7);
+    var expected: Strip = undefined;
+    expected.load(&input);
+
+    var rgb: [dot_width * dot_height * 3]u8 = undefined;
+    for (0..dot_height) |y| {
+        for (0..dot_width) |x| {
+            const v: u8 = if (expected.get(x, y) != 0) 20 else 235;
+            const i = (y * dot_width + x) * 3;
+            rgb[i] = v;
+            rgb[i + 1] = v;
+            rgb[i + 2] = v;
+        }
+    }
+    const png_bytes = try png.encode(a, &rgb, dot_width, dot_height, .rgb);
+    defer a.free(png_bytes);
+    try std.testing.expectEqualDeep(expected, try scanPng(a, png_bytes, .{}));
+
+    // 2x upscale with a white margin and RGBA input; region selects the dots.
+    const scale = 2;
+    const margin_x = 13;
+    const margin_y = 9;
+    const width = dot_width * scale + 2 * margin_x;
+    const height = dot_height * scale + 2 * margin_y;
+    const rgba = try a.alloc(u8, width * height * 4);
+    defer a.free(rgba);
+    @memset(rgba, 255);
+    for (0..dot_height) |y| {
+        for (0..dot_width) |x| {
+            if (expected.get(x, y) == 0) continue;
+            for (0..scale) |dy| {
+                for (0..scale) |dx| {
+                    const i = ((margin_y + y * scale + dy) * width + margin_x + x * scale + dx) * 4;
+                    rgba[i..][0..4].* = .{ 0, 0, 0, 255 };
+                }
+            }
+        }
+    }
+    const scaled_png = try png.encode(a, rgba, @intCast(width), @intCast(height), .rgba);
+    defer a.free(scaled_png);
+    const got = try scanPngDots(a, scaled_png, .{ .region = .{ .x = margin_x, .y = margin_y, .width = dot_width * scale, .height = dot_height * scale } });
+    try std.testing.expectEqualDeep(expected, got.strip);
+    try std.testing.expect(got.ink_dots > 0);
+
+    // A non-PNG or too-small PNG reports the sniff/scan error instead of panicking.
+    try std.testing.expectError(error.InvalidPng, scanPng(a, "not png", .{}));
+    const tiny = try png.encode(a, &[_]u8{ 0, 0, 0 }, 1, 1, .rgb);
+    defer a.free(tiny);
+    try std.testing.expectError(error.ImageTooSmall, scanPng(a, tiny, .{}));
 }

@@ -25,7 +25,7 @@ CLI 共 **31 个选项**：
 | --- | --- |
 | `--bios FILE` | 从本地固件启动后再计帧。 |
 | `--patch FILE` | 在内存中应用 IPS、UPS 或 BPS（显式参数优先于 sidecar）。 |
-| `--card FILE` | 排入原始预解码 e-Reader 卡片（仅 GBA，≤5457 字节）。 |
+| `--card FILE` | 排入 e-Reader 卡片：原始预解码字节（仅 GBA，≤5457 字节）或已校正的 PNG 卡图（992x40 点阵或整数倍放大）。 |
 | `--mapper TYPE` | 强制 GB 非官方板 mapper 类型（`MapperKind`）。 |
 | `--import-save FILE` | 从 SPS/GSV 导入 GBA 电池字节（不含 RTC/CPU 状态）。 |
 | `--export-save FILE` | 导出 GBA 电池字节为 SPS/GSV；`.xps` 名称按 SPS 写出（无 XPS 编解码）。 |
@@ -66,7 +66,7 @@ CLI 共 **31 个选项**：
 - **Core。** `Core.init(model, rom)` 借用 ROM；`step()` 推进一步，`runFrame()` 推进到下一帧边界。`Frame.pixels` 借用 BGR555（`rgb24(out)` 展开）；画面为 160×144（GB/GBC）、240×160（GBA）或 256×224（SGB，Game Boy 窗口位于 (48, 40)）。`setKeys(mask)` 高有效位依次为 A/B/Select/Start/Right/Left/Up/Down/R/L。`Core.reset(allocator, now)` 保留 ROM、电池/RTC、附件与宿主提供的 GB 设备状态。
 - **音频与录制。** `drainAudio(out)` 按当前采样率输出双声道 `i16`（默认 48 kHz；`setAudioSampleRate` 接受 8,000–192,000 Hz）。GBA PSG/FIFO 在 SOUNDBIAS 相关的内部 DAC 网格（32.768–262.144 kHz）上混合并重采样。`WavRecorder`/`AviRecorder` 写出 WAV 与未压缩 24-bit BGR、60 fps AVI；`MovieRecorder` 把 RGB24/PCM 流式写入临时 raw 文件，再把编码交给外部编码器（`ffmpeg` 或 `MIYU_ENCODER`），不把编解码库链入核心：`--mp4` 用 H.264/AAC（默认 `veryfast`/CRF `18`/192 kbps），`--webm` 用 VP9/Opus（默认 CRF `32`/`cpu-used 2`/128 kbps）。CLI `--wav`/`--avi`/`--mp4`/`--webm` 驱动它们；`--mp4` 与 `--webm` 彼此不能同用，也不能与 `--wav`/`--avi` 同用。
 - **传感器、RTC 与存档。** `setTilt(x, y)`/`setTiltNormalized(x, y)` 驱动 GBA 12 位倾斜或 GB/MBC7 16 位读数；`setGyro(rate)`/`setSolar(level)` 仅 GBA；`rumble()` 返回电机状态。`setRtcTime(unix)`、`setRtcUtcOffsetMinutes` 控制 GBA RTC；`setRtcHostClock` 可为 GBA 或 MBC3 RTC 卡带提供可选的宿主墙钟（宿主本地；MBC3 在锁存、寄存器写入和存档时结算经过的宿主秒数，并尊重 halt；传 null 恢复确定性模拟计时）。MBC3 读取始终返回锁存后的可见寄存器组，后台实时计数器继续走时；寄存器写入同时更新两者。`Core.init` 保持 2000-01-01，CLI 默认用宿主墙钟初始化 GBA RTC。`saveSize()`/`writeSave(out, now)`/`loadSave(data, now)` 使用原始电池字节加标准 16 字节 GBA 或 48 字节 GB MBC3 尾数据；`batterySize()`/`readBattery()`/`writeBattery()` 处理原始电池字节；`setSaveKind` 选择 GBA 芯片。
-- **外设与配色。** `attachBattleChipGate`/`detachBattleChipGate` 与 `attachGameBoyPlayer`/`detachGameBoyPlayer` 覆盖 GBA 串行设备（`setGbpDetection`/硬件 `0x40` 开启 Logo 检测，`0x20` 强制挂载）。e-Reader 使用 `queueEreaderCard`/`queueEreaderScan`；GB 相机、MBC7 倾斜与打印机使用 `setCameraImage`、`setTilt`、`setPrinterEnabled`/`printerPages`/`printerPixel`。`setDmgPalette`/`setDmgColors`、48 个预设（`GbColorPresets`）与 `Core.setSgbBorder(bool)` 控制显示。
+- **外设与配色。** `attachBattleChipGate`/`detachBattleChipGate` 与 `attachGameBoyPlayer`/`detachGameBoyPlayer` 覆盖 GBA 串行设备（`setGbpDetection`/硬件 `0x40` 开启 Logo 检测，`0x20` 强制挂载）。e-Reader 使用 `queueEreaderCard`/`queueEreaderScan`/`queueEreaderPng`；`Png` 可解码非隔行 8-bit 灰度/RGB/调色板/灰度+Alpha/RGBA PNG 为 RGBA8，并可编码 zlib 压缩的 RGB/RGBA PNG（根导出）。GB 相机、MBC7 倾斜与打印机使用 `setCameraImage`、`setTilt`、`setPrinterEnabled`/`printerPages`/`printerPixel`。`setDmgPalette`/`setDmgColors`、48 个预设（`GbColorPresets`）与 `Core.setSgbBorder(bool)` 控制显示。
 - **作弊与钩子。** `CheatFiles` 将 `.cheats`、libretro `.cht` 与 EZ Flash CHT 解析为命名 `Library`（`.text`/`.libretro`/`.ezflash`）；`Cheats` 是执行引擎。`--cheats` 合并启用集合（GBA 与 GB/GBC/SGB），在 `Core.init` 前对 ROM 副本应用 GBA 静态 ROM 补丁与 GB Game Genie 类补丁，保守跳过依赖运行时的条件体。原生 PC 命中码（CodeBreaker 类型 1、GameShark `0xF`、PARv3 `0xC4`）与 `!hook START[-END]`/`.cht` `cheatN_hook` 使用宿主步进钩子（`Core.StepHook`/`setStepHook`；合并后最多 8 段），仅当 PC 命中时应用。EZ Flash CHT 段名从 GBK/CP936 转 UTF-8。仅运行时才能判定的条件 ROM 补丁仍待实现。
 - **配置、调试器、搜索、Lua。** `Config.parse`/`applyGba`/`applyGb` 支撑 `--config`（GB 接受修订型号；GBA `hardware` 含 `0x20`/`0x40`；数值 `MBC1M` 仅检测）。`Debugger` 提供 32 个断点、16 个 CPU watchpoint、条件、访问日志、`next`/`finish`、启发式栈、ARM/Thumb/SM83 反汇编、ELF32/ELF64/`.sym` 符号；`Gdb.Server`（`--gdb`）增加回环 RSP、target XML、二进制 `X`、`Z0`–`Z4`、`watch`/`rwatch`/`awatch`、`vCont`、memory map、no-ack 与 Ctrl-C。`Search` 支持字节/半字/字及变化/增大/减小筛选（仅库内；GB 扫描经总线）。`Script` 托管 Lua 5.4.8（`-Dlua=false` stub）：`emu` 内存/状态/存档 API 与标志（`saveStateBuffer` 默认 `ALL`；`loadStateBuffer` 默认 `29`，保留电池/存档类型/RTC）、回调（`start` → `keysRead` → `rumble` → `savedataUpdated` → `frame`/`on_frame`；`reset`）、`storage` bucket 与兄弟 `require`。
 
@@ -97,7 +97,7 @@ CLI 共 **31 个选项**：
 | 作弊码文件 | `.cheats`、libretro `.cht`、EZ Flash CHT；GB 格式自动识别；GBK 名称转换；静态补丁、原生 PC 命中钩子、sidecar `.cheats`。 |
 | ROM 补丁 | 经 `--patch` 或 sidecar 应用 IPS、UPS（可逆）、BPS；GBA 静态补丁也可经 `--cheats`；无仅运行时条件补丁。 |
 | 压缩包 / 截图 / 视频 | 无压缩包、PNG 截图/状态或 `.mvl`；CLI 输出 PPM/WAV/AVI，以及经外部 H.264/AAC 或 VP9/Opus 编码器的可选 MP4/WebM。 |
-| e-Reader | 原始卡（`--card`，8 种大小）、`queueEreaderCard`、亮度扫描 `queueEreaderScan`/`EReaderScan`；无 PNG 解码器。 |
+| e-Reader | 原始卡（`--card`，8 种大小）、PNG 卡图扫描（`--card` 或 `queueEreaderPng`；已校正 992x40 网格，可传 `region`）、亮度扫描 `queueEreaderScan`/`EReaderScan` 与 `Png` 编解码；无自动透视/旋转校正或 PNG 卡图写出。 |
 | GBX | v1.0 尾数据读取（mapper id、标志、大端 ROM/RAM 大小、mapper 变量）；CLI 去尾并应用覆盖；无写入器；未知 id 回退卡带头检测。 |
 
 **策略：** Miyu 原生：`MIYU` v37、`MSL1`、`MYM1`。共享：原始电池存档、16/48 字节 RTC 尾数据、`.cheats`/`.cht`/EZ Flash CHT、override INI、Lua 子集。未列出的不支持项视为范围外；行中光栅未建模；无线/RFU 无传输。
