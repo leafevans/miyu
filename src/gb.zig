@@ -1039,13 +1039,27 @@ pub fn step(self: *Self, cpu: *Cpu) !u8 {
 /// Advances timer, serial, DMA and PPU by `cycles` CPU T-cycles. At CGB double
 /// speed the dot count advances half as fast, with the remainder in `half_dot`.
 pub fn tick(self: *Self, cycles: u8) void {
-    const old_div = self.timer.divider;
-    const total = @as(u16, cycles) + self.half_dot;
-    const dots: u8 = @intCast(total >> self.speed());
-    self.half_dot = @truncate(total & self.speed());
-    self.serial.tick(self, cycles);
-    self.timer.tick(self, cycles);
-    self.tickBase(dots, old_div, cycles);
+    // Split the bus advance at the next DIV falling edge. Without the split the
+    // timer processed the whole instruction before the audio/PPU edge callback,
+    // so a reload landing on that edge was observed out of order. Each segment
+    // is <= one instruction and at most one edge exists per segment (the
+    // shortest DIV period is 8192 T-cycles).
+    var remaining: u8 = cycles;
+    var old_div = self.timer.divider;
+    while (remaining != 0) {
+        const speed_bit = self.speed();
+        const period: u16 = @as(u16, 0x2000) << speed_bit;
+        const to_edge: u16 = period - (self.timer.divider & (period - 1));
+        const part: u8 = @intCast(@min(@as(u16, remaining), to_edge));
+        const total = @as(u16, part) + self.half_dot;
+        const dots: u8 = @intCast(total >> speed_bit);
+        self.half_dot = @truncate(total & speed_bit);
+        self.serial.tick(self, part);
+        self.timer.tick(self, part);
+        self.tickBase(dots, old_div, part);
+        old_div = self.timer.divider;
+        remaining -= part;
+    }
 }
 
 fn updateSgbPcm(self: *Self, dots: u8) void {
