@@ -282,5 +282,7 @@ test "local cable: GBA multiplayer busy, player IDs, receive slots and IRQ" {
         try expect(0x80, bus.read16(0x04000202) & 0x80);
     }
     link.disconnect();
-    try expect(0, x.read32(0x04000120));
+    // Multi-mode slots retain last received words after cable detach,
+    // mirroring the persistent SIOMULTI registers.
+    try expect(0x56781234, x.read32(0x04000120));
 }

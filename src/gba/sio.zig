@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 //! GBA serial port: normal 8/32-bit, multi-player and UART modes in SIOCNT at
 //! 0x04000120..0x0400012B, GPIO/RCNT pins and JoyBus dispatch. With no cable,
-//! normal transfers shift in ones; the host injects UART frames and drains
-//! completed ones.
+//! normal and multi-player transfers still complete through a dummy partner
+//! that shifts in zeroes; the host injects UART frames and drains completed
+//! ones.
 const std = @import("std");
 const Self = @This();
 const BattleChip = @import("battlechip.zig").BattleChip;
@@ -11,6 +12,8 @@ const GameBoyPlayer = @import("gameboyplayer.zig").GameBoyPlayer;
 const uart_baud = [4]u32{ 9600, 38400, 57600, 115200 };
 // Multi-mode transfer cycles for one connected device, indexed by baud.
 const multi_cycles = [4]u16{ 63427, 16241, 10998, 5755 };
+// Multi-mode transfer cycles with no connected device, indexed by baud.
+const multi_dummy_cycles = [4]u16{ 31976, 8378, 5750, 3140 };
 
 /// True while a local multiplayer cable owns this port; multi-mode reads and
 /// writes then go through the cable scheduler.
@@ -20,7 +23,7 @@ battlechip: ?BattleChip = null,
 /// Optional Game Boy Player normal-32 serial device.
 gbp: ?GameBoyPlayer = null,
 /// One received byte per player slot in multi mode.
-multi: [8]u8 = @splat(0xff),
+multi: [8]u8 = @splat(0),
 /// SIODATA32, the 32-bit normal-mode shift register.
 data: [4]u8 = @splat(0),
 /// SIODATA8 send word; multi mode sends both bytes.
@@ -160,7 +163,7 @@ fn pins(self: *const Self) u8 {
 
 /// Returns the serial register byte at `offset` (IO 0x0120..0x0158). UART reads
 /// pop queued frames from SIODATA8 and clear overrun; normal transfers with no
-/// cable report SI high.
+/// cable report SI high, and multi-mode slots read the last received words.
 pub fn read(self: *Self, offset: u16) u8 {
     if (self.gateActive()) {
         if (offset >= 0x120 and offset <= 0x127) return self.multi[offset - 0x120];
@@ -171,6 +174,7 @@ pub fn read(self: *Self, offset: u16) u8 {
         if (self.mode() == .multi and offset >= 0x120 and offset <= 0x127) return self.multi[offset - 0x120];
         if (offset == 0x128 and self.mode() != .uart) return self.control;
     }
+    if (self.mode() == .multi and offset >= 0x120 and offset <= 0x127) return self.multi[offset - 0x120];
     return switch (offset) {
         0x120...0x123 => if (self.mode() == .normal32) self.data[offset - 0x120] else 0,
         0x128 => self.control | switch (self.mode()) {
@@ -259,20 +263,35 @@ pub fn write(self: *Self, offset: u16, v: u8) void {
 }
 
 fn updateClock(self: *Self) void {
-    // Normal mode needs the internal clock and the start bit before it counts.
+    // A started normal transfer always completes: the internal clock uses
+    // 256/2048-cycle timing from the speed bit, the external clock uses the
+    // slower dummy 256 kHz timing. Unconnected multi transfers complete via a
+    // dummy master after the baud-dependent no-device delay.
     self.remaining = 0;
-    if (self.rcnt & 0x80 != 0 or self.control & 0x81 != 0x81) return;
-    const bits: u16 = switch (self.mode()) {
-        .normal8 => 8,
-        .normal32 => 32,
-        .multi, .uart => return,
-    };
-    const clocks_per_bit: u16 = if (self.control & 2 != 0) 8 else 64;
-    self.remaining = bits * clocks_per_bit;
+    if (self.rcnt & 0x80 != 0 or self.control & 0x80 == 0) return;
+    switch (self.mode()) {
+        .normal8, .normal32 => {
+            // A linked normal transfer is owned by the cable scheduler and
+            // still only counts with the internal clock selected.
+            if (self.linked and self.control & 1 == 0) return;
+            const bits: u16 = if (self.mode() == .normal8) 8 else 32;
+            // The 2 MHz speed bit only applies with the internal clock; an
+            // external clock always uses the 256 kHz dummy rate.
+            const clocks_per_bit: u16 = if (self.control & 3 == 3) 8 else 64;
+            self.remaining = bits * clocks_per_bit;
+        },
+        .multi => {
+            // Gate and linked multi transfers are scheduled by their owners.
+            if (self.linked or self.gateActive()) return;
+            self.multi = @splat(0xff);
+            self.remaining = multi_dummy_cycles[self.control & 3];
+        },
+        .uart => {},
+    }
 }
 
 /// Advances the serial clock by `cycles`; returns whether the completion IRQ
-/// should fire. Normal transfers finish once and shift in ones (no cable).
+/// should fire. Unconnected transfers finish once with zero data.
 pub fn tick(self: *Self, cycles: u8) bool {
     if (self.remaining == 0) return false;
     const elapsed = self.remaining;
@@ -306,12 +325,18 @@ pub fn tick(self: *Self, cycles: u8) bool {
         return self.config & 0x40 != 0;
     }
 
+    if (self.mode() == .multi) {
+        self.control &= ~@as(u8, 0x80);
+        self.multi = @splat(0);
+        return self.config & 0x40 != 0;
+    }
+
     self.control &= ~@as(u8, 0x80);
-    // Unconnected SI shifts in ones.
+    // An unconnected partner shifts in zeroes, at either width.
     if (self.mode() == .normal32) {
-        self.data = @splat(0xff);
+        self.data = @splat(0);
     } else {
-        self.send[0] = 0xff;
+        self.send[0] = 0;
     }
     return self.config & 0x40 != 0;
 }
@@ -337,7 +362,7 @@ test "serial register masks and disconnected pins" {
     try std.testing.expectEqual(0x38, sio.read(0x158));
 }
 
-test "normal internal clocks finish exactly once at both widths and rates" {
+test "normal transfers finish exactly once at both widths and rates" {
     for ([_]u8{ 0, 0, 0x10, 0x10 }, [_]u8{ 1, 3, 1, 3 }, [_]u16{ 512, 64, 2048, 256 }) |width, clock, cycles| {
         var sio: Self = .{};
         sio.write(0x135, 0);
@@ -347,27 +372,51 @@ test "normal internal clocks finish exactly once at both widths and rates" {
         try std.testing.expect(sio.read(0x128) & 0x80 != 0);
         try std.testing.expect(sio.tick(1));
         try std.testing.expect(sio.read(0x128) & 0x80 == 0);
-        try std.testing.expectEqual(0xff, sio.read(if (width == 0) 0x12a else 0x123));
+        try std.testing.expectEqual(0x00, sio.read(if (width == 0) 0x12a else 0x123));
         try std.testing.expect(!sio.tick(255));
     }
 }
 
-test "unclocked transfers wait, clearing start cancels, IRQ is optional" {
+test "external clock transfers finish, clearing start cancels and IRQ is optional" {
     var sio: Self = .{};
     sio.write(0x135, 0);
     sio.write(0x129, 0x40);
     sio.write(0x128, 0x82);
-    try std.testing.expect(!sio.tick(255));
-    try std.testing.expect(sio.read(0x128) & 0x80 != 0);
+    try std.testing.expectEqual(@as(u16, 512), sio.remaining);
+    for (1..512) |_| try std.testing.expect(!sio.tick(1));
+    try std.testing.expect(sio.tick(1));
+    try std.testing.expect(sio.read(0x128) & 0x80 == 0);
+    try std.testing.expectEqual(0, sio.read(0x12a));
     sio.write(0x128, 0x83);
+    try std.testing.expectEqual(@as(u16, 64), sio.remaining);
     try std.testing.expect(!sio.tick(32));
     sio.write(0x128, 3);
     try std.testing.expect(!sio.tick(64));
+    try std.testing.expectEqual(@as(u16, 0), sio.remaining);
     try std.testing.expectEqual(0, sio.read(0x12a));
     sio.write(0x129, 0);
     sio.write(0x128, 0x83);
     try std.testing.expect(!sio.tick(100));
-    try std.testing.expectEqual(0xff, sio.read(0x12a));
+    try std.testing.expect(sio.read(0x128) & 0x80 == 0);
+    try std.testing.expectEqual(0, sio.read(0x12a));
+}
+
+test "unconnected multi transfers finish with zero words after the dummy delay" {
+    var sio: Self = .{};
+    sio.write(0x135, 0);
+    sio.write(0x129, 0x60); // multi mode, SIO IRQ enabled
+    try std.testing.expect(sio.read(0x128) & 0x0c == 0x0c);
+    sio.write(0x128, 0x80); // baud 0, master start
+    try std.testing.expectEqual(@as(u16, 31976), sio.remaining);
+    try std.testing.expectEqual(@as(u8, 0xff), sio.read(0x120));
+    var fired = false;
+    while (sio.remaining != 0) fired = sio.tick(255);
+    try std.testing.expect(fired);
+    try std.testing.expect(sio.read(0x128) & 0x80 == 0);
+    for (0x120..0x128) |offset| try std.testing.expectEqual(@as(u8, 0), sio.read(@intCast(offset)));
+    // Baud index 1 selects the shorter no-device delay.
+    sio.write(0x128, 0x81);
+    try std.testing.expectEqual(@as(u16, 8378), sio.remaining);
 }
 
 test "UART timed FIFO transmit and receive interrupts" {

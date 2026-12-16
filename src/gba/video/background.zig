@@ -146,7 +146,6 @@ inline fn tagged(bus: anytype, comptime eight: bool, index: usize) u16 {
 inline fn emitTile(
     comptime over: bool,
     comptime eight: bool,
-    comptime direct: bool,
     bus: anytype,
     out: *[240]u16,
     prio: ?*[240]u8,
@@ -162,10 +161,12 @@ inline fn emitTile(
         const at = x + i;
         if (over and out[at] & 0x8000 != 0) continue;
         const px = if (flip) 7 - (px0 + i) else px0 + i;
+        // Tile rows are linear VRAM offsets; callers reject rows starting at
+        // or past 0x10000 (char-data limit), matching the renderer.
         const index = if (eight)
-            (if (direct) bus.vram[start + px] else bus.vram[(start + px) & 0xffff])
+            bus.vram[start + px]
         else
-            palette + cache.nibble(if (direct) bus.vram[start + (px >> 1)] else bus.vram[(start + (px >> 1)) & 0xffff], px);
+            palette + cache.nibble(bus.vram[start + (px >> 1)], px);
         const value = tagged(bus, eight, index);
         if (over) {
             if (value & 0x8000 != 0) {
@@ -179,7 +180,6 @@ inline fn emitTile(
 inline fn emitRow(
     comptime over: bool,
     comptime eight: bool,
-    comptime direct: bool,
     bus: anytype,
     out: *[240]u16,
     prio: ?*[240]u8,
@@ -192,9 +192,9 @@ inline fn emitRow(
     palette: usize,
 ) void {
     if (flip) {
-        emitTile(over, eight, direct, bus, out, prio, priority, x, n, px0, true, start, palette);
+        emitTile(over, eight, bus, out, prio, priority, x, n, px0, true, start, palette);
     } else {
-        emitTile(over, eight, direct, bus, out, prio, priority, x, n, px0, false, start, palette);
+        emitTile(over, eight, bus, out, prio, priority, x, n, px0, false, start, palette);
     }
 }
 
@@ -215,7 +215,10 @@ fn rasterTextRow(comptime over: bool, bus: anytype, mode: u8, bg: usize, y: usiz
     var u: usize = half(&bus.io, 0x10 + bg * 4);
     while (x < 240) {
         const block = ((u >> 8) & wide) + v_block;
-        const screen = (screen_base + block) & 31;
+        // Screen blocks stay contiguous past the 32-block index: a 64x64 map
+        // near the end of the 64 KiB map area reads into VRAM's upper 32 KiB
+        // instead of wrapping back to block zero.
+        const screen = screen_base + block;
         const entry: usize = half(&bus.vram, screen * 2048 + (row_base + ((u >> 3) & 31)) * 2);
         const flip = entry & 0x400 != 0;
         const py = y_base ^ (if (entry & 0x800 != 0) @as(usize, 7) else 0);
@@ -225,17 +228,19 @@ fn rasterTextRow(comptime over: bool, bus: anytype, mode: u8, bg: usize, y: usiz
         if (eight) {
             const start = char_base + tile * 64 + py * 8;
             if (start + 8 <= 0x10000) {
-                emitRow(over, true, true, bus, out, prio, priority, x, n, px0, flip, start, 0);
-            } else {
-                emitRow(over, true, false, bus, out, prio, priority, x, n, px0, flip, start, 0);
+                emitRow(over, true, bus, out, prio, priority, x, n, px0, flip, start, 0);
+            } else if (!over) {
+                // Past the 64 KiB char area the tile is transparent; the
+                // non-overlay pass must still clear its pixels.
+                @memset(out[x..][0..n], 0);
             }
         } else {
             const start = char_base + tile * 32 + py * 4;
             const palette = (entry >> 12) * 16;
             if (start + 4 <= 0x10000) {
-                emitRow(over, false, true, bus, out, prio, priority, x, n, px0, flip, start, palette);
-            } else {
-                emitRow(over, false, false, bus, out, prio, priority, x, n, px0, flip, start, palette);
+                emitRow(over, false, bus, out, prio, priority, x, n, px0, flip, start, palette);
+            } else if (!over) {
+                @memset(out[x..][0..n], 0);
             }
         }
         x += n;
@@ -244,16 +249,16 @@ fn rasterTextRow(comptime over: bool, bus: anytype, mode: u8, bg: usize, y: usiz
     return true;
 }
 
-/// Renders one scanline of a text background into `out`, tagging opaque pixels
-/// with 0x8000. Returns false for non-text layers and mosaic layers, leaving
-/// `out` untouched; the caller then falls back to `sample`.
+/// Renders one text-bg scanline into `out`, tagging opaque pixels with 0x8000.
+/// Returns false for non-text/mosaic layers (leaving `out` untouched); caller
+/// falls back to `sample`.
 pub fn textRow(bus: anytype, mode: u8, bg: usize, y: usize, out: *[240]u16) bool {
     return rasterTextRow(false, bus, mode, bg, y, out, null, 0);
 }
 
-/// Renders a text layer over pixels that are still transparent in `out`.
-/// Opaque pixels receive their layer priority; covered pixels are skipped
-/// before the tile palette lookup.
+/// Renders a text layer over pixels still transparent in `out`. Opaque pixels
+/// get their layer priority; covered pixels are skipped before the tile palette
+/// lookup.
 pub fn textRowOver(bus: anytype, mode: u8, bg: usize, y: usize, out: *[240]u16, prio: *[240]u8, priority: u2) bool {
     return rasterTextRow(true, bus, mode, bg, y, out, prio, priority);
 }
@@ -261,20 +266,23 @@ pub fn textRowOver(bus: anytype, mode: u8, bg: usize, y: usize, out: *[240]u16, 
 fn text(bus: anytype, bg: usize, cnt: usize, x: usize, y: usize) ?u16 {
     const u = x + half(&bus.io, 0x10 + bg * 4);
     const v = y + half(&bus.io, 0x12 + bg * 4);
-    // Screen blocks hold 32x32 entries; a 512-pixel-wide or -tall map selects
-    // an extra block per axis.
+    // Screen blocks hold 32x32 entries; a 512px-wide/-tall map adds one block per axis.
     const wide = (cnt >> 14) & 1;
     const tall = cnt >> 15;
     const block = ((u >> 8) & wide) + ((v >> 8) & tall) * (1 + wide);
     const screen = ((cnt >> 8) & 31) + block;
     const offset = ((v >> 3) & 31) * 32 + ((u >> 3) & 31);
-    const entry: usize = half(&bus.vram, (screen & 31) * 2048 + offset * 2);
+    const entry: usize = half(&bus.vram, screen * 2048 + offset * 2);
     const px = (u & 7) ^ (if (entry & 0x400 != 0) @as(usize, 7) else 0);
     const py = (v & 7) ^ (if (entry & 0x800 != 0) @as(usize, 7) else 0);
     const base = ((cnt >> 2) & 3) * 0x4000;
     const pixel = (entry & 0x3ff) * 64 + py * 8 + px;
-    if (cnt & 0x80 != 0) return indexed(bus, bus.vram[(base + pixel) & 0xffff]);
-    const pair = bus.vram[(base + pixel / 2) & 0xffff];
+    if (cnt & 0x80 != 0) {
+        if (base + pixel >= 0x10000) return null;
+        return indexed(bus, bus.vram[base + pixel]);
+    }
+    if (base + pixel / 2 >= 0x10000) return null;
+    const pair = bus.vram[base + pixel / 2];
     const nibble = cache.nibble(pair, px);
     if (nibble == 0) return null;
     return indexed(bus, (entry >> 12) * 16 + nibble);
@@ -286,7 +294,9 @@ fn affine(bus: anytype, cnt: usize, x: usize, y: usize) ?u16 {
     const u = x & (size - 1);
     const v = y & (size - 1);
     const screen = ((cnt >> 8) & 31) * 2048;
-    const tile: usize = bus.vram[(screen + (v / 8) * (size / 8) + u / 8) & 0xffff];
+    // Affine maps are linear too: a map near the top of the 64 KiB map area may
+    // extend into remaining VRAM instead of wrapping.
+    const tile: usize = bus.vram[screen + (v / 8) * (size / 8) + u / 8];
     const base = ((cnt >> 2) & 3) * 0x4000;
     return indexed(bus, bus.vram[base + tile * 64 + (v & 7) * 8 + (u & 7)]);
 }
@@ -301,8 +311,8 @@ fn bitmap(bus: anytype, mode: u8, x: usize, y: usize) ?u16 {
     return half(&bus.vram, page + p * 2) & 0x7fff;
 }
 
-// VRAM is byte-addressed, so bitmap rows may start at an odd byte offset; the
-// vector path loads 16 bytes at a time and masks the BGR555 palette bit.
+// VRAM is byte-addressed, so bitmap rows may start at an odd byte; the vector
+// path loads 16 bytes at a time and masks off the BGR555 palette bit.
 fn copyPixels(dst: []u16, bytes: []const u8) void {
     const Lanes = @Vector(8, u16);
     var i: usize = 0;
@@ -323,14 +333,13 @@ test "unaligned bitmap spans preserve little endian colors and scalar tails" {
     for (out, 0..) |pixel, i| try std.testing.expectEqual(half(&bytes, 1 + i * 2) & 0x7fff, pixel);
 }
 
-/// Copies an unrotated bitmap line straight into `row` and reports whether the
-/// fast path applied.
+/// Copies an unrotated bitmap line into `row`, reporting whether the fast path
+/// applied.
 ///
-/// Requires BG2 to be enabled by the caller, an X origin of zero, no BG2
-/// mosaic, PA = 1.0 and PC = 0, so every source pixel on the line comes from
-/// one VRAM row. Mode 5 pixels past 160 and rows outside the bitmap use
-/// `backdrop`. Returns false for a scaled, rotated or horizontally scrolled
-/// transform, leaving `row` untouched.
+/// Requires: BG2 enabled by caller, X origin 0, no BG2 mosaic, PA = 1.0, PC = 0,
+/// so each source pixel comes from one VRAM row. Mode 5 pixels past 160 and
+/// rows outside the bitmap use `backdrop`. Returns false for scaled, rotated,
+/// or horizontally scrolled transforms, leaving `row` untouched.
 pub fn bitmapRow(bus: anytype, mode: u8, row: *[240]u16, backdrop: u16) bool {
     const origin = bus.affine.origin[0];
     if (origin[0] != 0 or bus.io[12] & 0x40 != 0 or half(&bus.io, 0x20) != 256 or half(&bus.io, 0x24) != 0) return false;
@@ -351,15 +360,14 @@ pub fn bitmapRow(bus: anytype, mode: u8, row: *[240]u16, backdrop: u16) bool {
     return true;
 }
 
-/// Samples background `bg` at screen pixel (`x`, `y`) and returns its BGR555
-/// color, or null where the background is transparent.
+/// Samples background `bg` at screen pixel (`x`, `y`); returns its BGR555 color,
+/// or null where the background is transparent.
 ///
-/// `mode` is the DISPCNT display mode; the caller must pass a background that
-/// the mode implements: BG0-3 in mode 0, BG0-1 text or BG2-3 affine in modes
-/// 1-2, and BG2 in modes 3-5. Horizontal mosaic applies to every layer;
-/// vertical mosaic applies to text layers here and to affine layers through the
-/// latched origin in `Affine.scanline`. For affine layers `y` is ignored: the
-/// line origin already selected the row.
+/// `mode` is DISPCNT display mode; caller must pass a background the mode
+/// implements: BG0-3 in mode 0, BG0-1 text or BG2-3 affine in modes 1-2, BG2
+/// in modes 3-5. Horizontal mosaic hits every layer; vertical mosaic hits text
+/// layers here and affine layers via the latched origin in `Affine.scanline`.
+/// For affine layers `y` is ignored: the line origin already picked the row.
 pub fn sample(bus: anytype, mode: u8, bg: usize, x: usize, y: usize) ?u16 {
     const cnt: usize = half(&bus.io, 8 + bg * 2);
     var sx = x;
@@ -376,8 +384,8 @@ pub fn sample(bus: anytype, mode: u8, bg: usize, x: usize, y: usize) ?u16 {
     const origin = bus.affine.origin[bg - 2];
     const fx = origin[0] + col * signed(&bus.io, r);
     const fy = origin[1] + col * signed(&bus.io, r + 4);
-    // Bitcasting to unsigned turns negative references into huge coordinates:
-    // bitmap bounds checks reject them, while affine wrapping masks them back.
+    // Bitcasting to unsigned turns negative refs into huge coordinates: bitmap
+    // bounds checks reject them; affine wrapping masks them back.
     const u = @as(u32, @bitCast(fx)) >> 8;
     const v = @as(u32, @bitCast(fy)) >> 8;
     return if (mode < 3) affine(bus, cnt, u, v) else bitmap(bus, mode, u, v);
@@ -435,6 +443,83 @@ test "text scroll selects fourth screen block, flips and uses a 4bpp bank" {
     b.palette[0x35 * 2] = 42;
     try expect(42, sample(&b, 0, 3, 1, 1));
     try expect(null, sample(&b, 0, 3, 2, 1));
+}
+
+test "text maps past screen block 31 read linear VRAM instead of wrapping" {
+    var b: Bus = .{};
+    // BG0: 64x64 text map at screen base 31, 4bpp, char base 0.
+    const cnt: u16 = (3 << 14) | (31 << 8);
+    b.io[8] = @truncate(cnt);
+    b.io[9] = @truncate(cnt >> 8);
+    // HScroll 256 maps x=0 to u=256, y=256 to v=256.
+    b.io[0x10] = 0;
+    b.io[0x11] = 1;
+    // 4th block of the 64x64 map: u=256, v=256 -> screen block 34,
+    // offset 34 * 2048 = 0x11000 in VRAM upper 32 KiB.
+    b.vram[0x11000] = 1; // tile 1, palette bank 0
+    b.vram[1 * 32] = 0x11; // tile 1, row 0: palette index 1
+    b.palette[1 * 2] = 42;
+    // Old wrap at block 3 would fetch tile 2 (different color).
+    b.vram[3 * 2048] = 2;
+    b.vram[2 * 32] = 0x22;
+    b.palette[2 * 2] = 77;
+    try expect(42, sample(&b, 0, 0, 0, 256));
+    var row: [240]u16 = undefined;
+    try std.testing.expect(textRow(&b, 0, 0, 256, &row));
+    try expect(42, row[0] & 0x7fff);
+}
+
+test "text tiles beyond the 64 KiB character area are transparent" {
+    var b: Bus = .{};
+    // 4bpp, char base 3, screen base 0. Tile 700 starts at 0x15780.
+    b.io[8] = 3 << 2;
+    b.vram[0] = 0xbc;
+    b.vram[1] = 0x02;
+    b.vram[0x5780] = 0x11; // would be fetched by removed 16-bit wrap
+    b.palette[1 * 2] = 55;
+    try expect(null, sample(&b, 0, 0, 0, 0));
+    var row: [240]u16 = undefined;
+    try std.testing.expect(textRow(&b, 0, 0, 0, &row));
+    try expect(0, row[0] & 0x8000);
+
+    // 8bpp: tile 300 starts at 0x10b00; wrapped low addr would hit 0xb00.
+    var e: Bus = .{};
+    const cnt: u16 = (1 << 7) | (3 << 2);
+    e.io[8] = @truncate(cnt);
+    e.io[9] = @truncate(cnt >> 8);
+    e.vram[0] = 0x2c;
+    e.vram[1] = 0x01;
+    e.vram[0xb00] = 1;
+    e.palette[1 * 2] = 66;
+    try expect(null, sample(&e, 0, 0, 0, 0));
+    // Tile 255 ends at 0x10000, stays visible; row 0 at 0xffc0.
+    e.vram[0] = 0xff;
+    e.vram[1] = 0x00;
+    e.vram[0xffc0] = 1;
+    try expect(66, sample(&e, 0, 0, 0, 0));
+
+    // 4bpp boundary: tile 511 row 7 ends exactly at 0x10000, visible.
+    var f: Bus = .{};
+    f.io[8] = 3 << 2;
+    f.vram[0] = 0xff;
+    f.vram[1] = 0x01;
+    f.vram[0xfffc] = 0x01;
+    f.palette[1 * 2] = 88;
+    try expect(88, sample(&f, 0, 0, 0, 7));
+}
+
+test "affine maps extending past 64 KiB stay linear" {
+    var b: Bus = .{};
+    // BG2 affine: 1024x1024 (size 3), screen base 31, char base 0.
+    const cnt: u16 = (3 << 14) | (31 << 8);
+    // v = 136, u = 0 -> map byte offset 0x10080.
+    b.vram[0x10080] = 1;
+    b.vram[1 * 64 + 0] = 1; // tile 1, row 0, pixel 0 -> index 1
+    b.palette[1 * 2] = 91;
+    try expect(91, affine(&b, cnt, 0, 136));
+    // The old wrap would have read byte 0x0080 instead.
+    b.vram[0x80] = 2; // map entry tile 2, whose row 0 also starts at 0x80
+    try expect(91, affine(&b, cnt, 0, 136));
 }
 
 test "8bpp text snaps to mosaic before scroll and ignores palette bank" {
