@@ -31,12 +31,13 @@ pub const Rtc = struct {
     // low byte and the day-high byte with carry/halt flags.
     const write_masks = [5]u8{ 63, 63, 31, 255, 193 };
 
-    /// Handles an MBC3 latch-register write. A 0-to-1 write latches a snapshot;
-    /// writing 0 releases it so later reads return the running RTC again.
+    /// MBC3 latch state machine: write 1 to snapshot the live registers,
+    /// write 0 to release. Other/repeated writes are ignored, so the first
+    /// 1 after reset latches without a prior 0.
     pub fn latchWrite(self: *Rtc, v: u8) void {
-        if (v == 0) {
+        if (self.latched and v == 0) {
             self.latched = false;
-        } else if (v == 1 and self.latch_cmd == 0) {
+        } else if (!self.latched and v == 1) {
             self.snapshot = self.regs;
             self.latched = true;
         }
@@ -151,6 +152,31 @@ fn trailerBytes(live: [5]u8, latched: [5]u8, unix_time: u64) [trailer_size]u8 {
     for (latched, 0..) |v, i| putU32(&out, 20 + i * 4, v);
     std.mem.writeInt(u64, out[40..48], unix_time, .little);
     return out;
+}
+
+test "MBC3 latch uses latched state, ignores other values and relatches after 0" {
+    var rtc: Rtc = .{ .regs = .{ 1, 2, 3, 4, 0 }, .snapshot = .{ 0, 0, 0, 0, 0 } };
+    // First write of 1 latches even with no preceding 0.
+    rtc.latchWrite(1);
+    try std.testing.expect(rtc.latched);
+    try std.testing.expectEqual([5]u8{ 1, 2, 3, 4, 0 }, rtc.snapshot);
+    rtc.regs[0] = 9;
+    rtc.latchWrite(2); // ignored while latched: still returns old snapshot
+    rtc.latchWrite(1); // repeated 1 ignored
+    try std.testing.expectEqual(@as(u8, 1), rtc.readReg(0));
+    // Level 0 releases; the live register is visible immediately.
+    rtc.latchWrite(0);
+    try std.testing.expect(!rtc.latched);
+    try std.testing.expectEqual(@as(u8, 9), rtc.readReg(0));
+    rtc.latchWrite(3); // non-1 while released does not latch
+    try std.testing.expect(!rtc.latched);
+    rtc.regs[1] = 7;
+    rtc.latchWrite(1); // relatches the current live values
+    try std.testing.expectEqual([5]u8{ 9, 7, 3, 4, 0 }, rtc.snapshot);
+    // Writes while held update the live clock but not the snapshot.
+    rtc.writeReg(0, 70);
+    try std.testing.expectEqual(@as(u8, 6), rtc.regs[0]);
+    try std.testing.expectEqual(@as(u8, 9), rtc.readReg(0));
 }
 
 test "RTC trailer loads live and latched registers and fast-forwards" {
