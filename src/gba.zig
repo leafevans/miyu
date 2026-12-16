@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! GBA bus and machine state: memory map, IO registers and the LCD, timer, DMA
-//! and IRQ timeline. Time advances in CPU cycles (1232 per scanline) and
-//! peripherals change only at edges found by `nextEvent`. ROM and firmware
-//! images are borrowed for the bus's lifetime.
+//! and IRQ timeline. Time advances in CPU cycles (1232/scanline); peripherals
+//! change only at edges from `nextEvent`. ROM and firmware images are borrowed
+//! for the bus's lifetime.
 const std = @import("std");
 const bios = @import("gba/bios.zig");
 const overrides = @import("gba/overrides.zig");
@@ -19,34 +19,35 @@ vfame: ?VFame = null,
 multicart: ?Multicart = null,
 rom: []const u8,
 keypad: @import("gba/keypad.zig") = .{},
+/// Host-pressed keys retained while a Game Boy Player drives its synthetic pattern.
+host_keys: u16 = 0,
 firmware: ?[]const u8 = null,
 bios_prefetch: u32 = 0xe129f000, // Last BIOS fetch after boot.
-/// VBA bug compatibility (enabled for unknown Pokémon Gen III hacks):
-/// LZ77 streams may overrun their output length, and GPIO data writes latch
-/// raw pin bits regardless of the direction register.
+/// VBA bug compatibility (on for unknown Pokémon Gen III hacks): LZ77 streams
+/// may overrun output length, and GPIO data writes latch raw pin bits ignoring
+/// the direction register.
 vba_bug_compat: bool = false,
 timing: Timing = .{},
-/// Scanline state: BG2/BG3 affine refs, layer enable pipeline, ref latches.
+/// Scanline state: BG2/BG3 affine refs, layer-enable pipeline, ref latches.
 affine: @import("gba/video.zig").Affine = .{},
 io: [0x400]u8 = @splat(0),
-/// Position in the current scanline in CPU cycles: 1232 per line, HBlank at 1008.
+/// Position in the current scanline in CPU cycles: 1232/line, HBlank at 1008.
 dot: u16 = 0,
 /// Fallthrough address of the CPU's last fetched instruction; a transfer
-/// scheduled during it keeps its data on the bus for the next sequential
-/// instruction (see `Timing.View.openBus`).
+/// scheduled during it keeps data on the bus for the next sequential instruction
+/// (see `Timing.View.openBus`).
 cpu_fallthrough: u32 = 0,
 halted: bool = false,
 stopped: bool = false,
 /// Cycles left before an interrupt already pending in IF is delivered.
 irq_delay: u8 = 7,
-/// IF flag mask that a suspended IntrWait or VBlankIntrWait waits for; null
-/// when no call is suspended.
+/// IF flag mask a suspended IntrWait/VBlankIntrWait waits for; null if none.
 wait_mask: ?u16 = null,
-/// CpuSet or CpuFastSet transfer advanced between CPU steps.
+/// CpuSet/CpuFastSet transfer advanced between CPU steps.
 pending: ?bios.Transfer = null,
 /// Free-running clock shared by the four timer prescalers.
 timer_phase: u10 = 0,
-/// Reload latches written through the TMxCNT_L registers, per channel.
+/// Reload latches written via TMxCNT_L, per channel.
 timer_reload: [8]u8 = @splat(0),
 /// Bitmask of running timers, one bit per channel.
 timers_enabled: u8 = 0,
@@ -190,11 +191,23 @@ inline fn romByte(self: *const Self, addr: u32) ?u8 {
 /// Left, Up, Down, R, L. Bits above the tenth are ignored; a KEYCNT match
 /// raises IRQ12.
 pub fn setKeys(self: *Self, keys: u16) void {
-    self.keypad.setKeys(&self.io, keys);
+    self.host_keys = keys;
+    self.applyKeys();
     if (self.idle.pollsKeypad()) {
         self.halted = false;
         self.idle.wake();
     }
+}
+
+/// Applies the effective KEYINPUT: an active GBP key callback returns 0xF0 every
+/// third matching frame, else 0, ignoring host keys. Once a non-matching frame
+/// restores the host callback, `host_keys` apply again.
+fn applyKeys(self: *Self) void {
+    var keys = self.host_keys;
+    if (self.sio.gbp) |gbp| {
+        if (gbp.keys_active) keys = if (gbp.inputs_posted == 2) 0xf0 else 0;
+    }
+    self.keypad.setKeys(&self.io, keys);
 }
 
 fn videoOffset(self: *Self, addr: u32) ?usize {
@@ -242,7 +255,15 @@ pub fn read8(self: *Self, addr: u32) u8 {
     }
     if (addr >= 0x04000060 and addr <= 0x040000a7) return self.audio.read(@truncate(addr));
     return switch (addr >> 24) {
-        0 => if (self.firmware) |image| (if (addr < image.len) image[addr] else 0) else 0,
+        0 => blk: {
+            // Synthetic `bx lr` at the BIOS tail for SWI 0x2A jump-list entries.
+            if (addr >= bios.nop_call and addr < bios.nop_call + 4) {
+                const stub = [4]u8{ 0x1e, 0xff, 0x2f, 0xe1 };
+                break :blk stub[@intCast(addr - bios.nop_call)];
+            }
+            if (self.firmware) |image| break :blk if (addr < image.len) image[addr] else 0;
+            break :blk 0;
+        },
         2 => self.ewram[addr & 0x3ffff],
         3 => self.iwram[addr & 0x7fff],
         4 => if (addr < 0x04000400) self.io[addr & 0x3ff] else 0,
@@ -358,9 +379,9 @@ pub fn swi(self: *Self, id: u8, regs: *[4]u32) !u32 {
 }
 
 /// CPU-aware SWI entry. `SoftReset` (0x00) clears the low registers, installs
-/// the BIOS System/IRQ/Supervisor stacks with LR set to the restart target,
-/// clears the 512 mirrored IWRAM bytes, and restarts at ROM unless the BIOS
-/// flag at 0x03fffffa requests an EWRAM entry point.
+/// the BIOS System/IRQ/Supervisor stacks with LR at the restart target, clears
+/// the 512 mirrored IWRAM bytes, then restarts at ROM unless the BIOS flag at
+/// 0x03fffffa requests an EWRAM entry point.
 pub fn swiWithCpu(self: *Self, cpu: anytype, id: u8) !u32 {
     if (id != 0x00) return self.swi(id, cpu.r[0..4]);
     const target: u32 = if (self.iwram[0x7ffa] == 0) 0x08000000 else 0x02000000;
@@ -370,8 +391,8 @@ pub fn swiWithCpu(self: *Self, cpu: anytype, id: u8) !u32 {
 }
 
 /// Runs `cpu` for up to `budget` CPU cycles, advancing `cycles` by the time
-/// charged and servicing pending waits between instructions. Always stops at
-/// an instruction boundary, so the last instruction can overshoot `budget`.
+/// charged and servicing pending waits between instructions. Always stops at an
+/// instruction boundary, so the last instruction may overshoot `budget`.
 pub fn runUntil(self: *Self, cpu: anytype, cycles: *u64, budget: u64) !void {
     var batch: Timing.Batch = .{};
     const start = cycles.*;
@@ -964,10 +985,17 @@ inline fn advance(self: *Self, cycles: u8) void {
     self.compareLine();
     if (self.io[6] == 0) {
         self.keypad.check(&self.io);
-        if (self.sio.gbp) |*gbp| gbp.frame();
-        if (self.sio.gbp == null and !self.sio.linked and self.sio.battlechip == null and
-            @import("gba/gameboyplayer.zig").checkScreen(self.palette[0..128], self.vram[0x4000..0x8000]))
-            self.sio.gbp = .{};
+        const gbp_mod = @import("gba/gameboyplayer.zig");
+        if (self.sio.gbp) |*gbp| {
+            const matched = gbp_mod.checkScreen(self.palette[0..128], self.vram[0x4000..0x8000]);
+            gbp.update(matched);
+            self.applyKeys();
+        } else if (!self.sio.linked and self.sio.battlechip == null and
+            gbp_mod.checkScreen(self.palette[0..128], self.vram[0x4000..0x8000]))
+        {
+            self.sio.gbp = .{ .keys_active = true };
+            self.applyKeys();
+        }
     }
     if (self.io[6] == 160) {
         self.io[4] |= 1;

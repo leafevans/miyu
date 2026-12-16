@@ -14,9 +14,25 @@ const reply_data = [_]u32{
 pub const GameBoyPlayer = struct {
     tx_position: u8 = 0,
     rumble: bool = false,
+    /// Key-pattern phase, advanced mod 3 on each matching logo frame.
+    inputs_posted: u8 = 0,
+    /// True while the GBP key callback is installed; a non-matching logo frame
+    /// restores the host callback (host keys then apply again).
+    keys_active: bool = false,
 
     /// Resets the reply cursor at the start of a display frame.
     pub fn frame(self: *GameBoyPlayer) void {
+        self.tx_position = 0;
+    }
+
+    /// One VBlank update: a matching logo advances the 3-frame key pattern and
+    /// resets the reply cursor; a mismatch restores the host key callback.
+    pub fn update(self: *GameBoyPlayer, matched: bool) void {
+        if (matched) {
+            self.inputs_posted = (self.inputs_posted + 1) % 3;
+        } else {
+            self.keys_active = false;
+        }
         self.tx_position = 0;
     }
 
@@ -145,4 +161,26 @@ test "Game Boy Player rumble uses the late start command bits" {
     try testing.expect(gbp.rumble);
     gbp.start(0x11);
     try testing.expect(!gbp.rumble);
+}
+
+test "Game Boy Player key pattern advances per matching frame and restores host keys" {
+    var gbp: GameBoyPlayer = .{ .keys_active = true };
+    try testing.expectEqual(@as(u8, 0), gbp.inputs_posted);
+    gbp.update(true);
+    try testing.expectEqual(@as(u8, 1), gbp.inputs_posted);
+    gbp.update(true);
+    try testing.expectEqual(@as(u8, 2), gbp.inputs_posted);
+    try testing.expect(gbp.keys_active);
+    gbp.update(true);
+    try testing.expectEqual(@as(u8, 0), gbp.inputs_posted);
+    gbp.tx_position = 7;
+    gbp.update(true);
+    try testing.expectEqual(@as(u8, 1), gbp.inputs_posted);
+    try testing.expectEqual(@as(u8, 0), gbp.tx_position);
+    gbp.update(false);
+    try testing.expect(!gbp.keys_active);
+    try testing.expectEqual(@as(u8, 1), gbp.inputs_posted); // phase only advances on matches
+    gbp.update(true);
+    try testing.expectEqual(@as(u8, 2), gbp.inputs_posted);
+    try testing.expect(!gbp.keys_active); // non-match restored the host callback for good
 }

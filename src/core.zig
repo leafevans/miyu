@@ -739,7 +739,7 @@ pub const Core = union(enum) {
     /// standard GBP protocol. GBA-only, else `InvalidModel`.
     pub fn attachGameBoyPlayer(self: *Core) !void {
         switch (self.*) {
-            .gba => |*machine| machine.bus.sio.gbp = .{},
+            .gba => |*machine| machine.bus.sio.gbp = .{ .keys_active = true },
             .gb => return error.InvalidModel,
         }
     }

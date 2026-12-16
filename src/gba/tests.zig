@@ -882,3 +882,37 @@ test "debug console latches, buffers text and calls the host sink" {
     b.write16(0x04fff700, 0x100 | 1);
     try std.testing.expectEqual(@as(usize, 2), capture.count);
 }
+
+test "SWI 0x2A fills a callable bx-lr jump list" {
+    const bios = @import("bios.zig");
+    var b = try init(&.{ 0, 0, 0, 0 });
+    var regs = [4]u32{ 0x03001000, 0x1234, 0x5678, 0x9abc };
+    try expect(3, try b.swi(0x2a, &regs));
+    try expect(0x03001090, regs[0]);
+    try expect(0, regs[1]);
+    try expect(0x5678, regs[2]);
+    try expect(bios.nop_call, regs[3]);
+    for (0..36) |i| try expect(bios.nop_call, b.read32(0x03001000 + @as(u32, @intCast(i * 4))));
+    try expect(0xe12fff1e, b.read32(bios.nop_call));
+    var cpu: Cpu = .{};
+    cpu.r[15] = bios.nop_call;
+    cpu.r[14] = 0x08000100;
+    const cost = try b.stepCpu(&cpu);
+    try std.testing.expect(cost > 0);
+    try expect(0x08000100, cpu.r[15]);
+}
+
+test "Game Boy Player key pattern overrides host keys until restored" {
+    var b = try init(&.{ 0, 0, 0, 0 });
+    b.setKeys(0x123);
+    try expect(0x2dc, b.read16(0x04000130));
+    b.sio.gbp = .{ .keys_active = true };
+    b.setKeys(0x123); // host keys ignored; inputs_posted 0 -> nothing pressed
+    try expect(0x3ff, b.read16(0x04000130));
+    b.sio.gbp.?.inputs_posted = 2;
+    b.setKeys(0x123); // 0xf0 synthetic presses on the third phase
+    try expect(0x30f, b.read16(0x04000130));
+    b.sio.gbp.?.keys_active = false;
+    b.setKeys(0x123); // host callback restored
+    try expect(0x2dc, b.read16(0x04000130));
+}

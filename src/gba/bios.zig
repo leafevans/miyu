@@ -2,11 +2,16 @@
 //! HLE implementations of the GBA BIOS SWIs: integer math, affine transforms,
 //! decompression, memory copy/fill and reset. Clock counts approximate the BIOS
 //! loops. SoftReset needs CPU context and lives in `Gba.swiWithCpu`; sound
-//! driver/music player services and unknown ids are safe no-ops.
+//! driver/music player services are safe no-ops except SWI 0x2A, which fills
+//! the caller's callable jump list; unknown ids are safe no-ops.
 const std = @import("std");
 const decompress = @import("decompress.zig");
 
 const io = 0x04000000;
+
+/// Synthetic `bx lr` at the end of the BIOS image, used as the callable pointer
+/// written into SoundDriverGetJumpList entries. `Gba.read8` supplies its bytes.
+pub const nop_call: u32 = 0x00003ffc;
 
 /// Fixed clocks a SWI adds beyond the instruction fetch. The hardware
 /// GBASwi16 call charges 45 for Div/DivArm/Sqrt/ArcTan/ArcTan2 (two already
@@ -21,19 +26,19 @@ pub fn dispatchCycles(id: u8) u32 {
 }
 
 /// Runs HLE BIOS call `id` with r0–r3 from `regs`, returning the clocks it
-/// consumes including base dispatch. Results are written back through `regs`;
+/// consumes including base dispatch. Results write back through `regs`;
 /// bus accesses go through the borrowed `bus`. Unimplemented services are
-/// safe stubs that leave registers untouched.
+/// safe stubs leaving registers untouched.
 pub fn service(bus: anytype, id: u8, regs: *[4]u32) !u32 {
     var cycles: u32 = 3;
     switch (id) {
         // No-op services: SoundDriver* (0x1a..0x1e), MusicPlayer* (0x20..0x24),
         // SoundDriverVsync* (0x28..0x2a), MultiBoot, HardReset, CustomHalt,
-        // SoundChannelClear. Real BIOS returns immediately and the HLE table
+        // SoundChannelClear. Real BIOS returns at once and the HLE table
         // treats them as no-ops, so a plain return matches. SoftReset (0x00)
         // is handled earlier by `Gba.swiWithCpu`; the 0x00 case here is a
         // defensive no-op.
-        0x00, 0x1a...0x1e, 0x20...0x2a => {},
+        0x00, 0x1a...0x1e, 0x20...0x29 => {},
         0x01 => cycles += reset(bus, regs[0]),
         0x06, 0x07 => cycles += divide(regs, id == 0x07),
         0x08 => regs[0] = sqrt(regs[0], &cycles),
@@ -62,6 +67,19 @@ pub fn service(bus: anytype, id: u8, regs: *[4]u32) !u32 {
             const key: f64 = @floatFromInt(regs[1] & 0xff);
             const fine: f64 = @floatFromInt(regs[2] & 0xff);
             regs[0] = @intFromFloat(@min(0xffffffff, freq * @exp2((key + fine / 256 - 180) / 12)));
+        },
+        0x2a => {
+            // SoundDriverGetJumpList: four stmia {r1,r3-r10} write 36 copies of
+            // the NopCall pointer (144 bytes); r0 advances by 144, r1 becomes 0
+            // and r3 is clobbered with the pointer.
+            var addr = regs[0];
+            for (0..36) |_| {
+                bus.write32(addr, nop_call);
+                addr +%= 4;
+            }
+            regs[0] = addr;
+            regs[1] = 0;
+            regs[3] = nop_call;
         },
         // Unknown SWIs: safe stub, keep the machine alive instead of failing.
         else => {},
@@ -267,8 +285,8 @@ pub const Transfer = struct {
         };
     }
 
-    /// Performs one batch of at most eight units and returns its clocks, capped
-    /// at 255 (rest goes to timing debt). Fast copies load the whole register
+    /// Runs one batch of at most eight units, returning its clocks capped at
+    /// 255 (the rest goes to timing debt). Fast copies load the whole register
     /// group before the first store.
     pub fn advance(self: *Transfer, bus: anytype) u8 {
         const count: u8 = @min(self.remaining, 8);
@@ -514,7 +532,7 @@ test "ArcTan signed result and ArcTan2 quadrants" {
         try std.testing.expectEqual(0x170, r[3]);
     }
     // Unknown and sound/music SWIs are safe no-op stubs, not fatal errors.
-    for ([_]u8{ 0xff, 0x00, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a }) |id| {
+    for ([_]u8{ 0xff, 0x00, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29 }) |id| {
         r = .{ 0x12345678, 0x9abcdef0, 0x13579bdf, 0x2468ace0 };
         try std.testing.expectEqual(@as(u32, 3), try service(&bus, id, &r));
         try std.testing.expectEqualSlices(u32, &.{ 0x12345678, 0x9abcdef0, 0x13579bdf, 0x2468ace0 }, &r);
@@ -616,4 +634,15 @@ test "BitUnPack narrows widths and Huffman accepts 2-bit and zero-depth symbols"
     r = .{ 0, 64, 0, 0 };
     _ = try service(&bus, 0x13, &r);
     try std.testing.expectEqual(0, bus.read32(64));
+}
+
+test "SoundDriverGetJumpList fills 36 stub pointers and updates registers" {
+    var bus: TestBus = .{};
+    var regs = [4]u32{ 0x03000000, 0x1234, 0x5678, 0x9abc };
+    try std.testing.expectEqual(@as(u32, 3), try service(&bus, 0x2a, &regs));
+    try std.testing.expectEqual(@as(u32, 0x03000090), regs[0]);
+    try std.testing.expectEqual(@as(u32, 0), regs[1]);
+    try std.testing.expectEqual(@as(u32, 0x5678), regs[2]);
+    try std.testing.expectEqual(nop_call, regs[3]);
+    for (0..36) |i| try std.testing.expectEqual(nop_call, bus.read32(@intCast(i * 4)));
 }
