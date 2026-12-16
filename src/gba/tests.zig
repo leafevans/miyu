@@ -756,25 +756,86 @@ test "vbaBugCompat GPIO latch: raw data bits and RTC SIO bypass direction" {
     try std.testing.expect(!normal.gpio.rumble_motor);
 }
 
-test "GPIO readback returns zero while the control bit is clear" {
+test "GPIO readback: ROM before writes, zero while off, latch on direction writes" {
     var rom: [0x200]u8 = @splat(0);
     @memcpy(rom[0xac..0xb0], "RZWE"); // gyro + rumble cartridge
     rom[0xc4..0xca].* = .{ 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc };
     var b = try init(&rom);
     try std.testing.expect(b.hasGpio());
+    // Before any GPIO write the cartridge ROM words are visible.
+    try std.testing.expectEqual(@as(u16, 0x3412), b.read16(0x080000c4));
+    try std.testing.expectEqual(@as(u16, 0x7856), b.read16(0x080000c6));
+    try std.testing.expectEqual(@as(u16, 0xbc9a), b.read16(0x080000c8));
+    try std.testing.expectEqual(@as(u8, 0x12), b.read8(0x080000c4));
+    // A data write while readback is off zeroes all three register words.
+    b.write16(0x080000c4, 1);
     try std.testing.expectEqual(@as(u16, 0), b.read16(0x080000c4));
+    try std.testing.expectEqual(@as(u16, 0), b.read16(0x080000c6));
     try std.testing.expectEqual(@as(u16, 0), b.read16(0x080000c8));
     try std.testing.expectEqual(@as(u8, 0), b.read8(0x080000c4));
     try std.testing.expectEqual(@as(u8, 0), b.read8(0x080000c8));
+    // Turning readback on exposes the latched state.
     b.write16(0x080000c8, 1);
     try std.testing.expectEqual(@as(u16, 1), b.read16(0x080000c8));
     try std.testing.expectEqual(@as(u8, 1), b.read8(0x080000c8));
     try std.testing.expectEqual(@as(u8, 0), b.read8(0x080000c9));
+    try std.testing.expectEqual(@as(u16, 0), b.read16(0x080000c4));
     b.write16(0x080000c6, 0x0f);
     try std.testing.expectEqual(@as(u16, 0x0f), b.read16(0x080000c6));
     try std.testing.expectEqual(@as(u8, 0x0f), b.read8(0x080000c6));
 }
 
+test "GPIO latch and direction writes follow shared pin state" {
+    // RTC cartridge (AXVJ, normal latch): DATA=1 is latched before direction
+    // makes pin 1 an output; DIR writes recompute the pin state from that latch.
+    var plain: [0x200]u8 = @splat(0);
+    @memcpy(plain[0xac..0xb0], "AXVJ");
+    var b = try init(&plain);
+    try std.testing.expect(b.rtc.enabled);
+    b.write16(0x080000c4, 1);
+    b.write16(0x080000c8, 1);
+    try std.testing.expectEqual(@as(u16, 2), b.read16(0x080000c4)); // RTC holds SIO high
+    b.write16(0x080000c6, 0);
+    try std.testing.expectEqual(@as(u16, 2), b.read16(0x080000c4));
+    b.write16(0x080000c6, 2);
+    try std.testing.expectEqual(@as(u16, 0), b.read16(0x080000c4));
+    b.write16(0x080000c6, 3);
+    try std.testing.expectEqual(@as(u16, 1), b.read16(0x080000c4));
+    try std.testing.expectEqual(@as(u16, 3), b.read16(0x080000c6));
+    b.write16(0x080000c8, 0);
+    try std.testing.expectEqual(@as(u16, 0), b.read16(0x080000c4));
+    try std.testing.expectEqual(@as(u16, 0), b.read16(0x080000c6));
+    try std.testing.expectEqual(@as(u16, 0), b.read16(0x080000c8));
+
+    // Hacked Pokemon cart (AXVE, vbaBugCompat): the raw data write latch is kept
+    // and direction writes do not recompute the pins or rerun device edges.
+    var hack_rom: [0x200]u8 = @splat(0);
+    @memcpy(hack_rom[0xac..0xb0], "AXVE");
+    var h = try init(&hack_rom);
+    try std.testing.expect(h.vba_bug_compat and h.rtc.enabled);
+    h.write16(0x080000c4, 1);
+    h.write16(0x080000c8, 1);
+    try std.testing.expectEqual(@as(u16, 2), h.read16(0x080000c4));
+    h.write16(0x080000c6, 2);
+    try std.testing.expectEqual(@as(u16, 2), h.read16(0x080000c4));
+    h.write16(0x080000c6, 3);
+    try std.testing.expectEqual(@as(u16, 2), h.read16(0x080000c4));
+    try std.testing.expectEqual(@as(u16, 3), h.read16(0x080000c6));
+
+    // RTC SIO output on pin 1 is visible to companion devices on the same pins.
+    var shared_rom: [0x200]u8 = @splat(0);
+    @memcpy(shared_rom[0xac..0xb0], "AXVJ");
+    var s = try init(&shared_rom);
+    s.gpio.solar = true;
+    s.gpio.solar_level = 0;
+    s.write16(0x080000c8, 1);
+    s.write16(0x080000c6, 5);
+    s.write16(0x080000c4, 5); // CS high, RTC SIO input held high while idle
+    try std.testing.expectEqual(@as(u16, 2), s.read16(0x080000c4) & 2);
+    // CS low resets the solar pulse counter and the RTC drives SIO high.
+    s.write16(0x080000c4, 1);
+    try std.testing.expectEqual(@as(u16, 2), s.read16(0x080000c4) & 2);
+}
 test "debug console latches, buffers text and calls the host sink" {
     const Capture = struct {
         count: usize = 0,

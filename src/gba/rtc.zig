@@ -5,6 +5,7 @@
 //! relies on "SIIRTC_V" library string; cartridges without it see no clock.
 const std = @import("std");
 const Self = @This();
+const Gpio = @import("../cartridge/devices.zig").Gpio;
 
 // GPIO data pins.
 const data_reg = 0x080000c4;
@@ -27,10 +28,17 @@ enabled: bool = false,
 readable: bool = false,
 /// Pin direction latch; set bit drives that pin.
 direction: u8 = 0,
-/// Driven levels: bit 0 SCK, bit 1 data, bit 2 CS.
-pins: u8 = 0,
+/// Last value written to the data register (low nibble).
+write_latch: u8 = 0,
+/// Actual GPIO pin levels, including device-driven inputs.
+pin_state: u8 = 0,
+/// True once any GPIO register has been written; before that reads fall
+/// through to the cartridge ROM words.
+touched: bool = false,
 /// Clock data output on bit 1, high when undriven.
 sio: u8 = 2,
+/// SCK level seen on the previous pin refresh, for edge detection.
+sck_edge: bool = true,
 /// Protocol phase: `.input` clocks data in, `.output` returns data.
 phase: enum { command, input, output, done } = .command,
 /// Command byte or latched reply.
@@ -56,65 +64,131 @@ pub fn init(rom: []const u8) Self {
 }
 
 /// Returns GPIO register value at `addr`, or null if clock disabled,
-/// readback locked, or `addr` not a GPIO register/mirror. Data register mixes
-/// driven pins with clock output where GBA is not driving.
+/// readback locked, no GPIO write has happened yet, or `addr` is not a GPIO
+/// register/mirror. Data returns the shared pin levels (driven outputs plus
+/// device inputs); direction returns the direction latch.
 pub fn read(self: *Self, addr: u32) ?u16 {
-    if (!self.enabled or !self.readable) return null;
+    if (!self.enabled or !self.readable or !self.touched) return null;
     // Mask bits 25..26 so 0x0A000000 ROM mirror reaches same registers.
     return switch (addr & ~@as(u32, 0x06000000)) {
-        data_reg => self.pins | (self.sio & ~self.direction),
+        data_reg => self.pin_state,
         dir_reg => self.direction,
         ctrl_reg => 1,
         else => null,
     };
 }
 
-/// Writes one GPIO register. Low four bits used: direction marks outputs,
-/// data drives selected pins, control bit 0 unlocks readback. Ignored if disabled.
+/// Writes one GPIO register through the RTC-only path (companion devices are
+/// covered by `gpioWrite`).
 pub fn write(self: *Self, addr: u32, v: u16) void {
     if (!self.enabled) return;
+    self.writeReg(addr, v, false);
+    self.refresh(addr, null, false);
+}
+
+/// Writes one GPIO register: updates the write latch, direction, readback
+/// control and shared pins, then runs RTC pin logic and device handlers when a
+/// DATA or (non-compat) DIR write recomputes pins. With `compat`, the raw data
+/// latch is kept as-is and DIR writes skip pin recompute and device edge logic.
+pub fn gpioWrite(self: *Self, addr: u32, v: u16, compat: bool, gpio: *Gpio) void {
+    self.writeReg(addr, v, compat);
+    self.refresh(addr, gpio, compat);
+}
+
+fn writeReg(self: *Self, addr: u32, v: u16, compat: bool) void {
+    const reg = addr & ~@as(u32, 0x06000000) & ~@as(u32, 1);
+    if (reg != data_reg and reg != dir_reg and reg != ctrl_reg) return;
+    self.touched = true;
     const value: u8 = @truncate(v & 15);
-    switch (addr & ~@as(u32, 0x06000000)) {
-        ctrl_reg => self.readable = value & 1 != 0,
+    switch (reg) {
+        data_reg => {
+            self.write_latch = value;
+            if (compat) {
+                self.pin_state = value;
+            } else {
+                self.pin_state = (self.pin_state & ~self.direction) | (value & self.direction);
+            }
+        },
         dir_reg => {
             self.direction = value;
-            self.drive(self.pins & value);
+            if (!compat) self.pin_state = (self.pin_state & ~self.direction) | (self.write_latch & self.direction);
         },
-        data_reg => self.drive(value & self.direction),
+        ctrl_reg => self.readable = value & 1 != 0,
         else => {},
     }
 }
 
-fn drive(self: *Self, pins: u8) void {
-    const old = self.pins;
-    self.pins = pins;
-    if (pins & 4 == 0) {
-        // Deasserting CS aborts transfer and idles data output high.
+fn refresh(self: *Self, addr: u32, gpio: ?*Gpio, compat: bool) void {
+    const reg = addr & ~@as(u32, 0x06000000) & ~@as(u32, 1);
+    if (!(reg == data_reg or (reg == dir_reg and !compat))) return;
+    if (self.enabled) self.readPins(compat);
+    if (gpio) |g| g.readPins(&self.pin_state, self.direction);
+}
+
+/// Applies the RTC transfer state machine to the shared pins and writes the
+/// RTC's SIO output back into them, following the cartridge pin semantics.
+fn readPins(self: *Self, compat: bool) void {
+    if (self.pin_state & 4 == 0) {
+        // CS low: abort the transfer and hold SIO high when it is an input.
         self.phase = .command;
         self.bit = 0;
         self.index = 0;
+        self.length = 0;
         self.sio = 2;
+        self.sck_edge = true;
+        self.outputPins(2, compat);
         return;
     }
-    // CS starts with SCK logically high. Shift out on falling edges, sample on rising.
-    const high = old & 4 == 0 or old & 1 != 0;
-    if (high == (pins & 1 != 0) or self.phase == .done) return;
-    const byte = &self.buffer[self.index];
-    if (self.phase == .output) {
-        if (!high) return;
-        self.sio = ((byte.* >> self.bit) & 1) << 1;
-    } else {
-        if (high) return;
-        if (self.bit == 0) byte.* = 0;
-        byte.* |= ((pins >> 1) & 1) << self.bit;
+    if (self.phase == .done) {
+        self.sck_edge = self.pin_state & 1 != 0;
+        return;
     }
-    self.bit +%= 1;
-    if (self.bit != 0) return;
-    if (self.phase == .command) return self.begin(byte.*);
-    self.index += 1;
-    if (self.index == self.length) {
-        self.index = 0;
-        if (self.phase == .input) self.commit();
+    const high = self.pin_state & 1 != 0;
+    if (self.phase == .output) {
+        if (self.sck_edge and !high) {
+            const byte = &self.buffer[self.index];
+            self.sio = @as(u8, (byte.* >> self.bit) & 1) << 1;
+            self.bit +%= 1;
+            if (self.bit == 0) {
+                self.index += 1;
+                if (self.index == self.length) self.index = 0;
+            }
+        }
+        // The RTC drives SIO on input pin 1 for the whole read phase.
+        self.outputPins(self.sio, false);
+    } else {
+        self.outputPins(2, compat);
+        if (!self.sck_edge and high) {
+            const byte = &self.buffer[self.index];
+            if (self.bit == 0) byte.* = 0;
+            byte.* |= @as(u8, @intCast((self.pin_state >> 1) & 1)) << self.bit;
+            self.bit +%= 1;
+            if (self.bit == 0) {
+                if (self.phase == .command) {
+                    self.begin(byte.*);
+                } else {
+                    self.index += 1;
+                    if (self.index == self.length) {
+                        self.index = 0;
+                        if (self.phase == .input) self.commit();
+                    }
+                }
+            }
+        }
+    }
+    self.sck_edge = high;
+}
+
+/// Puts device-driven `pins` on input bits, keeping CPU-driven bits.
+fn outputPins(self: *Self, pins: u8, compat: bool) void {
+    if (compat and self.direction & 4 != 0 and self.direction & 2 == 0) {
+        // Legacy latch: while CS is driven and SIO is input, the raw data
+        // latch still reaches the RTC and stays readable.
+        self.pin_state = (self.pin_state & self.direction) |
+            (pins & ~self.direction & ~@as(u8, 2) & 15) |
+            (self.write_latch & 2);
+    } else {
+        self.pin_state = (self.pin_state & self.direction) | (pins & ~self.direction & 15);
     }
 }
 

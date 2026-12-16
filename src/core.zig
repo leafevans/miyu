@@ -974,9 +974,10 @@ test "host sensor API drives GBA tilt, gyro, solar and rumble and snapshots" {
     try std.testing.expectEqual(0x81, b.read8(0x0e008300));
     try std.testing.expectEqual(0x56, b.read8(0x0e008400));
     try std.testing.expectEqual(0x04, b.read8(0x0e008500));
-    b.gpio.write(8);
+    b.write16(0x080000c6, 8);
+    b.write16(0x080000c4, 8);
     try std.testing.expect(core.rumble());
-    b.gpio.write(0);
+    b.write16(0x080000c4, 0);
     try std.testing.expect(!core.rumble());
     const snapshot = try core.saveState(a);
     defer a.free(snapshot);

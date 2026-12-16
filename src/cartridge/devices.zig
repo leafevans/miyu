@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Cartridge peripherals on the GB/GBA bus: GBA solar/gyro/rumble/tilt devices,
-//! the MBC7 accelerometer and its serial EEPROM, and the Game Boy Printer.
-//! All plain state — callers pass pin levels, the EEPROM slice or serial bytes
-//! per transfer; nothing is allocated.
+//! GB/GBA cart peripherals: GBA solar/gyro/rumble/tilt, the MBC7
+//! accelerometer + its serial EEPROM, and the Game Boy Printer.
+//! All plain state — callers pass pin levels, the EEPROM slice or serial
+//! bytes per transfer; nothing allocated.
 const std = @import("std");
 
-/// The bus supplies driven pins and masks returned input bits by direction.
-/// Models the solar, gyro, rumble and tilt cartridges. Solar/gyro/rumble sit on
-/// GPIO port 0x080000c4; tilt exposes four byte registers in the SRAM window.
+/// Cartridge GPIO cluster on port 0x080000c4. The bus owns latch/direction/
+/// readback state and passes shared pin levels here; device callbacks read
+/// those pins and drive outputs back onto input bits (gyro bit 2, light
+/// comparator bit 3). Tilt uses the SRAM window.
 pub const Gpio = struct {
     /// Enables the solar sensor model.
     solar: bool = false,
@@ -18,22 +19,21 @@ pub const Gpio = struct {
     /// Enables the Koro Koro / Yoshi tilt sensor register window.
     tilt: bool = false,
     solar_level: u8 = 255, // Clock threshold; smaller means brighter.
-    /// Angular velocity in raw counts, shifted out one bit per clock.
+    /// Angular velocity in raw counts, sampled while pin 0 is high.
     gyro_rate: u16 = 0x6c0,
-    /// Pin levels from the previous write, for edge detection.
-    previous_pins: u8 = 0,
     /// `solar_level` captured when the sensor is latched.
     solar_threshold: u8 = 255,
-    /// Rising edges counted since the last latch.
+    /// Pulses counted since the last latch.
     solar_pulses: u8 = 0,
-    /// Gyro value captured while bit 0 of the written pins is high, shifted
-    /// out MSB first.
+    /// Gyro value captured while pin 0 is high, shifted out MSB first.
     gyro_sample: u16 = 0,
-    /// Current gyro data bit, presented on bit 2 of a read.
-    gyro_output: u8 = 0,
-    /// Current rumble motor level, from bit 3 of the driven pins.
+    /// Previous gyro clock (pin 1) level, for falling-edge detection.
+    gyro_edge: bool = false,
+    /// Current rumble motor level, from bit 3 of the shared pins.
     rumble_motor: bool = false,
-    /// Host-supplied tilt readings, normalised to 12 bits around 0x3A0.
+    /// Previous light clock (pin 0) level, for pulse counting.
+    light_edge: bool = false,
+    /// Host tilt readings, normalised to 12 bits around 0x3A0.
     tilt_input_x: u16 = 0x3a0,
     tilt_input_y: u16 = 0x3a0,
     /// Latched tilt values returned by the register window.
@@ -42,7 +42,7 @@ pub const Gpio = struct {
     /// Set by 0x55 at 0x8000, consumed by 0xAA at 0x8100.
     tilt_armed: bool = false,
 
-    /// Update host-supplied tilt readings; they take effect on the next latch
+    /// Update host tilt readings; they take effect on the next latch
     /// (0x55/0xAA protocol).
     pub fn setTiltInput(self: *Gpio, x: u16, y: u16) void {
         self.tilt_input_x = x;
@@ -59,40 +59,42 @@ pub const Gpio = struct {
         self.solar_level = level;
     }
 
-    /// Latches the pins driven by the bus. Solar (bit 2 low): high bit 1 latches
-    /// brightness and clears pulses; rising bit 0 edges count pulses. Gyro:
-    /// captures `rotation` while bit 0 is high and shifts a new data bit out on
-    /// each falling bit 1 edge.
-    pub fn write(self: *Gpio, pins: u8) void {
-        if (self.solar and pins & 4 == 0) {
-            if (pins & 2 != 0) {
+    /// Runs device pin handlers on the shared pins: gyro (bit 0 samples,
+    /// pin 1 falling edges shift data onto bit 2), rumble (bit 3), light
+    /// sensor (pin 2 low selects; pin 1 high resets+samples host level;
+    /// pin 0 rising pulses count toward the bit 3 comparator). Outputs land
+    /// on input pins only; CPU-driven bits are unchanged.
+    pub fn readPins(self: *Gpio, pins: *u8, direction: u8) void {
+        if (self.gyro) {
+            var do_output = self.gyro_edge and pins.* & 2 == 0;
+            if (pins.* & 1 != 0) {
+                self.gyro_sample = self.gyro_rate;
+                do_output = true;
+            }
+            if (do_output) {
+                const bit: u8 = @intCast(self.gyro_sample >> 15);
+                self.gyro_sample <<= 1;
+                outputPins(pins, direction, bit << 2);
+            }
+            self.gyro_edge = pins.* & 2 != 0;
+        }
+        if (self.rumble) self.rumble_motor = pins.* & 8 != 0;
+        if (self.solar and pins.* & 4 == 0) {
+            if (pins.* & 2 != 0) {
                 self.solar_threshold = self.solar_level;
                 self.solar_pulses = 0;
+                self.light_edge = true;
             }
-            if (pins & 1 != 0 and self.previous_pins & 1 == 0) self.solar_pulses +|= 1;
+            if (pins.* & 1 != 0 and self.light_edge) self.solar_pulses +|= 1;
+            self.light_edge = pins.* & 1 == 0;
+            const comparator: u8 = if (self.solar_pulses >= self.solar_threshold) 8 else 0;
+            outputPins(pins, direction, comparator | (pins.* & 7));
         }
-        if (self.gyro) {
-            if (pins & 1 != 0) self.gyro_sample = self.gyro_rate;
-            if (self.previous_pins & 2 != 0 and pins & 2 == 0) {
-                self.gyro_output = @intCast((self.gyro_sample >> 15) << 2);
-                self.gyro_sample <<= 1;
-            }
-        }
-        if (self.rumble) self.rumble_motor = pins & 8 != 0;
-        self.previous_pins = pins;
     }
 
-    /// Input pins: bit 3 = solar comparator, bit 2 = current gyro data bit. Other
-    /// bits read 0 so the bus can mask in the direction register.
-    pub fn read(self: *const Gpio) u8 {
-        var result: u8 = if (self.gyro) self.gyro_output else 0;
-        if (self.solar and self.previous_pins & 4 == 0 and self.solar_pulses >= self.solar_threshold) result |= 8;
-        return result;
-    }
-
-    /// Reads tilt registers at byte offsets 0x8200-0x8500 in the cart SRAM window;
-    /// high nibbles carry sensor values and unused bits read as one, like the GPIO
-    /// chip.
+    /// Reads tilt registers at byte offsets 0x8200-0x8500 in the cart SRAM
+    /// window; high nibbles carry sensor values, unused bits read as 1,
+    /// like the GPIO chip.
     pub fn tiltRead(self: *const Gpio, offset: u16) u8 {
         return switch (offset) {
             0x8200 => @truncate(self.tilt_x),
@@ -103,8 +105,8 @@ pub const Gpio = struct {
         };
     }
 
-    /// Tilt latch protocol: 0x55 to 0x8000 arms it, 0xAA to 0x8100 samples the
-    /// host-supplied readings. Other offsets are ignored.
+    /// Tilt latch protocol: 0x55 to 0x8000 arms, 0xAA to 0x8100 samples the
+    /// host readings. Other offsets are ignored.
     pub fn tiltWrite(self: *Gpio, offset: u16, value: u8) void {
         switch (offset) {
             0x8000 => self.tilt_armed = value == 0x55,
@@ -120,11 +122,15 @@ pub const Gpio = struct {
     }
 };
 
-/// MBC7 accelerometer and its 256-byte serial EEPROM. The mapper handles ROM
-/// banking and both register enables, so this only decodes 0xa000-0xa0ff: tilt
-/// registers, the accelerometer latch and the EEPROM bit stream.
+fn outputPins(pins: *u8, direction: u8, levels: u8) void {
+    pins.* = (pins.* & direction) | (levels & ~direction & 15);
+}
+
+/// MBC7 accelerometer + its 256B serial EEPROM. The mapper handles ROM banking
+/// and both register enables, so this only decodes 0xa000-0xa0ff: tilt regs,
+/// the accel latch and the EEPROM bit stream.
 pub const Mbc7 = struct {
-    /// Host-supplied acceleration in raw 16-bit counts; 0x8000 is mid-scale.
+    /// Host acceleration in raw 16-bit counts; 0x8000 is mid-scale.
     tilt_x: u16 = 0x81d0,
     tilt_y: u16 = 0x81d0,
     /// Latched values the game reads back at 0xa020-0xa05f.
@@ -132,7 +138,7 @@ pub const Mbc7 = struct {
     y: u16 = 0x8000,
     /// Set by 0x55 at 0xa000, consumed by the 0xaa latch at 0xa010.
     armed: bool = false,
-    /// EEPROM port bits as last written: bit 7 chip select, bit 6 clock,
+    /// EEPROM port bits as last written: bit 7 CS, bit 6 clock,
     /// bit 1 data in, bit 0 data out.
     pins: u8 = 1,
     /// EEPROM write enable, set by EWEN and cleared by EWDS.
@@ -146,8 +152,8 @@ pub const Mbc7 = struct {
     /// Word address into the 128 words (256 bytes) of EEPROM.
     address: u7 = 0,
 
-    /// Register byte at `addr` in 0xa000-0xa0ff: tilt values at 0x20-0x5f, zero
-    /// at 0x60, EEPROM port at 0x80; anything else reads 0xff.
+    /// Register byte at `addr` in 0xa000-0xa0ff: tilt values at 0x20-0x5f,
+    /// zero at 0x60, EEPROM port at 0x80; anything else reads 0xff.
     pub fn read(self: *const Mbc7, addr: u16) u8 {
         return switch (addr & 0xf0) {
             0x20 => @truncate(self.x),
@@ -161,9 +167,9 @@ pub const Mbc7 = struct {
     }
 
     /// Decodes a write in 0xa000-0xa0ff: 0x55 to 0xa000 arms the tilt latch and
-    /// resets readable values to mid-scale; 0xaa to 0xa010 then copies `tilt_x`
-    /// and `tilt_y` across and clears arming. 0xa080 drives the EEPROM bit
-    /// stream, borrowing `sram` (must be >= 256 bytes).
+    /// resets readable values to mid-scale; 0xaa to 0xa010 copies `tilt_x` and
+    /// `tilt_y` across and clears arming. 0xa080 drives the EEPROM bit stream,
+    /// borrowing `sram` (must be >= 256 bytes).
     pub fn write(self: *Mbc7, addr: u16, value: u8, sram: []u8) void {
         switch (addr & 0xf0) {
             0 => {
@@ -185,8 +191,8 @@ pub const Mbc7 = struct {
         }
     }
 
-    // 2 Kbit EEPROM port: bit 7 chip select, bit 6 clock (samples data in on
-    // rising edge), bit 1 data in, bit 0 data out. Clearing CS aborts the phase.
+    // 2 Kbit EEPROM port: bit 7 CS, bit 6 clock (samples data in on rising
+    // edge), bit 1 data in, bit 0 data out. Clearing CS aborts the phase.
     fn serial(self: *Mbc7, value: u8, ram: *[256]u8) void {
         const old = self.pins;
         self.pins = (value & 0xc2) | (old & 1);
@@ -243,7 +249,7 @@ pub const Mbc7 = struct {
         self.phase = .idle;
         self.bits = 16;
         // Top two bits are the opcode, rest an 8-bit address; ranges below test
-        // only the opcode, and A7 is dropped when truncated to seven bits.
+        // only the opcode, and A7 drops when truncated to seven bits.
         switch (self.shift >> 6) {
             0 => self.writable = false,
             1 => self.phase = .fill,
@@ -266,18 +272,18 @@ pub const Mbc7 = struct {
     }
 };
 
-/// The Game Boy Printer: a serial device on the 0xff01 shift register that
-/// parses 0x88/0x33 framed packets, decompresses tile data and renders
-/// 160-pixel pages read back via `pixel`. Fixed-size buffers; nothing allocated.
+/// Game Boy Printer: a serial device on the 0xff01 shift register. Parses
+/// 0x88/0x33 framed packets, decompresses tile data, renders 160px pages
+/// read back via `pixel`. Fixed buffers; nothing allocated.
 pub const Printer = struct {
     /// Set by the host when a printer is attached to the link port.
     enabled: bool = false,
-    /// Status byte of the last reply: bit 0 checksum error, bit 4 failed packet.
-    /// Reads 6 then 4 while printing, and 8 while a full image waits.
+    /// Status byte of the last reply: bit 0 checksum error, bit 4 bad packet.
+    /// Reads 6 then 4 while printing, 8 while a full image waits.
     status: u8 = 0,
     /// Pages printed since power-on.
     pages: u32 = 0,
-    /// Height in pixels of the last printed page: one tile row per 320 bytes.
+    /// Height in pixels of the last page: one tile row per 320 bytes.
     height: u8 = 0,
     settings: [4]u8 = .{ 1, 0, 0xe4, 0x40 }, // Copies, margins, palette, exposure.
     /// Protocol state machine; see `transfer`.
@@ -296,9 +302,9 @@ pub const Printer = struct {
     /// Last completed page, copied from `tiles` by a print command.
     page: [20 * 18 * 16]u8 = @splat(0),
 
-    /// Feeds one serial byte from the Game Boy and returns the byte to shift back:
-    /// 0x81 on packet acknowledgement, then the status on the next transfer.
-    /// Call once per completed transfer while connected.
+    /// Feeds one serial byte from the Game Boy and returns the byte to shift
+    /// back: 0x81 on ack, then the status on the next transfer. Call once per
+    /// completed transfer while connected.
     pub fn transfer(self: *Printer, out: u8) u8 {
         switch (self.phase) {
             .sync => if (out == 0x88) {
@@ -360,8 +366,8 @@ pub const Printer = struct {
         return 0;
     }
 
-    // Runs a validated packet: 1 initialises, 2 prints the staged page, 4
-    // appends tile data, 0x0f is a status poll.
+    // Runs a validated packet: 1 init, 2 print the staged page,
+    // 4 append tile data, 0x0f poll status.
     fn execute(self: *Printer) bool {
         if (self.length > self.packet.len or self.compression > 1) return false;
         if (self.command != 4 and self.compression != 0) return false;
@@ -386,7 +392,7 @@ pub const Printer = struct {
             },
             0x0f => {
                 if (self.length != 0) return false;
-                // Advance mechanical busy state on status polls, not wall time.
+                // Advance mechanical busy state on polls, not wall time.
                 if (self.status == 6) self.status = 4 else if (self.status == 4) self.status = 0;
             },
             else => return false,
@@ -397,7 +403,7 @@ pub const Printer = struct {
     fn append(self: *Printer) bool {
         var remaining: []const u8 = self.packet[0..self.length];
         var end = self.used;
-        // Only commit the new end after decoding the entire packet.
+        // Only commit the new end after decoding the whole packet.
         while (remaining.len != 0) {
             var count = remaining.len;
             var repeat = false;
@@ -417,8 +423,8 @@ pub const Printer = struct {
         return true;
     }
 
-    /// Shade of the last completed page at (`x`, `y`) for a 160-pixel-wide page:
-    /// 0 is white, 3 is black; out-of-page positions read 0.
+    /// Shade of the last page at (`x`, `y`) on a 160px-wide page:
+    /// 0 white, 3 black; out-of-page reads 0.
     pub fn pixel(self: *const Printer, x: usize, y: usize) u2 {
         if (x >= 160 or y >= self.height) return 0;
         const i = (y / 8 * 20 + x / 8) * 16 + y % 8 * 2;
@@ -430,33 +436,53 @@ pub const Printer = struct {
 
 test "cartDevices GPIO clocks and samples" {
     var g: Gpio = .{ .solar = true, .solar_level = 2 };
-    g.write(2);
+    const out_direction: u8 = 7;
+    var pins: u8 = 2;
+    g.readPins(&pins, out_direction); // reset latches the current solar level
     g.setSolarLevel(10);
-    g.write(1);
-    g.write(1);
-    try std.testing.expectEqual(0, g.read());
-    g.write(0);
-    g.write(1);
-    try std.testing.expectEqual(8, g.read());
-    g.write(4);
-    try std.testing.expectEqual(0, g.read());
+    pins = 1;
+    g.readPins(&pins, out_direction);
+    pins = 1;
+    g.readPins(&pins, out_direction);
+    try std.testing.expectEqual(@as(u8, 0), pins & 8);
+    pins = 0;
+    g.readPins(&pins, out_direction);
+    pins = 1;
+    g.readPins(&pins, out_direction);
+    try std.testing.expect(pins & 8 != 0);
+    // With CS high the comparator output stays on the input pin until driven.
+    pins = (pins & ~out_direction) | 4;
+    g.readPins(&pins, out_direction);
+    try std.testing.expect(pins & 8 != 0);
+    pins = (pins & ~@as(u8, 0x0f)) | 4;
+    g.readPins(&pins, 0x0f);
+    try std.testing.expectEqual(@as(u8, 0), pins & 8);
+
     g = .{ .gyro = true, .gyro_rate = 0xa4c1 };
-    g.write(1);
-    g.setGyroRate(0);
+    const expected: u16 = 0xa4c1;
     var word: u16 = 0;
-    for (0..16) |_| {
-        g.write(2);
-        g.write(0);
-        word = word << 1 | (g.read() >> 2);
+    var state: u8 = 1;
+    // Sampling on pin 0 high drives the top bit onto pin 2 at once.
+    g.readPins(&state, 3);
+    word = word << 1 | @as(u16, (state >> 2) & 1);
+    g.setGyroRate(0);
+    for (1..16) |_| {
+        state = 2;
+        g.readPins(&state, 3);
+        state = 0;
+        g.readPins(&state, 3);
+        word = word << 1 | @as(u16, (state >> 2) & 1);
     }
-    try std.testing.expectEqual(0xa4c1, word);
+    try std.testing.expectEqual(expected, word);
 }
 
 test "cartDevices rumble and tilt protocols" {
     var g: Gpio = .{ .rumble = true, .tilt = true, .tilt_input_x = 0x123, .tilt_input_y = 0x456 };
-    g.write(8);
+    var pins: u8 = 8;
+    g.readPins(&pins, 8);
     try std.testing.expect(g.rumble_motor);
-    g.write(0);
+    pins = 0;
+    g.readPins(&pins, 8);
     try std.testing.expect(!g.rumble_motor);
     g.tiltWrite(0x8000, 0x55);
     g.tiltWrite(0x8100, 0xaa);

@@ -15,13 +15,14 @@ const GbaSave = @import("gba/save.zig");
 // (not borrowed images). Bump `version` on any change to field order, width,
 // enum tag or meaning.
 //
+// v22: GBA GPIO write latch, shared pin state and device edge state.
 // v21: GBA save flash/EEPROM settling countdown + settling sector.
 // v20: GBA vbaBugCompat flag + Save.Kind.auto pending tag.
 // v19: host audio sample rate + its precomputed DMG high-pass charge in audio.
 // v18: optional GBA Game Boy Player SIO state.
 // v17: optional Battle Chip Gate state.
 // v16: SGB2 tag 5 + flag.
-const version = 21;
+const version = 22;
 const header = 71;
 const Digest = [32]u8;
 
@@ -125,6 +126,8 @@ pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void
             }
             if (b.dot >= 1232 or b.save.block >= 1024 or (b.save.bank != 0 and b.save.bank != 65536) or
                 b.save.settle_cycles > GbaSave.eeprom_settle_cycles or b.save.settling_sector > 15 or
+                b.rtc.direction > 15 or b.rtc.write_latch > 15 or b.rtc.pin_state > 15 or
+                (b.rtc.sio != 0 and b.rtc.sio != 2) or
                 b.rtc.index > b.rtc.length or b.rtc.length > b.rtc.buffer.len) return error.InvalidState;
             for (b.audio.fifo) |fifo| if (fifo.remaining > 4) return error.InvalidState;
             if (b.pending) |t| {
@@ -428,7 +431,7 @@ test "snapshot restores SGB protocol, palette, attribute and sound state" {
     try std.testing.expectError(error.StateModelMismatch, decode(a, core, bytes));
 }
 
-test "host DMG tint is not part of the v21 snapshot wire" {
+test "host DMG tint is not part of the v22 snapshot wire" {
     const a = std.testing.allocator;
     var rom: [0x150]u8 = @splat(0);
     const core = try a.create(Core);
@@ -499,7 +502,7 @@ test "v17 snapshot round trips Battle Chip Gate SIO state" {
     try std.testing.expectEqual(@as(u16, 0xabcd), restored.battlechip.?.chip_id);
 }
 
-test "v21 snapshot round trips Game Boy Player state" {
+test "v22 snapshot round trips Game Boy Player state" {
     const a = std.testing.allocator;
     const rom = [_]u8{ 0, 0, 0, 0 };
     const core = try a.create(Core);
@@ -520,7 +523,7 @@ test "v21 snapshot round trips Game Boy Player state" {
     try std.testing.expect(core.rumble());
 }
 
-test "v21 snapshot round trips host audio sample rate" {
+test "v22 snapshot round trips host audio sample rate" {
     const a = std.testing.allocator;
     var rom: [0x150]u8 = @splat(0);
     var core = try Core.init(.gb, &rom);
@@ -536,7 +539,7 @@ noinline fn initGbaTestCore(core: *Core, rom: []const u8) !void {
     try core.initInto(.gba, rom, null);
 }
 
-test "v21 snapshot round trips pending auto save kind" {
+test "v22 snapshot round trips pending auto save kind" {
     const Save = @import("gba/save.zig");
     const a = std.testing.allocator;
     var rom: [0x200]u8 = @splat(0);
@@ -559,7 +562,7 @@ test "v21 snapshot round trips pending auto save kind" {
     try std.testing.expectEqual(Save.Kind.sram, core.gba.bus.save.kind);
 }
 
-test "v21 snapshot round trips vbaBugCompat" {
+test "v22 snapshot round trips vbaBugCompat" {
     const Save = @import("gba/save.zig");
     const a = std.testing.allocator;
     var rom: [0x200]u8 = @splat(0);
@@ -575,7 +578,7 @@ test "v21 snapshot round trips vbaBugCompat" {
     try std.testing.expect(core.gba.bus.vba_bug_compat);
     try std.testing.expectEqual(Save.Kind.flash128, core.gba.bus.save.kind);
 }
-test "v21 snapshot round trips GBA flash/EEPROM settling state" {
+test "v22 snapshot round trips GBA flash/EEPROM settling state" {
     const a = std.testing.allocator;
     const rom: [512]u8 = @splat(0);
     const core = try a.create(Core);
@@ -607,4 +610,67 @@ test "v21 snapshot round trips GBA flash/EEPROM settling state" {
     const bad_sector = try encode(a, core);
     defer a.free(bad_sector);
     try std.testing.expectError(error.InvalidState, decode(a, restored, bad_sector));
+}
+
+test "v22 snapshot round trips GBA GPIO latch, shared pins and device edges" {
+    const a = std.testing.allocator;
+    const rom: [512]u8 = @splat(0);
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    core.* = try Core.init(.gba, &rom);
+    const bus = &core.gba.bus;
+    bus.rtc.enabled = true;
+    bus.rtc.readable = true;
+    bus.rtc.direction = 5;
+    bus.rtc.write_latch = 9;
+    bus.rtc.pin_state = 13;
+    bus.rtc.touched = true;
+    bus.rtc.sio = 2;
+    bus.rtc.sck_edge = false;
+    bus.gpio.solar = true;
+    bus.gpio.solar_threshold = 42;
+    bus.gpio.solar_pulses = 7;
+    bus.gpio.light_edge = true;
+    bus.gpio.gyro = true;
+    bus.gpio.gyro_sample = 0x4982;
+    bus.gpio.gyro_edge = true;
+    bus.gpio.rumble = true;
+    bus.gpio.rumble_motor = true;
+    const bytes = try encode(a, core);
+    defer a.free(bytes);
+    const restored = try a.create(Core);
+    defer a.destroy(restored);
+    restored.* = try Core.init(.gba, &rom);
+    try decode(a, restored, bytes);
+    const rb = &restored.gba.bus;
+    try std.testing.expectEqual(@as(u8, 5), rb.rtc.direction);
+    try std.testing.expectEqual(@as(u8, 9), rb.rtc.write_latch);
+    try std.testing.expectEqual(@as(u8, 13), rb.rtc.pin_state);
+    try std.testing.expect(rb.rtc.touched and rb.rtc.readable and !rb.rtc.sck_edge);
+    try std.testing.expectEqual(@as(u8, 2), rb.rtc.sio);
+    try std.testing.expect(rb.gpio.solar and rb.gpio.gyro and rb.gpio.rumble);
+    try std.testing.expectEqual(@as(u8, 42), rb.gpio.solar_threshold);
+    try std.testing.expectEqual(@as(u8, 7), rb.gpio.solar_pulses);
+    try std.testing.expect(rb.gpio.light_edge and rb.gpio.gyro_edge and rb.gpio.rumble_motor);
+    try std.testing.expectEqual(@as(u16, 0x4982), rb.gpio.gyro_sample);
+    // Out-of-range register fields are rejected as malformed.
+    bus.rtc.direction = 16;
+    const bad_direction = try encode(a, core);
+    defer a.free(bad_direction);
+    try std.testing.expectError(error.InvalidState, decode(a, restored, bad_direction));
+    bus.rtc.direction = 5;
+    bus.rtc.pin_state = 16;
+    const bad_pins = try encode(a, core);
+    defer a.free(bad_pins);
+    try std.testing.expectError(error.InvalidState, decode(a, restored, bad_pins));
+    bus.rtc.pin_state = 13;
+    bus.rtc.write_latch = 16;
+    const bad_latch = try encode(a, core);
+    defer a.free(bad_latch);
+    try std.testing.expectError(error.InvalidState, decode(a, restored, bad_latch));
+    bus.rtc.write_latch = 9;
+    bus.rtc.sio = 1;
+    const bad_sio = try encode(a, core);
+    defer a.free(bad_sio);
+    try std.testing.expectError(error.InvalidState, decode(a, restored, bad_sio));
 }

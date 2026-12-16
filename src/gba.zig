@@ -229,9 +229,9 @@ pub fn read8(self: *Self, addr: u32) u8 {
         if (!self.debug_enabled) return 0;
         return if (addr & 1 == 0) 0xea else 0x1d;
     }
-    // Cart GPIO words overlay ROM even on byte loads once the cart drives the
-    // port; without the readback control bit all three words read 0.
-    if (addr >= 0x080000c4 and addr <= 0x080000c9 and self.hasGpio()) {
+    // After the first GPIO write the three words are latched (or zero while
+    // readback is off); before any write they still read cartridge ROM.
+    if (addr >= 0x080000c4 and addr <= 0x080000c9 and self.hasGpio() and self.rtc.touched) {
         const word = self.read16(addr & ~@as(u32, 1));
         return @truncate(word >> @intCast((addr & 1) * 8));
     }
@@ -305,22 +305,18 @@ pub inline fn read16(self: *Self, addr: u32) u16 {
         @branchHint(.unlikely);
         return self.save.readBit();
     }
-    if (addr >= 0x080000c4 and addr <= 0x080000c9 and self.hasGpio()) {
+    if (addr >= 0x080000c4 and addr <= 0x080000c9 and self.hasGpio() and self.rtc.touched) {
         @branchHint(.unlikely);
-        // The ROM-backed GPIO words read as zero while readback is off.
+        // Before the first GPIO write the ROM-backed words are visible; after
+        // it, readback off makes all three zero and readback on returns the
+        // shared pin state, direction latch and control bit.
         if (!self.rtc.readable) return 0;
-        if (self.rtc.readable) switch (addr & 0xfe) {
-            0xc4 => return if (self.rtc.enabled)
-                // Under VBA bug compatibility the raw SIO bit may sit in
-                // `pins` even when it is an input; the RTC drives that pin.
-                (self.rtc.pins & self.rtc.direction) | ((self.gpio.read() | self.rtc.sio) & ~self.rtc.direction)
-            else
-                self.rtc.pins | (self.gpio.read() & ~self.rtc.direction),
-            0xc6 => return self.rtc.direction,
-            0xc8 => return 1,
-            else => {},
+        return switch (addr & 0xfe) {
+            0xc4 => self.rtc.pin_state,
+            0xc6 => self.rtc.direction,
+            0xc8 => 1,
+            else => unreachable,
         };
-        if (self.rtc.read(addr & ~@as(u32, 1))) |v| return v;
     }
     if (self.vfame != null) {
         if (addr >> 24 >= 8 and addr >> 24 <= 13 and
@@ -796,43 +792,7 @@ pub inline fn write16(self: *Self, addr: u32, v: u16) void {
     }
     if (addr >= 0x080000c4 and addr <= 0x080000c9 and self.hasGpio()) {
         @branchHint(.unlikely);
-        const reg = addr & 0xfe;
-        const low: u8 = @truncate(v & 15);
-        if (self.vba_bug_compat) {
-            // VBA latched all four data bits without masking by direction, and
-            // its direction write did not re-run the pin logic; both quirks are
-            // reproduced for Pokémon hacks. For the RTC, SCK/CS still need direction bits,
-            // but the SIO data bit is visible from the raw written value.
-            if (self.rtc.enabled) {
-                switch (reg) {
-                    0xc4 => {
-                        const saved = self.rtc.direction;
-                        self.rtc.direction = saved | 2;
-                        self.rtc.write(addr & ~@as(u32, 1), low);
-                        self.rtc.direction = saved;
-                        self.gpio.write(self.rtc.pins);
-                    },
-                    0xc6 => self.rtc.direction = low,
-                    else => self.rtc.write(addr & ~@as(u32, 1), v),
-                }
-            } else switch (reg) {
-                0xc4 => {
-                    self.rtc.pins = low;
-                    self.gpio.write(low);
-                },
-                0xc6 => self.rtc.direction = low,
-                0xc8 => self.rtc.readable = low & 1 != 0,
-                else => {},
-            }
-            return;
-        }
-        if (self.rtc.enabled) self.rtc.write(addr & ~@as(u32, 1), v) else switch (reg) {
-            0xc4 => self.rtc.pins = low & self.rtc.direction,
-            0xc6 => self.rtc.direction = low,
-            0xc8 => self.rtc.readable = low & 1 != 0,
-            else => {},
-        }
-        if (reg == 0xc4) self.gpio.write(self.rtc.pins);
+        self.rtc.gpioWrite(addr & ~@as(u32, 1), v, self.vba_bug_compat, &self.gpio);
         return;
     }
     if (addr >> 25 == 7) return self.writeByte(addr, @truncate(v >> @as(u4, if (addr & 1 == 0) 0 else 8)));
