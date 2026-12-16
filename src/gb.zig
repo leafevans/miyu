@@ -478,10 +478,20 @@ fn select(self: *Self, addr: u16, v: u8) void {
         return;
     }
     if (self.mapper == .mbc7) {
+        // MBC7 uses two exact latches: 0x0a at 0x0000-0x1fff sets bit 0 (any
+        // other value clears both access bits); only 0x40 at 0x4000-0x5fff
+        // sets bit 1 (any other value clears it).
         switch (addr) {
-            0...0x1fff => self.ram_enabled = v & 15 == 10,
+            0...0x1fff => {
+                if (v == 0x0a) {
+                    self.ram_enabled = true;
+                } else {
+                    self.ram_enabled = false;
+                    self.ram_bank = 0;
+                }
+            },
             0x2000...0x3fff => self.rom_bank = v & 127,
-            0x4000...0x5fff => self.ram_bank = v & 0x40,
+            0x4000...0x5fff => self.ram_bank = if (v == 0x40) 0x40 else 0,
             else => {},
         }
         return;
@@ -539,10 +549,19 @@ fn cartRam(self: *Self, addr: u16, value: ?u8, pc: ?u16) u8 {
         const v: u8 = 0xc0 | @as(u8, @intFromBool(self.ir_input));
         return if (value == null) self.finishCartRead(v, pc) else v;
     }
+    if (self.mapper == .mbc7) {
+        // MBC7 decodes A000-BFFF via addr & 0xF0 (B000 mirrors A000);
+        // without both access latches, reads give 0xFF and writes drop.
+        if (!self.ram_enabled or self.ram_bank != 0x40) {
+            return if (value != null) 0 else self.finishCartRead(0xff, pc);
+        }
+        if (value) |v| self.mbc7.write(addr, v, self.sram[0..256]);
+        return if (value != null) 0 else self.finishCartRead(self.mbc7.read(addr), pc);
+    }
     if (!self.ram_enabled) return if (value != null) 0xff else self.openBusRam(pc);
     if (self.mapper == .mbc2) {
-        // MBC2: 512 four-bit cells packed into 256 bytes; address mirrors every
-        // 512 bytes and reads return the nibble in the low bits with 0xF0 set.
+        // MBC2: 512 4-bit cells in 256 bytes; addresses mirror every 512B, and
+        // reads return the nibble low with 0xF0 set.
         const offset = addr & 0x1ff;
         const cell = &self.sram[offset >> 1];
         const shift: u3 = @intCast((offset & 1) * 4);
@@ -551,11 +570,6 @@ fn cartRam(self: *Self, addr: u16, value: ?u8, pc: ?u16) u8 {
             return v;
         }
         return self.finishCartRead((cell.* >> shift) | 0xf0, pc);
-    }
-    if (self.mapper == .mbc7) {
-        if (self.ram_bank == 0 or addr >= 0xb000) return if (value != null) 0xff else self.openBusRam(pc);
-        if (value) |v| self.mbc7.write(addr, v, self.sram[0..256]);
-        return if (value != null) 0 else self.finishCartRead(self.mbc7.read(addr), pc);
     }
     if (self.mapper == .mbc6) {
         const ptr = &self.sram[self.banks.ramIndex(addr) % self.ram_size];

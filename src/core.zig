@@ -540,6 +540,7 @@ pub const Core = union(enum) {
         const printer_enabled = m.bus.printer.enabled;
         const mbc7_tilt_x = m.bus.mbc7.tilt_x;
         const mbc7_tilt_y = m.bus.mbc7.tilt_y;
+        const mbc7_has_tilt = m.bus.mbc7.has_tilt;
         // Rebuild with the active mapper so a forced `mbc` override (or explicit
         // unlicensed mapper) survives reset; auto-detected multicarts return null,
         // re-detected from the header.
@@ -551,6 +552,7 @@ pub const Core = union(enum) {
         m.bus.printer.enabled = printer_enabled;
         m.bus.mbc7.tilt_x = mbc7_tilt_x;
         m.bus.mbc7.tilt_y = mbc7_tilt_y;
+        m.bus.mbc7.has_tilt = mbc7_has_tilt;
         if (firmware) |image| {
             m.bus.boot = image;
             m.bus.firmware = image;
@@ -603,14 +605,16 @@ pub const Core = union(enum) {
         }
     }
 
-    /// Set host tilt readings. GBA uses 12-bit values centred at 0x3a0; GB/MBC7
-    /// uses raw 16-bit accelerometer counts (0x8000 mid-scale), latched by the
-    /// game's 0x55/0xaa sequence. No-op for GB cartridges without MBC7.
+    /// Sets host tilt readings. GBA uses 12-bit values centred at 0x3a0;
+    /// GB/MBC7 uses the 16-bit values read live at 0xa020-0xa05f, centred at
+    /// 0x81d0 (mid-scale; no host call leaves the no-sensor fallback). No-op
+    /// for GB carts without MBC7.
     pub fn setTilt(self: *Core, x: u16, y: u16) void {
         switch (self.*) {
             .gb => |*m| {
                 m.bus.mbc7.tilt_x = x;
                 m.bus.mbc7.tilt_y = y;
+                m.bus.mbc7.has_tilt = true;
             },
             .gba => |*m| m.bus.gpio.setTiltInput(x, y),
         }

@@ -17,6 +17,7 @@ const GbaSio = @import("gba/sio.zig");
 // (not borrowed images). Bump `version` on any change to field order, width,
 // enum tag or meaning.
 //
+// v26: GB MBC7 tilt latch and host-reading flag.
 // v25: GB CGB boot KEY0 latch (FF4C).
 // v24: GB cartridge-bus open-bus latch (value, PC, decay window).
 // v23: GBA idle-loop armed/park wake state (configured override stays host-local).
@@ -27,7 +28,7 @@ const GbaSio = @import("gba/sio.zig");
 // v18: optional GBA Game Boy Player SIO state.
 // v17: optional Battle Chip Gate state.
 // v16: SGB2 tag 5 + flag.
-const version = 25;
+const version = 26;
 const header = 71;
 const Digest = [32]u8;
 
@@ -448,7 +449,7 @@ test "snapshot restores SGB protocol, palette, attribute and sound state" {
     try std.testing.expectError(error.StateModelMismatch, decode(a, core, bytes));
 }
 
-test "host DMG tint is not part of the v25 snapshot wire" {
+test "host DMG tint is not part of the v26 snapshot wire" {
     const a = std.testing.allocator;
     var rom: [0x150]u8 = @splat(0);
     const core = try a.create(Core);
@@ -519,7 +520,7 @@ test "v17 snapshot round trips Battle Chip Gate SIO state" {
     try std.testing.expectEqual(@as(u16, 0xabcd), restored.battlechip.?.chip_id);
 }
 
-test "v25 snapshot round trips Game Boy Player state" {
+test "v26 snapshot round trips Game Boy Player state" {
     const a = std.testing.allocator;
     const rom = [_]u8{ 0, 0, 0, 0 };
     const core = try a.create(Core);
@@ -540,7 +541,7 @@ test "v25 snapshot round trips Game Boy Player state" {
     try std.testing.expect(core.rumble());
 }
 
-test "v25 snapshot round trips host audio sample rate" {
+test "v26 snapshot round trips host audio sample rate" {
     const a = std.testing.allocator;
     var rom: [0x150]u8 = @splat(0);
     var core = try Core.init(.gb, &rom);
@@ -556,7 +557,7 @@ noinline fn initGbaTestCore(core: *Core, rom: []const u8) !void {
     try core.initInto(.gba, rom, null);
 }
 
-test "v25 snapshot round trips pending auto save kind" {
+test "v26 snapshot round trips pending auto save kind" {
     const Save = @import("gba/save.zig");
     const a = std.testing.allocator;
     var rom: [0x200]u8 = @splat(0);
@@ -579,7 +580,7 @@ test "v25 snapshot round trips pending auto save kind" {
     try std.testing.expectEqual(Save.Kind.sram, core.gba.bus.save.kind);
 }
 
-test "v25 snapshot round trips vbaBugCompat" {
+test "v26 snapshot round trips vbaBugCompat" {
     const Save = @import("gba/save.zig");
     const a = std.testing.allocator;
     var rom: [0x200]u8 = @splat(0);
@@ -596,7 +597,7 @@ test "v25 snapshot round trips vbaBugCompat" {
     try std.testing.expectEqual(Save.Kind.flash128, core.gba.bus.save.kind);
 }
 
-test "v25 snapshot round trips GBA flash/EEPROM settling state" {
+test "v26 snapshot round trips GBA flash/EEPROM settling state" {
     const a = std.testing.allocator;
     const rom: [512]u8 = @splat(0);
     const core = try a.create(Core);
@@ -630,7 +631,7 @@ test "v25 snapshot round trips GBA flash/EEPROM settling state" {
     try std.testing.expectError(error.InvalidState, decode(a, restored, bad_sector));
 }
 
-test "v25 snapshot round trips GBA GPIO latch, shared pins and device edges" {
+test "v26 snapshot round trips GBA GPIO latch, shared pins and device edges" {
     const a = std.testing.allocator;
     const rom: [512]u8 = @splat(0);
     const core = try a.create(Core);
@@ -693,7 +694,7 @@ test "v25 snapshot round trips GBA GPIO latch, shared pins and device edges" {
     try std.testing.expectError(error.InvalidState, decode(a, restored, bad_sio));
 }
 
-test "v25 snapshot round trips idle wake state and rejects malformed idle, SIO and e-Reader state" {
+test "v26 snapshot round trips idle wake state and rejects malformed idle, SIO and e-Reader state" {
     const a = std.testing.allocator;
     var rom: [512]u8 = @splat(0);
     @memcpy(rom[0xac..0xb0], "PSAE"); // e-Reader cart so the reader state is present
@@ -802,7 +803,7 @@ test "v25 snapshot round trips idle wake state and rejects malformed idle, SIO a
     try std.testing.expectEqual(@as(u8, 16), restored.gba.bus.reader.?.queued);
 }
 
-test "v25 snapshot round trips GB cartridge-bus open-bus latch and rejects bad decay" {
+test "v26 snapshot round trips GB cartridge-bus open-bus latch and rejects bad decay" {
     const a = std.testing.allocator;
     const rom: [0x8000]u8 = @splat(0);
     const core = try a.create(Core);
@@ -834,7 +835,7 @@ test "v25 snapshot round trips GB cartridge-bus open-bus latch and rejects bad d
     try std.testing.expectError(error.InvalidState, decode(a, restored, big_decay));
 }
 
-test "v25 snapshot round trips GB KEY0 latch and FF50 state" {
+test "v26 snapshot round trips GB KEY0 latch and FF50 state" {
     const a = std.testing.allocator;
     const rom: [0x8000]u8 = @splat(0);
     const core = try a.create(Core);
@@ -850,4 +851,45 @@ test "v25 snapshot round trips GB KEY0 latch and FF50 state" {
     try decode(a, restored, bytes);
     try std.testing.expectEqual(@as(u8, 0x04), restored.gb.bus.key0);
     try std.testing.expectEqual(@as(u8, 0x12), restored.gb.bus.io[0x50]);
+}
+
+test "v26 snapshot round trips MBC7 latch, host tilt flag and EEPROM state" {
+    const a = std.testing.allocator;
+    const rom = try a.alloc(u8, 0x8000);
+    defer a.free(rom);
+    @memset(rom, 0);
+    rom[0x147] = 0x22;
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    core.* = undefined;
+    try core.initInto(.gb, rom, null);
+    try std.testing.expectEqual(.mbc7, core.gb.bus.mapper);
+    core.gb.bus.mbc7.has_tilt = true;
+    core.gb.bus.mbc7.tilt_x = 0x8271;
+    core.gb.bus.mbc7.tilt_y = 0x8123;
+    core.gb.bus.mbc7.latch = 0x11;
+    core.gb.bus.mbc7.pins = 0x81;
+    core.gb.bus.mbc7.writable = true;
+    core.gb.bus.mbc7.shift = 0x5a5a;
+    core.gb.bus.mbc7.bits = 7;
+    core.gb.bus.mbc7.address = 0x55;
+    core.gb.bus.mbc7.phase = .output;
+    core.gb.bus.ram_enabled = true;
+    core.gb.bus.ram_bank = 0x40;
+    const bytes = try encode(a, core);
+    defer a.free(bytes);
+    const restored = try a.create(Core);
+    defer a.destroy(restored);
+    restored.* = undefined;
+    try restored.initInto(.gb, rom, null);
+    try decode(a, restored, bytes);
+    const m = &restored.gb.bus;
+    try std.testing.expect(m.mbc7.has_tilt and m.mbc7.tilt_x == 0x8271 and m.mbc7.tilt_y == 0x8123);
+    try std.testing.expectEqual(@as(u8, 0x11), m.mbc7.latch);
+    try std.testing.expectEqual(@as(u8, 0x81), m.mbc7.pins);
+    try std.testing.expect(m.mbc7.writable and m.mbc7.phase == .output);
+    try std.testing.expectEqual(@as(u16, 0x5a5a), m.mbc7.shift);
+    try std.testing.expectEqual(@as(u8, 7), m.mbc7.bits);
+    try std.testing.expectEqual(@as(u7, 0x55), m.mbc7.address);
+    try std.testing.expect(m.ram_enabled and m.ram_bank == 0x40);
 }

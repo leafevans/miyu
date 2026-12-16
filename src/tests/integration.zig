@@ -1157,15 +1157,32 @@ test "GB forced mbc override applies per-mapper RAM sizes, clocks and devices" {
     try core.initIntoWithMbc(.gb, &rom, null, .mbc7);
     core.setTilt(0x8271, 0x8123);
     const m7 = &core.gb.bus;
+    try std.testing.expect(m7.mbc7.has_tilt and m7.mbc7.tilt_x == 0x8271 and m7.mbc7.tilt_y == 0x8123);
+    try std.testing.expectEqual(@as(u8, 0xff), m7.read(0xa020));
+    m7.write(0x0000, 0x1a); // low nibble 0xa alone does not enable access
+    m7.write(0x4000, 0x40);
     try std.testing.expectEqual(@as(u8, 0xff), m7.read(0xa020));
     m7.write(0x0000, 0x0a);
+    m7.write(0x4000, 0xc0); // bit 6 alone is not the 0x40 latch
+    try std.testing.expectEqual(@as(u8, 0xff), m7.read(0xa020));
     m7.write(0x4000, 0x40);
     m7.write(0xa000, 0x55);
     m7.write(0xa010, 0xaa);
+    // Live tilt values, refreshed after the latch, and B000-BFFF mirroring.
     try std.testing.expectEqual(@as(u8, 0x71), m7.read(0xa020));
     try std.testing.expectEqual(@as(u8, 0x82), m7.read(0xa030));
     try std.testing.expectEqual(@as(u8, 0x23), m7.read(0xa040));
     try std.testing.expectEqual(@as(u8, 0x81), m7.read(0xa050));
+    try std.testing.expectEqual(@as(u8, 0x71), m7.read(0xb020));
+    try std.testing.expectEqual(@as(u8, 0x82), m7.read(0xb030));
+    core.setTilt(0x8000, 0x81d0);
+    try std.testing.expectEqual(@as(u8, 0x00), m7.read(0xa020));
+    try std.testing.expectEqual(@as(u8, 0x80), m7.read(0xa030));
+    try std.testing.expectEqual(@as(u8, 0xd0), m7.read(0xa040));
+    try std.testing.expectEqual(@as(u8, 0x81), m7.read(0xa050));
+    // Host tilt input survives a reset.
+    try core.reset(a, 1_700_000_000);
+    try std.testing.expect(core.gb.bus.mbc7.has_tilt and core.gb.bus.mbc7.tilt_x == 0x8000);
     // Camera: header-sized RAM (rom header code 3 -> 8 KiB) and register/capture path through the committed
     // Core.setCameraImage API.
     try core.initIntoWithMbc(.gb, &rom, null, .camera);

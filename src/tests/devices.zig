@@ -13,14 +13,27 @@ test "MBC7 register enables and tilt latch" {
     core.* = try .init(.gbc, &rom);
     const b = &core.gb.bus;
     try std.testing.expectEqual(256, core.saveSize());
+    b.write(0, 0x1a); // low nibble only: not the exact 0x0a latch
+    b.write(0x4000, 0x40);
+    try std.testing.expectEqual(0xff, b.read(0xa020));
     b.write(0, 10);
+    b.write(0x4000, 0xc0); // bit 6 alone: not the exact 0x40 latch
     try std.testing.expectEqual(0xff, b.read(0xa020));
     b.write(0x4000, 0x40);
-    b.mbc7.tilt_x = 0x8271;
-    b.write(0xa000, 0x55);
-    b.write(0xa010, 0xaa);
+    // No host reading attached: fallback low 0xff, high 0x07.
+    try std.testing.expectEqual(0xff, b.read(0xa020));
+    try std.testing.expectEqual(0x07, b.read(0xa030));
+    // Tilt reads are live (no latch required), then follow later host changes.
+    core.setTilt(0x8271, 0x8123);
     try std.testing.expectEqual(0x71, b.read(0xa020));
     try std.testing.expectEqual(0x82, b.read(0xa030));
+    b.write(0xa000, 0x57); // masked arm accepted
+    b.write(0xa010, 0xab); // masked latch reaches 0xab and clears
+    try std.testing.expectEqual(0, b.mbc7.latch);
+    core.setTilt(0x8000, 0x81d0);
+    try std.testing.expectEqual(0x00, b.read(0xa020));
+    try std.testing.expectEqual(0x80, b.read(0xa030));
+    try std.testing.expectEqual(0x00, b.read(0xb020)); // B000 mirrors A000
 }
 
 test "printer receives serial bytes only after transfer completion" {
@@ -64,11 +77,11 @@ test "reset keeps host-provided GB camera image, printer and MBC7 readings" {
     const image: @import("../cartridge/camera.zig").Image = @splat(@splat(0));
     core.gb.bus.camera.image = image;
     core.gb.bus.printer.enabled = true;
-    core.gb.bus.mbc7.tilt_x = 0x8271;
-    core.gb.bus.mbc7.tilt_y = 0x8123;
+    core.setTilt(0x8271, 0x8123);
     try core.reset(a, 1_700_000_000);
     try std.testing.expect(core.gb.bus.camera.image != null);
     try std.testing.expect(core.gb.bus.printer.enabled);
+    try std.testing.expect(core.gb.bus.mbc7.has_tilt);
     try std.testing.expectEqual(0x8271, core.gb.bus.mbc7.tilt_x);
     try std.testing.expectEqual(0x8123, core.gb.bus.mbc7.tilt_y);
 }

@@ -130,14 +130,16 @@ fn outputPins(pins: *u8, direction: u8, levels: u8) void {
 /// and both register enables, so this only decodes 0xa000-0xa0ff: tilt regs,
 /// the accel latch and the EEPROM bit stream.
 pub const Mbc7 = struct {
-    /// Host acceleration in raw 16-bit counts; 0x8000 is mid-scale.
+    /// Host tilt values read live at 0xa020-0xa05f; 0x81d0 is mid-scale.
+    /// `Core.setTilt` stores these directly.
     tilt_x: u16 = 0x81d0,
     tilt_y: u16 = 0x81d0,
-    /// Latched values the game reads back at 0xa020-0xa05f.
-    x: u16 = 0x8000,
-    y: u16 = 0x8000,
-    /// Set by 0x55 at 0xa000, consumed by the 0xaa latch at 0xa010.
-    armed: bool = false,
+    /// Once a host reading has been supplied; without one, tilt reads use the
+    /// no-sensor fallback (low 0xff, high 0x07).
+    has_tilt: bool = false,
+    /// Masked accelerometer latch: bit 0 set by `(value & 0x55) == 0x55` at
+    /// 0xa000; 0xa010 ORs `value & 0xaa` and samples at 0xab before clearing.
+    latch: u8 = 0,
     /// EEPROM port bits as last written: bit 7 CS, bit 6 clock,
     /// bit 1 data in, bit 0 data out.
     pins: u8 = 1,
@@ -145,7 +147,7 @@ pub const Mbc7 = struct {
     writable: bool = false,
     /// EEPROM command sequencer.
     phase: enum { idle, command, data, fill, output } = .idle,
-    /// Serial shift register: ten command bits in, sixteen data bits out.
+    /// Serial shift register: 10 command bits in, 16 data bits out.
     shift: u16 = 0,
     /// Bits still to shift for the current phase.
     bits: u8 = 0,
@@ -156,35 +158,29 @@ pub const Mbc7 = struct {
     /// zero at 0x60, EEPROM port at 0x80; anything else reads 0xff.
     pub fn read(self: *const Mbc7, addr: u16) u8 {
         return switch (addr & 0xf0) {
-            0x20 => @truncate(self.x),
-            0x30 => @truncate(self.x >> 8),
-            0x40 => @truncate(self.y),
-            0x50 => @truncate(self.y >> 8),
+            0x20 => if (self.has_tilt) @truncate(self.tilt_x) else 0xff,
+            0x30 => if (self.has_tilt) @truncate(self.tilt_x >> 8) else 0x07,
+            0x40 => if (self.has_tilt) @truncate(self.tilt_y) else 0xff,
+            0x50 => if (self.has_tilt) @truncate(self.tilt_y >> 8) else 0x07,
             0x60 => 0,
             0x80 => self.pins,
             else => 0xff,
         };
     }
 
-    /// Decodes a write in 0xa000-0xa0ff: 0x55 to 0xa000 arms the tilt latch and
-    /// resets readable values to mid-scale; 0xaa to 0xa010 copies `tilt_x` and
-    /// `tilt_y` across and clears arming. 0xa080 drives the EEPROM bit stream,
-    /// borrowing `sram` (must be >= 256 bytes).
+    /// Decodes a register write (0xa000-0xa0ff mirrors via `addr & 0xf0`):
+    /// 0xa000 latches a masked arm `(value & 0x55) == 0x55`; 0xa010 ORs
+    /// `value & 0xaa` and samples the tilt source when the latch hits 0xab,
+    /// then clears it. 0xa080 drives the EEPROM bit stream, borrowing `sram`
+    /// (must be >= 256 bytes). Tilt reads stay live; the latch only samples.
     pub fn write(self: *Mbc7, addr: u16, value: u8, sram: []u8) void {
         switch (addr & 0xf0) {
-            0 => {
-                self.armed = value == 0x55;
-                if (self.armed) {
-                    self.x = 0x8000;
-                    self.y = 0x8000;
-                }
-            },
+            0 => self.latch = if (value & 0x55 == 0x55) 1 else 0,
             0x10 => {
-                if (self.armed and value == 0xaa) {
-                    self.x = self.tilt_x;
-                    self.y = self.tilt_y;
-                }
-                self.armed = false;
+                self.latch |= value & 0xaa;
+                // A host sample would be taken at latch == 0xab; Miyu's tilt
+                // source is already the live host value, so reads need no copy.
+                self.latch = 0;
             },
             0x80 => if (sram.len >= 256) self.serial(value, sram[0..256]),
             else => {},
@@ -215,10 +211,7 @@ pub const Mbc7 = struct {
                 self.pins = (self.pins & 0xfe) | @as(u8, @intCast(self.shift >> 15));
                 self.shift <<= 1;
                 self.bits -= 1;
-                if (self.bits == 0) {
-                    self.address +%= 1;
-                    self.load(ram);
-                }
+                if (self.bits == 0) self.phase = .idle; // one word per READ
             },
             .command, .data, .fill => {
                 self.shift = (self.shift << 1) | input;
@@ -248,8 +241,8 @@ pub const Mbc7 = struct {
         self.address = @truncate(self.shift);
         self.phase = .idle;
         self.bits = 16;
-        // Top two bits are the opcode, rest an 8-bit address; ranges below test
-        // only the opcode, and A7 drops when truncated to seven bits.
+        // Top 2 bits are the opcode, rest an 8-bit address; ranges below test
+        // only the opcode, and A7 drops when truncated to 7 bits.
         switch (self.shift >> 6) {
             0 => self.writable = false,
             1 => self.phase = .fill,
@@ -510,13 +503,28 @@ fn clock(dev: *Mbc7, ram: []u8, word: u16, n: usize) u16 {
 }
 
 test "cartDevices MBC7 latch and EEPROM commands" {
-    var d: Mbc7 = .{ .tilt_y = 0x8123 };
+    const bare: Mbc7 = .{};
+    try std.testing.expectEqual(0xff, bare.read(0xa020));
+    try std.testing.expectEqual(0x07, bare.read(0xa030));
+    var d: Mbc7 = .{ .tilt_y = 0x8123, .has_tilt = true };
     var ram: [256]u8 = @splat(0xff);
-    d.write(0xa000, 0x55, &ram);
-    d.write(0xa010, 0xaa, &ram);
-    d.tilt_y = 0;
+    // Tilt reads stay live even before any latch.
     try std.testing.expectEqual(0x23, d.read(0xa040));
     try std.testing.expectEqual(0x81, d.read(0xa050));
+    // Masked latch: (0x57 & 0x55)==0x55 arms; (0xab & 0xaa) hits 0xab,
+    // samples + clears. Reads stay live, not a latched copy.
+    d.write(0xa000, 0x57, &ram);
+    try std.testing.expectEqual(1, d.latch);
+    d.write(0xa010, 0xab, &ram);
+    try std.testing.expectEqual(0, d.latch);
+    d.tilt_y = 0;
+    try std.testing.expectEqual(0x00, d.read(0xa040));
+    try std.testing.expectEqual(0x00, d.read(0xa050));
+    d.write(0xa000, 0x54, &ram); // not an arm
+    try std.testing.expectEqual(0, d.latch);
+    d.write(0xa000, 0x55, &ram);
+    d.write(0xa010, 0x0a, &ram); // latch 0x0b, not 0xab
+    try std.testing.expectEqual(0, d.latch);
     _ = clock(&d, &ram, 0x57f, 11);
     _ = clock(&d, &ram, 0xabcd, 16);
     try std.testing.expectEqual(0xff, ram[254]);
@@ -527,6 +535,7 @@ test "cartDevices MBC7 latch and EEPROM commands" {
     try std.testing.expectEqual(0xcd, ram[255]);
     _ = clock(&d, &ram, 0x67f, 11);
     try std.testing.expectEqual(0xabcd, clock(&d, &ram, 0, 16));
+    try std.testing.expect(d.phase == .idle); // READ stops after one word
     d.write(0xa080, 0, &ram);
     _ = clock(&d, &ram, 0x77f, 11);
     try std.testing.expectEqual(0xff, ram[255]);

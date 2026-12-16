@@ -965,3 +965,61 @@ test "CGB KEY0 below 0x80 drops to DMG on the first FF50 write and converts pale
     bus.write(0xff4c, 0x80); // ignored once DMG
     try expect(bus.key0 == 0x04);
 }
+
+test "MBC7 access latches, live tilt reads, A/B mirror and masked sample latch" {
+    var rom: [0x8000]u8 = @splat(0);
+    rom[0x147] = 0x22;
+    var bus = try init(&rom, false);
+    try expect(bus.mapper == .mbc7);
+    // Access needs both exact latches: 0x0a at 0x0000-0x1fff and 0x40 at 0x4000.
+    try expect(bus.read(0xa020) == 0xff);
+    bus.write(0x0000, 0x1a); // low nibble 0xa is not enough
+    bus.write(0x4000, 0x40);
+    try expect(bus.read(0xa020) == 0xff);
+    bus.write(0x0000, 0x0a);
+    bus.write(0x4000, 0xc0); // bit 6 alone is not the 0x40 latch
+    try expect(bus.read(0xa020) == 0xff);
+    bus.write(0x4000, 0x40);
+    // No host reading attached: reference fallback low 0xff, high 0x07.
+    try expect(!bus.mbc7.has_tilt);
+    try expect(bus.read(0xa020) == 0xff and bus.read(0xa030) == 0x07);
+    try expect(bus.read(0xa040) == 0xff and bus.read(0xa050) == 0x07);
+    try expect(bus.read(0xa060) == 0 and bus.read(0xa070) == 0xff);
+    // Tilt registers are live: no latch is required before reading them.
+    bus.mbc7.tilt_x = 0x8271;
+    bus.mbc7.tilt_y = 0x8123;
+    bus.mbc7.has_tilt = true;
+    try expect(bus.read(0xa020) == 0x71 and bus.read(0xa030) == 0x82);
+    try expect(bus.read(0xa040) == 0x23 and bus.read(0xa050) == 0x81);
+    // B000-BFFF mirrors A000-AFFF through address & 0xF0.
+    try expect(bus.read(0xb020) == 0x71 and bus.read(0xb030) == 0x82);
+    try expect(bus.read(0xb040) == 0x23 and bus.read(0xb050) == 0x81);
+    // Masked latch: (0x57 & 0x55) == 0x55 arms; (0xab & 0xaa) reaches 0xab.
+    bus.write(0xa000, 0x57);
+    try expect(bus.mbc7.latch == 1);
+    bus.write(0xa010, 0xab);
+    try expect(bus.mbc7.latch == 0);
+    bus.write(0xa000, 0x54);
+    try expect(bus.mbc7.latch == 0);
+    bus.write(0xa000, 0x55);
+    bus.write(0xa010, 0x0a); // 0x0b never reaches 0xab
+    try expect(bus.mbc7.latch == 0);
+    // B010 mirrors A010 for the latch as well.
+    bus.write(0xb000, 0xff);
+    try expect(bus.mbc7.latch == 1);
+    bus.write(0xb010, 0xaa);
+    try expect(bus.mbc7.latch == 0);
+    // Reads stay live, not the value sampled at the latch.
+    bus.write(0xa000, 0x55);
+    bus.write(0xa010, 0xaa);
+    bus.mbc7.tilt_x = 0x0001;
+    try expect(bus.read(0xa020) == 0x01 and bus.read(0xa030) == 0x00);
+    // Non-0x40 write to 0x4000 clears only bit 1; 0x0000 non-0x0a clears both.
+    bus.write(0x4000, 0x00);
+    try expect(bus.ram_enabled and bus.ram_bank == 0 and bus.read(0xa020) == 0xff);
+    bus.write(0x4000, 0x40);
+    try expect(bus.read(0xa020) == 0x01);
+    bus.write(0x0000, 0x00);
+    try expect(!bus.ram_enabled and bus.ram_bank == 0);
+    try expect(bus.read(0xa020) == 0xff and bus.read(0xb020) == 0xff);
+}
