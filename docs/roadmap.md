@@ -74,7 +74,7 @@ This page records what Miyu has built and what remains, ordered as a sequence of
 **Next, in order:**
 1. **Models, overrides and boards.** MGB/AGB/SCGB/DMG0/CGB0/CGBE model variants are selectable (CLI/config lowercase or INI names, revision CPU/post-boot state, reset preservation, snapshot v31 tags); completed: 44 non-DMG presets, SGB border toggle, GBX v1.0 metadata footer (explicit MB1M mapper; config MBC1M remains detection-only; no GBX writer). BIOS CRC32 checksum detection identifies the known DMG/SGB/CGB/AGB revision ROMs in addition to MD5 (all remaining items in this group are closed).
 2. **Timing, audio and RTC accuracy.** Sub-cycle timing now splits GB ticks at DIV falling edges and serial completion boundaries (timer reload/overflow vs audio frame edge ordering); other bus/event sub-M-cycle work remains. S-APU PCM mixing now has a two-voice envelope-driven synth (pitch 0/1/2 -> 2048/1024/512 Hz, pitch 3 silence) using the SOU_TRN image bytes as a signed wavetable when present, injected into both GB audio channels; full SPC700/DSP instruction execution remains; sub-M-cycle bus timing; SGB per-scanline transfer capture is implemented (per-row capture while the frame renders, fallback to frame-end screen_indices for direct tests); MBC3 RTC latch level semantics are aligned (first write 1 latches, 0 releases, other values ignored); residual MBC3 clock/live-read edges and MBC1M/MBC2/MBC7 details; HuC3 buzzer tone state is exposed (`Core.huc3BuzzerTone`), IR transport and MBC6 flash writes are implemented (8-bit unlock/program/4 KiB sector and whole-chip erase); HuC3 IR and residual MBC1M/MBC2/MBC7 edges remain.
-3. **Companion files.** GB cheat files (see Cheats and search).
+3. **Companion files.** GB cheat file parsing implemented for `.cheats`/libretro auto-detection; CLI GB `--cheats` enablement, GBK name conversion and autoload remain.
 
 ## Debugger
 
@@ -101,7 +101,7 @@ This page records what Miyu has built and what remains, ordered as a sequence of
 
 **Next, in order (M6):**
 1. Execution hooks for GSA/AR-style breakpoint codes, conditional ROM patches and per-set runtime toggling in the CLI.
-2. GB cheat files and EZ Flash GBK→UTF-8 name conversion; sidecar autoload.
+2. GB cheat file parsing for `.cheats`/libretro is implemented (auto-detected Game Genie/GameShark/CodeBreaker/VBA); EZ Flash GBK→UTF-8 name conversion, CLI GB --cheats enablement and sidecar autoload remain.
 3. Search: strings, guess, alignment and block selection, plus CLI and Lua exposure.
 
 ## Config, logging and overrides

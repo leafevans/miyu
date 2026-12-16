@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Cheat file ecosystem for GBA: `.cheats` text format, libretro `.cht` and EZ Flash
-//! CHT. Files parse into a bounded named `Library` whose sets can be toggled;
-//! `loadInto` merges every enabled set into one existing `Cheats` for the
-//! single-set CLI path. GB cheat files, EZ Flash GBK-to-UTF-8 name conversion
-//! and execution hooks are not implemented.
+//! GBA cheat file ecosystem: `.cheats` text, libretro `.cht`, and EZ Flash CHT.
+//! Files parse into a bounded named `Library` with toggleable sets; `loadInto`
+//! merges all enabled sets into one `Cheats` for the single-set CLI path.
+//! `.cheats` and libretro text auto-detect GB Game Genie, GameShark, CodeBreaker
+//! and VBA line shapes plus GBA formats. EZ Flash GBK->UTF-8 name conversion and
+//! execution hooks are unimplemented.
 const std = @import("std");
 const cheats = @import("cheats.zig");
 const crypto = @import("cheat_crypto.zig");
@@ -503,6 +504,29 @@ test "text .cheats sets, directives, disabled, VBA and raw" {
     merged.patchRom(&rom);
     try std.testing.expectEqual(@as(u8, 0xFE), rom[2]);
     try std.testing.expectEqual(@as(u8, 0xCA), rom[3]);
+}
+
+test "GB cheat files auto-detect Game Genie, GameShark, CodeBreaker and VBA lines" {
+    const a = std.testing.allocator;
+    var lib = try parse(a, "!disabled\n# Off\naa0-01b-000\n# On\n015A34C1\nC123:AF\n00C124-12\n");
+    defer lib.deinit();
+    try std.testing.expectEqual(Kind.text, lib.kind);
+    try std.testing.expectEqual(@as(usize, 2), lib.sets.len);
+    try std.testing.expect(!lib.sets[0].enabled and lib.sets[0].cheats.gb);
+    try std.testing.expect(lib.sets[1].enabled and lib.sets[1].cheats.gb);
+    try std.testing.expectEqual(@as(usize, 3), lib.sets[1].cheats.len);
+    var rom: [0x8000]u8 = @splat(0);
+    rom[0x0123] = 0xaa;
+    lib.patchRom(&rom);
+    try std.testing.expectEqual(@as(u8, 0xaa), rom[0x0123]); // disabled Genie set skipped
+    var merged: Cheats = .{};
+    try lib.toCheats(&merged);
+    try std.testing.expect(merged.gb and merged.len == 3);
+    var libretro = try parse(a, "cheats = 2\ncheat0_desc = \"Shield\"\ncheat0_code = \"015A34C1\"\ncheat0_enable = true\ncheat1_desc = \"Genie\"\ncheat1_code = \"aa0-01b-000\"\ncheat1_enable = false\n");
+    defer libretro.deinit();
+    try std.testing.expectEqual(Kind.libretro, libretro.kind);
+    try std.testing.expect(libretro.sets[0].cheats.gb and libretro.sets[0].cheats.len == 1);
+    try std.testing.expect(libretro.sets[1].cheats.gb and libretro.sets[1].cheats.codes[0].op == .patch);
 }
 
 test "GBA autodetection: encrypted GSA/PAR, raw, VBA and CodeBreaker" {

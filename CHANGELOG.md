@@ -6,6 +6,7 @@ Changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ### Added
 
+- Add GB cheat-file auto-detection in `Cheats.addAuto`: Game Genie (7/11-char hyphen forms), GB CodeBreaker (`AAAAAA-VV`), GB VBA (`AAAA:VV`) and classic 8-hex GB GameShark lines are recognized in `.cheats` text and libretro `.cht` code fields, enabling named GB cheat sets without directives. Adds text/libretro and Game Genie patch tests.
 - Defer double-speed audio frame edges that fall in the leftover half-dot: keep `audio_edge_pending` across ticks and consume the carried half-dot before firing `frameEdge`; snapshot v35 persists the flag. Adds an odd-distance double-speed regression test.
 - Split `Gb.tick` at serial-transfer completion as well as the next DIV falling edge, so a serial IF assertion on the boundary is interleaved with audio/PPU advances at segment granularity instead of after a whole instruction. Full suite passes.
 - Split `Gb.tick` at the next DIV falling-edge boundary: timer/serial/PPU/audio advances are processed per segment ending on the edge (or instruction end), so TIMA reload and timer overflows on the edge interleave with audio frame-edge callbacks in the correct order; half-dot rounding is preserved across segments. Full suite passes.

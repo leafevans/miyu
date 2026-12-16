@@ -163,15 +163,27 @@ fn addVba(self: *Self, line: []const u8) !void {
     try self.push(.{ .address = address, .width = width, .value = value, .io = io });
 }
 
-/// Parses one undirected GBA code line. VBA lines (`AAAAAAAA:VV`) and
-/// CodeBreaker lines (four-digit operand) are recognized first; 32-bit lines
-/// use the previously selected/detected cipher format, or probe GameShark,
-/// Action Replay and both raw variants, scoring candidates with a probability
-/// heuristic.
-/// The first 32-bit decode locks the format for later lines of this set.
+/// Parse one undirected GBA code line. VBA (`AAAAAAAA:VV`) and CodeBreaker
+/// (4-digit operand) shapes are matched first; 32-bit lines use the
+/// selected/detected cipher, or probe GameShark, Action Replay and both raw
+/// variants, scoring candidates by a probability heuristic. The first
+/// 32-bit decode locks the format for later lines in this set.
 pub fn addAuto(self: *Self, text: []const u8) !void {
     const line = std.mem.trim(u8, text, " \t\r\n");
     if (line.len == 0) return error.InvalidCode;
+    // GB cheat lines: Game Genie AAA-BBB-CCC / AAA-BBB, CodeBreaker
+    // AAAAAA-VV, VBA AAA:VV, classic 8-hex GameShark. Disjoint from GBA
+    // VBA/CodeBreaker shapes, so text + libretro files mix sets free-form.
+    if (line.len == 7 and line[3] == '-') return self.add(.game_genie, line);
+    if (line.len == 11 and line[3] == '-' and line[7] == '-') return self.add(.game_genie, line);
+    if (line.len == 9 and line[6] == '-') return self.add(.gb_codebreaker, line);
+    if (line.len == 7 and line[4] == ':') return self.add(.gb_vba, line);
+    var all_hex = true;
+    for (line) |c| if (!isHexDigit(c)) {
+        all_hex = false;
+        break;
+    };
+    if (all_hex and line.len == 8) return self.add(.gb_gameshark, line);
     if (line.len > 8 and line[8] == ':') return self.add(.vba, line);
     if (line.len < 8) return error.InvalidCode;
     _ = try hex(line[0..8]);
