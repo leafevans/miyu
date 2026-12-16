@@ -127,6 +127,30 @@ fn outputPins(pins: *u8, direction: u8, levels: u8) void {
     pins.* = (pins.* & direction) | (levels & ~direction & 15);
 }
 
+fn clampTiltUnit(value: f32) f32 {
+    if (std.math.isNan(value)) return 0;
+    return std.math.clamp(value, -1.0, 1.0);
+}
+
+/// Maps a normalised tilt axis (-1..+1) into the 12-bit GBA sensor window,
+/// centred on 0x3A0: -1→0, 0→0x3A0, +1→0xFFF. Each side is piecewise linear;
+/// values outside -1..+1 saturate.
+pub fn gbaTiltFromNormalized(axis: f32) u16 {
+    const v = clampTiltUnit(axis);
+    const center: f32 = 0x3a0;
+    const raw = if (v >= 0) center + v * (0xfff - center) else center + v * center;
+    return @intFromFloat(@round(raw));
+}
+
+/// Maps a normalised tilt axis (-1..+1) into the MBC7's 16-bit accelerometer
+/// range, centred on 0x81D0. Endpoints are 0 and 0xFFFF, with saturation.
+pub fn mbc7TiltFromNormalized(axis: f32) u16 {
+    const v = clampTiltUnit(axis);
+    const center: f32 = 0x81d0;
+    const raw = if (v >= 0) center + v * (0xffff - center) else center + v * center;
+    return @intFromFloat(@round(std.math.clamp(raw, 0, 65535)));
+}
+
 /// MBC7 accelerometer + its 256B serial EEPROM. The mapper handles ROM banking
 /// and both register enables, so this only decodes 0xa000-0xa0ff: tilt regs,
 /// the accel latch and the EEPROM bit stream.
@@ -179,8 +203,8 @@ pub const Mbc7 = struct {
             0 => self.latch = if (value & 0x55 == 0x55) 1 else 0,
             0x10 => {
                 self.latch |= value & 0xaa;
-                // A host sample would be taken at latch == 0xab; Miyu's tilt
-                // source is already the live host value, so reads need no copy.
+                // A host sample would occur at latch == 0xab; Miyu's tilt
+                // source is already the live host value, so reads copy nothing.
                 self.latch = 0;
             },
             0x80 => if (sram.len >= 256) self.serial(value, sram[0..256]),
@@ -564,6 +588,21 @@ fn send(p: *Printer, cmd: u8, compressed: u8, data: []const u8, corrupt: bool) !
     _ = p.transfer(@truncate(sum >> 8));
     try std.testing.expectEqual(0x81, p.transfer(0));
     return p.transfer(0);
+}
+
+test "cartDevices normalised tilt mapping saturates at hardware endpoints" {
+    try std.testing.expectEqual(@as(u16, 0x3a0), gbaTiltFromNormalized(0));
+    try std.testing.expectEqual(@as(u16, 0x000), gbaTiltFromNormalized(-1));
+    try std.testing.expectEqual(@as(u16, 0xfff), gbaTiltFromNormalized(1));
+    try std.testing.expectEqual(@as(u16, 0x000), gbaTiltFromNormalized(-9));
+    try std.testing.expectEqual(@as(u16, 0xfff), gbaTiltFromNormalized(9));
+    try std.testing.expectEqual(@as(u16, 0x3a0), gbaTiltFromNormalized(std.math.nan(f32)));
+    try std.testing.expect(gbaTiltFromNormalized(0.5) > 0x3a0 and gbaTiltFromNormalized(0.5) < 0xfff);
+    try std.testing.expectEqual(@as(u16, 0x81d0), mbc7TiltFromNormalized(0));
+    try std.testing.expectEqual(@as(u16, 0x0000), mbc7TiltFromNormalized(-1));
+    try std.testing.expectEqual(@as(u16, 0xffff), mbc7TiltFromNormalized(1));
+    try std.testing.expectEqual(@as(u16, 0xffff), mbc7TiltFromNormalized(4));
+    try std.testing.expectEqual(@as(u16, 0x81d0), mbc7TiltFromNormalized(std.math.nan(f32)));
 }
 
 test "cartDevices printer packet integrity, RLE, print and status" {

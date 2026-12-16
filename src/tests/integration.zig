@@ -639,6 +639,35 @@ test "GBA explicit idleLoop override halts and survives reset" {
     try std.testing.expect(core.gba.bus.idle.halts > 0);
 }
 
+test "GBA idle parking wakes when DMA updates a polled IWRAM flag" {
+    const a = std.testing.allocator;
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    var rom: [0x200]u8 = @splat(0);
+    putThumbEntry(&rom);
+    // Thumb: r0 = 0x03000000; loop while [r0] == 0; then store 0x5A at [r0+4].
+    putThumb(&rom, 0x08, 0x4803); // ldr r0,[pc,#12] -> literal at 0x18
+    putThumb(&rom, 0x0A, 0x6801); // ldr r1,[r0]
+    putThumb(&rom, 0x0C, 0x2900); // cmp r1,#0
+    putThumb(&rom, 0x0E, 0xD0FC); // beq 0x0A
+    putThumb(&rom, 0x10, 0x225A); // movs r2,#0x5A
+    putThumb(&rom, 0x12, 0x6042); // str r2,[r0,#4]
+    putThumb(&rom, 0x14, 0xE7FE); // b .
+    std.mem.writeInt(u32, rom[0x18..][0..4], 0x03000000, .little);
+    // Source word for the VBlank-triggered DMA3 copy (DMA3 can read ROM).
+    std.mem.writeInt(u32, rom[0x100..][0..4], 1, .little);
+    try core.initInto(.gba, &rom, null);
+    const b = &core.gba.bus;
+    b.write32(0x040000d4, 0x08000100); // DMA3 source: ROM word 1
+    b.write32(0x040000d8, 0x03000000); // destination: polled IWRAM flag
+    b.write16(0x040000dc, 1);
+    b.write16(0x040000de, 0x9400); // enable | VBlank trigger | 32-bit
+    _ = try core.runFrame();
+    try std.testing.expect(b.idle.halts > 0);
+    try std.testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, b.iwram[0..4], .little));
+    try std.testing.expectEqual(@as(u8, 0x5A), b.iwram[4]);
+}
+
 test "GBA idle detection rejects unsafe IO polling and changing-register loops" {
     const a = std.testing.allocator;
     // Thumb IO read loop outside the polling whitelist: timer 0 counter.

@@ -628,10 +628,25 @@ pub const Core = union(enum) {
         }
     }
 
-    /// Supplies or clears the host luminance frame for a Game Boy Camera
-    /// cartridge. The 112x128 samples run 0 black to 255 white; the camera
-    /// expands them when the game writes register 0. GB only, else
-    /// `error.InvalidModel`.
+    /// Normalised tilt input: each axis clamps to -1..+1 (NaN reads as level),
+    /// 0 at the hardware centre. GBA maps piecewise into the 12-bit 0..0xFFF
+    /// window around 0x3A0; MBC7 into the 16-bit 0..0xFFFF window around 0x81D0.
+    /// Shares the latch path with `setTilt`.
+    pub fn setTiltNormalized(self: *Core, x: f32, y: f32) void {
+        const devices = @import("cartridge/devices.zig");
+        switch (self.*) {
+            .gb => |*m| {
+                m.bus.mbc7.tilt_x = devices.mbc7TiltFromNormalized(x);
+                m.bus.mbc7.tilt_y = devices.mbc7TiltFromNormalized(y);
+                m.bus.mbc7.has_tilt = true;
+            },
+            .gba => |*m| m.bus.gpio.setTiltInput(devices.gbaTiltFromNormalized(x), devices.gbaTiltFromNormalized(y)),
+        }
+    }
+
+    /// Supplies or clears the host luminance frame for a Game Boy Camera cart.
+    /// The 112x128 samples run 0 black to 255 white; the camera expands them
+    /// when the game writes register 0. GB only, else `error.InvalidModel`.
     pub fn setCameraImage(self: *Core, image: ?CameraImage) !void {
         switch (self.*) {
             .gb => |*m| m.bus.camera.image = image,
@@ -641,8 +656,8 @@ pub const Core = union(enum) {
 
     /// Queues a raw pre-decoded e-Reader card dump (5456, 3520, 2912, 2112,
     /// 2076, 1872, 1344 or 1308 bytes). Returns `ExpectedEReader` on non-e-Reader
-    /// machines, `InvalidCard` for unsupported sizes and `CardQueueFull` when
-    /// the 16-slot queue is full.
+    /// machines, `InvalidCard` for bad sizes, `CardQueueFull` when the 16-slot
+    /// queue is full.
     pub fn queueEreaderCard(self: *Core, data: []const u8) !void {
         if (self.* != .gba) return error.ExpectedEReader;
         const reader = if (self.gba.bus.reader) |*r| r else return error.ExpectedEReader;
@@ -1100,6 +1115,25 @@ test "host sensor API drives GBA tilt, gyro, solar and rumble and snapshots" {
     try std.testing.expectEqual(@as(u16, 0x123), restored.gpio.tilt_input_x);
     try std.testing.expectEqual(@as(u16, 0xa4c1), restored.gpio.gyro_rate);
     try std.testing.expectEqual(@as(u8, 7), restored.gpio.solar_level);
+}
+
+test "setTiltNormalized drives GBA and MBC7 raw sensors" {
+    const a = std.testing.allocator;
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    core.* = try .init(.gba, &.{ 0, 0, 0, 0 });
+    core.setTiltNormalized(1, -1);
+    try std.testing.expectEqual(@as(u16, 0xfff), core.gba.bus.gpio.tilt_input_x);
+    try std.testing.expectEqual(@as(u16, 0x000), core.gba.bus.gpio.tilt_input_y);
+    core.setTiltNormalized(std.math.nan(f32), 0.5);
+    try std.testing.expectEqual(@as(u16, 0x3a0), core.gba.bus.gpio.tilt_input_x);
+    try std.testing.expect(core.gba.bus.gpio.tilt_input_y > 0x3a0);
+    var rom_gb: [512]u8 = @splat(0);
+    try initTestCore(core, .gb, &rom_gb);
+    core.setTiltNormalized(-1, 1);
+    try std.testing.expect(core.gb.bus.mbc7.has_tilt);
+    try std.testing.expectEqual(@as(u16, 0x0000), core.gb.bus.mbc7.tilt_x);
+    try std.testing.expectEqual(@as(u16, 0xffff), core.gb.bus.mbc7.tilt_y);
 }
 
 test "host RTC time persists in the battery trailer and fast-forwards" {

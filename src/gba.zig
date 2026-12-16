@@ -570,7 +570,15 @@ pub fn servicePending(self: *Self, cpu: anytype) !?u8 {
             self.dma.overlap = true;
             return null;
         }
-        return self.dma.step(self);
+        const cycles = self.dma.step(self);
+        // DMA completion is an external memory update. Idle-parked polling
+        // loops (not guest HALT) must re-run to observe the new flag bytes,
+        // even when no interrupt is enabled.
+        if (self.dma.ready == 0 and self.idle.waiting) {
+            self.halted = false;
+            self.idle.wake();
+        }
+        return cycles;
     }
     self.dma.overlap = false;
     self.dma.cpu_started = false;
@@ -594,13 +602,13 @@ pub fn servicePending(self: *Self, cpu: anytype) !?u8 {
     if (self.irq_delay == 7 and flags == 0) {
         return if (self.halted) self.nextEvent(255) else null;
     }
-    // Timer requests overlap two pipeline clocks; external requests and HALT keep
-    // the full propagation delay.
+    // Timer requests overlap two pipeline clocks; external requests and
+    // HALT keep the full propagation delay.
     if (self.irq_delay != 0 and self.halted) {
-        // BIOS does IntrWait bookkeeping after the handler; HLE resumes
-        // directly, so keep the wake aligned with the hardware path. Plain Halt
-        // waking from an SIO interrupt also includes the BIOS IRQ frame and
-        // return path, which the direct HLE wake would otherwise skip.
+        // The BIOS does IntrWait bookkeeping after the handler; HLE resumes
+        // directly, so keep the wake aligned with the hardware path. A plain
+        // Halt woken by SIO also runs the BIOS IRQ frame + return path, which
+        // a direct HLE wake would otherwise skip.
         return self.irq_delay + (if (self.wait_mask != null) hle_intr_wait_wake else 0) +
             (if (self.wait_mask == null and flags & 0x80 != 0) hle_halt_sio_wake else 0);
     }

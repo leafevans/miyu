@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! ARM7TDMI interpreter. r15 holds the next fetch address between steps. The
-//! bus supplies fetch and data accessors; unsupported ops and illegal bank
-//! switches return `error.UnsupportedInstruction`.
+//! bus supplies fetch and data accessors; unpredictable encodings take the
+//! undefined-instruction exception (or the reference's permissive mapping).
+//! Only a missing host SWI hook returns `error.UnsupportedInstruction`.
 const std = @import("std");
 const Cpu = @This();
 /// The 16 architectural registers; r13/14/15 are SP/LR/PC.
@@ -234,10 +235,10 @@ fn userRegister(s: *Cpu, d: usize) *u32 {
 }
 
 fn block(s: *Cpu, bus: anytype, n: u32, mask: u16, load: bool, up: bool, pre: bool, wb: bool, special: bool) !u8 {
-    if (n == 15) return unsupported;
+    if (n == 15) return s.undef();
     // Empty lists transfer just PC but address and write back as 16 registers.
     const list: u16 = if (mask == 0) 0x8000 else mask;
-    const restore = special and load and bit(list, 15);
+    const restore = special and load and bit(list, 15) and hasSpsr(s.cpsr);
     const saved = if (restore) (try s.spsr()).* else 0;
     if (restore) _ = try bank(saved);
     const user = special and !restore;
@@ -276,8 +277,17 @@ fn bank(mode: u32) !usize {
         0x11...0x13 => (mode & 31) - 0x10,
         0x17 => 4,
         0x1b => 5,
-        else => unsupported,
+        // Unarchitected mode numbers have no banked regs in the reference;
+        // the CPSR bits still store, but the user bank keeps applying.
+        else => 0,
     };
+}
+
+// User and System modes have no SPSR; every other mode (including
+// unarchitected ones) follows the reference's `_ARMModeHasSPSR` test.
+inline fn hasSpsr(cpsr: u32) bool {
+    const mode = cpsr & 31;
+    return mode != 0x10 and mode != 0x1f;
 }
 
 fn switchStatus(s: *Cpu, value: u32) !void {
@@ -293,7 +303,6 @@ fn switchStatus(s: *Cpu, value: u32) !void {
 
 fn spsr(s: *Cpu) !*u32 {
     const index = try bank(s.cpsr);
-    if (index == 0) return unsupported;
     return &s.saved[index];
 }
 
@@ -306,8 +315,7 @@ fn exception(s: *Cpu, mode: u32, vector: u32, link: u32) !void {
 }
 
 /// Takes the IRQ exception if CPSR doesn't mask it: LR gets the return address,
-/// PC the vector at 0x18. Errors `UnsupportedInstruction` if the banked status
-/// registers can't be switched.
+/// PC the vector at 0x18.
 pub fn irq(s: *Cpu) !void {
     if (s.cpsr & 0x80 == 0) try s.exception(0x12, 0x18, s.r[15] +% 4);
 }
@@ -315,7 +323,7 @@ pub fn irq(s: *Cpu) !void {
 /// Applies the state left by the HLE BIOS `SoftReset`: clears r0-r12, installs
 /// the System, IRQ and Supervisor stacks, sets LR to the restart target, clears
 /// flags and resumes at `target` in System mode. The HLE sequence returns via
-/// `movs pc, lr`, so the old System SP/LR do not survive the call.
+/// `movs pc, lr`, so the old System SP/LR don't survive the call.
 pub fn softReset(s: *Cpu, target: u32) void {
     const current: usize = bank(s.cpsr) catch 0;
     if (current == 1) std.mem.swap([5]u32, s.r[8..13], &s.inactive_high);
@@ -387,7 +395,7 @@ fn arm(s: *Cpu, bus: anytype, o: u32, pc: u32) !u8 {
             const offset = if (group == 2) o & 4095 else s.shift(if (m == 15) pc else s.r[m], kind, imm, false, false);
             const dest = if (up) a +% offset else a -% offset;
             const code: u3 = if (bit(o, 22)) (if (set) 6 else 2) else if (set) 4 else 0;
-            if (n == 15 and (!pre or wb)) return unsupported;
+            if (n == 15 and (!pre or wb)) return s.undef();
             const cycles = s.transfer(bus, code, d, if (pre) dest else a);
             if ((!pre or wb) and !(set and n == d)) s.r[n] = dest;
             return cycles;
@@ -410,7 +418,7 @@ fn arm(s: *Cpu, bus: anytype, o: u32, pc: u32) !u8 {
     // Group 0 with bits 4 and 7 set holds multiply, swap and halfword transfers.
     if (group == 0 and o & 0x90 == 0x90) {
         if (o & 0x0fc000f0 == 0x90) {
-            if (n == 15 or m == 15 or rs == 15) return unsupported;
+            if (n == 15 or m == 15 or rs == 15) return s.undef();
             const rhs = s.r[rs];
             const acc: u32 = if (wb) s.r[d] else 0;
             const cycles = mulCycles(rhs, true, false, wb);
@@ -424,7 +432,7 @@ fn arm(s: *Cpu, bus: anytype, o: u32, pc: u32) !u8 {
             return cycles;
         }
         if (o & 0x0f8000f0 == 0x00800090) {
-            if (n == 15 or d == 15 or rs == 15 or m == 15 or d == n) return unsupported;
+            if (n == 15 or d == 15 or rs == 15 or m == 15 or d == n) return s.undef();
             const signed = bit(o, 22);
             const rhs = s.r[rs];
             const accum_lo: u32 = if (wb) s.r[d] else 0;
@@ -446,7 +454,7 @@ fn arm(s: *Cpu, bus: anytype, o: u32, pc: u32) !u8 {
             return cycles;
         }
         if (o & 0x0fb00ff0 == 0x01000090) {
-            if (n == 15 or d == 15 or m == 15) return unsupported;
+            if (n == 15 or d == 15 or m == 15) return s.undef();
             const byte = bit(o, 22);
             const old = if (byte) @as(u32, bus.read8(a)) else word(bus, a);
             if (byte) bus.write8(a, @truncate(b)) else bus.write32(a, b);
@@ -461,7 +469,7 @@ fn arm(s: *Cpu, bus: anytype, o: u32, pc: u32) !u8 {
             2 => if (set) 3 else return s.undef(),
             3 => if (set) 7 else return s.undef(),
         };
-        if (n == 15 and (!pre or wb)) return unsupported;
+        if (n == 15 and (!pre or wb)) return s.undef();
         const cycles = s.transfer(bus, code, d, if (pre) dest else a);
         if ((!pre or wb) and !(set and n == d)) s.r[n] = dest;
         return cycles;
@@ -480,7 +488,7 @@ fn arm(s: *Cpu, bus: anytype, o: u32, pc: u32) !u8 {
     const k: u4 = @truncate(o >> 21);
     const test_only = k >= 8 and k <= 11;
     if (test_only and !set) return s.undef();
-    const restore = !test_only and set and d == 15;
+    const restore = !test_only and set and d == 15 and hasSpsr(s.cpsr);
     const saved = if (restore) (try s.spsr()).* else 0;
     if (restore) _ = try bank(saved);
     const logic = k < 2 or (k >= 8 and k <= 9) or k >= 12;
@@ -637,16 +645,15 @@ fn thumb(s: *Cpu, bus: anytype, o: u32, pc: u32) !u8 {
 const transfer_codes = [_]u3{ 0, 4, 2, 6, 1, 5 };
 const transfer_sizes = [_]u32{ 4, 4, 1, 1, 2, 2 };
 
-/// Executes one instruction in the current instruction set and returns its cost
-/// in CPU cycles. An error propagates, and r15 is restored so the instruction
-/// can be retried.
+/// Executes one instruction in the current instruction set, returning its cost
+/// in CPU cycles. Errors propagate, with r15 restored so the instruction retries.
 pub fn step(s: *Cpu, bus: anytype) !u8 {
     return if (s.cpsr & T != 0) s.stepMode(bus, true) else s.stepMode(bus, false);
 }
 
-/// Executes one instruction with the decoder chosen by `is_thumb`, ignoring the
-/// CPSR T bit. The bus supplies `fetch` when available and the word or halfword
-/// accessors otherwise; returns the same errors and cycles as `step`.
+/// Executes one instruction with the decoder picked by `is_thumb`, ignoring the
+/// CPSR T bit. The bus supplies `fetch` when present, else the word/halfword
+/// accessors; returns the same errors and cycles as `step`.
 pub inline fn stepMode(s: *Cpu, bus: anytype, comptime is_thumb: bool) !u8 {
     const pc = s.r[15];
     errdefer s.r[15] = pc;
@@ -708,7 +715,8 @@ test "FIQ swaps r8-r12; exception modes isolate SP, LR and SPSR" {
     }
     try s.switchStatus(0x10);
     try std.testing.expect(s.r[12] == 12 and s.r[13] == 0x03007f00);
-    try std.testing.expectError(unsupported, s.spsr());
+    // User/System have no architectural SPSR; the permissive read yields saved[0].
+    try std.testing.expectEqual(@as(u32, 0), (try s.spsr()).*);
 }
 
 test "privileged transfers use user registers but retain the FIQ base" {
@@ -870,6 +878,46 @@ test "undefined instruction saves next PC and returns in the original state" {
     }
 }
 
+test "unpredictable ARM encodings take undefined instead of aborting" {
+    const opcodes = [_]u32{
+        0xe89f0001, // ldmia pc, {r0}: PC as base is unpredictable.
+        0xe5bf0004, // ldr r0, [pc, #4]!: writeback to PC is unpredictable.
+        0xe00f0291, // mul with PC as destination.
+        0xe10f0091, // swp with PC as base.
+    };
+    for (opcodes) |opcode| {
+        var s: Cpu = .{};
+        var bus: TestBus = .{};
+        bus.write32(0, opcode);
+        const old = s.cpsr;
+        try std.testing.expectEqual(@as(u8, 3), try s.step(&bus));
+        try std.testing.expectEqual(@as(u32, 4), s.r[15]);
+        try std.testing.expectEqual(@as(u32, 0x1b), s.cpsr & 0x1f);
+        try std.testing.expectEqual(@as(u32, 0x08000004), s.r[14]);
+        try std.testing.expectEqual(old, (try s.spsr()).*);
+    }
+}
+
+test "user-mode SPSR access and restore are permissive, bad modes use the user bank" {
+    var s: Cpu = .{ .cpsr = 0x10 };
+    var bus: TestBus = .{};
+    s.saved[0] = 0x12345678;
+    bus.write32(0, 0xe14f0000); // mrs r0, spsr
+    _ = try s.step(&bus);
+    try std.testing.expectEqual(@as(u32, 0x12345678), s.r[0]);
+    // movs pc, lr in User mode is a plain PC write, not a CPSR restore.
+    s.r[14] = 0x1236;
+    bus.write32(4, 0xe1b0f00e);
+    _ = try s.step(&bus);
+    try std.testing.expectEqual(@as(u32, 0x1234), s.r[15]);
+    try std.testing.expectEqual(@as(u32, 0x10), s.cpsr & 0x1f);
+    // Writing an unarchitected mode number keeps the value without faulting;
+    // the reference maps it to the unbanked (user) register set.
+    try s.switchStatus(0x1e);
+    try std.testing.expectEqual(@as(u32, 0x1e), s.cpsr & 0x1f);
+    _ = try s.spsr();
+}
+
 test "failed condition suppresses undefined and NV instructions" {
     var s: Cpu = .{};
     var bus: TestBus = .{};
@@ -883,15 +931,15 @@ test "failed condition suppresses undefined and NV instructions" {
 test "long multiply S takes C from the Booth carry-save adder" {
     const Case = struct { opcode: u32, a: u32, b: u32, carry: bool, hi: u32 };
     const cases = [_]Case{
-        // UMULLS 1 * 1 -> 0:00000001, carry clear.
+        // UMULLS 1 * 1 -> 0:00000001, C clear.
         .{ .opcode = 0xe0932190, .a = 1, .b = 1, .carry = false, .hi = 0 },
-        // UMULLS -1 * -1 -> FFFFFFFE:00000001, carry set.
+        // UMULLS -1 * -1 -> FFFFFFFE:00000001, C set.
         .{ .opcode = 0xe0932190, .a = 0xffffffff, .b = 0xffffffff, .carry = true, .hi = 0xfffffffe },
-        // SMULLS 0 * INT_MIN -> 0, carry set even though the result is zero.
+        // SMULLS 0 * INT_MIN -> 0, C set even though result is zero.
         .{ .opcode = 0xe0d32190, .a = 0, .b = 0x80000000, .carry = true, .hi = 0 },
-        // SMULLS INT_MIN * 1 -> FFFFFFFF:80000000, carry clear.
+        // SMULLS INT_MIN * 1 -> FFFFFFFF:80000000, C clear.
         .{ .opcode = 0xe0d32190, .a = 0x80000000, .b = 1, .carry = false, .hi = 0xffffffff },
-        // SMULLS 0x7FFFFFFF * -1 -> FFFFFFFF:80000001, carry clear.
+        // SMULLS 0x7FFFFFFF * -1 -> FFFFFFFF:80000001, C clear.
         .{ .opcode = 0xe0d32190, .a = 0x7fffffff, .b = 0xffffffff, .carry = false, .hi = 0xffffffff },
     };
     for (cases) |v| {
