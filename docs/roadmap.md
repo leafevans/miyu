@@ -33,9 +33,9 @@ This page records what Miyu has built and what remains, ordered as a sequence of
 
 **Latest gate state (snapshot v35):** current `zig build`, full `zig build test`, `zig fmt --check src`, `tools/test_save.py` and `tools/test_battery.py` pass after the GB/SGB/cheat/sidecar work. ReleaseFast benchmarks were refreshed in `docs/performance.md` (single-run shared-host anchors). Update exact per-binary test counts when capturing a formal release; earlier counts in this document are historical.
 
-**Current remaining queue (updated 2026-12-16):**
-1. Hook-active performance optimization: installed PC hooks currently bypass GB/GBA batching and idle skipping to preserve per-instruction visibility. Hooked `runFrame` now invokes the callback and local machine step directly (no extra Core union dispatch per instruction); remaining work is benchmarked batching/idle-safe optimization without changing trigger semantics. CLI end-to-end hook fixtures remain useful coverage.
-2. Full SPC700/DSP-level S-APU program execution: current implementation is a deterministic two-voice envelope + uploaded-image wavetable synth, not a complete CPU/DSP instruction interpreter.
+**Current remaining queue (updated 2026-12-16, after hook dispatch optimization `53f9f9b`):**
+1. Full SPC700/DSP-level S-APU program execution: current implementation is a deterministic two-voice envelope + uploaded-image wavetable synth, not a complete CPU/DSP instruction interpreter.
+2. Optional follow-up (not blocking delivery): hook-active performance optimization beyond the local-dispatch micro-optimization. Installed PC hooks still bypass GB/GBA batching and idle skipping to preserve per-instruction visibility; any further work needs a ReleaseFast A/B benchmark and must not change trigger semantics. CLI end-to-end hook fixtures remain useful coverage.
 3. Optional surface work: hook-list ergonomics beyond eight ranges, logger/CLI flags, archives/frontends (see lower sections).
 
 All earlier M1 accuracy items below are closed unless explicitly listed in this current queue.
@@ -106,7 +106,7 @@ All earlier M1 accuracy items below are closed unless explicitly listed in this 
 **Host PC hooks (implemented):** `Core.StepHook`/`Core.setStepHook` runs a host-only callback before every step (excluded from snapshots, survives reset). CLI installs `CheatHook` for `Cheats.hook_pc`/`hook_end`; text `!hook START[-END]` and libretro `cheatN_hook = START[-END]` define inclusive PC ranges, up to eight distinct merged ranges (`extra_hooks`; overflow `TooManyHooks`). `Core.runFrame` bypasses batching/idle skipping whenever a hook is installed so every instruction is visible; regression tests cover per-instruction invocation and guest writes. **Remaining:** hook-active performance optimization and end-to-end CLI fixture tests; full SPC700/DSP S-APU interpreter remains a separate milestone.
 
 **Next, in order (M6):**
-1. Hook-active performance optimization (currently per-instruction by design) and end-to-end CLI hook fixture coverage.
+1. Optional hook-active batching/idle-safe performance optimization (currently per-instruction by design; local-dispatch micro-optimization is in) and end-to-end CLI hook fixture coverage.
 2. Broader runtime-only conditional ROM patches via the host hook path (static ROM-readable conditions already supported).
 3. Search: strings, guess, alignment and block selection, plus CLI and Lua exposure.
 
