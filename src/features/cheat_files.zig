@@ -213,6 +213,7 @@ fn newSet(
 fn parseText(allocator: std.mem.Allocator, list: *std.ArrayList(Set), text: []const u8) !void {
     var tokens = std.mem.tokenizeAny(u8, text, "\r\n");
     var override: ?Format = null;
+    var pending_hook: ?u32 = null;
     var next_disabled = false;
     var current: ?*Set = null;
     while (tokens.next()) |raw| {
@@ -222,6 +223,8 @@ fn parseText(allocator: std.mem.Allocator, list: *std.ArrayList(Set), text: []co
             const name = std.mem.trim(u8, line[1..], " \t");
             const inherited: ?*const Cheats = if (current) |c| &c.cheats else null;
             current = try newSet(allocator, list, name, !next_disabled, inherited, override);
+            current.?.cheats.hook_pc = pending_hook;
+            pending_hook = null;
             next_disabled = false;
             continue;
         }
@@ -229,6 +232,11 @@ fn parseText(allocator: std.mem.Allocator, list: *std.ArrayList(Set), text: []co
             const directive = std.mem.trim(u8, line[1..], " \t");
             if (std.ascii.eqlIgnoreCase(directive, "disabled")) {
                 next_disabled = true;
+            } else if (std.mem.startsWith(u8, directive, "hook ")) {
+                const raw_pc = std.mem.trim(u8, directive[5..], " \t");
+                const pc = std.fmt.parseInt(u32, raw_pc, 16) catch return error.InvalidConfigValue;
+                pending_hook = pc;
+                if (current) |c| c.cheats.hook_pc = pc;
             } else if (std.ascii.eqlIgnoreCase(directive, "reset")) {
                 override = null;
             } else if (std.ascii.eqlIgnoreCase(directive, "GSAv1")) {
@@ -247,6 +255,8 @@ fn parseText(allocator: std.mem.Allocator, list: *std.ArrayList(Set), text: []co
         if (current == null) {
             current = try newSet(allocator, list, "", !next_disabled, null, override);
             next_disabled = false;
+            current.?.cheats.hook_pc = pending_hook;
+            pending_hook = null;
         }
         try current.?.cheats.addAuto(line);
     }
@@ -552,6 +562,16 @@ test "text .cheats sets, directives, disabled, VBA and raw" {
     merged.patchRom(&rom);
     try std.testing.expectEqual(@as(u8, 0xFE), rom[2]);
     try std.testing.expectEqual(@as(u8, 0xCA), rom[3]);
+}
+
+test "text cheat files accept a host PC hook directive" {
+    const a = std.testing.allocator;
+    var lib = try parse(a, "# Walk\n!hook C134\n015A34C1\n");
+    defer lib.deinit();
+    try std.testing.expectEqual(@as(?u32, 0xC134), lib.sets[0].cheats.hook_pc);
+    var merged: Cheats = .{};
+    try lib.toCheats(&merged);
+    try std.testing.expectEqual(@as(?u32, 0xC134), merged.hook_pc);
 }
 
 test "GB cheat files auto-detect Game Genie, GameShark, CodeBreaker and VBA lines" {

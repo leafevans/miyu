@@ -56,6 +56,9 @@ block: ?usize = null,
 /// Cipher format chosen by `addAuto` (or a file directive); null lets the next
 /// 32-bit GBA line probe GameShark, Action Replay and their raw variants.
 auto_format: ?Format = null,
+/// Optional host-only hook: apply this set only when the step PC equals
+/// this address, instead of once per frame.
+hook_pc: ?u32 = null,
 
 /// Gates button-activated codes; they run only while the activator is held.
 pub fn setButton(self: *Self, pressed: bool) void {
@@ -698,6 +701,10 @@ pub fn appendSet(self: *Self, other: *const Self) !void {
     self.par = other.par;
     self.breaker = other.breaker;
     self.auto_format = other.auto_format;
+    if (other.hook_pc) |pc| {
+        if (self.hook_pc) |existing| if (existing != pc) return error.MultipleHooks;
+        self.hook_pc = pc;
+    }
 }
 
 fn signed(v: u32, width: u8) i32 {

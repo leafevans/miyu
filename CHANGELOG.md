@@ -6,6 +6,7 @@ Changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ### Added
 
+- Extend cheat sets with host-only `hook_pc` and text `!hook HEX` directive parsing; merged `Cheats` carries one hook (conflicting hooks error `MultipleHooks`). This defines the hook file syntax and storage; installing it in the CLI run loop is still pending.
 - Add host-only execution hook infrastructure: `Core.StepHook`/`Core.setStepHook` invokes a callback before every GB or GBA step with the opaque context and `*Core` (so hosts can inspect PC and mutate guest state), survives reset, and is excluded from snapshots/field byte comparisons. Adds callback timing, reset-survival and snapshot-exclusion tests.
 - Add CLI `--symbols FILE` and same-stem `.sym`/`.elf` sidecar discovery; `Symbols.loadAny` accepts WLA-DX/RGBDS/armips/no$gba-style text maps or ELF symbol tables and the loaded map is attached to the GDB debugger for symbol-aware traces/stacks.
 - Support static GBA conditional ROM patches in `patchRom`: condition codes comparing ROM-mirror values (eq/ne/gt/lt/bits/signed, widths 1/2/4) gate the following patch/body; conditions on RAM/IO/keys are runtime-dependent and conservatively skip their conditional body. Adds ROM-true, ROM-false and runtime-dependent tests.
