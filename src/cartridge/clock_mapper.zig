@@ -17,6 +17,9 @@ pub const ClockMapper = struct {
     /// HuC3 register latch: 0 read-only SRAM, 0x0a read-write SRAM, 0x0b/0x0c
     /// write/read sides of the command port, 0x0d the execute strobe.
     mode: u8 = 0,
+    /// HuC3 IR mode (0x0e): last written output bit and host-supplied receiver bit.
+    ir_output: bool = false,
+    ir_input: bool = false,
     /// Nibble index into `huc`, stepped by every 0x1x and 0x3x command.
     index: u8 = 0,
     /// HuC3 command latch; reads always return bit 7 set.
@@ -48,7 +51,7 @@ pub const ClockMapper = struct {
     pub fn control(self: *ClockMapper, addr: u16, v: u8, rom: *u16, bank: *u8) void {
         if (self.tama) return;
         switch (addr >> 13) {
-            0 => self.mode = v,
+            0 => self.mode = v & 0x0f,
             1 => rom.* = v & 0x7f,
             2 => bank.* = v & 0x7f,
             else => {},
@@ -63,6 +66,10 @@ pub const ClockMapper = struct {
     pub fn access(self: *ClockMapper, addr: u16, value: ?u8, ram: []u8, rom: *u16, bank: u8) u8 {
         if (self.tama) return self.tamaAccess(addr, value, ram, rom);
         switch (self.mode) {
+            0xe => {
+                if (value) |v| self.ir_output = v & 1 != 0;
+                return 0x80 | @as(u8, @intFromBool(self.ir_input));
+            },
             0, 0xa => {
                 if (ram.len == 0) return 0xff;
                 const cell = &ram[(@as(usize, bank) * 0x2000 + (addr & 0x1fff)) % ram.len];
@@ -344,6 +351,22 @@ test "HuC3 ROM and read-only SRAM banks" {
     b.select(0);
     _ = b.io(0x61);
     try expect(b.io(null) == 0x51 and b.ram[0] == 0);
+}
+
+test "HuC3 IR mode reads the receiver line and writes the output bit" {
+    var m: ClockMapper = .{};
+    var rom: u16 = 0;
+    var bank: u8 = 0;
+    var scratch: [1]u8 = .{0};
+    m.control(0x0000, 0xfe, &rom, &bank); // lower nibble selects IR mode (0xE)
+    try std.testing.expectEqual(@as(u8, 0x0e), m.mode);
+    try std.testing.expectEqual(@as(u8, 0x80), m.access(0xa123, null, scratch[0..0], &rom, bank));
+    m.ir_input = true;
+    try std.testing.expectEqual(@as(u8, 0x81), m.access(0xbfff, null, scratch[0..0], &rom, bank));
+    _ = m.access(0xa555, 0xff, scratch[0..0], &rom, bank);
+    try std.testing.expect(m.ir_output);
+    _ = m.access(0xa555, 0xfe, scratch[0..0], &rom, bank);
+    try std.testing.expect(!m.ir_output);
 }
 
 test "HuC3 speaker nibbles expose the active buzzer tone" {

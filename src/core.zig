@@ -900,23 +900,30 @@ pub const Core = union(enum) {
         if (self.* == .gba) self.gba.bus.sio.gbp = null;
     }
 
-    /// HuC3 buzzer tone (0..3) when the speaker-enable nibble is 1 and a HuC3
-    /// mapper is active, else null. Host alarm policy only; tone state lives
-    /// in the mapped registers and is snapshotted normally.
+    /// HuC3 buzzer tone (0..3) if speaker-enable nibble is 1 and HuC3 is active, else null.
+    /// Host-only alarm policy; actual tone state lives in mapped registers.
+    /// Sets the host-side HuC3 IR receiver line (LSB read in IR mode 0xE).
+    pub fn setHuc3IrInput(self: *Core, high: bool) void {
+        if (self.* == .gb and self.gb.bus.mapper == .huc3) self.gb.bus.clock_mapper.ir_input = high;
+    }
+
+    /// Last HuC3 IR output bit written by the guest (IR mode).
+    pub fn huc3IrOutput(self: *const Core) bool {
+        return self.* == .gb and self.gb.bus.mapper == .huc3 and self.gb.bus.clock_mapper.ir_output;
+    }
+
     pub fn huc3BuzzerTone(self: *const Core) ?u8 {
         if (self.* == .gb and self.gb.bus.mapper == .huc3) return self.gb.bus.clock_mapper.buzzerTone();
         return null;
     }
 
-    /// Show/hide the SGB border. When disabled, `frame()` reports the 160x144
-    /// Game Boy window; border state is kept so re-enabling is immediate.
-    /// Host-local, not serialized. Non-GB models ignore the call.
+    /// Show/hide the SGB border. When off, `frame()` reports the 160x144 GB window;
+    /// state is retained so re-enabling is instant. Host-local, not serialized.
     pub fn setSgbBorder(self: *Core, enabled: bool) void {
         if (self.* == .gb) self.gb.bus.video.sgb_border = enabled;
     }
 
-    /// Independent BG/OBJ palettes (per-title colorization overrides).
-    /// Host presentation setting.
+    /// Independent BG/OBJ palettes (per-title colorization). Host presentation only.
     pub fn setDmgColors(self: *Core, colors: DmgColors) !void {
         switch (self.*) {
             .gb => |*machine| machine.bus.video.dmg_palette = colors,
@@ -924,9 +931,8 @@ pub const Core = union(enum) {
         }
     }
 
-    /// One of 48 built-in GB color presets (uniform DMG tints or the 44 GBC/SGB
-    /// 12-shade sets) by case-insensitive name. Host presentation setting;
-    /// errors: `InvalidPalette`, `InvalidModel` on GBA.
+    /// Pick one of 48 built-in GB color presets by case-insensitive name.
+    /// Host-only. Errors: `InvalidPalette`, `InvalidModel` on GBA.
     pub fn setDmgColorsByName(self: *Core, name: []const u8) !void {
         const preset = GbColorPresets.byName(name) orelse return error.InvalidPalette;
         try self.setDmgColors(preset.colors);
