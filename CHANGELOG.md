@@ -122,6 +122,7 @@ Changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ### Fixed
 
+- Fix CLI stack overflow when applying an empty cheat set: `Cheats.apply` and CLI model checks now branch on the Core union tag without materializing a by-value `Core`/`activeTag` copy. `python tools/test_save.py` and `tools/test_battery.py` pass again.
 - Fix the `dmg-acid2` regression introduced by the GB HALT-batching pass: `idleFrame` compared `io[0x41]`, a mirror the bus never writes, so IE bit 1 could be ignored even when the live `video.stat` enabled a STAT/LYC source and batching skipped the wake edge. It now checks `video.stat & 0x78`; `zig build regress -Doptimize=ReleaseFast` passes both pinned Acid2 digests again, and the batching test asserts the live STAT block while leaving the stale mirror at zero.
 - Refactor snapshot decode to one union switch with metadata captured before the fields, removing about 18 `Core` temporaries from Debug stack usage; the snapshot wire layout is unchanged (still v20) and Debug/ReleaseFast suites both pass.
 - Remove large bus temporaries from the GBA/GB init and reset paths: `Gba.initInto`/`gb.Bus.initWithModesInto` initialize heap storage in place, `Core.init` uses heap temporaries, and `Core.reset` calls pointer-only helpers so Debug builds no longer overflow the stack in `tools/test_save.py` or Lua `emu:reset`.

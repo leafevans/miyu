@@ -114,10 +114,10 @@ pub fn main(init: std.process.Init) !void {
         try core.bootIntoWithMbc(model, rom, image, mapper, gb_mbc);
     } else try core.initIntoWithMbc(model, rom, mapper, gb_mbc);
     if (gbx_meta) |meta| {
-        if (core.* == .gb and meta.ram_size > 0 and meta.ram_size <= core.gb.bus.sram.len)
+        if (isGb(core) and meta.ram_size > 0 and meta.ram_size <= core.gb.bus.sram.len)
             core.gb.bus.ram_size = @intCast(meta.ram_size);
     }
-    if (core.* == .gb and core.gb.bus.flashSize() != 0) {
+    if (isGb(core) and core.gb.bus.flashSize() != 0) {
         // MBC6 keeps its 1 MiB flash off the machine; the CLI owns the buffer.
         const flash = try arena.create([0x100000]u8);
         @memset(flash, 0xff);
@@ -152,7 +152,7 @@ pub fn main(init: std.process.Init) !void {
         if (chip.bytes().len != raw_save.len) return error.InvalidSaveSize;
         @memcpy(chip.bytes(), raw_save);
     }
-    if (core.* == .gba and core.gba.bus.reader != null) miyu.EReader.calibrate(core.gba.bus.save.bytes());
+    if (isGba(core) and core.gba.bus.reader != null) miyu.EReader.calibrate(core.gba.bus.save.bytes());
     if (state_in) |path| {
         const data = try cwd.readFileAlloc(init.io, path, arena, .limited(4 * 1024 * 1024));
         defer arena.free(data);
@@ -175,7 +175,7 @@ pub fn main(init: std.process.Init) !void {
     if (gyro) |rate| core.setGyro(rate);
     if (solar) |light| core.setSolar(light);
     if (palette) |colors| try core.setDmgPalette(colors);
-    if (core.* == .gba and core.gba.bus.rtc.enabled and loaded_size == null and state_in == null)
+    if (isGba(core) and core.gba.bus.rtc.enabled and loaded_size == null and state_in == null)
         try core.setRtcTime(rtc_time orelse host_now);
     if (card) |path| {
         const reader = if (core.gba.bus.reader) |*device| device else return error.ExpectedEReader;
@@ -276,6 +276,17 @@ pub fn main(init: std.process.Init) !void {
         frame.rgb24(data[header.len..end]);
         try cwd.writeFile(init.io, .{ .sub_path = path, .data = data[0..end] });
     }
+}
+
+fn isGb(core: *const miyu.Core) bool {
+    return switch (core.*) {
+        .gb => true,
+        .gba => false,
+    };
+}
+
+fn isGba(core: *const miyu.Core) bool {
+    return !isGb(core);
 }
 
 fn stepFrame(core: *miyu.Core, cheats: *const miyu.Cheats, video: *?miyu.AviRecorder, audio: *?miyu.WavRecorder, script: *?miyu.Script) !void {

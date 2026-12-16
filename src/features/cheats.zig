@@ -640,7 +640,14 @@ fn signed(v: u32, width: u8) i32 {
 /// in the ROM, and every other GBA address is checked against RAM and video
 /// memory, so GBA writes reach only EWRAM, IWRAM, palette, VRAM and OAM.
 pub fn apply(self: *const Self, core: *Core) void {
-    if (self.pending != null or self.block != null or self.gb != (core.* == .gb)) return;
+    // Compare the union tag without materializing a by-value Core copy: the
+    // GBA variant is large enough that `core.* == .gb` can exhaust a CLI thread
+    // stack (observed as a crash in test_save on macOS/Windows).
+    const is_gb = switch (core.*) {
+        .gb => true,
+        .gba => false,
+    };
+    if (self.pending != null or self.block != null or self.gb != is_gb) return;
     var pc: usize = 0;
     while (pc < self.len) {
         const code = self.codes[pc];
