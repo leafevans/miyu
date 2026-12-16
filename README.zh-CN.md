@@ -19,7 +19,7 @@ zig build run -Doptimize=ReleaseFast -- gbc game.gbc 30 frame.ppm
 
 `auto` 根据卡带头或已知启动 BIOS 选择 Game Boy 家族；`gb`/`gbc` 强制对应模式，`gbc_auto` 在 CGB 与 DMG 兼容模式间选择，`sgb`/`sgb2` 启用 Super Game Boy ICD2（256×224），`gba` 选择 Game Boy Advance。修订型号 `mgb`、`agb`、`scgb`、`dmg0`、`cgb0`、`cgbe` 也可用。`auto` 不会选择 GBA（无固件时请显式用 `gba`），`gbc_auto` 不会选择 SGB。
 
-CLI 共 **34 个选项**：
+CLI 共 **38 个选项**：
 
 | 参数 | 用途 |
 | --- | --- |
@@ -57,6 +57,10 @@ CLI 共 **34 个选项**：
 | `--symbols FILE` | 将文本或 ELF 符号表附加到 GDB 调试器（优先于 sidecar）。 |
 | `--gdb PORT` | 在 `127.0.0.1:PORT` 提供 GDB RSP，等待一个客户端后运行（仅 GBA）。 |
 | `--config FILE` | 覆盖 INI：GBA `[override.XXXX]`（`savetype`、`hardware`、`idleLoop`）与 GB `[gb.override.CRC32]`（`model`、`pal[0..11]`、`mbc`）；显式参数优先。 |
+| `--log-level LEVEL` | stderr 日志级别：`error`、`warn`、`info`（默认）、`debug` 或 `trace`；接受 `err`/`warning` 别名。 |
+| `--debug` | `--log-level debug` 的简写；不可与 `--log-level` 同用。 |
+| `--frameskip N` | 在输入、捕获和脚本帧回调开始前先推进 N 帧（默认 0；跳过的帧不录制、不触发脚本且不计入帧数）。 |
+| `--version` | 将 `miyu <version>` 输出到 stdout 后退出；独立使用，无需 ROM。 |
 
 仅 GBA：`--card`、`--card-out`、`--card-scale`、`--card-margin`、`--import-save`、`--export-save`、`--save-kind`、`--rtc-time`、`--tilt`、`--gyro`、`--solar`、`--gdb`。`--cheats` 接受 GBA 与 GB/GBC/SGB；`--config` 适用于两家族；`--palette` 在 GBA 上被拒绝。`--state-in`、`--save`、`--import-save` 是互斥的存档来源；任何输出路径不得复用输入或另一输出。`--mp4` 与 `--webm` 自带音轨，彼此不能同用，也不能与 `--wav`/`--avi` 同用；`--mp4-*`/`--webm-*` 调参项需要搭配对应容器参数。WAV/AVI 保持零依赖路径。快照需要相同 ROM、固件与型号。
 
@@ -72,6 +76,7 @@ CLI 共 **34 个选项**：
 - **传感器、RTC 与存档。** `setTilt(x, y)`/`setTiltNormalized(x, y)` 驱动 GBA 12 位倾斜或 GB/MBC7 16 位读数；`setGyro(rate)`/`setSolar(level)` 仅 GBA；`rumble()` 返回电机状态。`setRtcTime(unix)`、`setRtcUtcOffsetMinutes` 控制 GBA RTC；`setRtcHostClock` 可为 GBA 或 MBC3 RTC 卡带提供可选的宿主墙钟（宿主本地；MBC3 在锁存、寄存器写入和存档时结算经过的宿主秒数，并尊重 halt；传 null 恢复确定性模拟计时）。MBC3 读取始终返回锁存后的可见寄存器组，后台实时计数器继续走时；寄存器写入同时更新两者。`Core.init` 保持 2000-01-01，CLI 默认用宿主墙钟初始化 GBA RTC。`saveSize()`/`writeSave(out, now)`/`loadSave(data, now)` 使用原始电池字节加标准 16 字节 GBA 或 48 字节 GB MBC3 尾数据；`batterySize()`/`readBattery()`/`writeBattery()` 处理原始电池字节；`setSaveKind` 选择 GBA 芯片。
 - **外设与配色。** `attachBattleChipGate`/`detachBattleChipGate` 与 `attachGameBoyPlayer`/`detachGameBoyPlayer` 覆盖 GBA 串行设备（`setGbpDetection`/硬件 `0x40` 开启 Logo 检测，`0x20` 强制挂载）。e-Reader 使用 `queueEreaderCard`/`queueEreaderScan`/`queueEreaderPng`；`Png` 可解码非隔行 8-bit 灰度/RGB/调色板/灰度+Alpha/RGBA PNG 为 RGBA8，并可编码 zlib 压缩的 RGB/RGBA PNG（根导出）。GB 相机、MBC7 倾斜与打印机使用 `setCameraImage`、`setTilt`、`setPrinterEnabled`/`printerPages`/`printerPixel`。`setDmgPalette`/`setDmgColors`、48 个预设（`GbColorPresets`）与 `Core.setSgbBorder(bool)` 控制显示。
 - **作弊与钩子。** `CheatFiles` 将 `.cheats`、libretro `.cht` 与 EZ Flash CHT 解析为命名 `Library`（`.text`/`.libretro`/`.ezflash`）；`Cheats` 是执行引擎。`--cheats` 合并启用集合（GBA 与 GB/GBC/SGB），在 `Core.init` 前对 ROM 副本应用 GBA 静态 ROM 补丁与 GB Game Genie 类补丁，保守跳过依赖运行时的条件体。原生 PC 命中码（CodeBreaker 类型 1、GameShark `0xF`、PARv3 `0xC4`）与 `!hook START[-END]`/`.cht` `cheatN_hook` 使用宿主步进钩子（`Core.StepHook`/`setStepHook`；合并后最多 8 段），仅当 PC 命中时应用。EZ Flash CHT 段名从 GBK/CP936 转 UTF-8。仅运行时才能判定的条件 ROM 补丁仍待实现。
+- **日志。** 根导出 `Logger` 提供级别（`error`..`trace`）、分类、按分类过滤掩码和可选回调；默认输出 `level: category: message` 到 stderr。CLI 提供 `--log-level LEVEL`、`--debug`（`debug` 简写，不可与显式 `--log-level` 同用）、`--frameskip N`（在输入、捕获和脚本帧回调前先推进 N 帧；跳过帧不录制、不触发脚本且不计入帧数）与独立 `--version`（stdout 输出 `miyu <version>`）。
 - **配置、调试器、搜索、Lua。** `Config.parse`/`applyGba`/`applyGb` 支撑 `--config`（GB 接受修订型号；GBA `hardware` 含 `0x20`/`0x40`；数值 `MBC1M` 仅检测）。`Debugger` 提供 32 个断点、16 个 CPU watchpoint、条件、访问日志、`next`/`finish`、启发式栈、ARM/Thumb/SM83 反汇编、ELF32/ELF64/`.sym` 符号；`Gdb.Server`（`--gdb`）增加回环 RSP、target XML、二进制 `X`、`Z0`–`Z4`、`watch`/`rwatch`/`awatch`、`vCont`、memory map、no-ack 与 Ctrl-C。`Search` 支持字节/半字/字及变化/增大/减小筛选（仅库内；GB 扫描经总线）。`Script` 托管 Lua 5.4.8（`-Dlua=false` stub）：`emu` 内存/状态/存档 API、`emu:screenshot()` 与 `image` API（`image.new`/`fromRgba`/`fromRgb24`/`fromPng`；`width`/`height`、`getPixel`/`setPixel`/`fill`、`copy`/`crop`、`toRgba`/`toRgb24`/`toPng`/`savePng`）与标志（`saveStateBuffer` 默认 `ALL`；`loadStateBuffer` 默认 `29`，保留电池/存档类型/RTC）、回调（`start` → `keysRead` → `rumble` → `savedataUpdated` → `frame`/`on_frame`；`reset`）、`storage` bucket 与兄弟 `require`。
 
 ## 兼容性
@@ -87,7 +92,7 @@ CLI 共 **34 个选项**：
 | 调试器 / GDB | 进程内调试器与 TCP GDB 服务器；无交互式 CLI 调试器或反向执行；watchpoint 仅 CPU 访问，栈为启发式，GDB 条件在客户端。 |
 | 作弊码 | `.cheats`、libretro `.cht`、EZ Flash CHT；GBA/GB 代码家族（GameShark、CodeBreaker、Action Replay、PARv3、Game Genie、原始 `addr:value`），含条件、指针、填充、PARv3 静态 IO 写入、静态 ROM 补丁、原生 PC 命中钩子与 sidecar 自动加载；运行时条件体保守跳过。 |
 | 搜索、回退、槽、输入影片 | 搜索/回退/槽仅库内；`--input` 提供影片；搜索缺字符串/guess/对齐/块；含回退；10 个内存 `MSL1` 槽。 |
-| 日志 / 配置 | 无日志器；INI 键见上；CLI 缺 `--debug`、`--log-level`、`--frameskip`、`--version`。 |
+| 日志 / 配置 | `Logger` 级别/分类/回调；CLI `--log-level`、`--debug`、`--frameskip`、`--version`；INI 键见上；无便携目录或更宽 INI。 |
 | 联机 / 传输 | 本地 GB/GBC 与 GBA 联机、UART/JoyBus 钩子、Battle Chip Gate 与 Game Boy Player；无 GameCube JoyBus TCP；GB 串行为逐位联机并确定性选举时钟主端；端口固定。 |
 | 集成接口 | 仅 Zig + CLI；无 C ABI、标准前端核心适配层或 Python 绑定；无事件回调/AV stream 或内存/寄存器/图层/通道枚举。 |
 

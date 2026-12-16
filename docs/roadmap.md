@@ -13,7 +13,7 @@
 | M2 | C ABI | Versioned embedding ABI: handles, frames, audio, saves/RTC, snapshots, callbacks | Next (paused) |
 | M3 | Frontend adapter | Standard frontend core over the C ABI; headless/manual validation | Planned |
 | M4 | Desktop app | Native app on the C ABI; not compared | Planned |
-| M5 | Developer workflow | Logger/CLI flags, interactive CLI debugger, richer conditions | Planned |
+| M5 | Developer workflow | Logger/CLI flags done; interactive CLI debugger, richer conditions | In progress |
 | M6 | Ecosystem | Lua, cheats/search, formats, Python bindings, GameCube JoyBus | Backlog |
 
 ## M1 — current work
@@ -23,7 +23,7 @@
 **Remaining:**
 1. Full SPC700/DSP-level S-APU execution — current PCM is an envelope + wavetable synth. **Baseline also lacks an SGB sound CPU (not compared).**
 2. Optional hook-active performance work beyond the local-dispatch micro-optimisation. **Engineering item, not compared.**
-3. Optional surface work: hook lists beyond eight ranges (**Miyu limit, not compared**); logger/CLI flags (**real gap**); archives (**real gap: zip**); frontends (**not compared**).
+3. Optional surface work: hook lists beyond eight ranges (**Miyu limit, not compared**); archives (**real gap: zip**); frontends (**not compared**). Logger/CLI flags are implemented.
 
 **GBA suite:** diagnostic only; remaining failures are known timer count-up and DMA/HBlank edges.
 
@@ -41,7 +41,7 @@ Embedding is Zig-only today: no C ABI, frontend adapter, desktop app, Python bin
 - **Debugger (M5):** interactive CLI debugger (**real gap**), access-log export, more condition operators/GDB-side conditions, targeted DMA/PPU watchpoints, optional desktop panels. Reverse execution and DWARF/CFI are baseline-absent.
 - **Lua (M6):** file/slot state, `C.WATCHPOINT_TYPE`, `script.dir`/`script.path`, `load` name, lifecycle events; typed model/LuaJIT, `socket`/`input`/`canvas`, debugger objects; memory metadata; extdata-preserving state buffers (**real gaps**); JSON-ish storage limits are not compared. `image` userdata, `emu:screenshot()`, and final-frame PNG output are implemented.
 - **Cheats/search (M6):** runtime-only conditional ROM patches via the hook path (**real gap**); strings/guess/alignment/block search plus CLI/Lua.
-- **Config/logging:** logger with categories/levels/callbacks and CLI `--log-level`, `--debug`, `--frameskip`, `--version`; portable directories; wider INI.
+- **Config/logging:** `Logger` (categories, levels, callbacks), CLI `--log-level`, `--debug`, `--frameskip` and `--version` are implemented; remaining: portable directories; wider INI.
 - **Formats/tooling (M6):** optional MP4 (H.264/AAC) and WebM (VP9/Opus) capture with audio is implemented through an external encoder (WAV/AVI remain dependency-free); the `Png` codec (RGBA8 decode, RGB/RGBA encode), rectified e-Reader PNG card scanning (`--card`, `queueEreaderPng`), e-Reader PNG card packaging (`EReaderScan.encodePng`, `--card-out`/`--card-scale`/`--card-margin`), final-frame CLI PNG screenshots (`.png` positional output) and the Lua image API (`image` userdata, `emu:screenshot()`) are implemented; remaining: optional native video/replay log, archives (zip is a real gap), GBX writer, PNG state output, CI reports and more fixtures, headless frontend smoke harness.
 - **Link (M6):** GameCube JoyBus TCP transport (**real gap**); configurable ports; UART/JoyBus/printer hooks on `Core`. GB local link is bit-level on the serial clock edge with first-writer clock ownership; GBA link remains instruction-interleaved.
 

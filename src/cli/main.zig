@@ -11,6 +11,9 @@ const persistence = @import("persistence.zig");
 const sidecar = @import("sidecar.zig");
 const cheat_cli = @import("cheats.zig");
 
+/// Process-wide CLI logger; level and sink are reset at the start of `main`.
+var cli_log: miyu.Logger = .{};
+
 // Maps GBX mapper metadata onto the GB mapper override table. Special boards take
 // rumble/timer behavior from the GBX flags; unknown ids leave header detection as-is.
 fn gbxMapper(meta: miyu.Gbx.Meta) ?miyu.Core.GbMbc {
@@ -35,6 +38,14 @@ pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const raw = try init.minimal.args.toSlice(arena);
     const opts = try Options.parse(raw);
+    if (opts.version) {
+        var version_buffer: [64]u8 = undefined;
+        const version_text = try std.fmt.bufPrint(&version_buffer, "miyu {s}\n", .{miyu.version});
+        try std.Io.File.stdout().writeStreamingAll(init.io, version_text);
+        return;
+    }
+    cli_log = .{};
+    cli_log.setLevel(opts.log_level orelse if (opts.debug) .debug else .info);
     const requested_model = opts.model;
     const count = opts.count;
     const output = opts.output;
@@ -46,6 +57,7 @@ pub fn main(init: std.process.Init) !void {
     const card_out = opts.card_out;
     const card_scale: u32 = opts.card_scale orelse 1;
     const card_margin: u32 = opts.card_margin orelse 0;
+    const frameskip = opts.frameskip;
     const imported = opts.imported;
     const exported = opts.exported;
     const mapper = opts.mapper;
@@ -93,7 +105,7 @@ pub fn main(init: std.process.Init) !void {
     if (config_path) |path| {
         const config_text = try cwd.readFileAlloc(init.io, path, arena, .limited(1024 * 1024));
         config_opt = miyu.Config.parse(arena, config_text) catch |err| {
-            std.debug.print("Config error: {s}\n", .{@errorName(err)});
+            cli_log.err(.config, "Config error: {s}", .{@errorName(err)});
             return err;
         };
     }
@@ -123,7 +135,7 @@ pub fn main(init: std.process.Init) !void {
     if (cheats_path) |path| {
         const cheat_source = try cwd.readFileAlloc(init.io, path, arena, .limited(4 * 1024 * 1024));
         _ = miyu.CheatFiles.loadIntoAlloc(arena, &cheats, cheat_source) catch |err| {
-            std.debug.print("Cheat file error: {s}\n", .{@errorName(err)});
+            cli_log.err(.cheats, "Cheat file error: {s}", .{@errorName(err)});
             return err;
         };
         rom = (try cheat_cli.prepareRom(arena, rom, &cheats, model)).rom;
@@ -136,7 +148,7 @@ pub fn main(init: std.process.Init) !void {
     else if (config_opt) |*config| config.gbMbcOverride(rom) orelse (if (gbx_meta) |meta| gbxMapper(meta) else null) else if (gbx_meta) |meta| gbxMapper(meta) else null;
     if (bios_image) |image| {
         const known = try miyu.knownFirmware(model, image);
-        std.debug.print("BIOS: {s}\n", .{if (known) "known" else "custom"});
+        cli_log.info(.core, "BIOS: {s}", .{if (known) "known" else "custom"});
         try core.bootIntoWithMbc(model, rom, image, mapper, gb_mbc);
     } else try core.initIntoWithMbc(model, rom, mapper, gb_mbc);
     var cheat_hook: cheat_cli.CheatHook = .{ .cheats = &cheats };
@@ -157,12 +169,12 @@ pub fn main(init: std.process.Init) !void {
     if (config_opt) |*config| {
         if (model == .gba) {
             _ = config.applyGba(core) catch |err| {
-                std.debug.print("Config error: {s}\n", .{@errorName(err)});
+                cli_log.err(.config, "Config error: {s}", .{@errorName(err)});
                 return err;
             };
         } else {
             _ = config.applyGb(core) catch |err| {
-                std.debug.print("Config error: {s}\n", .{@errorName(err)});
+                cli_log.err(.config, "Config error: {s}", .{@errorName(err)});
                 return err;
             };
         }
@@ -190,12 +202,12 @@ pub fn main(init: std.process.Init) !void {
         // Cap boot at roughly ten seconds of emulated time (about 597 frames).
         const entry: u32 = if (model == .gba) 0x08000000 else 0x100;
         const budget: u64 = if (model == .gba) 167772160 else 41943040;
-        errdefer std.debug.print("Boot failed: pc=0x{x} cycles={d}\n", .{ core.pc(), elapsed });
+        errdefer cli_log.err(.core, "Boot failed: pc=0x{x} cycles={d}", .{ core.pc(), elapsed });
         while (core.pc() != entry or (model != .gba and core.gb.bus.boot != null)) {
             if (elapsed >= budget) return error.BootTimeout;
             elapsed += try core.step();
         }
-        std.debug.print("Boot: pc=0x{x} cycles={d}\n", .{ core.pc(), elapsed });
+        cli_log.info(.core, "Boot: pc=0x{x} cycles={d}", .{ core.pc(), elapsed });
     }
     // Live host sensors override initial/restored values. Fresh RTC starts from
     // the host clock (or --rtc-time); an existing battery trailer/snapshot keeps
@@ -229,21 +241,21 @@ pub fn main(init: std.process.Init) !void {
         const script_source = try cwd.readFileAlloc(init.io, path, arena, .limited(4 * 1024 * 1024));
         script = try miyu.Script.initWithScriptPath(core, path);
         script.?.load(script_source, path) catch |err| {
-            std.debug.print("Script error: {s}\n", .{script.?.lastError() orelse @errorName(err)});
+            cli_log.err(.script, "Script error: {s}", .{script.?.lastError() orelse @errorName(err)});
             return err;
         };
     }
     if (gdb_port) |port| {
         var server = try miyu.Gdb.Server.init(arena, init.io, port);
         defer server.deinit();
-        std.debug.print("GDB server listening on 127.0.0.1:{d}\n", .{server.port()});
+        cli_log.info(.gdb, "GDB server listening on 127.0.0.1:{d}", .{server.port()});
         try server.accept();
         var symbols: ?miyu.Symbols.Symbols = null;
         defer if (symbols) |*s| s.deinit(arena);
         if (symbols_path) |path| {
             const data = try cwd.readFileAlloc(init.io, path, arena, .limited(4 * 1024 * 1024));
             symbols = miyu.Symbols.Symbols.loadAny(arena, data) catch |err| {
-                std.debug.print("Symbols error: {s}\n", .{@errorName(err)});
+                cli_log.err(.debugger, "Symbols error: {s}", .{@errorName(err)});
                 return err;
             };
         }
@@ -286,6 +298,11 @@ pub fn main(init: std.process.Init) !void {
         }
         break :blk miyu.MovieRecorder.default_encoder;
     };
+    cli_log.debug(.cli, "run: model={s} rom_bytes={d} frames={d} frameskip={d}", .{ @tagName(model), rom.len, count, frameskip });
+    if (frameskip > 0) {
+        cli_log.debug(.cli, "frameskip: advancing {d} warmup frames before input, capture and script callbacks", .{frameskip});
+        for (0..frameskip) |_| _ = try core.runFrame();
+    }
     const origin = if (model == .gba) core.gba.cycles / 280896 * 280896 else 0;
     var next: u32 = 0;
     if (input) |events_text| {
@@ -326,10 +343,7 @@ pub fn main(init: std.process.Init) !void {
     }
     if (movie_recorder) |*recorder| {
         recorder.encode(encoder, movie_options.?) catch |err| {
-            if (err == error.EncoderUnavailable) std.debug.print(
-                "{s} encoder not found: set MIYU_ENCODER or install {s} on PATH\n",
-                .{ if (movie_container.? == .mp4) "MP4" else "WebM", miyu.MovieRecorder.default_encoder },
-            );
+            if (err == error.EncoderUnavailable) cli_log.err(.media, "{s} encoder not found: set MIYU_ENCODER or install {s} on PATH", .{ if (movie_container.? == .mp4) "MP4" else "WebM", miyu.MovieRecorder.default_encoder });
             return err;
         };
     }
@@ -345,7 +359,7 @@ pub fn main(init: std.process.Init) !void {
         try persistence.writeAtomic(init.io, path, data);
     }
     const frame = core.frame();
-    std.debug.print("{s} {d}x{d} frames={d}\n", .{ @tagName(model), frame.width, frame.height, count });
+    cli_log.info(.cli, "{s} {d}x{d} frames={d}", .{ @tagName(model), frame.width, frame.height, count });
     if (output) |path| {
         if (std.ascii.eqlIgnoreCase(std.fs.path.extension(path), ".png")) {
             const rgb = try arena.alloc(u8, frame.pixels.len * 3);
@@ -384,7 +398,7 @@ fn captureFrame(core: *miyu.Core, video: *?miyu.AviRecorder, audio: *?miyu.WavRe
     if (movie.*) |*recorder| try recorder.append(core.frame());
     try captureAudio(core, audio, movie);
     if (script.*) |*host| host.frame() catch |err| {
-        std.debug.print("Script error: {s}\n", .{host.lastError() orelse @errorName(err)});
+        cli_log.err(.script, "Script error: {s}", .{host.lastError() orelse @errorName(err)});
         return err;
     };
 }

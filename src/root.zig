@@ -7,6 +7,9 @@
 const core = @import("core.zig");
 const build_options = @import("build_options");
 
+/// Package version reported by CLI `--version`; keep in sync with build.zig.zon.
+pub const version = "0.0.0";
+
 // Machine API, re-exported so embedders need a single import.
 /// Runtime machine union; build with `Core.init` or `Core.boot`.
 pub const Core = core.Core;
@@ -107,6 +110,12 @@ pub const Devices = @import("cartridge/devices.zig");
 pub const GbaOverrides = @import("gba/overrides.zig");
 /// Zero-dependency PNG codec for host images (RGBA8 decode, RGB/RGBA encode).
 pub const Png = @import("format/png.zig");
+/// Categorized, level-filtered host logger with callback sink.
+pub const Logger = @import("log.zig").Logger;
+/// Log severity accepted by `Logger` and CLI `--log-level`.
+pub const LogLevel = @import("log.zig").Level;
+/// Log category used for filtering and callback records.
+pub const LogCategory = @import("log.zig").Category;
 
 test {
     _ = Multiplayer;
@@ -134,6 +143,9 @@ test {
     _ = Devices;
     _ = GbaOverrides;
     _ = Png;
+    _ = Logger;
+    _ = LogLevel;
+    _ = LogCategory;
     _ = @import("tests/devices.zig");
     _ = @import("tests/integration.zig");
     _ = @import("tests/gba_checks.zig");

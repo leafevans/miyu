@@ -43,14 +43,28 @@ pub const Options = struct {
     symbols_path: ?[]const u8 = null,
     gdb_port: ?u16 = null,
     config_path: ?[]const u8 = null,
+    version: bool = false,
+    debug: bool = false,
+    log_level: ?miyu.LogLevel = null,
+    frameskip: u32 = 0,
 
-    pub const usage = "miyu [--bios FILE] [--patch FILE] [--card FILE] [--card-out FILE.png] [--card-scale 1..16] [--card-margin N] [--mapper TYPE] [--import-save FILE] [--export-save FILE.sps|FILE.gsv] [--input FRAME:KEYS,...] [--save FILE] [--state-in FILE] [--state-out FILE] [--save-kind TYPE] [--rtc-time UNIX] [--tilt X,Y] [--gyro RATE] [--solar LEVEL] [--palette NAME] [--wav FILE] [--avi FILE] [--mp4 FILE] [--mp4-preset NAME] [--mp4-crf 0..51] [--mp4-audio-bitrate KBPS] [--webm FILE] [--webm-crf 0..63] [--webm-cpu-used 0..5] [--webm-audio-bitrate KBPS] [--script FILE] [--cheats FILE] [--symbols FILE] [--gdb PORT] [--config FILE] auto|gb|gbc|gbc_auto|sgb|sgb2|gba ROM [frames] [output.ppm|output.png]\n";
+    pub const usage = "miyu [--bios FILE] [--patch FILE] [--card FILE] [--card-out FILE.png] [--card-scale 1..16] [--card-margin N] [--mapper TYPE] [--import-save FILE] [--export-save FILE.sps|FILE.gsv] [--input FRAME:KEYS,...] [--save FILE] [--state-in FILE] [--state-out FILE] [--save-kind TYPE] [--rtc-time UNIX] [--tilt X,Y] [--gyro RATE] [--solar LEVEL] [--palette NAME] [--wav FILE] [--avi FILE] [--mp4 FILE] [--mp4-preset NAME] [--mp4-crf 0..51] [--mp4-audio-bitrate KBPS] [--webm FILE] [--webm-crf 0..63] [--webm-cpu-used 0..5] [--webm-audio-bitrate KBPS] [--script FILE] [--cheats FILE] [--symbols FILE] [--gdb PORT] [--config FILE] [--log-level LEVEL] [--debug] [--frameskip N] [--version] auto|gb|gbc|gbc_auto|sgb|sgb2|gba ROM [frames] [output.ppm|output.png]\n";
 
     /// Parse `args` (including argv[0]) and validate model/path constraints.
     pub fn parse(args: []const []const u8) !Options {
         var opts: Options = .{ .model = .gba, .rom_path = "" };
         var i: usize = 1;
         while (i < args.len and std.mem.startsWith(u8, args[i], "--")) {
+            if (std.mem.eql(u8, args[i], "--debug")) {
+                opts.debug = true;
+                i += 1;
+                continue;
+            }
+            if (std.mem.eql(u8, args[i], "--version")) {
+                if (args.len != 2 or i != 1) return error.InvalidArguments;
+                opts.version = true;
+                return opts;
+            }
             if (i + 1 >= args.len) return error.InvalidArguments;
             const option = args[i];
             const value = args[i + 1];
@@ -142,6 +156,10 @@ pub const Options = struct {
                 if (opts.gdb_port.? == 0) return error.InvalidGdbPort;
             } else if (std.mem.eql(u8, option, "--config")) {
                 opts.config_path = value;
+            } else if (std.mem.eql(u8, option, "--log-level")) {
+                opts.log_level = miyu.LogLevel.parse(value) orelse return error.InvalidLogLevel;
+            } else if (std.mem.eql(u8, option, "--frameskip")) {
+                opts.frameskip = std.fmt.parseInt(u32, value, 10) catch return error.InvalidFrameskip;
             } else return error.InvalidArguments;
             i += 2;
         }
@@ -159,6 +177,7 @@ pub const Options = struct {
     }
 
     fn validate(opts: *const Options) !void {
+        if (opts.debug and opts.log_level != null) return error.ConflictingLogLevels;
         const gba_only = opts.card != null or opts.card_out != null or opts.card_scale != null or opts.card_margin != null or
             opts.imported != null or opts.exported != null or opts.tilt != null or opts.gyro != null or opts.solar != null or opts.rtc_time != null;
         if (gba_only and opts.model != .gba) return error.ExpectedGba;
@@ -232,6 +251,32 @@ test "parse defaults and rejects conflicts or GBA-only flags on GB" {
     try std.testing.expectError(error.ExpectedGba, Options.parse(&gb_rtc));
     const bad_tilt = [_][]const u8{ "miyu", "--tilt", "1", "gba", "rom.gba" };
     try std.testing.expectError(error.InvalidTilt, Options.parse(&bad_tilt));
+}
+
+test "parse logger, debug, frameskip and version flags" {
+    const info = [_][]const u8{ "miyu", "--log-level", "info", "--frameskip", "3", "gba", "rom.gba" };
+    const info_opts = try Options.parse(&info);
+    try std.testing.expectEqual(miyu.LogLevel.info, info_opts.log_level.?);
+    try expect(3, info_opts.frameskip);
+    try std.testing.expect(!info_opts.debug);
+    const debug = [_][]const u8{ "miyu", "--debug", "--log-level", "trace", "gba", "rom.gba" };
+    try std.testing.expectError(error.ConflictingLogLevels, Options.parse(&debug));
+    const dbg = [_][]const u8{ "miyu", "--debug", "gba", "rom.gba" };
+    const dbg_opts = try Options.parse(&dbg);
+    try std.testing.expect(dbg_opts.debug and dbg_opts.log_level == null);
+    for ([_][]const u8{ "error", "err", "WARN", "warning", "info", "debug", "trace" }) |name| {
+        const args_level = [_][]const u8{ "miyu", "--log-level", name, "gba", "rom.gba" };
+        _ = try Options.parse(&args_level);
+    }
+    const bad_level = [_][]const u8{ "miyu", "--log-level", "loud", "gba", "rom.gba" };
+    try std.testing.expectError(error.InvalidLogLevel, Options.parse(&bad_level));
+    const bad_skip = [_][]const u8{ "miyu", "--frameskip", "-1", "gba", "rom.gba" };
+    try std.testing.expectError(error.InvalidFrameskip, Options.parse(&bad_skip));
+    const version = [_][]const u8{ "miyu", "--version" };
+    const version_opts = try Options.parse(&version);
+    try std.testing.expect(version_opts.version);
+    const extra = [_][]const u8{ "miyu", "--version", "gba", "rom.gba" };
+    try std.testing.expectError(error.InvalidArguments, Options.parse(&extra));
 }
 
 test "parse --script and reject conflicting input/output paths" {
