@@ -6,6 +6,7 @@
 //! borrowed; `Frame.pixels` is valid only until the next step.
 const std = @import("std");
 const GbaRtc = @import("gba/rtc.zig");
+const GbHardware = @import("gb.zig").HardwareModel;
 const GbaIdle = @import("gba/idle.zig").Idle;
 /// Cartridge mapper override for boards with a missing or wrong header.
 pub const MapperKind = @import("cartridge/unlicensed.zig").Kind;
@@ -45,7 +46,7 @@ pub const dmgPaletteByName = @import("gb/video.zig").dmgPaletteByName;
 /// booting with a BIOS; `gb` (DMG), `gbc` (forced CGB), `gbc_auto` (CGB only if
 /// the cart header asks, else DMG compat), `sgb`/`sgb2` (DMG plus Super Game
 /// Boy ICD2, the latter with SGB2 boot registers), `gba`.
-pub const Model = enum { auto, gb, gbc, gbc_auto, sgb, sgb2, gba };
+pub const Model = enum { auto, gb, gbc, gbc_auto, sgb, sgb2, gba, mgb, agb, scgb, dmg0, cgb0, cgbe };
 
 /// Known boot firmware dumps: the MD5 digest each one hashes to and the model
 /// it belongs to. `.gbc` also covers the `.gbc_auto` request.
@@ -93,8 +94,8 @@ pub fn autoModelForRom(rom: []const u8) Model {
 /// null`). Concrete models keep their single required size and digest.
 pub fn knownFirmware(model: Model, bytes: []const u8) !bool {
     const size: usize = switch (model) {
-        .gb, .sgb, .sgb2 => 256,
-        .gbc, .gbc_auto => 2304,
+        .gb, .sgb, .sgb2, .mgb, .dmg0 => 256,
+        .gbc, .gbc_auto, .cgb0, .cgbe, .agb, .scgb => 2304,
         .gba => 16384,
         .auto => switch (bytes.len) {
             256, 2304, 16384 => bytes.len,
@@ -104,10 +105,10 @@ pub fn knownFirmware(model: Model, bytes: []const u8) !bool {
     if (bytes.len != size) return error.InvalidBiosSize;
     if (model == .auto) return firmwareModel(bytes) != null;
     const expected = switch (model) {
-        .gb => known_firmware[0].md5,
+        .gb, .mgb, .dmg0 => known_firmware[0].md5,
         .sgb => known_firmware[1].md5,
         .sgb2 => known_firmware[2].md5,
-        .gbc, .gbc_auto => known_firmware[3].md5,
+        .gbc, .gbc_auto, .cgb0, .cgbe, .agb, .scgb => known_firmware[3].md5,
         .gba => known_firmware[4].md5,
         .auto => unreachable,
     };
@@ -192,15 +193,40 @@ pub const Core = union(enum) {
     /// Effective hardware capabilities for a model and cartridge. `gbc_auto`
     /// reads the CGB flag at 0x143 (bit 7); `auto` resolves the header via
     /// `autoModelForRom`; short ROMs error when the bus is built.
-    const Modes = struct { cgb_hw: bool, cgb_mode: bool, sgb: bool, sgb2: bool = false };
+    const Modes = struct { cgb_hw: bool, cgb_mode: bool, sgb: bool, sgb2: bool = false, hardware: GbHardware = .dmg };
+    fn initGbCpu(hardware: GbHardware, cgb_hw: bool, cgb_mode: bool) @import("cpu/sm83.zig") {
+        const Sm83 = @import("cpu/sm83.zig");
+        return switch (hardware) {
+            .sgb => Sm83.initSgb(),
+            .sgb2 => Sm83.initSgb2(),
+            .mgb => .{ .a = 0xff, .f = 0xb0, .bc = 0x13, .de = 0xd8, .hl = 0x14d },
+            .agb => .{
+                .a = 0x11,
+                .f = 0,
+                .bc = 0x0100,
+                .de = if (cgb_mode) 0xff56 else 0x0008,
+                .hl = if (cgb_mode) 0x000d else 0x007c,
+                .cgb_mode = cgb_mode,
+            },
+            else => Sm83.initModel(cgb_hw, cgb_mode),
+        };
+    }
+
     fn modes(model: Model, rom: []const u8) Modes {
+        const cgb_cart = rom.len >= 0x150 and rom[0x143] & 0x80 != 0;
         return switch (model) {
             .auto => modes(autoModelForRom(rom), rom),
-            .gb => .{ .cgb_hw = false, .cgb_mode = false, .sgb = false },
-            .gbc => .{ .cgb_hw = true, .cgb_mode = true, .sgb = false },
-            .gbc_auto => .{ .cgb_hw = true, .cgb_mode = rom.len >= 0x150 and rom[0x143] & 0x80 != 0, .sgb = false },
-            .sgb => .{ .cgb_hw = false, .cgb_mode = false, .sgb = true },
-            .sgb2 => .{ .cgb_hw = false, .cgb_mode = false, .sgb = true, .sgb2 = true },
+            .gb => .{ .cgb_hw = false, .cgb_mode = false, .sgb = false, .hardware = .dmg },
+            .mgb => .{ .cgb_hw = false, .cgb_mode = false, .sgb = false, .hardware = .mgb },
+            .dmg0 => .{ .cgb_hw = false, .cgb_mode = false, .sgb = false, .hardware = .dmg0 },
+            .gbc => .{ .cgb_hw = true, .cgb_mode = true, .sgb = false, .hardware = .cgb },
+            .cgb0 => .{ .cgb_hw = true, .cgb_mode = true, .sgb = false, .hardware = .cgb0 },
+            .cgbe => .{ .cgb_hw = true, .cgb_mode = true, .sgb = false, .hardware = .cgbe },
+            .gbc_auto => .{ .cgb_hw = true, .cgb_mode = cgb_cart, .sgb = false, .hardware = .cgb },
+            .agb => .{ .cgb_hw = true, .cgb_mode = cgb_cart, .sgb = false, .hardware = .agb },
+            .scgb => .{ .cgb_hw = true, .cgb_mode = cgb_cart, .sgb = true, .hardware = .scgb },
+            .sgb => .{ .cgb_hw = false, .cgb_mode = false, .sgb = true, .hardware = .sgb },
+            .sgb2 => .{ .cgb_hw = false, .cgb_mode = false, .sgb = true, .sgb2 = true, .hardware = .sgb2 },
             .gba => .{ .cgb_hw = false, .cgb_mode = false, .sgb = false },
         };
     }
@@ -228,12 +254,12 @@ pub const Core = union(enum) {
         if (model == .gba and (mapper != null or mbc != null)) return error.InvalidMapper;
         const m = modes(model, rom);
         return switch (model) {
-            .auto, .gb, .gbc, .gbc_auto, .sgb, .sgb2 => blk: {
+            .auto, .gb, .gbc, .gbc_auto, .sgb, .sgb2, .mgb, .agb, .scgb, .dmg0, .cgb0, .cgbe => blk: {
                 const Bus = @import("gb.zig");
                 const bus = try std.heap.page_allocator.create(Bus);
                 defer std.heap.page_allocator.destroy(bus);
-                try bus.initWithModesIntoMbc(rom, m.cgb_hw, m.cgb_mode, m.sgb, m.sgb2, mapper, mbc);
-                break :blk .{ .gb = .{ .cpu = if (m.sgb2) .initSgb2() else if (m.sgb) .initSgb() else .initModel(m.cgb_hw, m.cgb_mode), .bus = bus.* } };
+                try bus.initWithHardwareIntoMbc(rom, m.hardware, m.cgb_mode, mapper, mbc);
+                break :blk .{ .gb = .{ .cpu = initGbCpu(m.hardware, m.cgb_hw, m.cgb_mode), .bus = bus.* } };
             },
             .gba => blk: {
                 // Heap temporary: never build the ~710 KiB Gba on the stack of
@@ -258,10 +284,10 @@ pub const Core = union(enum) {
     pub noinline fn initIntoWithMbc(self: *Core, model: Model, rom: []const u8, mapper: ?MapperKind, mbc: ?MbcOverride) !void {
         if (model == .gba and (mapper != null or mbc != null)) return error.InvalidMapper;
         switch (model) {
-            .auto, .gb, .gbc, .gbc_auto, .sgb, .sgb2 => {
+            .auto, .gb, .gbc, .gbc_auto, .sgb, .sgb2, .mgb, .agb, .scgb, .dmg0, .cgb0, .cgbe => {
                 const m = modes(model, rom);
-                self.* = .{ .gb = .{ .cpu = if (m.sgb2) .initSgb2() else if (m.sgb) .initSgb() else .initModel(m.cgb_hw, m.cgb_mode), .bus = undefined } };
-                try self.gb.bus.initWithModesIntoMbc(rom, m.cgb_hw, m.cgb_mode, m.sgb, m.sgb2, mapper, mbc);
+                self.* = .{ .gb = .{ .cpu = initGbCpu(m.hardware, m.cgb_hw, m.cgb_mode), .bus = undefined } };
+                try self.gb.bus.initWithHardwareIntoMbc(rom, m.hardware, m.cgb_mode, mapper, mbc);
             },
             .gba => {
                 self.* = .{ .gba = .{ .cpu = .{}, .bus = undefined } };
@@ -546,8 +572,7 @@ pub const Core = union(enum) {
         const rom = m.bus.rom;
         const cgb_hw = m.bus.cgb_hw;
         const cgb_mode = m.bus.video.cgb;
-        const sgb = m.bus.video.sgb.enabled;
-        const sgb2 = m.bus.sgb2;
+        const hardware = m.bus.model;
         const firmware = m.bus.firmware;
         const flash = m.bus.flash;
         // Cart peripherals are host-supplied, not part of battery/RTC image;
@@ -561,8 +586,8 @@ pub const Core = union(enum) {
         // unlicensed mapper) survives reset; auto-detected multicarts return null,
         // re-detected from the header.
         const mbc = m.bus.activeMbc();
-        m.cpu = if (sgb2) @import("cpu/sm83.zig").initSgb2() else if (sgb) @import("cpu/sm83.zig").initSgb() else @import("cpu/sm83.zig").initModel(cgb_hw, cgb_mode);
-        try m.bus.initWithModesIntoMbc(rom, cgb_hw, cgb_mode, sgb, sgb2, null, mbc);
+        m.cpu = initGbCpu(hardware, cgb_hw, cgb_mode);
+        try m.bus.initWithHardwareIntoMbc(rom, hardware, cgb_mode, null, mbc);
         m.bus.flash = flash;
         m.bus.camera.image = camera_image;
         m.bus.printer.enabled = printer_enabled;
@@ -1191,6 +1216,34 @@ test "runtime save width probes keep loaded bytes across grow and shrink" {
     try core.writeSave(flash, 0);
     try std.testing.expectEqualSlices(u8, &raw64, flash[0..65536]);
     try std.testing.expect(std.mem.allEqual(u8, flash[65536..], 0xff));
+}
+
+test "GB revision hardware models initialize, reset and snapshot with distinct tags" {
+    const a = std.testing.allocator;
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    const rom: [0x8000]u8 = @splat(0);
+    const cases = [_]struct { model: Model, hw: GbHardware, cgb_hw: bool, a: u8 }{
+        .{ .model = .mgb, .hw = .mgb, .cgb_hw = false, .a = 0xff },
+        .{ .model = .dmg0, .hw = .dmg0, .cgb_hw = false, .a = 0x01 },
+        .{ .model = .cgb0, .hw = .cgb0, .cgb_hw = true, .a = 0x11 },
+        .{ .model = .cgbe, .hw = .cgbe, .cgb_hw = true, .a = 0x11 },
+        .{ .model = .agb, .hw = .agb, .cgb_hw = true, .a = 0x11 },
+        .{ .model = .scgb, .hw = .scgb, .cgb_hw = true, .a = 0x11 },
+    };
+    for (cases) |case| {
+        core.* = try .init(case.model, &rom);
+        try std.testing.expectEqual(case.hw, core.gb.bus.model);
+        try std.testing.expectEqual(case.cgb_hw, core.gb.bus.cgb_hw);
+        try std.testing.expectEqual(case.a, core.gb.cpu.a);
+        if (case.hw == .scgb) try std.testing.expect(core.gb.bus.video.sgb.enabled);
+        const state = try core.saveState(a);
+        defer a.free(state);
+        try core.reset(a, 0);
+        try std.testing.expectEqual(case.hw, core.gb.bus.model);
+        try core.loadState(a, state);
+        try std.testing.expectEqual(case.hw, core.gb.bus.model);
+    }
 }
 
 test "SGB border toggle selects a 160x144 window; built-in color presets apply 12 shades" {

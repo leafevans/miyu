@@ -28,7 +28,7 @@ zig build run -Doptimize=ReleaseFast -- gbc game.gbc 30 frame.ppm
 | `--input FRAME:KEYS,...` | 脚本化按键：逗号分隔的 `frame:hexmask`，位序同 `setKeys`；按键保持到下一事件。 |
 | `--save FILE` | 载入电池数据，正常退出时原子替换；RTC 存档使用唯一的 Miyu 布局。 |
 | `--save-kind TYPE` | 覆盖 GBA 存档类型：`none`、`sram`、`sram64`、`flash64`、`flash128`、`eeprom512`、`eeprom8k`，或 `auto` 惰性识别。 |
-| `--state-out FILE` / `--state-in FILE` | 保存或恢复可信的 v30 整机快照。 |
+| `--state-out FILE` / `--state-in FILE` | 保存或恢复可信的 v31 整机快照。 |
 | `--rtc-time UNIX` | 用 Unix 秒初始化全新 GBA RTC，并作为存档读写宿主时钟；未指定时用宿主墙钟。 |
 | `--tilt X,Y` | 注入 GBA 倾斜原始读数（12 位，中心约 `0x3a0`）。 |
 | `--gyro RATE` | 注入 GBA 陀螺仪角速度计数。 |
@@ -64,7 +64,7 @@ Miyu 是带 Zig API 与 CLI 的模拟器；各表概述覆盖范围，按优先�
 
 | 机型 | 已实现 | 尚未实现 |
 | --- | --- | --- |
-| GB / GBC / SGB | SM83、MBC1/2/3/5/30、MBC1M（完整头检测）、MMM01、MBC6、M161、HuC1、HuC3、TAMA5、MBC7（掩码式倾角锁存、实时倾角读取、精确 access 锁存、256 字节 EEPROM）、Game Boy Camera（按头部 RAM 大小，最低 8 KiB）、MBC2 256 字节打包存档、GB Printer、部分非官方板、卡带头 CRC 映射覆盖（强制 MBC3 RTC、M161、PKJD、NT 板、Li Cheng）、CGB 倍速、CGB 上 DMG 兼容模式（BIOS KEY0/FF50 切换与调色板转换；KEY0 只写）、逐点像素 FIFO、卡带总线 open-bus 锁存与 PC 距离衰减、PSG noise 子采样平均与按采样率等效的高通（DAC 关闭时仍持续滤波）、OAM/HDMA（OAM-DMA 按总线类别阻塞）、VBlank STAT 边界、DMG STAT 写入 LCDSTAT 脉冲、MBC3 RTC（标准 48 字节尾数据）、DMG 色调与按标题配色表；Super Game Boy ICD2（JOYP 包、MLT_REQ、PAL/ATTR/MASK、CHR/PCT/ATTR 传输、256×224 边框（宿主可关闭）、SOUND/SOU_TRN）；48 个内建 GB 调色板预设（4 个统一 DMG + 44 个 GBC/SGB 12 色组）；GBX v1.0 尾数据（mapper、电池/震动/计时标志、RAM 大小）；自动型号选择（`auto`）与按标题 model/调色板/MBC 覆盖（强制覆盖在 reset 后保留；MBC1M 的配置覆盖仍仅检测；显式 GBX MB1M mapper 可强制） | S-APU 实际发声（已跟踪状态/包络但未混音）；MGB/AGB/SCGB/DMG0/CGB0/CGBE 机型；MBC1M 的配置覆盖仅自动检测；PSG 混音幅度的 bit-exact 对齐（保留归一化双极性音量）；亚 M-cycle 时序；SGB 逐行捕获；RTC 细节；GB 作弊码文件 |
+| GB / GBC / SGB | SM83、MBC1/2/3/5/30、MBC1M（完整头检测）、MMM01、MBC6、M161、HuC1、HuC3、TAMA5、MBC7（掩码式倾角锁存、实时倾角读取、精确 access 锁存、256 字节 EEPROM）、Game Boy Camera（按头部 RAM 大小，最低 8 KiB）、MBC2 256 字节打包存档、GB Printer、部分非官方板、卡带头 CRC 映射覆盖（强制 MBC3 RTC、M161、PKJD、NT 板、Li Cheng）、CGB 倍速、CGB 上 DMG 兼容模式（BIOS KEY0/FF50 切换与调色板转换；KEY0 只写）、逐点像素 FIFO、卡带总线 open-bus 锁存与 PC 距离衰减、PSG noise 子采样平均与按采样率等效的高通（DAC 关闭时仍持续滤波）、OAM/HDMA（OAM-DMA 按总线类别阻塞）、VBlank STAT 边界、DMG STAT 写入 LCDSTAT 脉冲、MBC3 RTC（标准 48 字节尾数据）、DMG 色调与按标题配色表；Super Game Boy ICD2（JOYP 包、MLT_REQ、PAL/ATTR/MASK、CHR/PCT/ATTR 传输、256×224 边框（宿主可关闭）、SOUND/SOU_TRN）；48 个内建 GB 调色板预设（4 个统一 DMG + 44 个 GBC/SGB 12 色组）；GBX v1.0 尾数据（mapper、电池/震动/计时标志、RAM 大小）；硬件修订型号选择（`mgb`、`agb`、`scgb`、`dmg0`、`cgb0`、`cgbe` 及 DMG/SGB/SGB2/CGB 变体，修订 CPU/启动后状态进入快照）；自动型号选择（`auto`）与按标题 model/调色板/MBC 覆盖（强制覆盖在 reset 后保留；MBC1M 的配置覆盖仍仅检测；显式 GBX MB1M mapper 可强制） | S-APU 实际发声（已跟踪状态/包络但未混音）；MBC1M 的配置覆盖仅自动检测；PSG 混音幅度的 bit-exact 对齐（保留归一化双极性音量）；亚 M-cycle 时序；SGB 逐行捕获；RTC 细节；GB 作弊码文件 |
 | GBA | ARM7TDMI/Thumb、WAITCNT 时序、DMA（含 DMA3 捕获/接管 open-bus）、定时器、IRQ、HLE BIOS（含 SoftReset 与可调用的 SWI 0x2A 跳转表）与真实 BIOS 启动、PSG/Direct Sound（输出 8,000–192,000 Hz，默认 48 kHz；按 SOUNDBIAS 分辨率运行内部 DAC 网格）、SRAM 32/64 KiB、EEPROM 512 B/8 KiB 及 override 与 Classic NES/宝可梦改版回退、未标记卡带惰性存档识别（有歧义的 64 KiB 镜像在首次非 Flash 写入时切换为 SRAM64；由镜像推断的存档宽度会跟随后续探测）、`vbaBugCompat`、GPIO 方向/锁存与共享引脚状态（RTC SIO 与 solar/gyro/rumble 共用同一组引脚）、Flash/EEPROM busy 时序（650/30,000/115,000 周期窗口）与 DQ7 数据轮询、DQ6 翻转位及 EEPROM 忙读、模式 0–5、精灵/窗口/马赛克/混色/亮度/GREENSWAP、标题 override、倾斜/震动/光/陀螺仪、Battle Chip Gate 各变体、Game Boy Player（震动、硬件 0x40 可选开启 Logo 自动检测、0x20 强制挂载）、VFame、64 MiB 合卡、Matrix Memory 重映射（64 MiB 'M' 卡带）、e-Reader 预解码卡与矫正亮度图像照片扫描、AGB Print ROM 尾部缓冲/context（SWI 0xFA 经调试 sink 输出）；标准 16 字节 RTC 尾数据、宿主墙钟 RTC 来源与本地 UTC 偏移；感知轮询的自动检测与配置 idle-loop 跳过；调试控制台寄存器（0x04FFF600/700/780 与宿主 sink）；未连接 normal/multi 串行传输的虚拟伙伴完成；Game Boy Player 三帧按键模式（每三个匹配帧输出 0xF0，失配帧恢复宿主按键） | HBlank/Misc 与 SIO 时序边角；SOUNDBIAS sweep 与过渡调制边角；无 Dolphin 传输；无无线 |
 
 | 宿主功能 / 格式 | 状态与限制 |
@@ -83,7 +83,7 @@ Miyu 是带 Zig API 与 CLI 的模拟器；各表概述覆盖范围，按优先�
 
 | 数据 | 互操作性 |
 | --- | --- |
-| 即时存档 | Miyu **v30** 是私有 `MIYU` 格式：无法载入外部 `.ss*`/PNG 状态，其它工具无法载入 Miyu 快照，v30 拒绝更早的 Miyu 快照。 |
+| 即时存档 | Miyu **v31** 是私有 `MIYU` 格式：无法载入外部 `.ss*`/PNG 状态，其它工具无法载入 Miyu 快照，v31 拒绝更早的 Miyu 快照。 |
 | 电池存档 | 原始 SRAM/Flash/EEPROM 存档在标准大小下字节兼容。**RTC 存档使用唯一 Miyu 布局：** 原始电池字节加标准尾数据（GBA 16 B；GB MBC3 48 B）。使用该尾数据的存档可互操作；旧版 Miyu 24 B `RTC1` / 20 B `MB1` 尾数据不再读写。HuC3/TAMA5 的 136/40 B 布局不变（时间戳语义未验证）。 |
 | 存档交换 | 仅 SPS 与 GSV（GBA 电池字节，不含 RTC/CPU 状态）。**不支持 XPS**；`.xps` 导出名按 SPS 写出。 |
 | 作弊码文件 | 经 `--cheats`/`CheatFiles` 导入 `.cheats` 文本、libretro `.cht`、EZ Flash CHT。无 GB 作弊码文件、执行钩子或 GBK 名称转换。 |
@@ -93,7 +93,7 @@ Miyu 是带 Zig API 与 CLI 的模拟器；各表概述覆盖范围，按优先�
 | e-Reader | 原始预解码卡数据（8 种大小，`--card`）、`Core.queueEreaderCard` 与矫正亮度图像照片扫描（`Core.queueEreaderScan`/`EReaderScan`）；不包含 PNG 解码器。 |
 | GBX | 读取 GBX v1.0 尾数据：四字节 mapper id（ROM/MBC1/2/3/5/7、MB1M、MMM1、CAMR、HUC1/3、TAM5）、电池/震动/计时标志、大端 ROM/RAM 大小与 mapper 变量；CLI 去掉尾数据并在无显式 `--mapper`/配置覆盖时应用 mapper 与 RAM 宽度。无 GBX 写入器；未知 mapper 回退卡带头检测。 |
 
-**兼容策略：** Miyu 原生格式：`MIYU` v30 快照、`MSL1` 存档槽、`MYM1` 输入影片。共享/标准格式：原始电池存档、标准 16/48 字节 RTC 尾数据、`.cheats` 文本/`.cht`/EZ Flash CHT、override INI、Lua 子集。不支持：外部即时存档/PNG 状态/extdata、`.mvl` 视频日志、其它前端/Qt 配置、完整强类型对象模型。行中光栅未建模（HBlank 合成）；无线/RFU 无传输实现。
+**兼容策略：** Miyu 原生格式：`MIYU` v31 快照、`MSL1` 存档槽、`MYM1` 输入影片。共享/标准格式：原始电池存档、标准 16/48 字节 RTC 尾数据、`.cheats` 文本/`.cht`/EZ Flash CHT、override INI、Lua 子集。不支持：外部即时存档/PNG 状态/extdata、`.mvl` 视频日志、其它前端/Qt 配置、完整强类型对象模型。行中光栅未建模（HBlank 合成）；无线/RFU 无传输实现。
 
 [架构与代码约定](docs/architecture.md) · [验证与格式说明](docs/verification.md) · [路线图](docs/roadmap.md) · [性能锚点](docs/performance.md) · [更新日志](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md)
 

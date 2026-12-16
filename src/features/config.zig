@@ -421,13 +421,13 @@ const Override = struct {
 
 // One merged `[gb.override.XXXXXXXX]` record. Like GBA overrides, a record is
 // created only for sections supplying at least one recognized directive;
-// unknown-only and palette-less sections do not match.
+// unknown-only and palette-less sections don't match.
 const GbOverride = struct {
     crc: u32,
     model: ?Model = null,
-    /// Full 12-color palette starting from the default DMG colors. Each
-    /// `pal[i]` write expands immediately, so a later key overwrites its own
-    /// slot and any earlier key's expansion into it.
+    /// 12-color palette, starting from the default DMG colors. Each `pal[i]`
+    /// write expands immediately, so a later key overwrites its own slot and
+    /// any earlier key's expansion into it.
     colors: DmgColors = default_dmg_colors,
     has_palette: bool = false,
     mbc: ?GbMbc = null,
@@ -587,11 +587,17 @@ noinline fn parseGbModel(value: []const u8) !Model {
         .{ .name = "GBC", .model = .gbc },
         .{ .name = "SGB", .model = .sgb },
         .{ .name = "SGB2", .model = .sgb2 },
+        .{ .name = "MGB", .model = .mgb },
+        .{ .name = "AGB", .model = .agb },
+        .{ .name = "SCGB", .model = .scgb },
+        .{ .name = "DMG0", .model = .dmg0 },
+        .{ .name = "CGB0", .model = .cgb0 },
+        .{ .name = "CGBE", .model = .cgbe },
     };
     for (names) |entry| {
         if (std.ascii.eqlIgnoreCase(value, entry.name)) return entry.model;
     }
-    const unsupported = [_][]const u8{ "MGB", "AGB", "SCGB", "HGB", "DMG0", "CGB0", "CGBE" };
+    const unsupported = [_][]const u8{"HGB"};
     for (unsupported) |name| {
         if (std.ascii.eqlIgnoreCase(value, name)) return error.UnsupportedModel;
     }
@@ -1276,12 +1282,20 @@ test "gb override model maps supported names case-insensitively and last value w
     try testing.expectEqual(@as(?Model, Model.auto), auto_config.gbModelOverride(&rom));
 }
 
-test "gb override rejects unsupported and malformed model names" {
+test "gb override accepts revision models and rejects unknown names" {
     const a = testing.allocator;
     var rom = makeGbRom("MIYUBADMDL");
     const header = gbHeader(&rom, false);
-    // Known GB-family model names Miyu does not implement are never approximated.
-    for ([_][]const u8{ "MGB", "mgb", "AGB", "agb", "SCGB", "scgb", "DMG0", "dmg0", "CGB0", "cgb0", "CGBE", "cgbe", "HGB", "hgb" }) |name| {
+    for ([_][]const u8{ "MGB", "mgb", "AGB", "agb", "SCGB", "scgb", "DMG0", "dmg0", "CGB0", "cgb0", "CGBE", "cgbe" }) |name| {
+        var buffer: [128]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buffer, "{s}\nmodel = {s}\n", .{ header, name });
+        var config = try Config.parse(a, text);
+        defer config.deinit();
+        try testing.expect(config.gbModelOverride(&rom) != null);
+        try testing.expect(config.gbModelOverride(&rom).? != .auto);
+    }
+    // HGB is not a modeled hardware revision.
+    for ([_][]const u8{ "HGB", "hgb" }) |name| {
         var buffer: [128]u8 = undefined;
         const text = try std.fmt.bufPrint(&buffer, "{s}\nmodel = {s}\n", .{ header, name });
         try testing.expectError(error.UnsupportedModel, Config.parse(a, text));

@@ -66,9 +66,8 @@ pub const Movie = struct {
         self.* = undefined;
     }
 
-    /// Records one frame's mask and replaces the entire future branch when
-    /// `frame` is earlier. A repeated mask adds no change, and
-    /// `error.OutOfMemory` leaves the existing timeline intact.
+    /// Records one frame's mask, replacing the entire future branch when `frame`
+    /// is earlier. A repeated mask is a no-op; `error.OutOfMemory` leaves the timeline intact.
     pub fn record(self: *Movie, frame: u64, keys: u16) !void {
         const end = if (self.last_frame != null and frame <= self.last_frame.?) self.before(frame) else self.changes.items.len;
         const previous = if (end == 0) 0 else self.changes.items[end - 1].keys;
@@ -130,10 +129,10 @@ pub const Movie = struct {
         return bytes;
     }
 
-    /// Rebuilds a movie from MYM1 bytes; `bytes` is borrowed only for the call
-    /// and the result owns its change list. Returns `error.InvalidMovie` for bad
-    /// magic, truncated records, out-of-range or out-of-order frames or a count
-    /// mismatch, and `error.OutOfMemory` when allocation fails.
+    /// Rebuilds a movie from MYM1 bytes; `bytes` is borrowed only for the call, and the
+    /// result owns its change list. Returns `error.InvalidMovie` on bad magic, truncated
+    /// records, out-of-range/out-of-order frames, or a count mismatch; `error.OutOfMemory`
+    /// if allocation fails.
     pub fn deserialize(allocator: Allocator, bytes: []const u8) !Movie {
         if (bytes.len < 12 or !std.mem.eql(u8, bytes[0..4], magic)) return error.InvalidMovie;
         const count = std.mem.readInt(u64, bytes[4..12], .little);

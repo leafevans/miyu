@@ -16,6 +16,46 @@ const header_overrides = @import("gb/overrides.zig");
 const color_overrides = @import("gb/color_overrides.zig");
 // `mbc5_rumble` is appended last so existing snapshot enum tags stay valid;
 // it's only chosen via an explicit `mbc` override.
+/// Concrete Game Boy hardware revision or family member. The distinction is
+/// persisted in snapshots and survives reset; `sgb`/`sgb2`/`scgb` drive the ICD2
+/// JOYP protocol, while `cgb*`/`agb`/`scgb` expose CGB registers.
+pub const HardwareModel = enum {
+    dmg,
+    dmg0,
+    mgb,
+    sgb,
+    sgb2,
+    cgb,
+    cgb0,
+    cgbe,
+    agb,
+    scgb,
+
+    pub fn hasCgb(self: HardwareModel) bool {
+        return switch (self) {
+            .cgb, .cgb0, .cgbe, .agb, .scgb => true,
+            else => false,
+        };
+    }
+    pub fn hasSgb(self: HardwareModel) bool {
+        return self == .sgb or self == .sgb2 or self == .scgb;
+    }
+    pub fn snapshotTag(self: HardwareModel) u8 {
+        return switch (self) {
+            .dmg => 0,
+            .cgb => 1,
+            .sgb => 4,
+            .sgb2 => 5,
+            .mgb => 6,
+            .agb => 7,
+            .scgb => 8,
+            .dmg0 => 9,
+            .cgb0 => 10,
+            .cgbe => 11,
+        };
+    }
+};
+
 const Mapper = enum { plain, mbc1, mbc2, mbc3, mbc5, huc1, mbc7, camera, mbc1m, mmm01, mbc6, m161, huc3, tama5, unlicensed, mbc3_rtc, mbc5_rumble };
 
 /// Game Boy cartridge mapper override, set via `[gb.override.<crc>] mbc = ...`
@@ -138,6 +178,9 @@ boot: ?[]const u8 = null,
 /// registers (BGPI/OBPI, PCM, VRAM bank readback) stay visible; `video.cgb`
 /// selects CGB mode.
 cgb_hw: bool = false,
+/// Concrete hardware revision/family member (DMG, MGB, SGB, CGB revisions,
+/// AGB, SCGB). Serialized as an enum tag and restored by snapshots.
+model: HardwareModel = .dmg,
 /// CGB boot-ROM KEY0 latch (FF4C, write-only): >= 0x80 keeps CGB mode when
 /// FF50 unmaps the boot ROM; below 0x80 switches the machine to DMG mode.
 key0: u8 = 0,
@@ -296,6 +339,12 @@ pub fn initWithModesMbc(rom: []const u8, cgb_hw: bool, cgb_mode: bool, sgb: bool
     return bus;
 }
 
+/// Initializes from a concrete hardware model plus the effective CGB mode.
+pub fn initWithHardwareIntoMbc(self: *Self, rom: []const u8, hardware: HardwareModel, cgb_mode: bool, override: ?unl.Kind, mbc: ?GbMbc) !void {
+    try self.initWithModesIntoMbc(rom, hardware.hasCgb(), cgb_mode, hardware.hasSgb(), hardware == .sgb2, override, mbc);
+    self.model = hardware;
+}
+
 /// Initializes a caller-owned GB bus in place; see `initWithModesMbc`.
 pub noinline fn initWithModesIntoMbc(self: *Self, rom: []const u8, cgb_hw: bool, cgb_mode: bool, sgb: bool, sgb2: bool, override: ?unl.Kind, mbc: ?GbMbc) !void {
     if (rom.len < 0x150) return error.InvalidRom;
@@ -366,6 +415,7 @@ pub noinline fn initWithModesIntoMbc(self: *Self, rom: []const u8, cgb_hw: bool,
         .ram_size = headerRamSize(cart[0x149]),
         .cgb_hw = cgb_hw,
         .sgb2 = sgb2,
+        .model = if (sgb) (if (sgb2) .sgb2 else .sgb) else if (cgb_hw) .cgb else .dmg,
     };
     // RAM-capable board with a zero size byte still has RAM wired; assume the
     // smallest bank so reports/saves are kept.

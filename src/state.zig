@@ -19,6 +19,7 @@ const GbaRtc = @import("gba/rtc.zig");
 // (not borrowed images). Bump `version` on any change to field order, width,
 // enum tag or meaning.
 //
+// v31: GB hardware model enum (DMG/MGB/SGB/CGB revisions, AGB, SCGB).
 // v30: GBA SOUNDBIAS internal DAC grid state (phase, held sample, valid).
 // v29: GBA Matrix Memory mapping state and AGB Print buffer/context.
 // v28: GBA Game Boy Player key pattern (inputs_posted, keys_active) and host keys.
@@ -34,7 +35,7 @@ const GbaRtc = @import("gba/rtc.zig");
 // v18: optional GBA Game Boy Player SIO state.
 // v17: optional Battle Chip Gate state.
 // v16: SGB2 tag 5 + flag.
-const version = 30;
+const version = 31;
 const header = 71;
 const Digest = [32]u8;
 
@@ -46,8 +47,8 @@ fn digest(bytes: []const u8) Digest {
 
 fn model(core: *const Core) u8 {
     return switch (core.*) {
-        // 0: DMG, 1: CGB, 2: GBA, 3: CGB DMG-compat, 4: SGB, 5: SGB2.
-        .gb => |*m| if (m.bus.video.sgb.enabled) (if (m.bus.sgb2) 5 else 4) else if (!m.bus.cgb_hw) 0 else if (m.bus.video.cgb) 1 else 3,
+        // 0 DMG, 1 CGB, 2 GBA, 4 SGB, 5 SGB2; 6..11 the revision hardware models.
+        .gb => |*m| m.bus.model.snapshotTag(),
         .gba => 2,
     };
 }
@@ -100,7 +101,7 @@ pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void
     // final byte copy. Keeps Lua loadStateBuffer within a 1 MiB stack.
     switch (next.*) {
         .gb => |*m| {
-            const expected_model: u8 = if (m.bus.video.sgb.enabled) (if (m.bus.sgb2) 5 else 4) else if (!m.bus.cgb_hw) 0 else if (m.bus.video.cgb) 1 else 3;
+            const expected_model: u8 = m.bus.model.snapshotTag();
             if (data[6] != expected_model) return error.StateModelMismatch;
             const ids: [64]u8 = digest(m.bus.rom) ++ (if (m.bus.firmware) |fw| digest(fw) else @as(Digest, @splat(0)));
             if (!std.mem.eql(u8, data[7..71], &ids)) return error.StateImageMismatch;
@@ -126,7 +127,7 @@ pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void
                 sg.controllers > 3 or sg.current_controller > 3 or sg.command_header >> 3 > 25)
                 return error.InvalidState;
             for (v.sprites[0..v.count]) |offset| if (offset >= v.oam.len or offset % 4 != 0) return error.InvalidState;
-            const decoded_model: u8 = if (v.sgb.enabled) (if (m.bus.sgb2) 5 else 4) else if (!m.bus.cgb_hw) 0 else if (v.cgb) 1 else 3;
+            const decoded_model: u8 = m.bus.model.snapshotTag();
             if (reader.rest.len != 0 or decoded_model != expected_model) return error.InvalidState;
         },
         .gba => |*m| {
@@ -502,7 +503,7 @@ test "snapshot restores SGB protocol, palette, attribute and sound state" {
     try std.testing.expectError(error.StateModelMismatch, decode(a, core, bytes));
 }
 
-test "host DMG tint is not part of the v30 snapshot wire" {
+test "host DMG tint is not part of the v31 snapshot wire" {
     const a = std.testing.allocator;
     var rom: [0x150]u8 = @splat(0);
     const core = try a.create(Core);
@@ -573,7 +574,7 @@ test "v17 snapshot round trips Battle Chip Gate SIO state" {
     try std.testing.expectEqual(@as(u16, 0xabcd), restored.battlechip.?.chip_id);
 }
 
-test "v30 snapshot round trips Game Boy Player state" {
+test "v31 snapshot round trips Game Boy Player state" {
     const a = std.testing.allocator;
     const rom = [_]u8{ 0, 0, 0, 0 };
     const core = try a.create(Core);
@@ -605,7 +606,7 @@ test "v30 snapshot round trips Game Boy Player state" {
     try std.testing.expectError(error.InvalidState, decode(a, core, bad_gbp));
 }
 
-test "v30 snapshot round trips host audio sample rate" {
+test "v31 snapshot round trips host audio sample rate" {
     const a = std.testing.allocator;
     var rom: [0x150]u8 = @splat(0);
     var core = try Core.init(.gb, &rom);
@@ -617,7 +618,7 @@ test "v30 snapshot round trips host audio sample rate" {
     try std.testing.expectEqual(@as(u32, 24000), restored.audioSampleRate());
 }
 
-test "v30 snapshot round trips SOUNDBIAS DAC grid state and rejects a bad phase" {
+test "v31 snapshot round trips SOUNDBIAS DAC grid state and rejects a bad phase" {
     const a = std.testing.allocator;
     const rom: [512]u8 = @splat(0);
     const core = try a.create(Core);
@@ -652,7 +653,7 @@ noinline fn initGbaTestCore(core: *Core, rom: []const u8) !void {
     try core.initInto(.gba, rom, null);
 }
 
-test "v30 snapshot wire omits the host-local inferred save hints" {
+test "v31 snapshot wire omits the host-local inferred save hints" {
     const a = std.testing.allocator;
     const rom: [512]u8 = @splat(0);
     const core = try a.create(Core);
@@ -681,7 +682,7 @@ test "v30 snapshot wire omits the host-local inferred save hints" {
     try std.testing.expect(!core.gba.bus.save.inferred and !core.gba.bus.save.ambiguous);
 }
 
-test "v30 snapshot round trips pending auto save kind" {
+test "v31 snapshot round trips pending auto save kind" {
     const Save = @import("gba/save.zig");
     const a = std.testing.allocator;
     var rom: [0x200]u8 = @splat(0);
@@ -704,7 +705,7 @@ test "v30 snapshot round trips pending auto save kind" {
     try std.testing.expectEqual(Save.Kind.sram, core.gba.bus.save.kind);
 }
 
-test "v30 snapshot round trips vbaBugCompat" {
+test "v31 snapshot round trips vbaBugCompat" {
     const Save = @import("gba/save.zig");
     const a = std.testing.allocator;
     var rom: [0x200]u8 = @splat(0);
@@ -721,7 +722,7 @@ test "v30 snapshot round trips vbaBugCompat" {
     try std.testing.expectEqual(Save.Kind.flash128, core.gba.bus.save.kind);
 }
 
-test "v30 snapshot round trips GBA flash/EEPROM settling state" {
+test "v31 snapshot round trips GBA flash/EEPROM settling state" {
     const a = std.testing.allocator;
     const rom: [512]u8 = @splat(0);
     const core = try a.create(Core);
@@ -755,7 +756,7 @@ test "v30 snapshot round trips GBA flash/EEPROM settling state" {
     try std.testing.expectError(error.InvalidState, decode(a, restored, bad_sector));
 }
 
-test "v30 snapshot round trips GBA GPIO latch, shared pins and device edges" {
+test "v31 snapshot round trips GBA GPIO latch, shared pins and device edges" {
     const a = std.testing.allocator;
     const rom: [512]u8 = @splat(0);
     const core = try a.create(Core);
@@ -818,7 +819,7 @@ test "v30 snapshot round trips GBA GPIO latch, shared pins and device edges" {
     try std.testing.expectError(error.InvalidState, decode(a, restored, bad_sio));
 }
 
-test "v30 snapshot round trips idle wake state and rejects malformed idle, SIO and e-Reader state" {
+test "v31 snapshot round trips idle wake state and rejects malformed idle, SIO and e-Reader state" {
     const a = std.testing.allocator;
     var rom: [512]u8 = @splat(0);
     @memcpy(rom[0xac..0xb0], "PSAE"); // e-Reader cart so the reader state is present
@@ -927,7 +928,7 @@ test "v30 snapshot round trips idle wake state and rejects malformed idle, SIO a
     try std.testing.expectEqual(@as(u8, 16), restored.gba.bus.reader.?.queued);
 }
 
-test "v30 snapshot round trips GB cartridge-bus open-bus latch and rejects bad decay" {
+test "v31 snapshot round trips GB cartridge-bus open-bus latch and rejects bad decay" {
     const a = std.testing.allocator;
     const rom: [0x8000]u8 = @splat(0);
     const core = try a.create(Core);
@@ -959,7 +960,7 @@ test "v30 snapshot round trips GB cartridge-bus open-bus latch and rejects bad d
     try std.testing.expectError(error.InvalidState, decode(a, restored, big_decay));
 }
 
-test "v30 snapshot round trips GB KEY0 latch and FF50 state" {
+test "v31 snapshot round trips GB KEY0 latch and FF50 state" {
     const a = std.testing.allocator;
     const rom: [0x8000]u8 = @splat(0);
     const core = try a.create(Core);
@@ -977,7 +978,7 @@ test "v30 snapshot round trips GB KEY0 latch and FF50 state" {
     try std.testing.expectEqual(@as(u8, 0x12), restored.gb.bus.io[0x50]);
 }
 
-test "v30 snapshot round trips MBC7 latch, host tilt flag and EEPROM state" {
+test "v31 snapshot round trips MBC7 latch, host tilt flag and EEPROM state" {
     const a = std.testing.allocator;
     const rom = try a.alloc(u8, 0x8000);
     defer a.free(rom);
@@ -1018,7 +1019,7 @@ test "v30 snapshot round trips MBC7 latch, host tilt flag and EEPROM state" {
     try std.testing.expect(m.ram_enabled and m.ram_bank == 0x40);
 }
 
-test "v30 snapshot round trips GB noise accumulation and rejects bad bounds" {
+test "v31 snapshot round trips GB noise accumulation and rejects bad bounds" {
     const a = std.testing.allocator;
     const rom = try a.alloc(u8, 0x8000);
     defer a.free(rom);
@@ -1052,7 +1053,7 @@ test "v30 snapshot round trips GB noise accumulation and rejects bad bounds" {
     try std.testing.expectError(error.InvalidState, decode(a, restored, bad_sum));
 }
 
-test "v30 snapshot round trips Matrix Memory and AGB Print state" {
+test "v31 snapshot round trips Matrix Memory and AGB Print state" {
     const a = std.testing.allocator;
     const rom = try a.alloc(u8, 0x200);
     defer a.free(rom);
