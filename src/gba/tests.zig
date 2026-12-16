@@ -916,3 +916,81 @@ test "Game Boy Player key pattern overrides host keys until restored" {
     b.setKeys(0x123); // host callback restored
     try expect(0x2dc, b.read16(0x04000130));
 }
+
+var print_text: [256]u8 = undefined;
+var print_len: usize = 0;
+fn capturePrint(_: ?*anyopaque, level: u8, text: []const u8) void {
+    _ = level;
+    print_len = @min(text.len, print_text.len);
+    @memcpy(print_text[0..print_len], text[0..print_len]);
+}
+
+test "Matrix Memory remaps visible ROM pages for >32 MiB M carts" {
+    const a = std.testing.allocator;
+    const rom = try a.alloc(u8, 0x4000000);
+    defer a.free(rom);
+    @memset(rom, 0);
+    rom[0xac] = 'M';
+    rom[0x0] = 0x33;
+    rom[0x200] = 0x11;
+    rom[0x201] = 0x55;
+    rom[0x1000] = 0x22;
+    rom[0x1001] = 0x44;
+    var bus = try init(rom);
+    try std.testing.expect(bus.matrix != null and bus.multicart == null and bus.vfame == null);
+    try expect(0x33, bus.read8(0x08000000));
+    try expect(0x11, bus.read8(0x08001000)); // reset maps 0x1000 -> 0x200
+    try expect(0x55, bus.read8(0x08001001));
+    bus.write32(0x08800104, 0x1000); // paddr
+    bus.write32(0x08800108, 0x1000); // vaddr
+    bus.write32(0x0880010c, 2); // 2 pages = 1 KiB
+    bus.write32(0x08800100, 0x01);
+    try expect(0x22, bus.read8(0x08001000));
+    try expect(0x44, bus.read8(0x08001001));
+    try expect(0x4422, bus.read16(0x08001000));
+    try expect(0x22, bus.read8(0x0a001000)); // 32 MiB ROM mirror shares the mapping
+    // Halfword register writes preserve the untouched upper halves.
+    bus.write16(0x08800108, 0x1200);
+    bus.write16(0x08800100, 0x11);
+    try expect(0x22, bus.read8(0x08001200));
+    bus.write16(0x08800104, 0x0000);
+    bus.write16(0x08800100, 0x01);
+    try expect(0x33, bus.read8(0x08001200));
+    // Smaller carts and non-'M' 64 MiB images stay ordinary ROM carts.
+    var small: [0x200]u8 = @splat(0);
+    small[0xac] = 'M';
+    const sb = try init(&small);
+    try std.testing.expect(sb.matrix == null);
+    rom[0xac] = 'A';
+    const other = try init(rom);
+    try std.testing.expect(other.matrix == null and other.multicart == null);
+}
+
+test "AGB Print protects the ROM tail, mirrors context and flushes via SWI 0xFA" {
+    var b = try init(&.{ 0, 0, 0, 0 });
+    b.debug_sink = capturePrint;
+    b.debug_sink_ctx = null;
+    print_len = 0;
+    try expect(0, b.read16(0x08fe2ffe)); // protect starts clear
+    b.write16(0x08fe2ffe, 0x20);
+    try expect(0x20, b.read16(0x08fe2ffe));
+    b.write16(0x08fd0010, 0x6948); // 'H' 'i'
+    try expect(0x6948, b.read16(0x08fd0010));
+    try expect(0x69, b.read8(0x08fd0011));
+    b.write16(0x08fe20fc, 0x10); // get
+    b.write16(0x08fe20fe, 0x12); // put
+    try expect(0x10, b.read16(0x08fe20fc));
+    var regs = [4]u32{ 0, 0, 0, 0 };
+    try expect(3, try b.swi(0xfa, &regs));
+    try std.testing.expectEqualStrings("Hi", print_text[0..print_len]);
+    try expect(0x12, b.read16(0x08fe20fc));
+    // A protect value other than 0x20 blocks further buffer stores.
+    b.write16(0x08fe2ffe, 0x21);
+    b.write16(0x08fd0010, 0x4142);
+    try expect(0x6948, b.read16(0x08fd0010));
+    try expect(0x21, b.read16(0x08fe2ffe));
+    // Context words are read/write while protected; request at +0.
+    b.write16(0x08fe2ffe, 0x20);
+    b.write16(0x08fe20f8, 0x1234);
+    try expect(0x1234, b.read16(0x08fe20f8));
+}

@@ -10,6 +10,8 @@ const Timing = @import("gba/timing.zig");
 const EReader = @import("gba/ereader.zig").EReader;
 const VFame = @import("gba/cartridge/vfame.zig").VFame;
 const Multicart = @import("gba/cartridge/multicart.zig").Multicart;
+const Matrix = @import("gba/cartridge/matrix.zig");
+const AgbPrint = @import("gba/cartridge/agbprint.zig");
 const Self = @This();
 // Frequently accessed execution state precedes the large backing stores.
 reader: ?EReader = null,
@@ -17,6 +19,10 @@ reader: ?EReader = null,
 vfame: ?VFame = null,
 /// Bootleg 64 MiB multicart bank window; null for ordinary cartridges.
 multicart: ?Multicart = null,
+/// Matrix Memory flashcart remapping state; null for ordinary cartridges.
+matrix: ?Matrix = null,
+/// AGB Print ROM-tail protocol state (64 KiB buffer allocated on first protect write).
+agb_print: AgbPrint = .{},
 rom: []const u8,
 keypad: @import("gba/keypad.zig") = .{},
 /// Host-pressed keys retained while a Game Boy Player drives its synthetic pattern.
@@ -110,12 +116,17 @@ pub noinline fn initInto(self: *Self, rom: []const u8) !void {
     self.rom = rom;
     self.save = .init(rom);
     self.rtc = .init(rom);
-    self.vfame = VFame.detect(rom);
-    if (self.vfame == null) self.multicart = Multicart.detect(rom);
+    if (Matrix.detect(rom)) {
+        self.matrix = .{};
+        self.matrix.?.reset();
+    } else {
+        self.vfame = VFame.detect(rom);
+        if (self.vfame == null) self.multicart = Multicart.detect(rom);
+    }
     const override = if (rom.len >= 0xb0) overrides.find(rom) else null;
-    // The Pokémon-hack heuristic runs before the static table, so a hack
-    // keeping the Ruby code (AXVE) still gets the hack fallback, not the
-    // retail entry. Known retail CRCs return false and use the table.
+    // The Pokémon-hack heuristic runs before the static table, so a hack that
+    // keeps the Ruby code (AXVE) still gets the hack fallback, not the retail
+    // entry. Known retail CRCs return false and use the table.
     const pokemon_hack = overrides.isPokemonHack(rom);
     if (override) |o| {
         self.save.kind = switch (o.save) {
@@ -124,9 +135,9 @@ pub noinline fn initInto(self: *Self, rom: []const u8) !void {
             .sram => .sram,
             .flash64 => .flash64,
             .flash128 => .flash128,
-            // EEPROM part is 8 KiB. Don't leave these titles on the
-            // provisional 512 B kind: a game that never hits a high block
-            // would otherwise keep a 512 B battery.
+            // EEPROM is 8 KiB. Don't leave these titles on the provisional
+            // 512 B kind: a game that never touches a high block would
+            // otherwise keep a 512 B battery.
             .eeprom8k => .eeprom8k,
         };
         if (o.hardware.rtc) self.rtc.enabled = true;
@@ -232,18 +243,45 @@ pub fn joyCommand(self: *Self, packet: []const u8) ?@import("gba/sio.zig").JoyBu
     return reply;
 }
 
-/// Reads one byte at `addr`. Unmapped areas return zero or open bus rather
-/// than failing; save, cartridge and E-Reader devices may have side effects.
+/// Matrix physical byte for a visible ROM offset below 8 KiB, or null when not
+/// a Matrix cartridge or the mapped physical byte is beyond the image.
+fn matrixByte(self: *const Self, addr: u32) ?u8 {
+    const mx = self.matrix orelse return null;
+    const offset = addr & 0x1ffffff;
+    if (offset >= 0x2000) return null;
+    const physical = mx.translated(offset);
+    if (physical >= self.rom.len) return null;
+    return self.rom[physical];
+}
+
+/// AGB Print ROM-tail halfword. Reads only fall through here outside the
+/// cartridge image (or while the print buffer is active, when it mirrors the
+/// reference's COW-patched tail).
+fn agbPrintRead16(self: *const Self, addr: u32) ?u16 {
+    if (addr < 0x08000000 or addr >= 0x0e000000) return null;
+    const low = addr & 0x00ffffff;
+    if (low < AgbPrint.base) return null;
+    if ((addr & 0x01fffffe) < self.rom.len and !self.agb_print.allocated) return null;
+    if (self.agb_print.load16(addr)) |value| return value;
+    if ((addr & 0x01fffffe) + 2 <= self.rom.len) {
+        const offset = addr & 0x01fffffe;
+        return @as(u16, self.rom[offset]) | (@as(u16, self.rom[offset + 1]) << 8);
+    }
+    return null;
+}
+
+/// Reads one byte at `addr`. Unmapped areas return zero or open bus instead of
+/// faulting; save, cartridge and E-Reader reads may have side effects.
 pub fn read8(self: *Self, addr: u32) u8 {
     if (self.reader) |*reader| {
         if (addr >> 25 == 7 and addr & 0xff80 == 0xff80) return reader.readFlash(addr);
     }
-    // Debug console: enable register reads 0x1DEA once unlocked.
+    // Debug console: once unlocked, the enable register reads 0x1DEA.
     if (addr == 0x04fff780 or addr == 0x04fff781) {
         if (!self.debug_enabled) return 0;
         return if (addr & 1 == 0) 0xea else 0x1d;
     }
-    // After the first GPIO write the three words are latched (or zero while
+    // After the first GPIO write the three words latch (or read zero while
     // readback is off); before any write they still read cartridge ROM.
     if (addr >= 0x080000c4 and addr <= 0x080000c9 and self.hasGpio() and self.rtc.touched) {
         const word = self.read16(addr & ~@as(u32, 1));
@@ -271,6 +309,8 @@ pub fn read8(self: *Self, addr: u32) u8 {
         6 => self.vram[self.videoOffset(addr) orelse return 0],
         7 => self.oam[addr & 0x3ff],
         8...13 => blk: {
+            if (self.agbPrintRead16(addr & ~@as(u32, 1))) |word| break :blk @truncate(word >> @intCast((addr & 1) * 8));
+            if (self.matrix != null) if (self.matrixByte(addr)) |byte| break :blk byte;
             const i = addr & 0x1ffffff;
             if (self.romByte(addr)) |byte| return byte;
             if (self.vfame != null) return @truncate(VFame.patternValue(addr, 8));
@@ -298,6 +338,8 @@ inline fn linear(self: *const Self, comptime T: type, addr: u32) ?T {
         3 => self.iwram[a & 0x7fff ..][0..width],
         8...13 => blk: {
             if (a >= 0x080000c4 and a <= 0x080000c8 and self.hasGpio()) return null;
+            if (self.matrix != null and (a & 0x1fffff) < 0x2000) return null;
+            if (self.agb_print.allocated and (a & 0x00ffffff) >= AgbPrint.base) return null;
             // A pending autodetect ROM still reads as ordinary ROM through the
             // 0x0D mirror; only an active EEPROM decode intercepts the window.
             if (a >> 24 == 13 and self.save.isEeprom(a) and self.save.isSerial()) return null;
@@ -322,6 +364,7 @@ pub inline fn read16(self: *Self, addr: u32) u16 {
         @branchHint(.unlikely);
         if (self.reader) |*reader| return reader.read(addr);
     }
+    if (self.agbPrintRead16(addr & ~@as(u32, 1))) |value| return value;
     if (self.linear(u16, addr)) |value| return value;
     if (addr >> 24 == 13 and self.save.isEeprom(addr) and self.save.isSerial()) {
         @branchHint(.unlikely);
@@ -373,6 +416,7 @@ pub fn swi(self: *Self, id: u8, regs: *[4]u32) !u32 {
             self.halted = true;
         },
         0x0b, 0x0c => self.pending = bios.Transfer.init(self, regs, id == 0x0c),
+        0xfa => self.agb_print.flush(self.debug_sink, self.debug_sink_ctx),
         else => return bios.service(self, id, regs),
     }
     return 3;
@@ -661,7 +705,7 @@ fn writeByte(self: *Self, addr: u32, v: u8) void {
             return;
         }
     }
-    // Only the text buffer accepts byte stores; flags and enable are 16-bit.
+    // Only the text buffer takes byte stores; flags and enable are 16-bit.
     if (addr >= 0x04fff600 and addr < 0x04fff700) {
         self.debug_string[addr - 0x04fff600] = v;
         return;
@@ -684,7 +728,7 @@ fn writeByte(self: *Self, addr: u32, v: u8) void {
                     self.affine.writeDispcnt(&self.io);
                 },
                 9, 11 => self.io[i] = v & 0xdf,
-                // BGxHOFS/VOFS are nine bits wide; the high byte keeps bit 8.
+                // BGxHOFS/VOFS are 9 bits wide; the high byte keeps bit 8.
                 0x11, 0x13, 0x15, 0x17, 0x19, 0x1b, 0x1d, 0x1f => self.io[i] = v & 1,
                 0x40...0x43 => {
                     self.io[i] = v;
@@ -692,8 +736,8 @@ fn writeByte(self: *Self, addr: u32, v: u8) void {
                 },
                 0x48...0x4b, 0x51 => self.io[i] = v & 0x3f,
                 0x52, 0x53 => self.io[i] = v & 0x1f,
-                // BLDY (EVY) reads back clamped to the 16/16 maximum; its
-                // reserved upper byte is zero.
+                // BLDY (EVY) reads back clamped to the 16/16 max; its reserved
+                // upper byte is zero.
                 0x54 => self.io[i] = @min(v & 0x1f, 0x10),
                 0x55 => self.io[i] = 0,
                 4 => self.io[i] = (old & 7) | (v & 0x38),
@@ -734,8 +778,8 @@ fn writeByte(self: *Self, addr: u32, v: u8) void {
                                 const shift = shifts[v & 3];
                                 const phase_mask: u32 = (@as(u32, 1) << shift) - 1;
                                 // Enabling a non-cascade timer from stopped adds one
-                                // clock before the first prescaler tick, except for the
-                                // documented 0xFFFF-at-boundary pulse case.
+                                // clock before the first prescaler tick, except for
+                                // the documented 0xFFFF-at-boundary pulse case.
                                 self.timer_offset[ch] = if (v & 4 == 0 and !(half(&self.timer_reload, 2 * ch) == 0xffff and self.timer_phase & phase_mask == 0)) 1 else 0;
                             }
                         },
@@ -766,7 +810,7 @@ fn writeByte(self: *Self, addr: u32, v: u8) void {
         6 => self.video_cache.vramWrite(&self.vram, self.videoOffset(addr) orelse return, v),
         7 => self.video_cache.store(&self.oam[addr & 0x3ff], v),
         14, 15 => if (self.gpio.tilt) self.gpio.tiltWrite(@truncate(addr), v) else if (self.vfame) |*vfame| {
-            // VFame carts use SRAM; a pending unmarked cart is promoted by the
+            // VFame carts use SRAM; an unmarked pending cart is promoted by the
             // first protocol write rather than bypassing the board logic.
             if (self.save.kind == .auto) self.save.kind = .sram;
             if (self.save.kind == .sram) vfame.writeSram(@truncate(addr), v, self.save.bytes()) else self.save.write(addr, v);
@@ -812,6 +856,11 @@ pub inline fn write16(self: *Self, addr: u32, v: u16) void {
         @branchHint(.unlikely);
         return self.save.writeBit(v);
     }
+    if (self.matrix != null and (addr & 0x01ffff00) == 0x00800100) {
+        self.matrix.?.write16(addr & 0x3c, v);
+        return;
+    }
+    if (self.agb_print.write16(addr, v)) return;
     if (addr >= 0x080000c4 and addr <= 0x080000c9 and self.hasGpio()) {
         @branchHint(.unlikely);
         self.rtc.gpioWrite(addr & ~@as(u32, 1), v, self.vba_bug_compat, &self.gpio);
@@ -861,11 +910,15 @@ fn debugWrite16(self: *Self, addr: u32, v: u16) void {
 }
 
 /// Writes a word as two halfword stores, matching IO side effects and save-bus
-/// timing. Save-bus addresses use one byte store in the addressed lane.
+/// timing. Save-bus addresses use a single byte store in the addressed lane.
 pub inline fn write32(self: *Self, addr: u32, v: u32) void {
     if (addr >> 25 == 7) return self.writeByte(addr, @truncate(v >> @as(u5, @intCast((addr & 3) * 8))));
     if (addr == 0x040000a0 or addr == 0x040000a4) {
         self.audio.writeFifoWord(if (addr == 0x040000a4) 1 else 0, v);
+        return;
+    }
+    if (self.matrix != null and (addr & 0x01ffff00) == 0x00800100) {
+        self.matrix.?.write32(addr & 0x3c, v);
         return;
     }
     const a = addr & ~@as(u32, 3);
