@@ -28,7 +28,7 @@ Tests need no external ROM. The second command exports frame 30. By default Miyu
 | `--input FRAME:KEYS,...` | Scripted keys: comma-separated `frame:hexmask` using the `setKeys` bit order; held until the next event. |
 | `--save FILE` | Load battery data and replace it atomically on normal exit; RTC saves use the single Miyu layout. |
 | `--save-kind TYPE` | Override GBA save type: `none`, `sram`, `sram64`, `flash64`, `flash128`, `eeprom512`, `eeprom8k`, or `auto` for lazy detection. |
-| `--state-out FILE` / `--state-in FILE` | Save or resume a trusted v21 machine snapshot. |
+| `--state-out FILE` / `--state-in FILE` | Save or resume a trusted v22 machine snapshot. |
 | `--rtc-time UNIX` | Seed a fresh GBA RTC from Unix seconds and use it as the save/load host clock; otherwise the host wall clock seeds it. |
 | `--tilt X,Y` | Feed raw GBA tilt readings (12-bit, centred around `0x3a0`). |
 | `--gyro RATE` | Feed the GBA gyro angular-velocity count. |
@@ -65,7 +65,7 @@ Miyu is an emulator with a Zig API and CLI; tables summarise coverage and the pr
 | System | Implemented | Still missing |
 | --- | --- | --- |
 | GB / GBC / SGB | SM83, MBC1/2/3/5/30, MBC1M, MMM01, MBC6, M161, HuC1, HuC3, TAMA5, MBC7, Game Boy Camera, GB Printer, selected unlicensed boards, header-CRC mapper overrides (forced MBC3 RTC, M161, PKJD, NT boards, Li Cheng), CGB double speed, DMG compatibility on CGB, per-dot pixel FIFO, OAM/HDMA, VBlank STAT edges, DMG STAT-write LCDSTAT pulse, MBC3 RTC (standard 48-byte trailer), DMG tints and per-title colorization tables; Super Game Boy ICD2 (JOYP packets, MLT_REQ, PAL/ATTR/MASK, CHR/PCT/ATTR transfers, 256×224 border, SOUND/SOU_TRN); automatic model selection (`auto`) and per-title model/palette/MBC overrides (forced overrides survive reset; MBC1M detection-only) | S-APU playback (state/envelope tracked, not mixed); MGB/AGB/SCGB/DMG0/CGB0/CGBE models; cartridge-bus open-bus decay; MBC1M remains detection-only; 44 non-DMG presets, SGB border toggle; PSG noise/high-pass mixer; sub-M-cycle timing; SGB per-scanline capture; MBC1M/MBC2/MBC7/RTC details; GB cheat files |
-| GBA | ARM7TDMI/Thumb, WAITCNT timing, DMA with DMA3 capture/takeover open-bus, timers, IRQ, HLE BIOS (with SoftReset) and real BIOS boot, PSG/Direct Sound (8,000–192,000 Hz output, 48 kHz default), SRAM 32/64 KiB, EEPROM 512 B/8 KiB with overrides and Classic NES/Pokémon-hack fallbacks, lazy unmarked-save detection, `vbaBugCompat`, Flash/EEPROM busy timing (650/30,000/115,000-cycle windows) with DQ7 data# polling, a DQ6 toggle bit and EEPROM busy reads, modes 0–5, sprites/windows/mosaic/blending/brightness/GREENSWAP, title overrides, tilt/rumble/solar/gyro, Battle Chip Gate variants, Game Boy Player (rumble, logo auto-detect), VFame, 64 MiB multicarts, e-Reader decoded cards; standard 16-byte RTC trailer; polling-aware automatic and configured idle-loop skip; debug console registers (0x04FFF600/700/780 with a host sink); dummy-partner completion for unconnected normal and multi serial transfers | Matrix Memory; AGB Print, SWI 0x2A; GBP keypad input; e-Reader photo scanner; HBlank/Misc and SIO timing edges; GPIO direction/latch and shared-pin semantics; SOUNDBIAS resolution/sweep; no Dolphin transport; no wireless |
+| GBA | ARM7TDMI/Thumb, WAITCNT timing, DMA with DMA3 capture/takeover open-bus, timers, IRQ, HLE BIOS (with SoftReset) and real BIOS boot, PSG/Direct Sound (8,000–192,000 Hz output, 48 kHz default), SRAM 32/64 KiB, EEPROM 512 B/8 KiB with overrides and Classic NES/Pokémon-hack fallbacks, lazy unmarked-save detection, `vbaBugCompat`, GPIO direction/latch and shared pin state (RTC SIO drives the same pins as solar/gyro/rumble), Flash/EEPROM busy timing (650/30,000/115,000-cycle windows) with DQ7 data# polling, a DQ6 toggle bit and EEPROM busy reads, modes 0–5, sprites/windows/mosaic/blending/brightness/GREENSWAP, title overrides, tilt/rumble/solar/gyro, Battle Chip Gate variants, Game Boy Player (rumble, logo auto-detect), VFame, 64 MiB multicarts, e-Reader decoded cards; standard 16-byte RTC trailer; polling-aware automatic and configured idle-loop skip; debug console registers (0x04FFF600/700/780 with a host sink); dummy-partner completion for unconnected normal and multi serial transfers | Matrix Memory; AGB Print, SWI 0x2A; GBP keypad input; e-Reader photo scanner; HBlank/Misc and SIO timing edges; SOUNDBIAS resolution/sweep; no Dolphin transport; no wireless |
 
 | Host feature / format | Status and limits |
 | --- | --- |
@@ -83,7 +83,7 @@ Miyu is an emulator with a Zig API and CLI; tables summarise coverage and the pr
 
 | Data | Interoperability |
 | --- | --- |
-| Save states | Miyu **v21** is a private `MIYU` format: it cannot load foreign `.ss*`/PNG states, other tools cannot load Miyu snapshots, and v21 rejects older Miyu snapshots. |
+| Save states | Miyu **v22** is a private `MIYU` format: it cannot load foreign `.ss*`/PNG states, other tools cannot load Miyu snapshots, and v22 rejects older Miyu snapshots. |
 | Battery saves | Raw SRAM/Flash/EEPROM saves are byte-compatible at standard sizes. **RTC saves use one Miyu layout:** raw battery bytes + standard trailer (GBA 16 B; GB MBC3 48 B). Saves using that trailer interoperate; legacy Miyu 24 B `RTC1` / 20 B `MB1` trailers are no longer read or written. HuC3/TAMA5 136/40 B layouts unchanged (timestamp semantics unverified). |
 | Save exchange | SPS and GSV only (GBA battery bytes, no RTC/CPU state). **XPS is not supported**; `.xps` export names are written as SPS. |
 | Cheat files | `.cheats` text, libretro `.cht`, EZ Flash CHT via `--cheats`/`CheatFiles`. No GB cheat files, execution hooks or GBK name conversion. |
@@ -93,7 +93,7 @@ Miyu is an emulator with a Zig API and CLI; tables summarise coverage and the pr
 | e-Reader | Raw pre-decoded card dumps only (eight sizes, `--card`); no PNG/photo scanning. |
 | GBX | No GBX container metadata; GB/GBC headers and the built-in tables only. |
 
-**Compatibility policy:** Miyu-native: `MIYU` v21 snapshots, `MSL1` slots, `MYM1` input movies. Shared/standard: raw battery saves, standard 16/48-byte RTC trailer, `.cheats`/`.cht`/EZ Flash CHT, override INI, Lua subset. Not supported: foreign savestates/PNG states/extdata, `.mvl` logs, foreign frontend/Qt config, full typed object model. Mid-line raster is not modelled (HBlank composition); wireless/RFU has no transport.
+**Compatibility policy:** Miyu-native: `MIYU` v22 snapshots, `MSL1` slots, `MYM1` input movies. Shared/standard: raw battery saves, standard 16/48-byte RTC trailer, `.cheats`/`.cht`/EZ Flash CHT, override INI, Lua subset. Not supported: foreign savestates/PNG states/extdata, `.mvl` logs, foreign frontend/Qt config, full typed object model. Mid-line raster is not modelled (HBlank composition); wireless/RFU has no transport.
 
 [Architecture](docs/architecture.md) · [Verification and formats](docs/verification.md) · [Roadmap](docs/roadmap.md) · [Performance](docs/performance.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
 
