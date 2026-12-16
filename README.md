@@ -19,7 +19,7 @@ Tests need no external ROM. The second command exports frame 30 (the CLI runs on
 
 `auto` picks the Game Boy family from the cartridge header or a known boot BIOS; `gb`/`gbc` force those modes, `gbc_auto` picks CGB or DMG compatibility, `sgb`/`sgb2` enable the Super Game Boy ICD2 (256×224), and `gba` selects Game Boy Advance. Revision models `mgb`, `agb`, `scgb`, `dmg0`, `cgb0`, `cgbe` are accepted too. `auto` never selects GBA (use `gba` explicitly without firmware) or SGB through `gbc_auto`.
 
-The CLI has **23 options**:
+The CLI has **27 options**:
 
 | Option | Purpose |
 | --- | --- |
@@ -41,13 +41,17 @@ The CLI has **23 options**:
 | `--palette NAME` | DMG tint: `Grayscale`, `DMG Green`, `GB Pocket` or `GB Light` (GB/GBC/SGB). |
 | `--wav FILE` | Record the emulated 48 kHz stereo PCM as 16-bit WAV. |
 | `--avi FILE` | Record completed frames as uncompressed 24-bit BGR AVI at 60 fps. |
+| `--mp4 FILE` | Record H.264/AAC MP4 with audio through an external encoder (`ffmpeg` on PATH or `MIYU_ENCODER`); cannot be combined with `--wav`/`--avi`. |
+| `--mp4-preset NAME` | x264 speed preset for `--mp4` (default `veryfast`; `ultrafast`…`placebo`). |
+| `--mp4-crf N` | H.264 quality for `--mp4`, 0–51 (default `18`, lower is better). |
+| `--mp4-audio-bitrate KBPS` | AAC bitrate for `--mp4`, 8–512 kbps (default `192`). |
 | `--script FILE` | Run a Lua 5.4 script; `on_frame` runs after every completed frame. |
 | `--cheats FILE` | Load `.cheats`, libretro `.cht` or EZ Flash CHT; merge enabled sets for GBA and GB/GBC/SGB (ROM patches before init). |
 | `--symbols FILE` | Attach a text or ELF symbol map to the GDB debugger (beats sidecar). |
 | `--gdb PORT` | GDB RSP on `127.0.0.1:PORT`, waiting for one client before running (GBA only). |
 | `--config FILE` | Override INI: GBA `[override.XXXX]` (`savetype`, `hardware`, `idleLoop`) and GB `[gb.override.CRC32]` (`model`, `pal[0..11]`, `mbc`); explicit flags win. |
 
-GBA-only: `--card`, `--import-save`, `--export-save`, `--save-kind`, `--rtc-time`, `--tilt`, `--gyro`, `--solar`, `--gdb`. `--cheats` accepts GBA and GB/GBC/SGB; `--config` applies to both; `--palette` is rejected on GBA. `--state-in`, `--save` and `--import-save` are mutually exclusive save sources; no output path may reuse an input or another output. Snapshots need the same ROM, firmware and model.
+GBA-only: `--card`, `--import-save`, `--export-save`, `--save-kind`, `--rtc-time`, `--tilt`, `--gyro`, `--solar`, `--gdb`. `--cheats` accepts GBA and GB/GBC/SGB; `--config` applies to both; `--palette` is rejected on GBA. `--state-in`, `--save` and `--import-save` are mutually exclusive save sources; no output path may reuse an input or another output. `--mp4` already carries audio and is mutually exclusive with `--wav`/`--avi`; the three `--mp4-*` tuning flags require `--mp4`. WAV/AVI remain the zero-dependency paths. Snapshots need the same ROM, firmware and model.
 
 Sidecars load when the matching flag is absent: same-stem `.ips`/`.ups`/`.bps`, `.sav`/`.srm`, `.cheats`, `.state`, `.sym`/`.elf` (explicit flags win; first existing per category; missing ignored). There is one RTC save layout; the legacy `--save-format` switch is gone.
 
@@ -56,7 +60,7 @@ Sidecars load when the matching flag is absent: same-stem `.ips`/`.ups`/`.bps`, 
 `miyu-core` exposes emulation and snapshots; `miyu` adds sessions, cheats, debugging and link play. Both are Zig modules; [verification](docs/verification.md) covers formats and detailed limits.
 
 - **Core.** `Core.init(model, rom)` borrows the ROM; `step()` advances one instruction/wait step, `runFrame()` to the next frame boundary. `Frame.pixels` borrows BGR555 (`rgb24(out)` expands it); frames are 160×144 (GB/GBC), 240×160 (GBA) or 256×224 (SGB, window at 48, 40). `setKeys(mask)` is active-high A/B/Select/Start/Right/Left/Up/Down/R/L. `Core.reset(allocator, now)` keeps ROM, battery/RTC, accessories and host-provided GB device state.
-- **Audio and recording.** `drainAudio(out)` returns stereo `i16` at the configured rate (48 kHz default; `setAudioSampleRate` accepts 8,000–192,000 Hz). GBA PSG/FIFO mixing uses a SOUNDBIAS-dependent DAC grid (32.768–262.144 kHz) resampled to the host rate. `WavRecorder`/`AviRecorder` write WAV and uncompressed 24-bit BGR 60 fps AVI; CLI `--wav`/`--avi` drive them.
+- **Audio and recording.** `drainAudio(out)` returns stereo `i16` at the configured rate (48 kHz default; `setAudioSampleRate` accepts 8,000–192,000 Hz). GBA PSG/FIFO mixing uses a SOUNDBIAS-dependent DAC grid (32.768–262.144 kHz) resampled to the host rate. `WavRecorder`/`AviRecorder` write WAV and uncompressed 24-bit BGR 60 fps AVI; `Mp4Recorder` streams RGB24/PCM to temp raw files and delegates H.264/AAC MP4 encoding to an external encoder (`ffmpeg` or `MIYU_ENCODER`) without linking a codec into the core. CLI `--wav`/`--avi`/`--mp4` drive them; `--mp4` already includes audio and cannot be combined with `--wav`/`--avi`; `--mp4-preset`/`--mp4-crf`/`--mp4-audio-bitrate` default to `veryfast`/`18`/`192`.
 - **Sensors, RTC and saves.** `setTilt(x, y)`/`setTiltNormalized(x, y)` drive GBA 12-bit tilt or GB/MBC7 16-bit readings; `setGyro(rate)`/`setSolar(level)` are GBA-only; `rumble()` reports the motor. `setRtcTime(unix)`, `setRtcHostClock` and `setRtcUtcOffsetMinutes` control the GBA RTC (host-local); `Core.init` leaves 2000-01-01 while the CLI seeds from the wall clock. `saveSize()`/`writeSave(out, now)`/`loadSave(data, now)` use raw battery bytes plus the standard 16-byte GBA or 48-byte GB MBC3 trailer; `batterySize()`/`readBattery()`/`writeBattery()` cover raw battery bytes; `setSaveKind` selects a chip.
 - **Peripherals and colour.** `attachBattleChipGate`/`detachBattleChipGate` and `attachGameBoyPlayer`/`detachGameBoyPlayer` cover GBA serial devices (`setGbpDetection`/hardware `0x40` enable logo detection; `0x20` forces attach). e-Reader uses `queueEreaderCard`/`queueEreaderScan`; GB camera, MBC7 tilt and printer use `setCameraImage`, `setTilt`, `setPrinterEnabled`/`printerPages`/`printerPixel`. `setDmgPalette`/`setDmgColors`, 48 presets (`GbColorPresets`) and `Core.setSgbBorder(bool)` control presentation.
 - **Cheats and hooks.** `CheatFiles` parses `.cheats`, libretro `.cht` and EZ Flash CHT into a named `Library` (`.text`/`.libretro`/`.ezflash`); `Cheats` is the engine. `--cheats` merges enabled sets for GBA and GB/GBC/SGB, applies static ROM patches (GBA; GB Game Genie-style) to a ROM copy before `Core.init`, and skips runtime-dependent conditional bodies. Native PC-hit codes (CodeBreaker type 1, GameShark `0xF`, PARv3 `0xC4`) and `!hook START[-END]`/`.cht` `cheatN_hook` feed the host step hook (`Core.StepHook`/`setStepHook`; up to eight merged ranges) and apply only at a matching PC. EZ Flash CHT names convert GBK/CP936 to UTF-8. Runtime-only conditional ROM patches remain a follow-up.
@@ -88,7 +92,7 @@ Sidecars load when the matching flag is absent: same-stem `.ips`/`.ups`/`.bps`, 
 | Save exchange | SPS/GSV only; no XPS (`.xps` export writes SPS). |
 | Cheat files | `.cheats`, libretro `.cht`, EZ Flash CHT; GB forms auto-detect; GBK names convert; static patches, native PC-hit hooks, sidecar `.cheats`. |
 | ROM patches | IPS, UPS (reversible), BPS via `--patch` or sidecar; GBA static patches via `--cheats`; no runtime-only conditional patches. |
-| Archives / screenshots / video | No archives, PNG screenshots/states or `.mvl`; CLI outputs PPM/WAV/AVI. |
+| Archives / screenshots / video | No archives, PNG screenshots/states or `.mvl`; CLI outputs PPM/WAV/AVI and optional MP4 via an external H.264/AAC encoder. |
 | e-Reader | Raw cards (`--card`, eight sizes), `queueEreaderCard`, luminance `queueEreaderScan`/`EReaderScan`; no PNG decoder. |
 | GBX | v1.0 footer reader (mapper id, flags, big-endian ROM/RAM sizes, mapper variables); CLI strips and applies overrides; no writer; unknown ids fall back. |
 

@@ -86,6 +86,8 @@ pub const Symbols = @import("debugger/symbols.zig");
 pub const WavRecorder = @import("media/wav.zig").WavRecorder;
 /// Uncompressed 24-bit BGR video recorder with RIFF/AVI output.
 pub const AviRecorder = @import("media/avi.zig").AviRecorder;
+/// Optional MP4 recorder: buffers RGB24/PCM and encodes H.264/AAC through an external encoder.
+pub const Mp4Recorder = @import("media/mp4.zig").Mp4Recorder;
 /// Transport-agnostic GDB RSP stub and frame codec.
 pub const Gdb = @import("debugger/gdb.zig");
 /// Lua scripting host (or a disabled stub for `-Dlua=false`).
@@ -121,6 +123,7 @@ test {
     _ = Symbols;
     _ = WavRecorder;
     _ = AviRecorder;
+    _ = Mp4Recorder;
     _ = Gdb;
     _ = Script;
     _ = Cheats;

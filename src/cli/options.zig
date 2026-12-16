@@ -27,13 +27,17 @@ pub const Options = struct {
     palette: ?miyu.DmgPalette = null,
     wav_path: ?[]const u8 = null,
     avi_path: ?[]const u8 = null,
+    mp4_path: ?[]const u8 = null,
+    mp4_preset: ?[]const u8 = null,
+    mp4_crf: ?u8 = null,
+    mp4_audio_bitrate: ?u16 = null,
     script_path: ?[]const u8 = null,
     cheats_path: ?[]const u8 = null,
     symbols_path: ?[]const u8 = null,
     gdb_port: ?u16 = null,
     config_path: ?[]const u8 = null,
 
-    pub const usage = "miyu [--bios FILE] [--patch FILE] [--card FILE] [--mapper TYPE] [--import-save FILE] [--export-save FILE.sps|FILE.gsv] [--input FRAME:KEYS,...] [--save FILE] [--state-in FILE] [--state-out FILE] [--save-kind TYPE] [--rtc-time UNIX] [--tilt X,Y] [--gyro RATE] [--solar LEVEL] [--palette NAME] [--wav FILE] [--avi FILE] [--script FILE] [--cheats FILE] [--symbols FILE] [--gdb PORT] [--config FILE] auto|gb|gbc|gbc_auto|sgb|sgb2|gba ROM [frames] [output.ppm]\n";
+    pub const usage = "miyu [--bios FILE] [--patch FILE] [--card FILE] [--mapper TYPE] [--import-save FILE] [--export-save FILE.sps|FILE.gsv] [--input FRAME:KEYS,...] [--save FILE] [--state-in FILE] [--state-out FILE] [--save-kind TYPE] [--rtc-time UNIX] [--tilt X,Y] [--gyro RATE] [--solar LEVEL] [--palette NAME] [--wav FILE] [--avi FILE] [--mp4 FILE] [--mp4-preset NAME] [--mp4-crf 0..51] [--mp4-audio-bitrate KBPS] [--script FILE] [--cheats FILE] [--symbols FILE] [--gdb PORT] [--config FILE] auto|gb|gbc|gbc_auto|sgb|sgb2|gba ROM [frames] [output.ppm]\n";
 
     /// Parse `args` (including argv[0]) and validate model/path constraints.
     pub fn parse(args: []const []const u8) !Options {
@@ -83,6 +87,19 @@ pub const Options = struct {
                 opts.wav_path = value;
             } else if (std.mem.eql(u8, option, "--avi")) {
                 opts.avi_path = value;
+            } else if (std.mem.eql(u8, option, "--mp4")) {
+                opts.mp4_path = value;
+            } else if (std.mem.eql(u8, option, "--mp4-preset")) {
+                if (!isMp4Preset(value)) return error.InvalidMp4Preset;
+                opts.mp4_preset = value;
+            } else if (std.mem.eql(u8, option, "--mp4-crf")) {
+                const crf = std.fmt.parseInt(u8, value, 10) catch return error.InvalidMp4Crf;
+                if (crf > 51) return error.InvalidMp4Crf;
+                opts.mp4_crf = crf;
+            } else if (std.mem.eql(u8, option, "--mp4-audio-bitrate")) {
+                const bitrate = std.fmt.parseInt(u16, value, 10) catch return error.InvalidMp4AudioBitrate;
+                if (bitrate < 8 or bitrate > 512) return error.InvalidMp4AudioBitrate;
+                opts.mp4_audio_bitrate = bitrate;
             } else if (std.mem.eql(u8, option, "--script")) {
                 opts.script_path = value;
             } else if (std.mem.eql(u8, option, "--cheats")) {
@@ -118,7 +135,10 @@ pub const Options = struct {
         if (opts.gdb_port != null and opts.model != .gba) return error.GdbRequiresGba;
         if (opts.imported != null and (opts.state_in != null or opts.save_path != null)) return error.ConflictingSaveSources;
         if (opts.state_in != null and opts.save_path != null) return error.ConflictingSaveSources;
-        const outputs = [_]?[]const u8{ opts.output, opts.state_out, opts.save_path, opts.exported, opts.wav_path, opts.avi_path };
+        if (opts.mp4_path != null and (opts.wav_path != null or opts.avi_path != null)) return error.ConflictingMediaOutputs;
+        if (opts.mp4_path == null and (opts.mp4_preset != null or opts.mp4_crf != null or opts.mp4_audio_bitrate != null))
+            return error.Mp4OptionsRequireMp4;
+        const outputs = [_]?[]const u8{ opts.output, opts.state_out, opts.save_path, opts.exported, opts.wav_path, opts.avi_path, opts.mp4_path };
         const sources = [_]?[]const u8{ opts.rom_path, opts.bios_path, opts.patch_path, opts.imported, opts.card, opts.script_path, opts.cheats_path, opts.symbols_path, opts.config_path };
         for (outputs, 0..) |maybe, n| {
             const dest = maybe orelse continue;
@@ -131,6 +151,13 @@ pub const Options = struct {
         }
     }
 };
+
+fn isMp4Preset(value: []const u8) bool {
+    for (miyu.Mp4Recorder.presets) |preset| {
+        if (std.mem.eql(u8, value, preset)) return true;
+    }
+    return false;
+}
 
 const expect = std.testing.expectEqual;
 
@@ -202,8 +229,8 @@ test "parse --config as a source path" {
     try std.testing.expectEqualStrings("miyu.ini", opts.config_path.?);
     const conflict = [_][]const u8{ "miyu", "--config", "same.ini", "--save", "same.ini", "gba", "rom.gba" };
     try std.testing.expectError(error.ConflictingPaths, Options.parse(&conflict));
-    // `--config` applies to every model, including auto selection: GBA sections
-    // plus GB `[gb.override.*]` sections are parsed.
+    // `--config` applies to every model, incl. auto: GBA sections plus GB
+    // `[gb.override.*]` sections are parsed.
     for ([_][]const u8{ "auto", "gb", "gbc", "gbc_auto", "sgb", "sgb2", "gba" }) |model| {
         const args_m = [_][]const u8{ "miyu", "--config", "miyu.ini", model, "rom.gb" };
         const parsed = try Options.parse(&args_m);
@@ -243,4 +270,30 @@ test "parse model auto and keep GBA-only options rejected on it" {
     // Unknown model names are still rejected as InvalidModel.
     const bad = [_][]const u8{ "miyu", "MGB", "rom.gb" };
     try std.testing.expectError(error.InvalidModel, Options.parse(&bad));
+}
+
+test "parse --mp4 and reject combined or colliding media outputs" {
+    const args = [_][]const u8{ "miyu", "--mp4", "clip.mp4", "gb", "rom.gb", "2" };
+    const opts = try Options.parse(&args);
+    try std.testing.expectEqualStrings("clip.mp4", opts.mp4_path.?);
+    try expect(2, opts.count);
+    const tuned = [_][]const u8{ "miyu", "--mp4", "clip.mp4", "--mp4-preset", "fast", "--mp4-crf", "23", "--mp4-audio-bitrate", "160", "gb", "rom.gb" };
+    const tuned_opts = try Options.parse(&tuned);
+    try std.testing.expectEqualStrings("fast", tuned_opts.mp4_preset.?);
+    try expect(23, tuned_opts.mp4_crf.?);
+    try expect(160, tuned_opts.mp4_audio_bitrate.?);
+    const bad_preset = [_][]const u8{ "miyu", "--mp4", "clip.mp4", "--mp4-preset", "turbo", "gb", "rom.gb" };
+    try std.testing.expectError(error.InvalidMp4Preset, Options.parse(&bad_preset));
+    const bad_crf = [_][]const u8{ "miyu", "--mp4", "clip.mp4", "--mp4-crf", "52", "gb", "rom.gb" };
+    try std.testing.expectError(error.InvalidMp4Crf, Options.parse(&bad_crf));
+    const bad_bitrate = [_][]const u8{ "miyu", "--mp4", "clip.mp4", "--mp4-audio-bitrate", "4", "gb", "rom.gb" };
+    try std.testing.expectError(error.InvalidMp4AudioBitrate, Options.parse(&bad_bitrate));
+    const orphan = [_][]const u8{ "miyu", "--mp4-crf", "20", "gb", "rom.gb" };
+    try std.testing.expectError(error.Mp4OptionsRequireMp4, Options.parse(&orphan));
+    const with_wav = [_][]const u8{ "miyu", "--mp4", "clip.mp4", "--wav", "clip.wav", "gb", "rom.gb" };
+    try std.testing.expectError(error.ConflictingMediaOutputs, Options.parse(&with_wav));
+    const with_avi = [_][]const u8{ "miyu", "--mp4", "clip.mp4", "--avi", "clip.avi", "gb", "rom.gb" };
+    try std.testing.expectError(error.ConflictingMediaOutputs, Options.parse(&with_avi));
+    const collision = [_][]const u8{ "miyu", "--mp4", "out.ppm", "gb", "rom.gb", "1", "out.ppm" };
+    try std.testing.expectError(error.ConflictingPaths, Options.parse(&collision));
 }

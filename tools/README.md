@@ -2,13 +2,14 @@
 
 [Miyu](../README.md) · [Verification and formats](../docs/verification.md) · [Roadmap](../docs/roadmap.md)
 
-Python scripts for battery-format checks, CLI cheat checks, ROM-suite runs, deterministic replay, stability and image regression. Nothing here is needed to build or use the emulator. CI runs the syntax check plus the save, battery, exchange and CLI cheat checks.
+Python scripts for battery-format checks, CLI cheat checks, optional MP4 checks, ROM-suite runs, deterministic replay, stability and image regression. Nothing here is needed to build or use the emulator. CI runs the syntax check plus the save, battery, exchange and CLI cheat checks.
 
 ## Prerequisites
 
 - Python 3.11 or newer; `compatibility.py` uses `hashlib.file_digest`. Only `cinema.py` needs an optional PNG image-decoding package for baseline frames.
 - A ReleaseFast build: `zig build -Doptimize=ReleaseFast` installs `zig-out/bin/miyu`, the default executable used by the scripts.
 - Local test ROMs and PNG baselines for external-ROM tools; they are not bundled. Scripts take a ROM or fixture root as an argument; `path/to/cinema` is only a placeholder.
+- `test_mp4.py` and `--mp4` need an ffmpeg-compatible external encoder (`MIYU_ENCODER` or PATH); the script skips when none is available. WAV/AVI need no external tool.
 - `suite.py` and `stability.py` build their runners via `zig build suite` / `zig build stability`; the runner sources live in `src/cli/`.
 
 Run scripts from the repository root as `python tools/<script>.py`. Paths in `tools/common.py` resolve from the root, and each script imports `common` from its own directory. `python -m compileall -q tools` is the CI syntax check.
@@ -22,6 +23,7 @@ Run scripts from the repository root as `python tools/<script>.py`. Paths in `to
 | `test_battery.py` | GBA Flash 64/128 KiB, EEPROM 512 B/8 KiB and GB MBC3 RTC battery protocols; restart, protection and invalid-size rejection. | Built `miyu`; `--miyu PATH`; synthetic. |
 | `test_exchange.py` | Round-trips six GBA save kinds through SPS, GSV and the `.xps` alias (encoded as SPS); checks the raw save is untouched. | Built `miyu`; no arguments; synthetic. |
 | `test_cli_cheats.py` | Process-level GBA cheat cases: a static `--cheats` ROM patch changes the backdrop; a native PC-hit code applies at the hooked PC only. | Built `miyu`; `--miyu PATH`; synthetic; workspace-local temp dir. |
+| `test_mp4.py` | Process-level optional MP4 check: H.264 video, AAC stereo audio at 48 kHz, tuning flags, red-frame round trip, GB/GBC/SGB frame sizes, missing-encoder error and temp cleanup. | Built `miyu`; an ffmpeg-compatible encoder (`--encoder PATH`, `MIYU_ENCODER`, or PATH); skips when absent; not part of CI. |
 | `cinema.py` | Compares GBA cases against `baseline_*.png` frames and `config.ini` metadata, one CLI frame at a time. | Optional PNG decoder; ROMs + baselines; `--miyu`, `--bgr555`; example: `python tools/cinema.py path/to/cinema/gba --bgr555`. |
 | `suite.py` | Runs `.gb`/`.gbc`/`.gba` ROMs through the suite runner and reports `pass`/`fail`/`timeout`/`unsupported` as JSON. | Standard library; external ROMs. Flags: paths, `--suite`, `--model gb|gbc|gbc_auto|sgb|gba`, `--frames`, `--timeout`, `--runner`, `--output`. |
 | `stability.py` | Compares six 600-frame video/audio digests and the final snapshot for a continuous 3600-frame run versus two split runs. | Standard library; external ROMs under a cinema root. Example: `python tools/stability.py path/to/cinema`. |
@@ -36,6 +38,7 @@ python tools/test_save.py
 python tools/test_battery.py
 python tools/test_exchange.py
 python tools/test_cli_cheats.py
+python tools/test_mp4.py  # optional: needs an external encoder
 python tools/cinema.py path/to/cinema/gba --bgr555
 python tools/suite.py path/to/gb-suite/cpu_instrs --output report.json
 python tools/stability.py path/to/cinema

@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: MPL-2.0
 """Shared paths, executable names and temporary directories for tools/."""
 
-from contextlib import contextmanager
 import os
 import shutil
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
