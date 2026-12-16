@@ -129,6 +129,14 @@ fn idle(bus: anytype) void {
     if (@hasDecl(@TypeOf(bus.*), "idle")) bus.idle();
 }
 
+// Live IF & IE, read without spending bus cycles. Used for HALT because an
+// interrupt can become pending during the HALT opcode's own fetch M-cycle.
+fn pendingInterrupts(bus: anytype) u8 {
+    const irq_bus = if (@hasField(@TypeOf(bus.*), "irq_bus")) bus.irq_bus else bus;
+    const requests = irq_bus.read(0xff0f);
+    return if (requests & 31 == 0) 0 else requests & irq_bus.read(0xffff) & 31;
+}
+
 fn alu(self: *Cpu, op: u3, v: u8) void {
     const a = self.a;
     switch (op) {
@@ -201,9 +209,7 @@ fn prefix(self: *Cpu, bus: anytype) u8 {
 /// `read`/`write`; `irq_bus`, `idle` and `stop` are optional.
 pub fn step(self: *Cpu, bus: anytype) !u8 {
     const irq_bus = if (@hasField(@TypeOf(bus.*), "irq_bus")) bus.irq_bus else bus;
-    const requests = irq_bus.read(0xff0f);
-    // IF reads set unused high bits; only the low five select pending sources.
-    const pending = if (requests & 31 == 0) 0 else requests & irq_bus.read(0xffff) & 31;
+    const pending = pendingInterrupts(bus);
     if (pending != 0) {
         self.halted = false;
         if (self.ime) {
@@ -230,18 +236,19 @@ pub fn step(self: *Cpu, bus: anytype) !u8 {
         }
     }
     if (self.halted) return 4;
+    // EI's delayed IME takes effect before this instruction runs, so HALT sees
+    // the new value; a dispatch above still decided using the old value. DI in
+    // execute clears IME again, and EI itself only arms `enable_next`.
+    const enable = self.enable_next;
+    self.enable_next = false;
+    if (enable) self.ime = true;
     const op = bus.read(self.pc);
     if (!self.halt_bug) self.pc +%= 1;
     self.halt_bug = false;
-    // EI takes effect after the next instruction; DI can cancel it.
-    const enable = self.enable_next;
-    self.enable_next = false;
-    const cycles = try self.execute(bus, op, pending);
-    if (enable and op != 0xf3) self.ime = true;
-    return cycles;
+    return self.execute(bus, op);
 }
 
-fn execute(self: *Cpu, bus: anytype, op: u8, pending: u8) !u8 {
+fn execute(self: *Cpu, bus: anytype, op: u8) !u8 {
     const y: u3 = @truncate(op >> 3);
     const z: u3 = @truncate(op);
     const p: u2 = @truncate(op >> 4);
@@ -321,7 +328,20 @@ fn execute(self: *Cpu, bus: anytype, op: u8, pending: u8) !u8 {
     };
     switch (op) {
         0x76 => {
-            if (!self.ime and pending != 0) self.halt_bug = true else self.halted = true;
+            // HALT samples live IF/IE after its fetch. With IME enabled, leave
+            // PC on HALT so a pending interrupt pushes the HALT address and
+            // returns to it; without IME, pending IRQs trigger the HALT bug.
+            const live = pendingInterrupts(bus);
+            if (live != 0) {
+                if (self.ime) {
+                    self.pc -%= 1;
+                    self.halted = false;
+                } else {
+                    self.halt_bug = true;
+                }
+            } else {
+                self.halted = true;
+            }
             return 4;
         },
         0x40...0x75, 0x77...0x7f => {
@@ -459,6 +479,26 @@ test "EI delay, IRQ priority, stack and RETI" {
     try expect(try cpu.step(&bus) == 20 and cpu.pc == 0x48 and !cpu.ime);
     try expect(bus.mem[0xff0f] == 0xe4 and bus.mem[0xfffc] == 2 and bus.mem[0xfffd] == 1);
     try expect(try cpu.step(&bus) == 16 and cpu.pc == 0x102 and cpu.ime);
+}
+
+test "EI; HALT with a pending interrupt returns to the HALT address" {
+    var cpu: Cpu = .{};
+    var bus: Ram = .{};
+    bus.mem[0x100] = 0xfb; // EI
+    bus.mem[0x101] = 0x76; // HALT
+    bus.mem[0x102] = 0x00; // NOP; must not run before the interrupt
+    bus.mem[0x48] = 0xd9; // STAT handler: RETI
+    bus.mem[0xff0f] = 0x02; // STAT is already pending when EI runs
+    bus.mem[0xffff] = 0x02;
+    try expect(try cpu.step(&bus) == 4 and !cpu.ime);
+    // The delayed IME applies before HALT; HALT sees the pending IRQ, leaves
+    // PC on itself and lets the next step dispatch with that return address.
+    try expect(try cpu.step(&bus) == 4 and cpu.ime and !cpu.halted and cpu.pc == 0x101);
+    try expect(try cpu.step(&bus) == 20 and cpu.pc == 0x48 and !cpu.ime);
+    try expect(bus.mem[0xfffc] == 0x01 and bus.mem[0xfffd] == 0x01);
+    try expect(try cpu.step(&bus) == 16 and cpu.pc == 0x101 and cpu.ime);
+    // RETI returned to HALT; with no interrupt pending it now actually halts.
+    try expect(try cpu.step(&bus) == 4 and cpu.halted and cpu.pc == 0x102);
 }
 
 test "interrupt selection sees IE written by the high push but not the low push" {

@@ -15,6 +15,7 @@ Changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ### Fixed
 
+- **EI; HALT return address and delayed IME.** EI now applies its delayed IME before the following instruction executes (top-of-step interrupt dispatch still uses the old IME, and DI still cancels it). HALT samples live IF/IE after its fetch: with IME enabled it leaves PC on HALT so a pending interrupt pushes the HALT address and RETI returns to HALT; with IME disabled the HALT bug is unchanged. Fixes `ei_delay_halt`; Mooneye (99 pass), Blargg (40 pass / 1 known fail) and all other SameSuite results are unchanged (13 pass / 61 APU-only fail / 5 unsupported). Adds a unit test for EI;HALT with a pre-pending interrupt.
 - **CLI `--cheats` GBA static ROM patches.** GBA static ROM patches now apply before `Core.init` just like GB patches; previously only the GB branch patched the image. Preparation moved to `src/cli/cheats.zig` (`prepareRom`, `CheatHook`); a platform mismatch or a runtime-only set leaves the ROM image untouched and uncopied. Tests cover GBA/GB patching and mismatch, a prepared patch changing executed code, and a full CLI process fixture.
 - **GB MBC1/MBC2/MBC5 RAM-enable writes.** Values other than `0x00` (disable) and `0x0A` (enable) now preserve the previous RAM-enable state instead of disabling it. MBC1/MBC2 decode the low nibble, MBC5 compares the whole byte, and MBC3 keeps its any-non-`0x0A`-disables rule. Adds a unit test covering all four mappers plus MBC1M.
 
