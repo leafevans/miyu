@@ -5,7 +5,9 @@
 //! and are promoted lazily from bus behaviour: a read or ordinary write in the
 //! SRAM window selects SRAM, a write to 0x0E005555 selects 64 KiB
 //! flash (upgraded to 128 KiB when bank 1 is selected), and an EEPROM-window
-//! write or DMA selects EEPROM. Flash and EEPROM program delays are not modelled.
+//! write or DMA selects EEPROM. Flash program/sector-erase and EEPROM write
+//! settling windows are modelled: reads of the settling flash sector report
+//! DQ7 data# polling and EEPROM reads return zero while the write settles.
 const std = @import("std");
 const Self = @This();
 
@@ -14,6 +16,13 @@ const Self = @This();
 /// `eeprom512` is provisional until the first 14-bit command or a wide DMA
 /// transfer selects the 8 KiB part.
 pub const Kind = enum { none, sram, sram64, flash64, flash128, eeprom512, eeprom8k, auto };
+
+/// Flash program busy window (CPU cycles).
+pub const flash_program_cycles: u32 = 650;
+/// Flash sector-erase busy window (CPU cycles).
+pub const flash_erase_cycles: u32 = 30000;
+/// EEPROM write settling window (CPU cycles); also the longest dust window.
+pub const eeprom_settle_cycles: u32 = 115000;
 
 kind: Kind = .none,
 /// Backing store sized for the largest part (128 KiB flash); `bytes` exposes
@@ -46,12 +55,23 @@ address_bits: u8 = 6,
 payload: u64 = 0,
 /// Bits left in the reply: four dummy bits then the 64 data bits.
 output_bits: u8 = 0,
+/// Cycles left in the flash/EEPROM settling window (dust); zero when idle.
+settle_cycles: u32 = 0,
+/// Flash sector (`offset >> 12`) whose reads invert bit 7 while settling.
+settling_sector: u8 = 0,
+/// Flash DQ6 toggle bit: reads of the settling sector alternate bit 6.
+poll_toggle: bool = false,
 
 /// Detects the save type from the ROM's library markers and records whether the
 /// ROM is larger than 16 MiB, which narrows EEPROM address decoding. The ROM is
 /// borrowed and not retained.
 pub fn init(rom: []const u8) Self {
     return .{ .kind = detect(rom), .large_rom = rom.len > 0x1000000 };
+}
+
+/// Advances the flash/EEPROM settling window by `cycles` CPU cycles.
+pub fn tick(self: *Self, cycles: u32) void {
+    self.settle_cycles -|= cycles;
 }
 
 fn detect(rom: []const u8) Kind {
@@ -102,6 +122,15 @@ pub fn read(self: *Self, addr: u32) u8 {
                 if (offset == 0) return if (self.kind == .flash64) 0x32 else 0x62;
                 if (offset == 1) return if (self.kind == .flash64) 0x1b else 0x13;
             }
+            // While a sector is settling, bit 7 reads as its complement (DQ7
+            // data# polling) and bit 6 toggles on every read (DQ6 toggle bit)
+            // until the erase/program window expires.
+            if (self.settle_cycles != 0 and (offset >> 12) == self.settling_sector) {
+                const dq7: u8 = (self.data[self.bank + offset] ^ 0x80) & 0x80;
+                const dq6: u8 = if (self.poll_toggle) 0x40 else 0;
+                self.poll_toggle = !self.poll_toggle;
+                return dq7 | dq6;
+            }
             return self.data[self.bank + offset];
         },
         else => return 0xff,
@@ -140,6 +169,8 @@ fn writeFlash(self: *Self, offset: usize, v: u8) void {
     if (state == .program) {
         // Programming can only clear bits; only an erase restores 0xFF.
         self.data[self.bank + offset] &= v;
+        self.settle_cycles = flash_program_cycles;
+        self.poll_toggle = false;
         return;
     }
     if (v == 0xf0) {
@@ -169,6 +200,9 @@ fn writeFlash(self: *Self, offset: usize, v: u8) void {
                 } else if (v == 0x30) {
                     const sector = self.bank + (offset & 0xf000);
                     @memset(self.data[sector..][0..4096], 0xff);
+                    self.settling_sector = @intCast((offset >> 12) & 15);
+                    self.settle_cycles = flash_erase_cycles;
+                    self.poll_toggle = false;
                 }
                 return;
             }
@@ -261,6 +295,8 @@ pub fn writeBit(self: *Self, v: u16) void {
         self.block = ((self.block << 1) | bit) & 0x3ff;
     } else if (!self.reading and pos < header + 64) {
         self.payload = (self.payload << 1) | bit;
+        // Each written data bit restarts the EEPROM settle window.
+        self.settle_cycles = eeprom_settle_cycles;
     } else {
         self.input_bits = 0;
         if (bit != 0) return;
@@ -283,7 +319,8 @@ pub fn writeBit(self: *Self, v: u16) void {
 /// queued; a queued reply is four dummy zero bits followed by the 64 data bits,
 /// most significant first.
 pub fn readBit(self: *Self) u16 {
-    if (self.output_bits == 0) return 1;
+    // While a write settles an idle EEPROM port reads 0; it returns 1 when ready.
+    if (self.output_bits == 0) return if (self.settle_cycles != 0) 0 else 1;
     self.output_bits -= 1;
     if (self.output_bits >= 64) return 0;
     return @intCast((self.payload >> @intCast(self.output_bits)) & 1);
@@ -361,7 +398,12 @@ test "unmarked cartridges detect Flash at 0x0E005555 and upgrade on bank 1" {
     save.write(0x0e002aaa, 0x55);
     save.write(0x0e005555, 0xa0);
     save.write(0x0e000123, 0xa5);
-    try expect(save.read(0x0123) == 0x00); // programming only clears bits
+    // Programming only clears bits; DQ7 reads inverted while the 650-cycle
+    // program window is active (sector 0 is the default settling sector).
+    try expect(save.settle_cycles == flash_program_cycles);
+    try expect(save.read(0x0123) == 0x80);
+    settle(&save);
+    try expect(save.read(0x0123) == 0x00);
     // Selecting bank 0 does not widen a 64 KiB part.
     save.write(0x0e005555, 0xaa);
     save.write(0x0e002aaa, 0x55);
@@ -379,7 +421,9 @@ test "unmarked cartridges detect Flash at 0x0E005555 and upgrade on bank 1" {
     save.write(0x0e002aaa, 0x55);
     save.write(0x0e005555, 0xa0);
     save.write(0x0e000123, 0x34);
-    try expect(save.read(0x0123) == 0x34 and save.data[0x10123] == 0x34);
+    try expect(save.read(0x0123) == 0x80 and save.data[0x10123] == 0x34);
+    settle(&save);
+    try expect(save.read(0x0123) == 0x34);
     // Back to bank 0: the original lower-bank byte stays.
     save.write(0x0e005555, 0xaa);
     save.write(0x0e002aaa, 0x55);
@@ -397,6 +441,10 @@ test "64 KiB SRAM uses the whole save window without mirroring" {
     try expect(save.read(1) == 0x12 and save.read(0x8001) == 0x34);
     save.write(0x0e00ffff, 0x56);
     try expect(save.read(0xffff) == 0x56 and save.bytes()[0xffff] == 0x56);
+}
+
+fn settle(save: *Self) void {
+    while (save.settle_cycles != 0) save.tick(255);
 }
 
 fn unlock(save: *Self, addr: u32, value: u8) void {
@@ -417,6 +465,9 @@ test "flash ID mode and byte programming require unlock" {
         save.unlock(0x5555, 0xf0);
         save.unlock(0x5555, 0xa0);
         save.write(0, 0xf0);
+        // DQ7 is inverted for the 650-cycle program window, then shows the byte.
+        try expect(save.read(0) == 0x00);
+        settle(&save);
         try expect(save.read(0) == 0xf0);
     }
 }
@@ -435,6 +486,10 @@ test "flash sector erase is bank local, chip erase covers both banks" {
     save.write(0x2000, 0x56);
     save.unlock(0x5555, 0x80);
     save.unlock(0x1000, 0x30);
+    // The erased sector 1 reports DQ7 = 0 while its 30,000-cycle erase settles.
+    try expect(save.settle_cycles == flash_erase_cycles and save.settling_sector == 1);
+    try expect(save.read(0x1fff) == 0x00 and save.read(0x2000) == 0x56);
+    settle(&save);
     try expect(save.read(0x1fff) == 0xff and save.read(0x2000) == 0x56);
     save.unlock(0x5555, 0xb0);
     save.write(0, 0);
@@ -446,6 +501,42 @@ test "flash sector erase is bank local, chip erase covers both banks" {
 
 fn sendBits(save: *Self, value: u64, count: u8) void {
     for (0..count) |i| save.writeBit(@truncate(value >> @intCast(count - i - 1)));
+}
+
+test "flash program and sector-erase windows gate DQ7 polling" {
+    var save = init("cart FLASH_V123");
+    // Program one byte in sector 0: busy reads report DQ7 inverted for 650 cycles.
+    save.unlock(0x5555, 0xa0);
+    save.write(0x0200, 0x12);
+    try expect(save.settle_cycles == flash_program_cycles);
+    try expect(save.read(0x0200) == 0x80 and save.read(0x1200) == 0xff);
+    save.tick(649);
+    // DQ6 toggles on consecutive busy reads: bit 7 stays inverted, bit 6 flips.
+    try expect(save.read(0x0200) == 0xc0);
+    save.tick(1);
+    try expect(save.read(0x0200) == 0x12 and save.settle_cycles == 0);
+
+    // A sector erase clears immediately and holds DQ7 low in that sector only.
+    save.unlock(0x5555, 0xa0);
+    save.write(0x1ff0, 0x34);
+    settle(&save);
+    save.unlock(0x5555, 0x80);
+    save.unlock(0x1000, 0x30);
+    try expect(save.settling_sector == 1 and save.settle_cycles == flash_erase_cycles);
+    try expect(save.read(0x1000) == 0x00);
+    try expect(save.read(0x1ff0) == 0x40); // DQ6 toggled by the previous read
+    try expect(save.read(0x2000) == 0xff and save.read(0x0ff0) == 0xff);
+    save.tick(659);
+    try expect(save.read(0x1ff0) == 0x00);
+    save.tick(29341);
+    try expect(save.read(0x1ff0) == 0xff and save.settle_cycles == 0);
+
+    // A program after an erase polls the settling sector; other sectors stay live.
+    save.unlock(0x5555, 0xa0);
+    save.write(0x1000, 0x7f);
+    try expect(save.read(0x1000) == 0x80 and save.read(0x2000) == 0xff);
+    settle(&save);
+    try expect(save.read(0x1000) == 0x7f);
 }
 
 test "EEPROM DMA command widths, block order and four dummy bits" {
@@ -463,6 +554,10 @@ test "EEPROM DMA command widths, block order and four dummy bits" {
         save.sendBits(value, 64);
         try expect(save.bytes()[size - 8] == 0xff);
         save.writeBit(0);
+        // The EEPROM port reads 0 while the write settles and 1 when ready.
+        try expect(save.settle_cycles == eeprom_settle_cycles);
+        try expect(save.readBit() == 0);
+        settle(&save);
         try expect(save.readBit() == 1);
         try expect(save.bytes()[size - 8] == 0x81 and save.bytes()[size - 1] == 0xef);
         save.dmaCount(width + 3);
@@ -519,4 +614,32 @@ test "narrow EEPROM DMA commands correct a provisional 8 KiB part" {
     try std.testing.expect(save.kind == .eeprom512 and save.address_bits == 6);
     save.dmaCount(81);
     try std.testing.expect(save.kind == .eeprom8k and save.address_bits == 14);
+}
+
+test "EEPROM writes settle for 115000 cycles before readBit reports ready" {
+    var save = init("EEPROM_V124");
+    try expect(save.readBit() == 1); // idle part reports ready
+    save.dmaCount(73); // 6-bit block write
+    save.sendBits(2, 2);
+    save.sendBits(3, 6);
+    const value: u64 = 0x0123456789abcdef;
+    save.sendBits(value, 64);
+    try expect(save.settle_cycles == eeprom_settle_cycles);
+    try expect(save.readBit() == 0);
+    save.writeBit(0); // stop bit commits the block
+    try expect(save.readBit() == 0);
+    try expect(std.mem.readInt(u64, save.data[24..][0..8], .big) == value);
+    save.tick(255);
+    try expect(save.readBit() == 0);
+    settle(&save);
+    try expect(save.readBit() == 1);
+    // Starting a read command while idle returns the four dummy bits and data.
+    save.dmaCount(9 + 64); // 6-bit read command length (73)
+    save.sendBits(3, 2);
+    save.sendBits(3, 6);
+    save.writeBit(0);
+    for (0..4) |_| try expect(save.readBit() == 0);
+    var result: u64 = 0;
+    for (0..64) |_| result = (result << 1) | save.readBit();
+    try expect(result == value);
 }

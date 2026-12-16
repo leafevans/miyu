@@ -73,6 +73,18 @@ pixels: [240 * 160]u16 = @splat(0),
 /// into guest snapshots. Kept at the end so its growth does not move the hot
 /// bus fields that precede it.
 idle: @import("gba/idle.zig").Idle = .{},
+/// Debug console. These registers sit outside the 0x400-byte
+/// IO block at 0x04FFF600 (text), 0x04FFF700 (flags) and 0x04FFF780 (enable).
+/// Enable, buffer and sink are host debug state: not guest hardware and not
+/// part of snapshots. The sink is called synchronously from the writing store
+/// with the written 3-bit level (0 fatal .. 4 debug) and text without NUL.
+debug_enabled: bool = false,
+debug_string: [0x100]u8 = @splat(0),
+debug_sink: ?DebugSink = null,
+debug_sink_ctx: ?*anyopaque = null,
+
+/// Receives one completed debug-console message.
+pub const DebugSink = *const fn (ctx: ?*anyopaque, level: u8, text: []const u8) void;
 
 /// Creates a bus around `rom` (borrowed, 4 B to 64 MiB; otherwise
 /// `error.InvalidRom`). Starts at post-BIOS state with identity BG2/BG3
@@ -212,6 +224,17 @@ pub fn read8(self: *Self, addr: u32) u8 {
     if (self.reader) |*reader| {
         if (addr >> 25 == 7 and addr & 0xff80 == 0xff80) return reader.readFlash(addr);
     }
+    // Debug console: enable register reads 0x1DEA once unlocked.
+    if (addr == 0x04fff780 or addr == 0x04fff781) {
+        if (!self.debug_enabled) return 0;
+        return if (addr & 1 == 0) 0xea else 0x1d;
+    }
+    // Cart GPIO words overlay ROM even on byte loads once the cart drives the
+    // port; without the readback control bit all three words read 0.
+    if (addr >= 0x080000c4 and addr <= 0x080000c9 and self.hasGpio()) {
+        const word = self.read16(addr & ~@as(u32, 1));
+        return @truncate(word >> @intCast((addr & 1) * 8));
+    }
     switch (addr) {
         0x04000120...0x0400012b, 0x04000134...0x04000135, 0x04000140...0x04000141, 0x04000150...0x04000159 => return self.sio.read(@truncate(addr)),
         else => {},
@@ -284,6 +307,8 @@ pub inline fn read16(self: *Self, addr: u32) u16 {
     }
     if (addr >= 0x080000c4 and addr <= 0x080000c9 and self.hasGpio()) {
         @branchHint(.unlikely);
+        // The ROM-backed GPIO words read as zero while readback is off.
+        if (!self.rtc.readable) return 0;
         if (self.rtc.readable) switch (addr & 0xfe) {
             0xc4 => return if (self.rtc.enabled)
                 // Under VBA bug compatibility the raw SIO bit may sit in
@@ -618,6 +643,12 @@ fn writeByte(self: *Self, addr: u32, v: u8) void {
             return;
         }
     }
+    // Only the text buffer accepts byte stores; flags and enable are 16-bit.
+    if (addr >= 0x04fff600 and addr < 0x04fff700) {
+        self.debug_string[addr - 0x04fff600] = v;
+        return;
+    }
+    if (addr >= 0x04fff700 and addr <= 0x04fff7ff) return;
     switch (addr >> 24) {
         2 => self.ewram[addr & 0x3ffff] = v,
         3 => self.iwram[addr & 0x7fff] = v,
@@ -750,6 +781,7 @@ pub inline fn write16(self: *Self, addr: u32, v: u16) void {
         @branchHint(.unlikely);
         if (self.reader) |*reader| return reader.write(addr, v);
     }
+    if (addr >= 0x04fff600 and addr <= 0x04fff7ff) return self.debugWrite16(addr, v);
     if (addr >= 0x040000a0 and addr < 0x040000a8) {
         // Every FIFO access is funnelled through the 32-bit write path: a
         // halfword write composes a full word with the other half of the
@@ -819,6 +851,31 @@ pub inline fn write16(self: *Self, addr: u32, v: u16) void {
     }
     self.writeByte(a, @truncate(v));
     self.writeByte(a + 1, @truncate(v >> 8));
+}
+
+/// Handles the debug console's 16-bit window. Text-buffer writes land at
+/// any offset; the flags register flushes+clears the buffer when bit 8 (send)
+/// is set; 0xC0DE at the enable register unlocks the console.
+fn debugWrite16(self: *Self, addr: u32, v: u16) void {
+    if (addr == 0x04fff780) {
+        self.debug_enabled = v == 0xc0de;
+        return;
+    }
+    if (addr == 0x04fff700) {
+        if (!self.debug_enabled or v & 0x100 == 0) return;
+        self.debug_string[self.debug_string.len - 1] = 0;
+        var text: [0x100]u8 = undefined;
+        @memcpy(&text, &self.debug_string);
+        const len = std.mem.indexOfScalar(u8, &text, 0) orelse text.len;
+        @memset(&self.debug_string, 0);
+        if (self.debug_sink) |sink| sink(self.debug_sink_ctx, @truncate(v & 7), text[0..len]);
+        return;
+    }
+    if (addr >= 0x04fff600 and addr < 0x04fff700) {
+        const offset: usize = addr - 0x04fff600;
+        self.debug_string[offset] = @truncate(v);
+        if (offset + 1 < self.debug_string.len) self.debug_string[offset + 1] = @truncate(v >> 8);
+    }
 }
 
 /// Writes a word as two halfword stores, matching IO side effects and save-bus
@@ -894,6 +951,7 @@ pub fn tick(self: *Self, cycles: u8) void {
     if (self.stopped) {
         if (self.rtc.enabled) self.rtc.tick(cycles);
         if (self.multicart) |*mc| mc.tick(cycles);
+        self.save.tick(cycles);
         return;
     }
     if (self.dma.overlap and self.dma.ready != 0) self.dma.background(self, cycles);
@@ -922,6 +980,7 @@ inline fn advance(self: *Self, cycles: u8) void {
     if (self.sio.remaining != 0 and self.sio.tick(cycles)) self.io[0x202] |= 0x80;
     self.audio.tick(cycles);
     if (self.rtc.enabled) self.rtc.tick(cycles);
+    self.save.tick(cycles);
     self.tickTimers(cycles);
     const prev = self.dot;
     self.dot += cycles;

@@ -1,24 +1,27 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Versioned machine snapshots: magic, model, image digests, machine fields and
-//! a BLAKE3 trailer. Never embed ROM/firmware bytes. BLAKE3 only detects damage,
-//! not authenticity — load snapshots only from trusted sources.
+//! Versioned machine snapshots: magic, model, image digests, machine fields +
+//! a BLAKE3 trailer. Never embed ROM/firmware bytes. BLAKE3 detects damage
+//! only, not authenticity — load only from trusted sources.
 const std = @import("std");
 const Core = @import("core.zig").Core;
 const Audio = @import("audio.zig");
 const GB = @import("gb.zig");
 const GBA = @import("gba.zig");
 const GBVideo = @import("gb/video.zig");
+const GbaSave = @import("gba/save.zig");
 
-// Wire layout: MIYU | version (LE16) | model | ROM/firmware digests (zero if
-// absent) | machine fields | BLAKE3 of all preceding bytes. Version 13 hashes
-// live audio slots only (not borrowed images). Bump `version` on any field
-// order, width, enum tag or meaning change.
+// Layout: MIYU | version (LE16) | model | ROM/fw digests (0 if absent) |
+// machine fields | BLAKE3 of all prior bytes. v13 hashes live audio slots only
+// (not borrowed images). Bump `version` on any change to field order, width,
+// enum tag or meaning.
 //
-// v20 adds the GBA vbaBugCompat flag and the Save.Kind.auto pending tag.
-// v19 added the host audio sample rate and its precomputed DMG high-pass
-// charge to the audio state. v18 added optional GBA Game Boy Player SIO state;
-// v17 added the optional Battle Chip Gate state; v16 added SGB2 tag 5 and flag.
-const version = 20;
+// v21: GBA save flash/EEPROM settling countdown + settling sector.
+// v20: GBA vbaBugCompat flag + Save.Kind.auto pending tag.
+// v19: host audio sample rate + its precomputed DMG high-pass charge in audio.
+// v18: optional GBA Game Boy Player SIO state.
+// v17: optional Battle Chip Gate state.
+// v16: SGB2 tag 5 + flag.
+const version = 21;
 const header = 71;
 const Digest = [32]u8;
 
@@ -42,9 +45,8 @@ fn imageIds(core: *const Core) [64]u8 {
     }
 }
 
-/// Serialize `core` into a caller-owned buffer. ROM, firmware and other
-/// borrowed images are stored as digests, never copied. Free with the same
-/// allocator.
+/// Serializes `core` into a caller-owned buffer. ROM/fw and other borrowed
+/// images are stored as digests, never copied. Free with the same allocator.
 pub fn encode(allocator: std.mem.Allocator, core: *const Core) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
@@ -62,8 +64,8 @@ pub fn encode(allocator: std.mem.Allocator, core: *const Core) ![]u8 {
     return out.toOwnedSlice(allocator);
 }
 
-/// Restores a snapshot from `encode` (same version, model, ROM and firmware).
-/// Decodes into a scratch machine first, leaving `core` untouched on failure.
+/// Restores a snapshot from `encode` (same version, model, ROM, firmware).
+/// Decodes into a scratch machine first; `core` is untouched on failure.
 /// Errors: `InvalidState`, `UnsupportedStateVersion`, `StateModelMismatch`,
 /// `StateImageMismatch`, `OutOfMemory`.
 pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void {
@@ -74,15 +76,15 @@ pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void
 
     const next = try allocator.create(Core);
     defer allocator.destroy(next);
-    // Copy as bytes: assigning a ~700 KiB Core by value can spill a temp on the
-    // stack in debug builds (macOS arm64). Copying the live machine also keeps
-    // borrowed image pointers alive.
+    // Byte copy: assigning a ~700 KiB Core by value can spill a stack temp in
+    // debug builds (macOS arm64). Copying the live machine also keeps borrowed
+    // image pointers alive.
     @memcpy(std.mem.asBytes(next), std.mem.asBytes(core));
     var reader: Reader = .{ .rest = data[header..end] };
-    // One switch only. Debug builds materialize a full Core copy per switch or
-    // per `core.gb`/`next.gba` access; validations therefore capture the small
-    // original metadata before `fields` and never touch `core` again until the
-    // final byte copy. This keeps Lua loadStateBuffer inside a 1 MiB stack.
+    // Single switch only. Debug builds materialize a full Core copy per switch
+    // or per `core.gb`/`next.gba` access; validations thus capture the small
+    // original metadata before `fields`, and don't touch `core` again until the
+    // final byte copy. Keeps Lua loadStateBuffer within a 1 MiB stack.
     switch (next.*) {
         .gb => |*m| {
             const expected_model: u8 = if (m.bus.video.sgb.enabled) (if (m.bus.sgb2) 5 else 4) else if (!m.bus.cgb_hw) 0 else if (m.bus.video.cgb) 1 else 3;
@@ -122,6 +124,7 @@ pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void
                 if (device.queued > device.cards.len) return error.InvalidState;
             }
             if (b.dot >= 1232 or b.save.block >= 1024 or (b.save.bank != 0 and b.save.bank != 65536) or
+                b.save.settle_cycles > GbaSave.eeprom_settle_cycles or b.save.settling_sector > 15 or
                 b.rtc.index > b.rtc.length or b.rtc.length > b.rtc.buffer.len) return error.InvalidState;
             for (b.audio.fifo) |fifo| if (fifo.remaining > 4) return error.InvalidState;
             if (b.pending) |t| {
@@ -130,15 +133,16 @@ pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void
             }
             if (reader.rest.len != 0) return error.InvalidState;
             b.video_cache = .{};
-            // Idle-loop state is host timing policy, not guest state: drop transient
-            // probes/detected loops on restore, but keep config.
+            // Idle-loop state is host timing policy, not guest state: drop
+            // transient probes/loops on restore, keep config.
             m.bus.idle.afterReset();
         },
     }
     @memcpy(std.mem.asBytes(core), std.mem.asBytes(next));
 }
-// Wire helpers. `fields` accepts either one, keeping encode and decode in a
-// single definition.
+
+// Wire helpers. `fields` takes either Writer or Reader, sharing one definition
+// between encode and decode.
 const Writer = struct {
     out: *std.ArrayList(u8),
     allocator: std.mem.Allocator,
@@ -167,16 +171,16 @@ const Reader = struct {
     }
 };
 
-// Narrow integers widen to whole bytes and `usize` always occupies eight, so
-// snapshots do not depend on the host word size.
+// Narrow ints widen to whole bytes; `usize` always takes 8, so snapshots don't
+// depend on host word size.
 fn wireType(comptime T: type) type {
     if (T == usize) return u64;
     const i = @typeInfo(T).int;
     return @Int(i.signedness, (i.bits + 7) / 8 * 8);
 }
 
-// The wire order is frozen independently of struct layout, so hot and cold bus
-// fields can be regrouped without changing the snapshot format or version.
+// Wire order is frozen independent of struct layout, so hot/cold bus fields can
+// be regrouped without changing the snapshot format or version.
 const gba_fields = [_][]const u8{
     "reader",
     "vfame",
@@ -256,15 +260,17 @@ fn fields(io: anytype, ptr: anytype) !void {
         },
         .@"struct" => |s| {
             if (T == GBA) {
-                if (s.field_names.len != gba_fields.len + 4) @compileError("Review GBA snapshot fields");
+                // Not serialized: rom, firmware, video_cache, idle, and the debug-console
+                // fields (enable, string, sink, context).
+                if (s.field_names.len != gba_fields.len + 8) @compileError("Review GBA snapshot fields");
                 inline for (gba_fields) |name| try fields(io, &@field(ptr.*, name));
                 return;
             }
             inline for (s.field_names) |name| {
-                // MBC6 flash is a borrowed, read-only cartridge image.
+                // MBC6 flash is a borrowed, read-only cart image.
                 if (comptime T == GB and std.mem.eql(u8, name, "flash")) continue;
                 if (comptime T == GB and (std.mem.eql(u8, name, "rom") or std.mem.eql(u8, name, "firmware"))) continue;
-                // The DMG tint is a host presentation option, not guest state.
+                // DMG tint is a host presentation option, not guest state.
                 if (comptime T == GBVideo and std.mem.eql(u8, name, "dmg_palette")) continue;
                 if (comptime T == Audio and std.mem.eql(u8, name, "samples")) continue;
                 if (comptime T == GB and std.mem.eql(u8, name, "boot")) {
@@ -276,7 +282,7 @@ fn fields(io: anytype, ptr: anytype) !void {
                 try fields(io, &@field(ptr.*, name));
             }
             if (T == Audio) {
-                // Only live ring slots are initialized. Keep the original head on restore.
+                // Only live ring slots are stored. Keep the original head on restore.
                 const cap = ptr.samples.len;
                 if (ptr.head >= cap or ptr.count > cap) return error.InvalidState;
                 for (0..ptr.count) |i| try fields(io, &ptr.samples[(ptr.head + i) % cap]);
@@ -315,7 +321,7 @@ test "snapshot round trips all models and wrapped audio" {
     }
 }
 
-// Reuse the same stack frame for successive resets of a large machine.
+// Reuses one stack frame for successive resets of a large machine.
 noinline fn bootTestCore(core: *Core, rom: []const u8, firmware: []const u8) !void {
     core.* = try Core.initWithBios(.gb, rom, firmware);
 }
@@ -368,7 +374,7 @@ test "snapshot rejects unsupported, damaged and incomplete payloads atomically" 
     bytes[4] ^= 1;
     bytes[header] ^= 1;
     try std.testing.expectError(error.InvalidState, decode(a, core, bytes));
-    // Recompute the checksum on a shortened payload to fail after decoding CPU registers.
+    // Recompute checksum on a short payload to fail after CPU regs decode.
     const end = bytes.len - 33;
     bytes[end..][0..32].* = digest(bytes[0..end]);
     try std.testing.expectError(error.InvalidState, decode(a, core, bytes[0 .. end + 32]));
@@ -417,12 +423,12 @@ test "snapshot restores SGB protocol, palette, attribute and sound state" {
     try std.testing.expectEqual(@as(u16, 0x0400), restored.sound.apu_jump);
     try std.testing.expectEqual(@as(u8, 5), restored.data_snd_len);
     try std.testing.expectEqual(@as(u32, 0x001234), restored.jump_pc);
-    // SGB snapshots are tagged separately and do not load into plain DMG.
+    // SGB snapshots use a separate tag; they don't load into plain DMG.
     core.* = try Core.init(.gb, &rom);
     try std.testing.expectError(error.StateModelMismatch, decode(a, core, bytes));
 }
 
-test "host DMG tint is not part of the v20 snapshot wire" {
+test "host DMG tint is not part of the v21 snapshot wire" {
     const a = std.testing.allocator;
     var rom: [0x150]u8 = @splat(0);
     const core = try a.create(Core);
@@ -493,7 +499,7 @@ test "v17 snapshot round trips Battle Chip Gate SIO state" {
     try std.testing.expectEqual(@as(u16, 0xabcd), restored.battlechip.?.chip_id);
 }
 
-test "v20 snapshot round trips Game Boy Player state" {
+test "v21 snapshot round trips Game Boy Player state" {
     const a = std.testing.allocator;
     const rom = [_]u8{ 0, 0, 0, 0 };
     const core = try a.create(Core);
@@ -514,7 +520,7 @@ test "v20 snapshot round trips Game Boy Player state" {
     try std.testing.expect(core.rumble());
 }
 
-test "v20 snapshot round trips host audio sample rate" {
+test "v21 snapshot round trips host audio sample rate" {
     const a = std.testing.allocator;
     var rom: [0x150]u8 = @splat(0);
     var core = try Core.init(.gb, &rom);
@@ -530,7 +536,7 @@ noinline fn initGbaTestCore(core: *Core, rom: []const u8) !void {
     try core.initInto(.gba, rom, null);
 }
 
-test "v20 snapshot round trips pending auto save kind" {
+test "v21 snapshot round trips pending auto save kind" {
     const Save = @import("gba/save.zig");
     const a = std.testing.allocator;
     var rom: [0x200]u8 = @splat(0);
@@ -553,7 +559,7 @@ test "v20 snapshot round trips pending auto save kind" {
     try std.testing.expectEqual(Save.Kind.sram, core.gba.bus.save.kind);
 }
 
-test "v20 snapshot round trips vbaBugCompat" {
+test "v21 snapshot round trips vbaBugCompat" {
     const Save = @import("gba/save.zig");
     const a = std.testing.allocator;
     var rom: [0x200]u8 = @splat(0);
@@ -568,4 +574,37 @@ test "v20 snapshot round trips vbaBugCompat" {
     try decode(a, core, hack);
     try std.testing.expect(core.gba.bus.vba_bug_compat);
     try std.testing.expectEqual(Save.Kind.flash128, core.gba.bus.save.kind);
+}
+test "v21 snapshot round trips GBA flash/EEPROM settling state" {
+    const a = std.testing.allocator;
+    const rom: [512]u8 = @splat(0);
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    core.* = try Core.init(.gba, &rom);
+    core.gba.bus.save.kind = .flash64;
+    core.gba.bus.save.settle_cycles = 29999;
+    core.gba.bus.save.settling_sector = 7;
+    core.gba.bus.save.poll_toggle = true;
+    core.gba.bus.save.data[0x7000] = 0x80;
+    const bytes = try encode(a, core);
+    defer a.free(bytes);
+    const restored = try a.create(Core);
+    defer a.destroy(restored);
+    restored.* = try Core.init(.gba, &rom);
+    try decode(a, restored, bytes);
+    try std.testing.expectEqual(@as(u32, 29999), restored.gba.bus.save.settle_cycles);
+    try std.testing.expectEqual(@as(u8, 7), restored.gba.bus.save.settling_sector);
+    try std.testing.expect(restored.gba.bus.save.poll_toggle);
+    try std.testing.expectEqual(@as(u8, 0x80), restored.gba.bus.save.data[0x7000]);
+    // Values outside the modelled dust window or sector range are rejected.
+    core.gba.bus.save.settle_cycles = GbaSave.eeprom_settle_cycles + 1;
+    const bad = try encode(a, core);
+    defer a.free(bad);
+    try std.testing.expectError(error.InvalidState, decode(a, restored, bad));
+    core.gba.bus.save.settle_cycles = 10;
+    core.gba.bus.save.poll_toggle = false;
+    core.gba.bus.save.settling_sector = 16;
+    const bad_sector = try encode(a, core);
+    defer a.free(bad_sector);
+    try std.testing.expectError(error.InvalidState, decode(a, restored, bad_sector));
 }

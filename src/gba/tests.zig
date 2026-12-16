@@ -583,6 +583,10 @@ test "unmarked carts lazily detect Flash unlock and widen on bank 1" {
     b.write8(0x0e002aaa, 0x55);
     b.write8(0x0e005555, 0xa0);
     b.write8(0x0e000100, 0xa5);
+    // Programming only clears bits; DQ7 reads inverted while the 650-cycle
+    // program window is active in the default settling sector 0.
+    try expect(@as(u8, 0x80), b.read8(0x0e000100));
+    while (b.save.settle_cycles != 0) b.save.tick(255);
     try expect(@as(u8, 0x00), b.read8(0x0e000100));
     // Selecting bank 1 on the 64 KiB part upgrades to 128 KiB flash.
     b.write8(0x0e005555, 0xaa);
@@ -595,6 +599,8 @@ test "unmarked carts lazily detect Flash unlock and widen on bank 1" {
     b.write8(0x0e002aaa, 0x55);
     b.write8(0x0e005555, 0xa0);
     b.write8(0x0e000180, 0x11);
+    try expect(@as(u8, 0x80), b.read8(0x0e000180));
+    while (b.save.settle_cycles != 0) b.save.tick(255);
     try expect(@as(u8, 0x11), b.read8(0x0e000180));
     b.write8(0x0e005555, 0xaa);
     b.write8(0x0e002aaa, 0x55);
@@ -603,24 +609,49 @@ test "unmarked carts lazily detect Flash unlock and widen on bank 1" {
     try expect(@as(u8, 0xff), b.read8(0x0e000180));
 }
 
+test "flash sector erase reports DQ7 busy through the bus until its window ends" {
+    var rom: [0x200]u8 = @splat(0);
+    @memcpy(rom[0xac..0xb0], "AXVE");
+    var b = try init(&rom);
+    try expect(save.Kind.flash128, b.save.kind);
+    // Unlock, enter erase mode and erase sector 0 at 0x0E000000.
+    b.write8(0x0e005555, 0xaa);
+    b.write8(0x0e002aaa, 0x55);
+    b.write8(0x0e005555, 0x80);
+    b.write8(0x0e005555, 0xaa);
+    b.write8(0x0e002aaa, 0x55);
+    b.write8(0x0e000000, 0x30);
+    try expect(@as(u32, save.flash_erase_cycles), b.save.settle_cycles);
+    // First busy read: DQ7 low, DQ6 low. The next read toggles DQ6 to high.
+    try expect(@as(u8, 0x00), b.read8(0x0e000000));
+    b.tick(200);
+    b.tick(100); // 300 cycles elapsed, still far below 30000
+    try expect(@as(u8, 0x40), b.read8(0x0e000000));
+    b.tick(255);
+    b.tick(255);
+    b.tick(255); // 1065 cycles elapsed; DQ6 toggles back to low
+    try expect(@as(u8, 0x00), b.read8(0x0e000000));
+    while (b.save.settle_cycles != 0) b.save.tick(255);
+    try expect(@as(u8, 0xff), b.read8(0x0e000000));
+}
 test "Pokemon hacks enable vbaBugCompat; ordinary titles do not" {
     var rom: [0x200]u8 = @splat(0);
     var b = try init(&rom);
     try std.testing.expect(!b.vba_bug_compat);
     try expect(save.Kind.auto, b.save.kind);
-    // An AXVE hack with an unknown CRC gets FLASH1M + RTC + VBA quirks even
-    // though the static table also lists retail AXVE.
+    // An AXVE hack w/ unknown CRC gets FLASH1M+RTC+VBA quirks, even though
+    // the static table also lists retail AXVE.
     @memcpy(rom[0xac..0xb0], "AXVE");
     b = try init(&rom);
     try std.testing.expect(b.vba_bug_compat and b.rtc.enabled);
     try expect(save.Kind.flash128, b.save.kind);
-    // Stock FireRed title with an unknown CRC is a hack too.
+    // Stock FireRed title w/ unknown CRC is a hack too.
     @memset(rom[0xac..0xb0], 0);
     @memcpy(rom[0x108..0x11c], "pokemon red version\x00");
     b = try init(&rom);
     try std.testing.expect(b.vba_bug_compat and b.rtc.enabled);
     try expect(save.Kind.flash128, b.save.kind);
-    // Other titles and known non-Pokemon genres keep the hardware behavior.
+    // Other titles + known non-Pokemon genres keep hardware behavior.
     @memset(rom[0x108..0x11c], 0);
     @memcpy(rom[0xac..0xb0], "BPRE");
     b = try init(&rom);
@@ -637,8 +668,8 @@ test "vbaBugCompat LZ77 stops at the declared length; stock carts overrun" {
     var hack = try init(&hacked_rom);
     var stock = try init(&stock_rom);
     try std.testing.expect(hack.vba_bug_compat and !stock.vba_bug_compat);
-    // Header: signature 0x10, length 4. One literal 'A', then an 8-byte block
-    // at distance 1, which overruns the declared output by five bytes.
+    // Header: sig 0x10, length 4. One literal 'A', then an 8-byte block at
+    // distance 1 -> overruns declared output by 5 bytes.
     hack.write32(src, 0x00000410);
     hack.write32(src + 4, 0x00504140);
     stock.write32(src, 0x00000410);
@@ -667,8 +698,8 @@ test "vbaBugCompat GPIO latch: raw data bits and RTC SIO bypass direction" {
     @memcpy(hacked_rom[0x108..0x11c], "pokemon red version\x00");
     var hack = try init(&hacked_rom);
     try std.testing.expect(hack.vba_bug_compat and hack.rtc.enabled);
-    // Drive only SCK and CS (bits 0 and 2); SIO (bit 1) stays an input. VBA
-    // bug compatibility still feeds the written bit 1 to the RTC.
+    // Drive only SCK+CS (bits 0,2); SIO (bit 1) stays input. VBA bug compat
+    // still feeds written bit 1 to the RTC.
     hack.write16(0x080000c8, 1);
     hack.write16(0x080000c6, 5);
     hack.write16(0x080000c4, 5);
@@ -686,8 +717,8 @@ test "vbaBugCompat GPIO latch: raw data bits and RTC SIO bypass direction" {
         if (hack.read16(0x080000c4) & 2 != 0) status |= @as(u8, 1) << @intCast(i);
     }
     try expect(@as(u8, 0x40), status);
-    // Without vbaBugCompat the same SIO writes are masked out: the command
-    // byte is 0x00 and no status reply is clocked.
+    // Without vbaBugCompat the same SIO writes are masked: command is 0x00,
+    // no status reply clocked.
     var retail_rom: [0x200]u8 = @splat(0);
     @memcpy(retail_rom[0xac..0xb0], "AXPJ");
     var retail = try init(&retail_rom);
@@ -709,7 +740,7 @@ test "vbaBugCompat GPIO latch: raw data bits and RTC SIO bypass direction" {
     }
     try expect(@as(u8, 0xff), status);
     // Other GPIO devices see the raw latch too: a data write reaches rumble
-    // even with direction 0, whereas a normal cart masks it out.
+    // even at direction 0, where a normal cart masks it out.
     var raw_cart = try init(&hacked_rom);
     raw_cart.rtc.enabled = false;
     raw_cart.gpio.rumble = true;
@@ -723,4 +754,70 @@ test "vbaBugCompat GPIO latch: raw data bits and RTC SIO bypass direction" {
     normal.write16(0x080000c6, 0);
     normal.write16(0x080000c4, 8);
     try std.testing.expect(!normal.gpio.rumble_motor);
+}
+
+test "GPIO readback returns zero while the control bit is clear" {
+    var rom: [0x200]u8 = @splat(0);
+    @memcpy(rom[0xac..0xb0], "RZWE"); // gyro + rumble cartridge
+    rom[0xc4..0xca].* = .{ 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc };
+    var b = try init(&rom);
+    try std.testing.expect(b.hasGpio());
+    try std.testing.expectEqual(@as(u16, 0), b.read16(0x080000c4));
+    try std.testing.expectEqual(@as(u16, 0), b.read16(0x080000c8));
+    try std.testing.expectEqual(@as(u8, 0), b.read8(0x080000c4));
+    try std.testing.expectEqual(@as(u8, 0), b.read8(0x080000c8));
+    b.write16(0x080000c8, 1);
+    try std.testing.expectEqual(@as(u16, 1), b.read16(0x080000c8));
+    try std.testing.expectEqual(@as(u8, 1), b.read8(0x080000c8));
+    try std.testing.expectEqual(@as(u8, 0), b.read8(0x080000c9));
+    b.write16(0x080000c6, 0x0f);
+    try std.testing.expectEqual(@as(u16, 0x0f), b.read16(0x080000c6));
+    try std.testing.expectEqual(@as(u8, 0x0f), b.read8(0x080000c6));
+}
+
+test "debug console latches, buffers text and calls the host sink" {
+    const Capture = struct {
+        count: usize = 0,
+        level: u8 = 0xff,
+        len: usize = 0,
+        text: [0x100]u8 = @splat(0),
+        fn sink(ctx: ?*anyopaque, level: u8, text: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.count += 1;
+            self.level = level;
+            self.len = text.len;
+            @memcpy(self.text[0..text.len], text);
+        }
+    };
+    var capture: Capture = .{};
+    var b = try init(&.{ 0, 0, 0, 0 });
+    try std.testing.expect(!b.debug_enabled and b.read16(0x04fff780) == 0);
+    b.write16(0x04fff780, 0xc0de);
+    try std.testing.expect(b.debug_enabled);
+    try std.testing.expectEqual(@as(u16, 0x1dea), b.read16(0x04fff780));
+    try std.testing.expectEqual(@as(u8, 0xea), b.read8(0x04fff780));
+    try std.testing.expectEqual(@as(u8, 0x1d), b.read8(0x04fff781));
+    b.debug_sink = Capture.sink;
+    b.debug_sink_ctx = &capture;
+    // Text built via 16/32-bit stores, then sent by flags.
+    b.write32(0x04fff600, 0x6c6c6548); // "Hell"
+    b.write16(0x04fff604, 'o');
+    b.write16(0x04fff700, 0x100 | 3);
+    try std.testing.expectEqual(@as(usize, 1), capture.count);
+    try std.testing.expectEqual(@as(u8, 3), capture.level);
+    try std.testing.expectEqualStrings("Hello", capture.text[0..capture.len]);
+    try std.testing.expectEqual(@as(u8, 0), b.debug_string[0]);
+    // No send bit -> no emit; a fresh string sends again.
+    b.write8(0x04fff600, 'O');
+    b.write8(0x04fff601, 'K');
+    b.write16(0x04fff700, 1);
+    try std.testing.expectEqual(@as(usize, 1), capture.count);
+    b.write16(0x04fff700, 0x100 | 4);
+    try std.testing.expectEqual(@as(usize, 2), capture.count);
+    try std.testing.expectEqualStrings("OK", capture.text[0..capture.len]);
+    // Clearing the enable latch relocks reads + ignores flags writes.
+    b.write16(0x04fff780, 0);
+    try std.testing.expect(!b.debug_enabled and b.read16(0x04fff780) == 0);
+    b.write16(0x04fff700, 0x100 | 1);
+    try std.testing.expectEqual(@as(usize, 2), capture.count);
 }

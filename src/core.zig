@@ -454,13 +454,12 @@ pub const Core = union(enum) {
         }
     }
 
-    /// Applies a battery image: raw battery data, optionally followed by the
-    /// standard clock trailer (GBA 16 bytes, GB MBC3 48 bytes). HuC3/TAMA5 keep
-    /// exact 136/40-byte images. Any other length, including the retired legacy
-    /// trailer lengths, is rejected with `error.InvalidSaveSize`. A 512-byte
-    /// EEPROM image may carry the 7680-byte tail of an 8 KiB save (upgrading
-    /// type). `now` is Unix seconds; length or RTC validation error occurs before
-    /// RAM changes and before EEPROM type upgrade.
+    /// Applies a battery image: raw battery, optionally + standard clock trailer
+    /// (GBA 16 bytes, GB MBC3 48). HuC3/TAMA5 use exact 136/40-byte images. Any
+    /// other length, incl. retired legacy trailer lengths, is rejected with
+    /// `error.InvalidSaveSize`. A 512-byte EEPROM may carry the 7680-byte tail of
+    /// an 8 KiB save (upgrading type). `now` is Unix seconds; length/RTC
+    /// validation runs before RAM changes and EEPROM upgrade.
     pub fn loadSave(self: *Core, data: []const u8, now: i64) !void {
         switch (self.*) {
             .gb => |*m| {
@@ -505,9 +504,9 @@ pub const Core = union(enum) {
         }
     }
 
-    /// Resets to post-boot CPU/peripheral state, keeping ROM, battery data,
-    /// RTC/device state and attached serial accessories. `now` timestamps RTC
-    /// battery trailers. Loaded firmware restarts from boot entry.
+    /// Resets to post-boot CPU/peripheral state, keeping ROM, battery,
+    /// RTC/device state and attached serial accessories. `now` stamps RTC
+    /// battery trailers. Loaded firmware restarts from the boot entry.
     pub fn reset(self: *Core, allocator: std.mem.Allocator, now: i64) !void {
         const save_size = self.saveSize();
         const save = try allocator.alloc(u8, save_size);
@@ -528,15 +527,15 @@ pub const Core = union(enum) {
         const sgb2 = m.bus.sgb2;
         const firmware = m.bus.firmware;
         const flash = m.bus.flash;
-        // Cartridge peripherals are host-supplied, not part of battery/RTC image;
-        // reset keeps image, printer and accelerometer readings provided by host.
+        // Cart peripherals are host-supplied, not part of battery/RTC image;
+        // reset keeps image, printer + accelerometer readings from host.
         const camera_image = m.bus.camera.image;
         const printer_enabled = m.bus.printer.enabled;
         const mbc7_tilt_x = m.bus.mbc7.tilt_x;
         const mbc7_tilt_y = m.bus.mbc7.tilt_y;
-        // Rebuild with the active mapper so a forced `mbc` override (or an
-        // explicit unlicensed mapper) survives reset; auto-detected multicarts
-        // return null and are re-detected from the header.
+        // Rebuild with the active mapper so a forced `mbc` override (or explicit
+        // unlicensed mapper) survives reset; auto-detected multicarts return null,
+        // re-detected from the header.
         const mbc = m.bus.activeMbc();
         m.cpu = if (sgb2) @import("cpu/sm83.zig").initSgb2() else if (sgb) @import("cpu/sm83.zig").initSgb() else @import("cpu/sm83.zig").initModel(cgb_hw, cgb_mode);
         try m.bus.initWithModesIntoMbc(rom, cgb_hw, cgb_mode, sgb, sgb2, null, mbc);
@@ -564,12 +563,17 @@ pub const Core = union(enum) {
         const gate = m.bus.sio.battlechip;
         const firmware = m.bus.firmware;
         const idle_override = m.bus.idle.override_addr;
+        const debug_sink = m.bus.debug_sink;
+        const debug_sink_ctx = m.bus.debug_sink_ctx;
         m.cpu = .{};
         try m.bus.initInto(rom);
         m.bus.idle.configure(if (idle_override == @import("gba/idle.zig").Idle.none) null else idle_override);
         m.bus.save.kind = save_kind;
         m.bus.gpio = gpio;
         m.bus.rtc = rtc;
+        // Host debug sinks survive reset; console latch/buffer don't.
+        m.bus.debug_sink = debug_sink;
+        m.bus.debug_sink_ctx = debug_sink_ctx;
         m.bus.sio.gbp = gbp;
         m.bus.sio.battlechip = gate;
         if (firmware) |image| {
@@ -1088,8 +1092,7 @@ test "GB MBC3 RTC save uses one 48-byte trailer; HuC3 and TAMA5 keep fixed sizes
     @memcpy(retired[0..base], image[0..base]);
     try std.testing.expectError(error.InvalidSaveSize, core.loadSave(retired, 101));
 
-    // HuC3 and TAMA5 keep their 40/136-byte packed clock images under the
-    // single save layout.
+    // HuC3/TAMA5 keep their 40/136-byte packed clock images in one save layout.
     for ([_]struct { kind: u8, trailer: usize }{
         .{ .kind = 0xfd, .trailer = 40 }, // HuC3
         .{ .kind = 0xfe, .trailer = 136 }, // TAMA5
