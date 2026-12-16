@@ -6,6 +6,18 @@ This page records reproducible Miyu-internal workload anchors for the emulation 
 
 ```sh
 zig build bench -Doptimize=ReleaseFast
+
+### Current post-v35 anchors (2026-12-16)
+
+`zig build bench -Doptimize=ReleaseFast` on x86_64-windows, Zig 0.17.1 fast mode, single run on the shared host. These numbers include all GB model/S-APU/SGB/RTC/sub-cycle work through snapshot v35; the historical tables below are kept only for context.
+
+- Serialized sizes: `Core` 727,760 B, `GB/C` 466,584 B, `GBA` 727,752 B, GB snapshot 452,223 B, GBA snapshot 621,521 B.
+- Synthetic frames (median ns/frame): auto 545,206; gb 543,623; gbc 534,586; gbc_auto 545,635; sgb 628,881; sgb2 626,890; gba 545,455; mgb 530,770; agb 548,881; scgb 622,278; dmg0 536,350; cgb0 531,535; cgbe 540,248.
+- Audio: GBA frame + drain 544,413; GB APU 4ch + drain 474,805; GBA PSG+FIFO + drain 1,571,156; gba DMA3 VBlank repeat 48,563.
+- HALT: scalar 439,275; batched 98,625.
+- Snapshot: GB save 397,975 / load 301,787; GBA save 382,625 / load 357,450.
+
+Host has shared background load; treat single-run numbers as order-of-magnitude anchors, not a speedup claim. Re-run the command for fresh comparison.
 zig build measure -Doptimize=ReleaseFast -- gba game.gba 60 600
 ```
 

@@ -143,6 +143,7 @@ Changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ### Changed
 
+- Refresh `docs/performance.md` with current ReleaseFast benchmark anchors and serialized sizes after the GB model/APU/SGB work through snapshot v35.
 - Bump the snapshot version from 31 to 32: SGB per-scanline capture buffer and row mask are now persistent; v32 rejects older snapshots.
 - Bump the snapshot version from 30 to 31: the GB hardware model enum is now persistent and validated by exact model tag; v31 rejects older snapshots. Update README/verification/roadmap version references.
 - Code-quality and discoverability pass (no emulation behavior change): added `gba/register_map.zig` for named MMIO offsets, scanline geometry and DMA block constants and adopted them in the GBA bus, DMA and keypad; replaced inline `@import` type/signature expressions in `gba.zig`/`core.zig` with top-level module aliases; renamed `features/codes.zig` to `features/cheat_crypto.zig` with `crypto` imports; added strongly-biased `@branchHint(.unlikely)` on GB OAM-DMA blocking and GBA DMA-completion cold paths; refreshed architecture/performance/tools docs and recorded current ReleaseFast benchmark medians/ranges. The expanded `core` benchmark table supersedes the pre-v14 historical anchors as the current reference.
