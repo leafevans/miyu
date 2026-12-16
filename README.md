@@ -28,7 +28,7 @@ Tests need no external ROM. The second command exports frame 30. By default Miyu
 | `--input FRAME:KEYS,...` | Scripted keys: comma-separated `frame:hexmask` using the `setKeys` bit order; held until the next event. |
 | `--save FILE` | Load battery data and replace it atomically on normal exit; RTC saves use the single Miyu layout. |
 | `--save-kind TYPE` | Override GBA save type: `none`, `sram`, `sram64`, `flash64`, `flash128`, `eeprom512`, `eeprom8k`, or `auto` for lazy detection. |
-| `--state-out FILE` / `--state-in FILE` | Save or resume a trusted v32 machine snapshot. |
+| `--state-out FILE` / `--state-in FILE` | Save or resume a trusted v33 machine snapshot. |
 | `--rtc-time UNIX` | Seed a fresh GBA RTC from Unix seconds and use it as the save/load host clock; otherwise the host wall clock seeds it. |
 | `--tilt X,Y` | Feed raw GBA tilt readings (12-bit, centred around `0x3a0`). |
 | `--gyro RATE` | Feed the GBA gyro angular-velocity count. |
@@ -83,7 +83,7 @@ Miyu is an emulator with a Zig API and CLI; tables summarise coverage and the pr
 
 | Data | Interoperability |
 | --- | --- |
-| Save states | Miyu **v32** is a private `MIYU` format: it cannot load foreign `.ss*`/PNG states, other tools cannot load Miyu snapshots, and v32 rejects older Miyu snapshots. |
+| Save states | Miyu **v33** is a private `MIYU` format: it cannot load foreign `.ss*`/PNG states, other tools cannot load Miyu snapshots, and v33 rejects older Miyu snapshots. |
 | Battery saves | Raw SRAM/Flash/EEPROM saves are byte-compatible at standard sizes. **RTC saves use one Miyu layout:** raw battery bytes + standard trailer (GBA 16 B; GB MBC3 48 B). Saves using that trailer interoperate; legacy Miyu 24 B `RTC1` / 20 B `MB1` trailers are no longer read or written. HuC3/TAMA5 136/40 B layouts unchanged (timestamp semantics unverified). |
 | Save exchange | SPS and GSV only (GBA battery bytes, no RTC/CPU state). **XPS is not supported**; `.xps` export names are written as SPS. |
 | Cheat files | `.cheats` text, libretro `.cht`, EZ Flash CHT via `--cheats`/`CheatFiles`. No GB cheat files, execution hooks or GBK name conversion. |
@@ -93,7 +93,7 @@ Miyu is an emulator with a Zig API and CLI; tables summarise coverage and the pr
 | e-Reader | Raw pre-decoded card dumps (eight sizes, `--card`) plus `Core.queueEreaderCard` and rectified luminance-image photo scanning (`Core.queueEreaderScan`/`EReaderScan`); no PNG decoder. |
 | GBX | GBX v1.0 metadata footer reader: maps the four-byte mapper id (ROM/MBC1/2/3/5/7, MB1M, MMM1, CAMR, HUC1/3, TAM5), battery/rumble/timer flags, big-endian ROM/RAM sizes and mapper variables; the CLI strips the footer and applies mapper/width overrides when no explicit `--mapper`/config override wins. No GBX writer; unknown mapper ids fall back to header detection. |
 
-**Compatibility policy:** Miyu-native: `MIYU` v32 snapshots, `MSL1` slots, `MYM1` input movies. Shared/standard: raw battery saves, standard 16/48-byte RTC trailer, `.cheats`/`.cht`/EZ Flash CHT, override INI, Lua subset. Not supported: foreign savestates/PNG states/extdata, `.mvl` logs, foreign frontend/Qt config, full typed object model. Mid-line raster is not modelled (HBlank composition); wireless/RFU has no transport.
+**Compatibility policy:** Miyu-native: `MIYU` v33 snapshots, `MSL1` slots, `MYM1` input movies. Shared/standard: raw battery saves, standard 16/48-byte RTC trailer, `.cheats`/`.cht`/EZ Flash CHT, override INI, Lua subset. Not supported: foreign savestates/PNG states/extdata, `.mvl` logs, foreign frontend/Qt config, full typed object model. Mid-line raster is not modelled (HBlank composition); wireless/RFU has no transport.
 
 [Architecture](docs/architecture.md) · [Verification and formats](docs/verification.md) · [Roadmap](docs/roadmap.md) · [Performance](docs/performance.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
 

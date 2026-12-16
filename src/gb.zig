@@ -56,6 +56,9 @@ pub const HardwareModel = enum {
     }
 };
 
+/// MBC6 flash command state (8-bit software data protection sequence).
+pub const FlashState = enum { idle, unlock1, unlock2, program, erase };
+
 const Mapper = enum { plain, mbc1, mbc2, mbc3, mbc5, huc1, mbc7, camera, mbc1m, mmm01, mbc6, m161, huc3, tama5, unlicensed, mbc3_rtc, mbc5_rumble };
 
 /// Game Boy cartridge mapper override, set via `[gb.override.<crc>] mbc = ...`
@@ -229,6 +232,9 @@ sram: [0x20000]u8 = @splat(0xff),
 flash: ?*[maps.flash_size]u8 = null,
 /// Host-local SGB S-APU PCM oscillator phase; transient, excluded from snapshots.
 sgb_phase: u32 = 0,
+/// MBC6 flash programming state machine and target byte offset.
+flash_state: FlashState = .idle,
+flash_target: usize = 0,
 /// 32 KiB work RAM in eight 4 KiB banks; SVBK selects the D000-DFFF bank
 /// (0 maps bank 1).
 wram: [0x8000]u8 = @splat(0),
@@ -464,22 +470,41 @@ pub noinline fn initWithModesIntoMbc(self: *Self, rom: []const u8, cgb_hw: bool,
     }
 }
 
+test "MBC6 flash programs a byte and erases a 4 KiB sector" {
+    var rom: [0x8000]u8 = @splat(0xff);
+    rom[0x147] = 0x20;
+    var flash: [maps.flash_size]u8 = @splat(0xff);
+    var gb = try Self.initWithModesMbc(&rom, false, false, false, false, null, .mbc6);
+    gb.flash = &flash;
+    gb.write(0x2800, 0x08); // select external flash on half 0
+    gb.write(0x4aaa, 0xaa);
+    gb.write(0x4555, 0x55);
+    gb.write(0x4aaa, 0xa0);
+    gb.write(0x4000, 0xfe);
+    try std.testing.expectEqual(@as(u8, 0xfe), flash[0x4000]);
+    gb.write(0x4aaa, 0xaa);
+    gb.write(0x4555, 0x55);
+    gb.write(0x4aaa, 0x30);
+    try std.testing.expectEqual(@as(u8, 0xff), flash[0x4000]);
+    try std.testing.expectEqual(@as(u8, 0xff), flash[0x4fff]);
+}
+
 /// Returns the MBC6 external flash size in bytes, or zero for other mappers.
 pub fn flashSize(self: *const Self) usize {
     return if (self.mapper == .mbc6) maps.flash_size else 0;
 }
 
-/// Serialises the cart clock into caller-owned `out` (needs `clockSize()` bytes).
-/// `now` (Unix seconds) is stored for the next load. MBC3 writes a 48-byte
+/// Serialise the cart clock into caller-owned `out` (`clockSize()` bytes).
+/// `now` (Unix seconds) is stored for next load. MBC3 writes a 48-byte
 /// trailer; HuC3/TAMA5 keep their 40/136-byte packed images.
 pub fn writeClock(self: *const Self, out: []u8, now: i64) void {
     if (self.mapper == .huc3 or self.mapper == .tama5) return self.clock_mapper.save(out, now);
     self.rtc.save(out, now);
 }
 
-/// Restores a `writeClock` image, advancing the RTC by seconds since the stored
-/// timestamp. Only the 48-byte MBC3 trailer is accepted; HuC3/TAMA5 keep exact
-/// sizes. Errors `InvalidClock` on bad length/register.
+/// Restore a `writeClock` image, advancing the RTC by seconds since the
+/// stored timestamp. Only the 48-byte MBC3 trailer is accepted; HuC3/TAMA5
+/// keep exact sizes. Errors `InvalidClock` on bad length/register.
 pub fn loadClock(self: *Self, data: []const u8, now: i64) !void {
     if (self.mapper == .huc3 or self.mapper == .tama5) {
         if (data.len != self.clock_mapper.saveSize() or !self.clock_mapper.load(data, now)) return error.InvalidClock;
@@ -507,6 +532,46 @@ pub fn hasClock(self: *const Self) bool {
 // MBC30 extends the MBC3 bank registers for cartridges above 2 MiB / 32 KiB.
 fn extended(self: *const Self) bool {
     return self.rom.len > 0x200000 or self.ram_size > 0x8000;
+}
+
+fn flashWrite(self: *Self, addr: u16, v: u8) void {
+    const flash = self.flash orelse return;
+    const half: usize = (addr >> 13) & 1;
+    const off: usize = addr & 0x1fff;
+    const index = (@as(usize, self.banks.rom[half]) * 0x2000 + off) % flash.len;
+    switch (self.flash_state) {
+        .idle => if (off == 0x0aaa and v == 0xaa) {
+            self.flash_state = .unlock1;
+        } else if (off == 0x0aaa and v == 0xf0) {
+            self.flash_state = .idle;
+        },
+        .unlock1 => {
+            self.flash_state = if (off == 0x0555 and v == 0x55) .unlock2 else .idle;
+        },
+        .unlock2 => {
+            self.flash_target = index;
+            if (v == 0x30) {
+                const start = index & ~@as(usize, 0xfff);
+                @memset(flash[start..][0..0x1000], 0xff);
+                self.flash_state = .idle;
+            } else self.flash_state = switch (v) {
+                0xa0 => .program,
+                0x80 => .erase,
+                else => .idle,
+            };
+        },
+        .program => {
+            flash[index] &= v; // programming targets the data write address
+            self.flash_state = .idle;
+        },
+        .erase => {
+            if (v == 0x30) {
+                const start = self.flash_target & ~@as(usize, 0xfff);
+                @memset(flash[start..][0..0x1000], 0xff);
+            } else if (v == 0x10) @memset(flash, 0xff);
+            self.flash_state = .idle;
+        },
+    }
 }
 
 fn select(self: *Self, addr: u16, v: u8) void {
@@ -782,9 +847,9 @@ fn readMappedAt(self: *Self, addr: u16, pc: ?u16) u8 {
     };
 }
 
-/// Drops a CGB-capable machine to DMG mode after the boot ROM unmaps without
-/// requesting CGB mode: convert BG palette 0 plus OBJ palettes 0/1 to the DMG
-/// shade set, clear CGB mode/hardware flags and drop any double-speed state.
+/// Drop a CGB-capable machine to DMG mode after the boot ROM unmaps without
+/// requesting CGB mode: convert BG palette 0 and OBJ palettes 0/1 to the DMG
+/// shade set, clear CGB mode/hardware flags, and drop any double-speed state.
 fn disableCgbMode(self: *Self) void {
     self.video.disableCgb();
     self.cgb_hw = false;
@@ -815,7 +880,9 @@ pub fn write(self: *Self, addr: u16, v: u8) void {
         self.unlicensed.write(self.sram[0..self.ram_size], addr, v);
     const reg = &self.io[addr & 255];
     switch (addr) {
-        0...0x7fff => self.select(addr, v),
+        0...0x7fff => {
+            if (self.mapper == .mbc6 and addr >= 0x4000 and self.banks.flash[(addr >> 13) & 1]) self.flashWrite(addr, v) else self.select(addr, v);
+        },
         0x8000...0x9fff, 0xfe00...0xfe9f, 0xff40...0xff45, 0xff47...0xff4b, 0xff4f, 0xff68...0xff6b => {
             self.video.write(addr, v);
             if (addr == 0xff40 or addr == 0xff41 or addr == 0xff45) self.io[15] |= self.video.tick(0);

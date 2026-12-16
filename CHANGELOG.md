@@ -6,6 +6,7 @@ Changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ### Added
 
+- Implement MBC6 flash writes: window-relative unlock sequence (0x0AAA/0x0555), 0xA0 byte programming (AND into external flash), 0x30 4 KiB sector erase and 0x10 whole-chip erase, gated by the selected flash half. Flash command state/target offset persist in snapshot v33. Adds program and erase test.
 - Add minimal S-APU PCM mixing: the GB bus derives a square-wave sample from the existing SOUND envelope (`gain`, pitch/volume, mute) into `Audio.sgb_mix` before the GB high-pass filters; both stereo channels receive it, GBA path is unchanged. Phase/mix fields are transient (excluded from snapshots). Adds mixer injection and tick tests.
 - Implement SGB per-scanline transfer capture: `Sgb.noteScanline` freezes each visible row into `captured_lines` with a per-row `captured_mask` while the second post-command frame renders (PPU hook when a line reaches x=160); `captureTransfer` prefers captured rows and keeps the legacy `screen_indices` fallback for directly-driven tests. Snapshot v32 persists the new buffers. Adds a per-row freeze test.
 - Add HuC3 buzzer observability: `ClockMapper.buzzerTone()`/`Core.huc3BuzzerTone()` return the selected tone (0..3) while the speaker-enable nibble is 1 and null otherwise, without adding snapshot fields. Adds nibble/tone tests.
