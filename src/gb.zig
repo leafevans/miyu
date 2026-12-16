@@ -251,6 +251,9 @@ serial: Serial = .{},
 dma: Dma = .{},
 /// CGB half-dot remainder carried between ticks at double speed.
 half_dot: u1 = 0,
+/// Audio frame edge fell in the unclocked half-dot left over from the previous
+/// double-speed tick; it fires at the start of the next dot advance.
+audio_edge_pending: bool = false,
 /// Remaining steps of the CGB speed-switch settling period entered via STOP.
 switch_wait: u16 = 0,
 /// STOP mode; cleared when a selected joypad line falls.
@@ -990,9 +993,9 @@ pub fn speed(self: *const Self) u1 {
     return @intCast(self.io[0x4d] >> 7);
 }
 
-/// Advance in one batch only when VBlank is the sole possible wake event.
-/// Return 0 if another source could fire within `budget`; else the skipped
-/// base-clock dots, which the caller adds to its cycle count.
+/// Batch-advance only when VBlank is the sole possible wake source.
+/// Returns 0 if another source could fire within `budget`; else the skipped
+/// base-clock dots (caller adds them to its cycle count).
 pub fn idleFrame(self: *Self, budget: u64) u8 {
     // IE bit 1 only enables the STAT source; it can't wake the CPU unless
     // STAT also enables one (bits 6..3). Ignore the stale IE bit so a
@@ -1036,23 +1039,22 @@ pub fn step(self: *Self, cpu: *Cpu) !u8 {
     return cycles >> shift;
 }
 
-/// Advances timer, serial, DMA and PPU by `cycles` CPU T-cycles. At CGB double
-/// speed the dot count advances half as fast, with the remainder in `half_dot`.
+/// Advances timer, serial, DMA and PPU by `cycles` CPU T-cycles. At CGB
+/// double speed the dot count advances half as fast; remainder in `half_dot`.
 pub fn tick(self: *Self, cycles: u8) void {
-    // Split the bus advance at the next DIV falling edge. Without the split the
-    // timer processed the whole instruction before the audio/PPU edge callback,
-    // so a reload landing on that edge was observed out of order. Each segment
-    // is <= one instruction and at most one edge exists per segment (the
-    // shortest DIV period is 8192 T-cycles).
+    // Split the bus advance at the next DIV falling edge. Without it, the
+    // timer ran the whole instruction before the audio/PPU edge callback,
+    // so a reload on that edge was seen out of order. Each segment is <= one
+    // instruction with at most one edge (shortest DIV period is 8192 T-cycles).
     var remaining: u8 = cycles;
     var old_div = self.timer.divider;
     while (remaining != 0) {
         const speed_bit = self.speed();
         const period: u16 = @as(u16, 0x2000) << speed_bit;
         const to_edge: u16 = period - (self.timer.divider & (period - 1));
-        // Also end a segment exactly when an active serial transfer completes,
-        // so its IF bit is raised between segments rather than after a whole
-        // instruction's PPU/audio advance.
+        // End a segment right when an active serial transfer completes, so its
+        // IF bit is raised between segments, not after a full instruction's
+        // PPU/audio advance.
         const to_serial: u16 = if (self.serial.remaining != 0) self.serial.remaining else 0xffff;
         const part: u8 = @intCast(@min(@as(u16, remaining), @min(to_edge, to_serial)));
         const total = @as(u16, part) + self.half_dot;
@@ -1083,7 +1085,16 @@ fn tickBase(self: *Self, dots: u8, old_div: u16, advance: u16) void {
     const speed_bit = self.speed();
     const period: u16 = @as(u16, 0x2000) << speed_bit;
     const total_units: u32 = @as(u32, dots) * 2;
-    if (advance != 0 and (old_div & (period - 1)) + advance >= period) {
+    if (self.audio_edge_pending) {
+        // The edge was reached after the previous tick's last whole dot. Consume
+        // the carried half-dot first, fire the frame edge, then clock the rest.
+        if (total_units >= 1) {
+            self.audio.tickUnitsGb(1);
+            self.audio.frameEdge();
+            self.audio.tickUnitsGb(@intCast(total_units - 1));
+            self.audio_edge_pending = false;
+        }
+    } else if (advance != 0 and (old_div & (period - 1)) + advance >= period) {
         const distance: u32 = @as(u32, period) - @as(u32, old_div & (period - 1));
         const edge_units: u32 = distance * (@as(u32, 2) >> speed_bit);
         if (edge_units <= total_units) {
@@ -1091,8 +1102,10 @@ fn tickBase(self: *Self, dots: u8, old_div: u16, advance: u16) void {
             self.audio.frameEdge();
             self.audio.tickUnitsGb(@intCast(total_units - edge_units));
         } else {
+            // Double speed with an odd DIV distance: the edge falls in the half
+            // dot that is not yet a PPU dot. Do not fire early; carry it over.
             self.audio.tickUnitsGb(@intCast(total_units));
-            self.audio.frameEdge();
+            self.audio_edge_pending = true;
         }
     } else self.audio.tickUnitsGb(@intCast(total_units));
     self.tickClock(dots);
@@ -1106,6 +1119,18 @@ fn tickBase(self: *Self, dots: u8, old_div: u16, advance: u16) void {
 /// Advances the real-time clock (MBC3 RTC or the HuC3/TAMA5 clock mapper).
 fn tickClock(self: *Self, cycles: u8) void {
     self.rtc.tick(self, cycles);
+}
+
+test "double-speed audio frame edge in an odd half-dot is deferred to next dot" {
+    var rom: [0x8000]u8 = @splat(0);
+    var gb = try Self.init(&rom, false);
+    gb.io[0x4d] |= 0x80; // double speed
+    gb.timer.divider = 0x3ffd; // next audio edge is an odd 3 T-cycles away
+    gb.tick(3);
+    try std.testing.expect(gb.audio_edge_pending);
+    try std.testing.expectEqual(@as(u1, 1), gb.half_dot);
+    gb.tick(1);
+    try std.testing.expect(!gb.audio_edge_pending);
 }
 
 test {
