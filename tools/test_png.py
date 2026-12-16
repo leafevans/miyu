@@ -105,6 +105,7 @@ def decode_png(data):
             rgb += bytes((value, value, value))
         return width, height, "rgb", bytes(rgb)
     if color_type == 3:
+        assert palette is not None, "palette PNG missing PLTE"
         rgb = bytearray()
         for index in pixels:
             rgb += bytes(palette[index])
