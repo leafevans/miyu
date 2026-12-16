@@ -439,13 +439,21 @@ pub const Core = union(enum) {
                     const period: u64 = 456 * 154;
                     const start = m.cycles;
                     const left = period - start % period;
-                    while (m.cycles -% start < left) _ = try self.step();
+                    while (m.cycles -% start < left) {
+                        // Invoke the hook directly on the local machine instead of
+                        // paying another Core union dispatch per instruction.
+                        if (m.step_hook) |hook| hook.callback(hook.context, self);
+                        _ = try m.step();
+                    }
                 },
                 .gba => |*m| {
                     const period: u64 = 1232 * 228;
                     const start = m.cycles;
                     const left = period - start % period;
-                    while (m.cycles -% start < left) _ = try self.step();
+                    while (m.cycles -% start < left) {
+                        if (m.step_hook) |hook| hook.callback(hook.context, self);
+                        _ = try m.step();
+                    }
                 },
             },
         }

@@ -6,6 +6,7 @@ Changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ### Added
 
+- Micro-optimize hooked `Core.runFrame`: once the union branch is selected, call the step hook and `m.step()` directly on the local GB/GBA machine instead of redispatching through `Core.step()` on every instruction. Semantics stay per-instruction; batching/idle skipping remains disabled while a hook is installed. Full suite passes.
 - Add regression test that a hooked `Core.runFrame` really visits each instruction (thousands of hook calls per frame) and that a hook can write guest memory when the PC matches; complements the step-level hook tests.
 - Support multiple distinct PC hook ranges when merging enabled sets: primary `hook_pc/hook_end` plus up to seven `extra_hooks` (total eight; overflow returns `TooManyHooks`), and `CheatHook` checks every range before applying. Adds multi-set merge test.
 - Extend cheat PC hooks with optional inclusive ranges (`!hook START-END`, `hook_pc` + `hook_end`), libretro `.cht` `cheatN_hook = START[-END]` support, and range matching in `CheatHook`; invalid reversed ranges fail `InvalidConfigValue`. Adds range, libretro and invalid-range tests.

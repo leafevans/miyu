@@ -34,7 +34,7 @@ This page records what Miyu has built and what remains, ordered as a sequence of
 **Latest gate state (snapshot v35):** current `zig build`, full `zig build test`, `zig fmt --check src`, `tools/test_save.py` and `tools/test_battery.py` pass after the GB/SGB/cheat/sidecar work. ReleaseFast benchmarks were refreshed in `docs/performance.md` (single-run shared-host anchors). Update exact per-binary test counts when capturing a formal release; earlier counts in this document are historical.
 
 **Current remaining queue (updated 2026-12-16):**
-1. Hook-active performance optimization: installed PC hooks currently bypass GB/GBA batching and idle skipping to preserve per-instruction visibility; measure and optimize without changing trigger semantics. CLI end-to-end hook fixtures remain useful coverage.
+1. Hook-active performance optimization: installed PC hooks currently bypass GB/GBA batching and idle skipping to preserve per-instruction visibility. Hooked `runFrame` now invokes the callback and local machine step directly (no extra Core union dispatch per instruction); remaining work is benchmarked batching/idle-safe optimization without changing trigger semantics. CLI end-to-end hook fixtures remain useful coverage.
 2. Full SPC700/DSP-level S-APU program execution: current implementation is a deterministic two-voice envelope + uploaded-image wavetable synth, not a complete CPU/DSP instruction interpreter.
 3. Optional surface work: hook-list ergonomics beyond eight ranges, logger/CLI flags, archives/frontends (see lower sections).
 
