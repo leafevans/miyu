@@ -31,8 +31,8 @@ The CLI has **31 options**:
 | `--export-save FILE` | Export GBA battery bytes as SPS/GSV; `.xps` names write SPS (no XPS codec). |
 | `--input FRAME:KEYS,...` | Scripted keys: comma-separated `frame:hexmask` (`setKeys` order), held until the next event. |
 | `--save FILE` | Load battery data; atomically replace it on normal exit. |
-| `--state-in FILE` | Resume a trusted v36 snapshot. |
-| `--state-out FILE` | Save a v36 snapshot on exit. |
+| `--state-in FILE` | Resume a trusted v37 snapshot. |
+| `--state-out FILE` | Save a v37 snapshot on exit. |
 | `--save-kind TYPE` | Force GBA save: `none`, `sram`, `sram64`, `flash64`, `flash128`, `eeprom512`, `eeprom8k` or `auto`. |
 | `--rtc-time UNIX` | Seed a fresh GBA RTC and use it as save/load host clock (default: wall clock). |
 | `--tilt X,Y` | Raw GBA tilt readings (12-bit, centre `0x3a0`). |
@@ -84,14 +84,14 @@ Sidecars load when the matching flag is absent: same-stem `.ips`/`.ups`/`.bps`, 
 | Cheats | `.cheats`, libretro `.cht`, EZ Flash CHT; GBA/GB code families (GameShark, CodeBreaker, Action Replay, PARv3, Game Genie, raw `addr:value`) with conditionals, pointers, fills, PARv3 static IO writes, static ROM patches, native PC-hit hooks and sidecar autoload. Runtime-only conditional bodies are skipped. |
 | Search, rewind, slots, input movies | Search/rewind/slots are library-only; `--input` movies; search lacks strings/guess/alignment/blocks; rewind included; 10 in-memory `MSL1` slots. |
 | Logging / config | No logger; INI keys above; CLI lacks `--debug`, `--log-level`, `--frameskip`, `--version`. |
-| Link / transport | Local GB/GBC and GBA link, UART/JoyBus hooks, Battle Chip Gate and Game Boy Player; no GameCube JoyBus TCP; instruction-granular GB link; fixed ports. |
+| Link / transport | Local GB/GBC and GBA link, UART/JoyBus hooks, Battle Chip Gate and Game Boy Player; no GameCube JoyBus TCP; bit-level GB serial link with a deterministic clock owner; fixed ports. |
 | Integration API | Zig + CLI only; no C ABI, standard frontend core adapter or Python bindings; no event callbacks/AV stream or memory/register/layer/channel enumeration. |
 
 ### Format and interoperability boundaries
 
 | Data | Interoperability |
 | --- | --- |
-| Save states | Miyu **v36** private `MIYU` format; no foreign `.ss*`/PNG states or reverse import; v36 rejects older Miyu snapshots; BLAKE3 checks integrity, not authenticity. |
+| Save states | Miyu **v37** private `MIYU` format; no foreign `.ss*`/PNG states or reverse import; v37 rejects older Miyu snapshots; BLAKE3 checks integrity, not authenticity. |
 | Battery saves | Raw SRAM/Flash/EEPROM byte-compatible at standard sizes. RTC saves are raw bytes plus the standard trailer (GBA 16 B; GB MBC3 48 B); HuC3/TAMA5 keep 136/40 B (timestamps unverified). Legacy `RTC1`/`MB1` trailers gone. |
 | Save exchange | SPS/GSV only; no XPS (`.xps` export writes SPS). |
 | Cheat files | `.cheats`, libretro `.cht`, EZ Flash CHT; GB forms auto-detect; GBK names convert; static patches, native PC-hit hooks, sidecar `.cheats`. |
@@ -100,6 +100,6 @@ Sidecars load when the matching flag is absent: same-stem `.ips`/`.ups`/`.bps`, 
 | e-Reader | Raw cards (`--card`, eight sizes), `queueEreaderCard`, luminance `queueEreaderScan`/`EReaderScan`; no PNG decoder. |
 | GBX | v1.0 footer reader (mapper id, flags, big-endian ROM/RAM sizes, mapper variables); CLI strips and applies overrides; no writer; unknown ids fall back. |
 
-**Policy:** Miyu-native: `MIYU` v36, `MSL1`, `MYM1`. Shared: raw battery saves, 16/48-byte RTC trailers, `.cheats`/`.cht`/EZ Flash CHT, override INI, Lua subset. Everything else listed as unsupported above is out of scope. Mid-line raster is not modelled; wireless/RFU has no transport.
+**Policy:** Miyu-native: `MIYU` v37, `MSL1`, `MYM1`. Shared: raw battery saves, 16/48-byte RTC trailers, `.cheats`/`.cht`/EZ Flash CHT, override INI, Lua subset. Everything else listed as unsupported above is out of scope. Mid-line raster is not modelled; wireless/RFU has no transport.
 
 [Architecture](docs/architecture.md) · [Verification and formats](docs/verification.md) · [Roadmap](docs/roadmap.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Notices](THIRD_PARTY_NOTICES.md) · [MPL-2.0](LICENSE)

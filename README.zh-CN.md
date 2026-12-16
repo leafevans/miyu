@@ -31,8 +31,8 @@ CLI 共 **31 个选项**：
 | `--export-save FILE` | 导出 GBA 电池字节为 SPS/GSV；`.xps` 名称按 SPS 写出（无 XPS 编解码）。 |
 | `--input FRAME:KEYS,...` | 脚本化按键：逗号分隔的 `frame:hexmask`，保持到下一事件。 |
 | `--save FILE` | 载入电池数据，正常退出时原子替换。 |
-| `--state-in FILE` | 恢复可信的 v36 快照。 |
-| `--state-out FILE` | 退出时保存 v36 快照。 |
+| `--state-in FILE` | 恢复可信的 v37 快照。 |
+| `--state-out FILE` | 退出时保存 v37 快照。 |
 | `--save-kind TYPE` | 强制 GBA 存档：`none`、`sram`、`sram64`、`flash64`、`flash128`、`eeprom512`、`eeprom8k` 或 `auto`。 |
 | `--rtc-time UNIX` | 初始化全新 GBA RTC 并作为存档读写宿主时钟（默认宿主墙钟）。 |
 | `--tilt X,Y` | GBA 倾斜原始读数（12 位，中心 `0x3a0`）。 |
@@ -84,14 +84,14 @@ CLI 共 **31 个选项**：
 | 作弊码 | `.cheats`、libretro `.cht`、EZ Flash CHT；GBA/GB 代码家族（GameShark、CodeBreaker、Action Replay、PARv3、Game Genie、原始 `addr:value`），含条件、指针、填充、PARv3 静态 IO 写入、静态 ROM 补丁、原生 PC 命中钩子与 sidecar 自动加载；运行时条件体保守跳过。 |
 | 搜索、回退、槽、输入影片 | 搜索/回退/槽仅库内；`--input` 提供影片；搜索缺字符串/guess/对齐/块；含回退；10 个内存 `MSL1` 槽。 |
 | 日志 / 配置 | 无日志器；INI 键见上；CLI 缺 `--debug`、`--log-level`、`--frameskip`、`--version`。 |
-| 联机 / 传输 | 本地 GB/GBC 与 GBA 联机、UART/JoyBus 钩子、Battle Chip Gate 与 Game Boy Player；无 GameCube JoyBus TCP；GB 联机为指令粒度；端口固定。 |
+| 联机 / 传输 | 本地 GB/GBC 与 GBA 联机、UART/JoyBus 钩子、Battle Chip Gate 与 Game Boy Player；无 GameCube JoyBus TCP；GB 串行为逐位联机并确定性选举时钟主端；端口固定。 |
 | 集成接口 | 仅 Zig + CLI；无 C ABI、标准前端核心适配层或 Python 绑定；无事件回调/AV stream 或内存/寄存器/图层/通道枚举。 |
 
 ### 格式与互操作边界
 
 | 数据 | 互操作性 |
 | --- | --- |
-| 即时存档 | Miyu **v36** 私有 `MIYU` 格式；不能载入外部 `.ss*`/PNG 状态，也不能反向导入；v36 拒绝更早的 Miyu 快照；BLAKE3 校验完整性而非真实性。 |
+| 即时存档 | Miyu **v37** 私有 `MIYU` 格式；不能载入外部 `.ss*`/PNG 状态，也不能反向导入；v37 拒绝更早的 Miyu 快照；BLAKE3 校验完整性而非真实性。 |
 | 电池存档 | 原始 SRAM/Flash/EEPROM 在标准大小下字节兼容。RTC 存档为原始字节加标准尾数据（GBA 16 B；GB MBC3 48 B）；HuC3/TAMA5 保持 136/40 B（时间戳语义未验证）。旧 `RTC1`/`MB1` 尾数据已不支持。 |
 | 存档交换 | 仅 SPS/GSV；无 XPS（`.xps` 导出按 SPS 写出）。 |
 | 作弊码文件 | `.cheats`、libretro `.cht`、EZ Flash CHT；GB 格式自动识别；GBK 名称转换；静态补丁、原生 PC 命中钩子、sidecar `.cheats`。 |
@@ -100,6 +100,6 @@ CLI 共 **31 个选项**：
 | e-Reader | 原始卡（`--card`，8 种大小）、`queueEreaderCard`、亮度扫描 `queueEreaderScan`/`EReaderScan`；无 PNG 解码器。 |
 | GBX | v1.0 尾数据读取（mapper id、标志、大端 ROM/RAM 大小、mapper 变量）；CLI 去尾并应用覆盖；无写入器；未知 id 回退卡带头检测。 |
 
-**策略：** Miyu 原生：`MIYU` v36、`MSL1`、`MYM1`。共享：原始电池存档、16/48 字节 RTC 尾数据、`.cheats`/`.cht`/EZ Flash CHT、override INI、Lua 子集。未列出的不支持项视为范围外；行中光栅未建模；无线/RFU 无传输。
+**策略：** Miyu 原生：`MIYU` v37、`MSL1`、`MYM1`。共享：原始电池存档、16/48 字节 RTC 尾数据、`.cheats`/`.cht`/EZ Flash CHT、override INI、Lua 子集。未列出的不支持项视为范围外；行中光栅未建模；无线/RFU 无传输。
 
 [架构](docs/architecture.md) · [验证与格式](docs/verification.md) · [路线图](docs/roadmap.md) · [更新日志](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md) · [第三方声明](THIRD_PARTY_NOTICES.md) · [MPL-2.0](LICENSE)

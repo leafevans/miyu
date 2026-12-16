@@ -52,11 +52,13 @@ fn runGameBoy(m: *miyu.GameBoy, suite: Suite, limit: u32, result: *Result) !void
         while (m.cycles < @as(u64, result.frames) * 70224) {
             const pc = m.cpu.pc;
             const transferring = m.bus.serial.remaining != 0;
-            const byte = m.bus.io[1];
             _ = try m.step();
+            // SB shifts during transfer; the completed outgoing byte is kept
+            // in `serial.outgoing` for the inspectors below.
+            const byte = m.bus.serial.outgoing;
             const completed = transferring and m.bus.serial.remaining == 0 and m.bus.io[1] == 0xff;
             if (suite == .mooneye) {
-                // Earlier Mooneye failures send six $42 bytes without setting BC/DE/HL.
+                // Early Mooneye failures send six $42 bytes without setting BC/DE/HL.
                 if (completed) {
                     failure_bytes = if (byte == 0x42) failure_bytes + 1 else 0;
                     if (failure_bytes == 6) return result.finish(.fail, "Mooneye serial failure");

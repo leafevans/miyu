@@ -1058,23 +1058,22 @@ pub fn step(self: *Self, cpu: *Cpu) !u8 {
     return cycles >> shift;
 }
 
-/// Advances timer, serial, DMA and PPU by `cycles` CPU T-cycles. At CGB
-/// double speed the dot count advances half as fast; remainder in `half_dot`.
+/// Advances timer, serial, DMA and PPU by `cycles` T-cycles. At CGB double
+/// speed dots advance half as fast; remainder is kept in `half_dot`.
 pub fn tick(self: *Self, cycles: u8) void {
-    // Split the bus advance at the next DIV falling edge. Without it, the
-    // timer ran the whole instruction before the audio/PPU edge callback,
-    // so a reload on that edge was seen out of order. Each segment is <= one
-    // instruction with at most one edge (shortest DIV period is 8192 T-cycles).
+    // Split the advance at the next DIV falling edge. Otherwise the timer ran
+    // the whole instruction before the audio/PPU edge callback, so a reload on
+    // that edge was seen out of order. Each segment is <= one instruction with
+    // at most one edge (shortest DIV period is 8192 T-cycles).
     var remaining: u8 = cycles;
     var old_div = self.timer.divider;
     while (remaining != 0) {
         const speed_bit = self.speed();
         const period: u16 = @as(u16, 0x2000) << speed_bit;
         const to_edge: u16 = period - (self.timer.divider & (period - 1));
-        // End a segment right when an active serial transfer completes, so its
-        // IF bit is raised between segments, not after a full instruction's
-        // PPU/audio advance.
-        const to_serial: u16 = if (self.serial.remaining != 0) self.serial.remaining else 0xffff;
+        // Also end a segment when an active serial transfer completes, so its
+        // IF bit is raised between segments, not after a full instruction.
+        const to_serial: u16 = self.serial.nextEvent();
         const part: u8 = @intCast(@min(@as(u16, remaining), @min(to_edge, to_serial)));
         const total = @as(u16, part) + self.half_dot;
         const dots: u8 = @intCast(total >> speed_bit);
@@ -1105,8 +1104,8 @@ fn tickBase(self: *Self, dots: u8, old_div: u16, advance: u16) void {
     const period: u16 = @as(u16, 0x2000) << speed_bit;
     const total_units: u32 = @as(u32, dots) * 2;
     if (self.audio_edge_pending) {
-        // The edge was reached after the previous tick's last whole dot. Consume
-        // the carried half-dot first, fire the frame edge, then clock the rest.
+        // Edge was reached after the previous tick's last whole dot. Consume
+        // the carried half-dot, fire the frame edge, then clock the rest.
         if (total_units >= 1) {
             self.audio.tickUnitsGb(1);
             self.audio.frameEdge();
@@ -1122,7 +1121,7 @@ fn tickBase(self: *Self, dots: u8, old_div: u16, advance: u16) void {
             self.audio.tickUnitsGb(@intCast(total_units - edge_units));
         } else {
             // Double speed with an odd DIV distance: the edge falls in the half
-            // dot that is not yet a PPU dot. Do not fire early; carry it over.
+            // dot not yet a PPU dot. Don't fire early; carry it over.
             self.audio.tickUnitsGb(@intCast(total_units));
             self.audio_edge_pending = true;
         }

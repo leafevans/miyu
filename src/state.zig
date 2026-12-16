@@ -11,6 +11,7 @@ const GBVideo = @import("gb/video.zig");
 const GbaSave = @import("gba/save.zig");
 const GbaIdle = @import("gba/idle.zig");
 const GbaSio = @import("gba/sio.zig");
+const GbSerial = @import("gb/serial.zig").Serial;
 const AgbPrint = @import("gba/cartridge/agbprint.zig");
 const GbaRtc = @import("gba/rtc.zig");
 
@@ -19,6 +20,7 @@ const GbaRtc = @import("gba/rtc.zig");
 // (not borrowed images). Bump `version` on any change to field order, width,
 // enum tag or meaning.
 //
+// v37: GB serial bit-level transfer state (bit timer, role, shift count).
 // v36: GBA EXWAITCNT words and the derived EWRAM wait-state setting.
 // v35: pending audio frame edge carried across double-speed half-dot ticks.
 // v34: HuC3 IR output/receiver state.
@@ -40,7 +42,7 @@ const GbaRtc = @import("gba/rtc.zig");
 // v18: optional GBA Game Boy Player SIO state.
 // v17: optional Battle Chip Gate state.
 // v16: SGB2 tag 5 + flag.
-const version = 36;
+const version = 37;
 const header = 71;
 const Digest = [32]u8;
 
@@ -126,6 +128,14 @@ pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void
                 m.bus.audio.noise_count > 4096 or
                 @as(i64, m.bus.audio.noise_sum) > 15 * @as(i64, m.bus.audio.noise_count) or
                 @as(i64, m.bus.audio.noise_sum) < -15 * @as(i64, m.bus.audio.noise_count)) return error.InvalidState;
+            const serial = &m.bus.serial;
+            if (serial.bits_left > 8) return error.InvalidState;
+            if (serial.role == .master) {
+                if (serial.bits_left == 0 or serial.remaining == 0 or serial.next_bit == 0 or
+                    serial.next_bit > serial.remaining or serial.period == 0) return error.InvalidState;
+            } else if (serial.role == .slave) {
+                if (serial.next_bit != 0) return error.InvalidState;
+            } else if (serial.remaining != 0 or serial.next_bit != 0 or serial.bits_left != 0) return error.InvalidState;
             const sg = &v.sgb;
             if (sg.enabled != orig_sgb_enabled or sg.render_mode > 3 or
                 sg.transfer_frames > 5 or sg.buffer_index > 7 or sg.bit < -1 or sg.bit > 129 or
@@ -296,6 +306,14 @@ fn fields(io: anytype, ptr: anytype) !void {
             } else for (ptr) |*item| try fields(io, item);
         },
         .@"struct" => |s| {
+            if (T == GbSerial) {
+                // The cable peer pointer is host wiring, not guest state.
+                inline for (s.field_names) |name| {
+                    if (comptime std.mem.eql(u8, name, "peer")) continue;
+                    try fields(io, &@field(ptr.*, name));
+                }
+                return;
+            }
             if (T == GbaSave) {
                 // `inferred`/`ambiguous` are host loading hints from the CLI,
                 // not guest state; the wire keeps the v30 save layout unchanged.

@@ -228,6 +228,115 @@ test "serial completion follows the internal clock phase" {
     try expect(bus.io[15] & 8 != 0 and bus.io[2] & 0x80 == 0 and bus.io[1] == 0xff);
 }
 
+test "serial shifts SB one bit at a time before completing" {
+    const rom: [0x8000]u8 = @splat(0);
+    var bus = try init(&rom, true);
+    bus.timer.divider = 12; // CGB fast phase 0: first edge in 16 T-cycles.
+    bus.write(0xff01, 0xa5);
+    bus.write(0xff02, 0x83);
+    try expect(bus.serial.remaining == 128 and bus.serial.nextEvent() == 16);
+    bus.tick(15);
+    try expect(bus.read(0xff01) == 0xa5);
+    try expect(bus.read(0xff0f) & 8 == 0 and bus.read(0xff02) & 0x80 != 0);
+    bus.tick(1);
+    try expect(bus.read(0xff01) == 0x4b);
+    try expect(bus.serial.bits_left == 7 and bus.serial.remaining == 112);
+    bus.tick(16);
+    try expect(bus.read(0xff01) == 0x97);
+    try expect(bus.serial.bits_left == 6 and bus.read(0xff0f) & 8 == 0);
+    bus.tick(6 * 16 - 1);
+    try expect(bus.read(0xff0f) & 8 == 0 and bus.read(0xff02) & 0x80 != 0);
+    bus.tick(1);
+    try expect(bus.read(0xff01) == 0xff);
+    try expect(bus.read(0xff02) & 0x80 == 0 and bus.read(0xff0f) & 8 != 0);
+}
+
+test "serial rewrite restarts, disable aborts and external clock waits" {
+    const rom: [0x8000]u8 = @splat(0);
+    var bus = try init(&rom, true);
+    bus.timer.divider = 12;
+    bus.write(0xff01, 0xf0);
+    bus.write(0xff02, 0x83);
+    bus.tick(32);
+    try expect(bus.read(0xff01) == 0xc3 and bus.serial.bits_left == 6);
+    // Rewriting SC with internal clock restarts all eight shifts (SB is kept).
+    bus.write(0xff02, 0x83);
+    try expect(bus.serial.bits_left == 8 and bus.read(0xff0f) & 8 == 0);
+    bus.tick(127);
+    try expect(bus.read(0xff0f) & 8 == 0 and bus.read(0xff02) & 0x80 != 0);
+    bus.tick(1);
+    try expect(bus.read(0xff01) == 0xff and bus.read(0xff02) & 0x80 == 0 and bus.read(0xff0f) & 8 != 0);
+    // Disabling SC aborts; the transfer never raises IF.
+    bus.write(0xff0f, 0);
+    bus.write(0xff01, 0x12);
+    bus.write(0xff02, 0x83);
+    bus.tick(32);
+    try expect(bus.read(0xff01) == 0x4b);
+    bus.write(0xff02, 0x00);
+    try expect(bus.serial.role == .idle and bus.serial.remaining == 0);
+    bus.tick(200);
+    try expect(bus.read(0xff01) == 0x4b and bus.read(0xff0f) & 8 == 0);
+    // External-clock enable waits without shifting; switching to external mid-transfer stops the clock.
+    bus.write(0xff02, 0x80);
+    for (0..4) |_| bus.tick(255);
+    bus.tick(4);
+    try expect(bus.read(0xff01) == 0x4b and bus.read(0xff02) & 0x80 != 0 and bus.read(0xff0f) & 8 == 0);
+    bus.write(0xff01, 0x55);
+    bus.write(0xff02, 0x83);
+    bus.tick(16);
+    try expect(bus.read(0xff01) == 0xab);
+    bus.write(0xff02, 0x80);
+    for (0..4) |_| bus.tick(255);
+    bus.tick(4);
+    try expect(bus.read(0xff01) == 0xab and bus.read(0xff02) & 0x80 != 0 and bus.read(0xff0f) & 8 == 0);
+}
+
+test "serial mid-transfer SB write changes the remaining outgoing bits" {
+    const rom: [0x8000]u8 = @splat(0);
+    var bus = try init(&rom, true);
+    bus.timer.divider = 12;
+    bus.write(0xff01, 0xff);
+    bus.write(0xff02, 0x83);
+    bus.tick(32);
+    try expect(bus.read(0xff01) == 0xff and bus.serial.bits_left == 6);
+    bus.write(0xff01, 0x00); // SB is the live shift register; next bits now send zeros.
+    bus.tick(16);
+    try expect(bus.read(0xff01) == 0x01);
+    bus.tick(5 * 16);
+    try expect(bus.read(0xff01) == 0x3f);
+    try expect(bus.read(0xff02) & 0x80 == 0 and bus.read(0xff0f) & 8 != 0);
+}
+
+test "serial period follows speed mode and CGB double speed" {
+    const rom: [0x8000]u8 = @splat(0);
+    var dmg = try init(&rom, false);
+    dmg.timer.divider = 508; // normal phase 0: first edge in 512 T-cycles.
+    dmg.write(0xff02, 0x81);
+    try expect(dmg.serial.remaining == 4096 and dmg.serial.nextEvent() == 512);
+    dmg.tick(255);
+    dmg.tick(255);
+    dmg.tick(1);
+    try expect(dmg.read(0xff0f) & 8 == 0 and dmg.serial.bits_left == 8 and dmg.read(0xff01) == 0);
+    dmg.tick(1);
+    try expect(dmg.read(0xff01) == 1 and dmg.serial.bits_left == 7 and dmg.read(0xff0f) & 8 == 0);
+    for (0..14) |_| dmg.tick(255);
+    dmg.tick(13);
+    try expect(dmg.read(0xff0f) & 8 == 0 and dmg.serial.bits_left == 1);
+    dmg.tick(1);
+    try expect(dmg.read(0xff01) == 0xff and dmg.read(0xff0f) & 8 != 0);
+    var cgb = try init(&rom, true);
+    cgb.io[0x4d] = 0x80; // CGB double speed halves peripheral wall rate.
+    cgb.timer.divider = 28; // fast double-speed period 32, phase 0.
+    cgb.write(0xff02, 0x83);
+    try expect(cgb.serial.remaining == 256 and cgb.serial.nextEvent() == 32);
+    cgb.tick(31);
+    try expect(cgb.read(0xff0f) & 8 == 0 and cgb.read(0xff01) == 0);
+    cgb.tick(1);
+    try expect(cgb.read(0xff01) == 1 and cgb.read(0xff0f) & 8 == 0);
+    cgb.tick(224);
+    try expect(cgb.read(0xff01) == 0xff and cgb.read(0xff0f) & 8 != 0);
+}
+
 test "TAC enable samples the falling edge in the write cycle" {
     const rom: [0x8000]u8 = @splat(0);
     var bus = try init(&rom, false);

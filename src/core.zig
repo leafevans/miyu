@@ -560,7 +560,7 @@ pub const Core = union(enum) {
     }
 
     /// Overwrites raw battery bytes from `data` (must be `batterySize()` bytes).
-    /// RTC/clock state left untouched; use `loadSave` for full image.
+    /// RTC/clock state is left untouched; use `loadSave` for a full image.
     pub fn writeBattery(self: *Core, data: []const u8) !void {
         if (data.len != self.batterySize()) return error.InvalidSaveSize;
         switch (self.*) {
@@ -574,18 +574,18 @@ pub const Core = union(enum) {
 
     /// Applies a battery image: raw battery, optionally + standard clock trailer
     /// (GBA 16 bytes, GB MBC3 48). HuC3/TAMA5 use exact 136/40-byte images. Any
-    /// other length, incl. retired legacy trailer lengths, is rejected with
+    /// other length (incl. retired legacy trailers) is rejected with
     /// `error.InvalidSaveSize`. A 512-byte EEPROM may carry the 7680-byte tail
-    /// of an 8 KiB save (upgrading type); legacy 512-byte MBC2 images repack
-    /// into the 256-byte packed format. `now` is Unix seconds; length/RTC
-    /// validation runs before RAM changes and EEPROM upgrade.
+    /// of an 8 KiB save (type upgrade); legacy 512-byte MBC2 images repack into
+    /// 256-byte packed format. `now` is Unix seconds; length/RTC validation
+    /// runs before RAM changes and EEPROM upgrade.
     pub fn loadSave(self: *Core, data: []const u8, now: i64) !void {
         switch (self.*) {
             .gb => |*m| {
                 const b = &m.bus;
                 const base = b.ram_size + b.flashSize();
-                // Legacy Miyu MBC2 images: 512 bytes, one nibble per byte;
-                // accept on load and repack into the 256-byte cart layout.
+                // Legacy Miyu MBC2: 512 bytes, one nibble per byte; accept and
+                // repack into the 256-byte cart layout.
                 if (b.mapper == .mbc2 and b.flashSize() == 0 and !b.hasClock() and base == 0x100 and data.len == 512) {
                     for (0..0x100) |i| b.sram[i] = (data[2 * i] & 0x0f) | ((data[2 * i + 1] & 0x0f) << 4);
                     return;
@@ -631,7 +631,7 @@ pub const Core = union(enum) {
 
     /// Resets to post-boot CPU/peripheral state, keeping ROM, battery,
     /// RTC/device state and attached serial accessories. `now` stamps RTC
-    /// battery trailers. Loaded firmware restarts from the boot entry.
+    /// battery trailers; loaded firmware restarts from the boot entry.
     pub fn reset(self: *Core, allocator: std.mem.Allocator, now: i64) !void {
         const save_size = self.saveSize();
         const save = try allocator.alloc(u8, save_size);
@@ -655,6 +655,7 @@ pub const Core = union(enum) {
         // reset keeps image, printer + accelerometer readings from host.
         const camera_image = m.bus.camera.image;
         const printer_enabled = m.bus.printer.enabled;
+        const serial_peer = m.bus.serial.peer;
         const mbc7_tilt_x = m.bus.mbc7.tilt_x;
         const mbc7_tilt_y = m.bus.mbc7.tilt_y;
         const mbc7_has_tilt = m.bus.mbc7.has_tilt;
@@ -667,6 +668,7 @@ pub const Core = union(enum) {
         m.bus.flash = flash;
         m.bus.camera.image = camera_image;
         m.bus.printer.enabled = printer_enabled;
+        m.bus.serial.peer = serial_peer;
         m.bus.mbc7.tilt_x = mbc7_tilt_x;
         m.bus.mbc7.tilt_y = mbc7_tilt_y;
         m.bus.mbc7.has_tilt = mbc7_has_tilt;

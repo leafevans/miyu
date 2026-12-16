@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Deterministic, instruction-interleaved local cable for the GB/GBC serial
-//! port and the GBA SIO. Both cores are borrowed and must be advanced only
-//! through this object until disconnecting; transfers complete at instruction
-//! granularity, not bit level.
+//! Deterministic local cable for the GB/GBC serial port and GBA SIO. Both cores
+//! are borrowed and must be advanced only via this object until disconnect. GB
+//! serial transfers shift both SB registers on the clock owner's bit edges; GBA
+//! transfers remain instruction-interleaved.
 const std = @import("std");
 const root = @import("../core.zig");
 const Core = root.Core;
 const Sio = @import("../gba/sio.zig");
 const Self = @This();
 const Multiplayer = @import("multiplayer.zig");
-/// Cable schedule shared with Multiplayer; the Core snapshots are saved
+/// Cable schedule shared with Multiplayer; Core snapshots are saved
 /// separately in port order.
 pub const State = Multiplayer.State;
 
@@ -31,7 +31,7 @@ pub fn saveState(self: *const Self) State {
 }
 
 /// Restores a schedule captured by saveState. Returns `error.InvalidLinkState`
-/// when the state was taken for a different port count or platform, or when its
+/// when the state was taken for a different port count or platform, or its
 /// clocks fall outside the tolerated window.
 pub fn loadState(self: *Self, state: State) !void {
     try state.validate(2, self.ports[0].* == .gba);
@@ -41,12 +41,30 @@ pub fn loadState(self: *Self, state: State) !void {
 }
 
 /// Borrows two distinct cores of the same platform. The first machine is player
-/// zero in GBA multiplayer mode. Returns `error.InvalidLinkPair` when the ports
+/// zero in GBA multiplayer mode. Returns `error.InvalidLinkPair` if the ports
 /// alias or mix GB/GBC with GBA.
 pub fn init(a: *Core, b: *Core) !Self {
     if (a == b or (a.* == .gb) != (b.* == .gb)) return error.InvalidLinkPair;
     var self: Self = .{ .ports = .{ a, b } };
-    if (a.* == .gba) self.syncPins();
+    switch (a.*) {
+        .gb => {
+            const sa = &a.gb.bus.serial;
+            const sb = &b.gb.bus.serial;
+            sa.peer = &b.gb.bus;
+            sb.peer = &a.gb.bus;
+            // Both ports already armed an internal-clock transfer before the
+            // cable was attached: port zero owns the clock; port one joins as
+            // the aligned slave.
+            if (sa.role == .master and sb.role == .master) {
+                sb.role = .slave;
+                sb.bits_left = sa.bits_left;
+                sb.outgoing = 0;
+                sb.next_bit = 0;
+                sb.remaining = sa.remaining;
+            }
+        },
+        .gba => self.syncPins(),
+    }
     return self;
 }
 
@@ -54,12 +72,23 @@ pub fn init(a: *Core, b: *Core) !Self {
 /// serial register reads resume; an internal-clock transfer may finish
 /// unconnected.
 pub fn disconnect(self: *Self) void {
-    if (self.ports[0].* == .gba) {
-        for (self.ports) |port| {
+    switch (self.ports[0].*) {
+        .gb => for (self.ports) |port| {
+            const s = &port.gb.bus.serial;
+            s.peer = null;
+            if (s.role != .master) {
+                s.role = .idle;
+                s.bits_left = 0;
+                s.outgoing = 0;
+                s.remaining = 0;
+                s.next_bit = 0;
+            }
+        },
+        .gba => for (self.ports) |port| {
             const s = &port.gba.bus.sio;
             s.linked = false;
             if (s.config & 0x30 == 0x20) s.control &= 3;
-        }
+        },
     }
     self.* = undefined;
 }
@@ -81,22 +110,10 @@ fn advance(self: *Self) !void {
     const b = self.ports[i ^ 1];
     switch (a.*) {
         .gb => {
-            const master = &a.gb.bus;
-            const peer = &b.gb.bus;
-            const remaining = master.serial.remaining;
-            const sent = master.io[1];
-            const speed: u1 = @intCast(master.io[0x4d] >> 7);
+            // Serial ports own the cable peer; the clock owner shifts both SB
+            // registers on each bit edge within its own bus tick.
             const dots = try a.step();
             self.elapsed[i] += dots;
-            // The internal clock already raised IF and shifted in open-bus ones.
-            if (remaining != 0 and remaining <= @as(u16, dots) << speed and master.serial.remaining == 0 and
-                master.io[2] & 0x81 == 1 and peer.io[2] & 0x81 == 0x80)
-            {
-                master.io[1] = peer.io[1];
-                peer.io[1] = sent;
-                peer.io[2] &= 0x7f;
-                peer.io[15] |= 8;
-            }
         },
         .gba => {
             self.syncPins();
@@ -208,6 +225,192 @@ test "local cable: GB and GBC exchange bytes in both clock directions" {
     try expect(a.gb.cycles, b.gb.cycles);
 }
 
+test "local cable: GB serial shifts both SB registers at each bit edge" {
+    const a = try allocator.create(Core);
+    defer allocator.destroy(a);
+    const b = try allocator.create(Core);
+    defer allocator.destroy(b);
+    const rom: [0x150]u8 = @splat(0);
+    a.* = try .init(.gb, &rom);
+    b.* = try .init(.gb, &rom);
+    a.gb.cpu.halted = true;
+    b.gb.cpu.halted = true;
+    var link = try init(a, b);
+    defer link.disconnect();
+    const m = &a.gb.bus;
+    const p = &b.gb.bus;
+    m.write(0xff0f, 0);
+    p.write(0xff0f, 0);
+    m.write(0xff01, 0xa5);
+    p.write(0xff01, 0x3c);
+    p.write(0xff02, 0x80);
+    m.timer.divider = 508; // normal-clock phase zero: edges at 512, 1024, ...
+    m.write(0xff02, 0x81);
+    try std.testing.expect(m.serial.remaining == 4096 and m.serial.nextEvent() == 512);
+    try std.testing.expect(p.serial.role == .slave and p.serial.remaining == 4096);
+    try link.runCycles(1536);
+    try std.testing.expect(m.read(0xff01) == 0x29);
+    try std.testing.expect(p.read(0xff01) == 0xe5);
+    try std.testing.expect(m.read(0xff02) & 0x80 != 0 and p.read(0xff02) & 0x80 != 0);
+    try std.testing.expect(m.read(0xff0f) & 8 == 0 and p.read(0xff0f) & 8 == 0);
+    try std.testing.expect(m.serial.bits_left == 5 and p.serial.bits_left == 5);
+    try link.runCycles(2560);
+    try std.testing.expect(m.read(0xff01) == 0x3c);
+    try std.testing.expect(p.read(0xff01) == 0xa5);
+    try std.testing.expect(m.read(0xff02) & 0x80 == 0 and p.read(0xff02) & 0x80 == 0);
+    try std.testing.expect(m.read(0xff0f) & 8 != 0 and p.read(0xff0f) & 8 != 0);
+    try std.testing.expect(m.serial.role == .idle and p.serial.role == .idle);
+}
+
+test "local cable: simultaneous internal-clock starts elect the first writer" {
+    const a = try allocator.create(Core);
+    defer allocator.destroy(a);
+    const b = try allocator.create(Core);
+    defer allocator.destroy(b);
+    const rom: [0x150]u8 = @splat(0);
+    a.* = try .init(.gb, &rom);
+    b.* = try .init(.gb, &rom);
+    a.gb.cpu.halted = true;
+    b.gb.cpu.halted = true;
+    var link = try init(a, b);
+    defer link.disconnect();
+    const m = &a.gb.bus;
+    const p = &b.gb.bus;
+    m.write(0xff0f, 0);
+    p.write(0xff0f, 0);
+    m.write(0xff01, 0x5a);
+    p.write(0xff01, 0xc3);
+    p.timer.divider = 508;
+    p.write(0xff02, 0x81);
+    m.write(0xff02, 0x81);
+    try std.testing.expect(p.serial.role == .master and m.serial.role == .slave);
+    try std.testing.expect(m.read(0xff02) & 0x80 != 0 and p.read(0xff02) & 0x80 != 0);
+    try link.runCycles(4096);
+    try std.testing.expect(m.read(0xff01) == 0xc3);
+    try std.testing.expect(p.read(0xff01) == 0x5a);
+    try std.testing.expect(m.read(0xff02) & 0x80 == 0 and p.read(0xff02) & 0x80 == 0);
+    try std.testing.expect(m.read(0xff0f) & 8 != 0 and p.read(0xff0f) & 8 != 0);
+}
+
+test "local cable: master rewrite restarts and abort stops the clock" {
+    const a = try allocator.create(Core);
+    defer allocator.destroy(a);
+    const b = try allocator.create(Core);
+    defer allocator.destroy(b);
+    const rom: [0x150]u8 = @splat(0);
+    a.* = try .init(.gb, &rom);
+    b.* = try .init(.gb, &rom);
+    a.gb.cpu.halted = true;
+    b.gb.cpu.halted = true;
+    var link = try init(a, b);
+    defer link.disconnect();
+    const m = &a.gb.bus;
+    const p = &b.gb.bus;
+    m.write(0xff0f, 0);
+    p.write(0xff0f, 0);
+    m.write(0xff01, 0xa5);
+    p.write(0xff01, 0x3c);
+    p.write(0xff02, 0x80);
+    m.timer.divider = 508;
+    m.write(0xff02, 0x81);
+    try link.runCycles(1024);
+    try std.testing.expect(m.read(0xff01) == 0x94 and p.read(0xff01) == 0xf2);
+    m.write(0xff02, 0x81);
+    try std.testing.expect(m.serial.bits_left == 8 and p.serial.bits_left == 8 and m.serial.remaining == 4096);
+    try link.runCycles(512);
+    try std.testing.expect(m.read(0xff01) == 0x29 and p.read(0xff01) == 0xe5);
+    m.write(0xff02, 0x00);
+    try std.testing.expect(m.serial.role == .idle and p.serial.role == .slave);
+    try link.runCycles(4096);
+    try std.testing.expect(m.read(0xff01) == 0x29 and p.read(0xff01) == 0xe5);
+    try std.testing.expect(m.read(0xff02) & 0x80 == 0 and p.read(0xff02) & 0x80 != 0);
+    try std.testing.expect(m.read(0xff0f) & 8 == 0 and p.read(0xff0f) & 8 == 0);
+}
+
+test "local cable: GB bit transfer survives link and core snapshots" {
+    const a = try allocator.create(Core);
+    defer allocator.destroy(a);
+    const b = try allocator.create(Core);
+    defer allocator.destroy(b);
+    const rom: [0x150]u8 = @splat(0);
+    a.* = try .init(.gb, &rom);
+    b.* = try .init(.gb, &rom);
+    a.gb.cpu.halted = true;
+    b.gb.cpu.halted = true;
+    var link = try init(a, b);
+    defer link.disconnect();
+    const m = &a.gb.bus;
+    const p = &b.gb.bus;
+    m.write(0xff0f, 0);
+    p.write(0xff0f, 0);
+    m.write(0xff01, 0xa5);
+    p.write(0xff01, 0x3c);
+    p.write(0xff02, 0x80);
+    m.timer.divider = 508;
+    m.write(0xff02, 0x81);
+    try link.runCycles(1024);
+    const m_state = try a.saveState(allocator);
+    defer allocator.free(m_state);
+    const p_state = try b.saveState(allocator);
+    defer allocator.free(p_state);
+    const link_state = link.saveState();
+    try link.runCycles(512);
+    try std.testing.expect(m.read(0xff01) == 0x29 and p.read(0xff01) == 0xe5);
+    try a.loadState(allocator, m_state);
+    try b.loadState(allocator, p_state);
+    try link.loadState(link_state);
+    try std.testing.expect(m.serial.bits_left == 6 and p.serial.bits_left == 6);
+    try std.testing.expect(m.serial.remaining == 3072);
+    try std.testing.expect(m.read(0xff01) == 0x94 and p.read(0xff01) == 0xf2);
+    try link.runCycles(3072);
+    try std.testing.expect(m.read(0xff01) == 0x3c);
+    try std.testing.expect(p.read(0xff01) == 0xa5);
+    try std.testing.expect(m.read(0xff0f) & 8 != 0 and p.read(0xff0f) & 8 != 0);
+}
+
+test "local cable: reset preserves wiring and disconnect lets a master finish unconnected" {
+    const a = try allocator.create(Core);
+    defer allocator.destroy(a);
+    const b = try allocator.create(Core);
+    defer allocator.destroy(b);
+    const rom: [0x150]u8 = @splat(0);
+    a.* = try .init(.gb, &rom);
+    b.* = try .init(.gb, &rom);
+    var link = try init(a, b);
+    var open = true;
+    defer if (open) link.disconnect();
+    try a.reset(allocator, 0);
+    try b.reset(allocator, 0);
+    a.gb.cpu.halted = true;
+    b.gb.cpu.halted = true;
+    const m = &a.gb.bus;
+    const p = &b.gb.bus;
+    m.write(0xff01, 0x81);
+    p.write(0xff01, 0x42);
+    p.write(0xff02, 0x80);
+    m.timer.divider = 508;
+    m.write(0xff02, 0x81);
+    try link.runCycles(4096);
+    try std.testing.expect(m.read(0xff01) == 0x42 and p.read(0xff01) == 0x81);
+    // Disconnect halfway through: the master keeps its clock and shifts in
+    // ones; the peer keeps its armed SC but receives no further clocks.
+    m.write(0xff0f, 0);
+    p.write(0xff0f, 0);
+    m.write(0xff01, 0xa5);
+    p.write(0xff01, 0x3c);
+    p.write(0xff02, 0x80);
+    m.timer.divider = 508;
+    m.write(0xff02, 0x81);
+    try link.runCycles(1024);
+    link.disconnect();
+    open = false;
+    _ = try a.runFrame();
+    try std.testing.expect(m.read(0xff01) == 0x3f);
+    try std.testing.expect(m.read(0xff02) & 0x80 == 0 and m.read(0xff0f) & 8 != 0);
+    try std.testing.expect(p.read(0xff01) == 0xf2);
+    try std.testing.expect(p.read(0xff02) & 0x80 != 0 and p.read(0xff0f) & 8 == 0);
+}
+
 fn setupGba(core: *Core) !void {
     // The four-byte ROM is `b .`, an endless branch that keeps the CPU in place.
     core.* = try .init(.gba, &.{ 0xfe, 0xff, 0xff, 0xea }); // b .
@@ -282,7 +485,6 @@ test "local cable: GBA multiplayer busy, player IDs, receive slots and IRQ" {
         try expect(0x80, bus.read16(0x04000202) & 0x80);
     }
     link.disconnect();
-    // Multi-mode slots retain last received words after cable detach,
-    // mirroring the persistent SIOMULTI registers.
+    // Multi-mode slots keep last words after detach, like SIOMULTI regs.
     try expect(0x56781234, x.read32(0x04000120));
 }

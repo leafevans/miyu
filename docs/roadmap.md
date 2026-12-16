@@ -9,7 +9,7 @@
 | # | Milestone | Scope | State |
 | --- | --- | --- | --- |
 | M0 | Foundations | Core, saves/RTC, debugger, CLI, audio, tooling | Done |
-| M1 | Accuracy polish | Save/GPIO/open-bus/DMA/PSG/SOUNDBIAS/snapshots through **v36**; HALTCNT/POSTFLG, EXWAITCNT, MBC1/2/5 RAM-enable; hooks/cheats; deeper GB timing | Now |
+| M1 | Accuracy polish | Save/GPIO/open-bus/DMA/PSG/SOUNDBIAS/snapshots through **v37**; HALTCNT/POSTFLG, EXWAITCNT, MBC1/2/5 RAM-enable; hooks/cheats; bit-level GB serial/link and deeper GB timing | Now |
 | M2 | C ABI | Versioned embedding ABI: handles, frames, audio, saves/RTC, snapshots, callbacks | Next (paused) |
 | M3 | Frontend adapter | Standard frontend core over the C ABI; headless/manual validation | Planned |
 | M4 | Desktop app | Native app on the C ABI; not compared | Planned |
@@ -18,7 +18,7 @@
 
 ## M1 — current work
 
-**Done through v36:** core accuracy work for save/GPIO/open-bus/DMA/PSG/SOUNDBIAS/e-Reader/RTC; **HALTCNT/POSTFLG, EXWAITCNT/v36, MBC1/2/5 RAM-enable**; revision models; SGB capture; two-voice/wavetable S-APU PCM; native PC-hit hooks, CLI GBA patches and CLI cheat fixtures.
+**Done through v37:** core accuracy work for save/GPIO/open-bus/DMA/PSG/SOUNDBIAS/e-Reader/RTC; **HALTCNT/POSTFLG, EXWAITCNT/v36, MBC1/2/5 RAM-enable**; bit-level GB serial, mid-transfer SB/SC semantics and deterministic two-instance clock ownership (v37); revision models; SGB capture; two-voice/wavetable S-APU PCM; native PC-hit hooks, CLI GBA patches and CLI cheat fixtures.
 
 **Remaining:**
 1. Full SPC700/DSP-level S-APU execution — current PCM is an envelope + wavetable synth. **Baseline also lacks an SGB sound CPU (not compared).**
@@ -43,7 +43,7 @@ Embedding is Zig-only today: no C ABI, frontend adapter, desktop app, Python bin
 - **Cheats/search (M6):** runtime-only conditional ROM patches via the hook path (**real gap**); strings/guess/alignment/block search plus CLI/Lua.
 - **Config/logging:** logger with categories/levels/callbacks and CLI `--log-level`, `--debug`, `--frameskip`, `--version`; portable directories; wider INI.
 - **Formats/tooling (M6):** optional MP4 (H.264/AAC) and WebM (VP9/Opus) capture with audio is implemented through an external encoder (WAV/AVI remain dependency-free); remaining: PNG screenshots and Lua image API, optional native video/replay log, archives (zip is a real gap), GBX writer, e-Reader PNG packaging, CI reports and more fixtures, headless frontend smoke harness.
-- **Link (M6):** GameCube JoyBus TCP transport (**real gap**); configurable ports; instruction-granular GB link; UART/JoyBus/printer hooks on `Core`.
+- **Link (M6):** GameCube JoyBus TCP transport (**real gap**); configurable ports; UART/JoyBus/printer hooks on `Core`. GB local link is bit-level on the serial clock edge with first-writer clock ownership; GBA link remains instruction-interleaved.
 
 ## Gates and boundaries
 
