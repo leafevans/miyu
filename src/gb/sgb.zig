@@ -51,6 +51,11 @@ frame: [256 * 224]u16 = @splat(0x7fff),
 /// 2-bit DMG colour indices of the last rendered Game Boy screen; source of
 /// the 4 KiB VRAM transfers (palette-mapped DMG colours after BGP/OBP).
 screen_indices: [160 * 144]u8 = @splat(0),
+/// Per-scanline capture buffer filled while the captured frame renders.
+/// Rows whose mask bit is set override `screen_indices` at frame end; rows
+/// without one keep the legacy whole-frame fallback for direct tests.
+captured_lines: [160 * 144]u8 = @splat(0),
+captured_mask: [18]u8 = @splat(0),
 
 // --- Commands whose SNES side is not emulated, kept as observable state ---
 attraction_disabled: bool = false,
@@ -496,6 +501,7 @@ fn applyCommand(self: *Sgb) void {
         9, 11, 12, 16, 19, 20, 21, 23 => {
             self.transfer_active = true;
             self.transfer_frames = 0;
+            self.captured_mask = @splat(0);
         },
         else => {},
     }
@@ -503,6 +509,22 @@ fn applyCommand(self: *Sgb) void {
         self.renderBorder();
         self.border_dirty = false;
     }
+}
+
+/// Records one completed visible scanline into the in-flight transfer's capture
+/// buffer while the second frame after the command renders. Called from the PPU
+/// at the end of each visible line; other lines keep the legacy fallback.
+pub fn noteScanline(self: *Sgb, line: usize) void {
+    if (!self.enabled or !self.transfer_active or self.transfer_frames != 1 or line >= 144) return;
+    const start = line * 160;
+    @memcpy(self.captured_lines[start..][0..160], self.screen_indices[start..][0..160]);
+    self.captured_mask[line / 8] |= @as(u8, 1) << @intCast(line % 8);
+}
+
+fn capturedIndex(self: *const Sgb, index: usize) u8 {
+    const line = index / 160;
+    const use_line = self.captured_mask[line / 8] & (@as(u8, 1) << @intCast(line % 8)) != 0;
+    return (if (use_line) self.captured_lines[index] else self.screen_indices[index]) & 3;
 }
 
 /// Packs the rendered 2-bit screen indices into 8x8 2bpp tiles and applies the
@@ -518,7 +540,7 @@ fn captureTransfer(self: *Sgb) void {
                 var lo: u8 = 0;
                 var hi: u8 = 0;
                 for (0..8) |px| {
-                    const idx = self.screen_indices[y * 160 + col * 8 + px] & 3;
+                    const idx = self.capturedIndex(y * 160 + col * 8 + px);
                     const shift: u3 = @intCast(7 - px);
                     lo |= (idx & 1) << shift;
                     hi |= ((idx >> 1) & 1) << shift;
@@ -558,6 +580,7 @@ pub fn finishFrame(self: *Sgb) void {
     if (self.transfer_active) {
         if (self.transfer_frames == 1) self.captureTransfer();
         self.transfer_frames += 1;
+        if (self.transfer_frames == 1) self.captured_mask = @splat(0);
         if (self.transfer_frames >= 5) {
             self.transfer_active = false;
             self.transfer_frames = 0;
@@ -1073,6 +1096,25 @@ test "SGB CHR_TRN captures packed 2bpp tiles into char RAM" {
         try expect(sgb.char_ram[row * 2] == 0x00 and sgb.char_ram[row * 2 + 1] == 0xff);
     }
     try expect(sgb.char_ram[0x800] == 0x00 and sgb.char_ram[0x801] == 0xff);
+}
+
+test "SGB per-scanline capture freezes rows before later screen changes" {
+    var sgb: Sgb = .{};
+    sgb.init();
+    var p: [16]u8 = @splat(0);
+    p[0] = (19 << 3) | 1; // CHR_TRN first half
+    sendRaw(&sgb, p);
+    sgb.finishFrame(); // advance to the captured frame
+    try expect(sgb.transfer_active and sgb.transfer_frames == 1);
+    for (0..144) |y| {
+        @memset(sgb.screen_indices[y * 160 ..][0..160], 1);
+        sgb.noteScanline(y);
+    }
+    // A later palette/screen change before frame end must not alter the rows.
+    @memset(&sgb.screen_indices, 3);
+    sgb.finishFrame();
+    try expect(sgb.char_ram[0] == 0xff and sgb.char_ram[1] == 0x00);
+    try expect(sgb.char_ram[0x800] == 0xff and sgb.char_ram[0x801] == 0x00);
 }
 
 test "SGB SOU_TRN transfers the screen into the S-APU program image" {

@@ -28,7 +28,7 @@ zig build run -Doptimize=ReleaseFast -- gbc game.gbc 30 frame.ppm
 | `--input FRAME:KEYS,...` | 脚本化按键：逗号分隔的 `frame:hexmask`，位序同 `setKeys`；按键保持到下一事件。 |
 | `--save FILE` | 载入电池数据，正常退出时原子替换；RTC 存档使用唯一的 Miyu 布局。 |
 | `--save-kind TYPE` | 覆盖 GBA 存档类型：`none`、`sram`、`sram64`、`flash64`、`flash128`、`eeprom512`、`eeprom8k`，或 `auto` 惰性识别。 |
-| `--state-out FILE` / `--state-in FILE` | 保存或恢复可信的 v31 整机快照。 |
+| `--state-out FILE` / `--state-in FILE` | 保存或恢复可信的 v32 整机快照。 |
 | `--rtc-time UNIX` | 用 Unix 秒初始化全新 GBA RTC，并作为存档读写宿主时钟；未指定时用宿主墙钟。 |
 | `--tilt X,Y` | 注入 GBA 倾斜原始读数（12 位，中心约 `0x3a0`）。 |
 | `--gyro RATE` | 注入 GBA 陀螺仪角速度计数。 |
@@ -83,7 +83,7 @@ Miyu 是带 Zig API 与 CLI 的模拟器；各表概述覆盖范围，按优先�
 
 | 数据 | 互操作性 |
 | --- | --- |
-| 即时存档 | Miyu **v31** 是私有 `MIYU` 格式：无法载入外部 `.ss*`/PNG 状态，其它工具无法载入 Miyu 快照，v31 拒绝更早的 Miyu 快照。 |
+| 即时存档 | Miyu **v32** 是私有 `MIYU` 格式：无法载入外部 `.ss*`/PNG 状态，其它工具无法载入 Miyu 快照，v32 拒绝更早的 Miyu 快照。 |
 | 电池存档 | 原始 SRAM/Flash/EEPROM 存档在标准大小下字节兼容。**RTC 存档使用唯一 Miyu 布局：** 原始电池字节加标准尾数据（GBA 16 B；GB MBC3 48 B）。使用该尾数据的存档可互操作；旧版 Miyu 24 B `RTC1` / 20 B `MB1` 尾数据不再读写。HuC3/TAMA5 的 136/40 B 布局不变（时间戳语义未验证）。 |
 | 存档交换 | 仅 SPS 与 GSV（GBA 电池字节，不含 RTC/CPU 状态）。**不支持 XPS**；`.xps` 导出名按 SPS 写出。 |
 | 作弊码文件 | 经 `--cheats`/`CheatFiles` 导入 `.cheats` 文本、libretro `.cht`、EZ Flash CHT。无 GB 作弊码文件、执行钩子或 GBK 名称转换。 |
@@ -93,7 +93,7 @@ Miyu 是带 Zig API 与 CLI 的模拟器；各表概述覆盖范围，按优先�
 | e-Reader | 原始预解码卡数据（8 种大小，`--card`）、`Core.queueEreaderCard` 与矫正亮度图像照片扫描（`Core.queueEreaderScan`/`EReaderScan`）；不包含 PNG 解码器。 |
 | GBX | 读取 GBX v1.0 尾数据：四字节 mapper id（ROM/MBC1/2/3/5/7、MB1M、MMM1、CAMR、HUC1/3、TAM5）、电池/震动/计时标志、大端 ROM/RAM 大小与 mapper 变量；CLI 去掉尾数据并在无显式 `--mapper`/配置覆盖时应用 mapper 与 RAM 宽度。无 GBX 写入器；未知 mapper 回退卡带头检测。 |
 
-**兼容策略：** Miyu 原生格式：`MIYU` v31 快照、`MSL1` 存档槽、`MYM1` 输入影片。共享/标准格式：原始电池存档、标准 16/48 字节 RTC 尾数据、`.cheats` 文本/`.cht`/EZ Flash CHT、override INI、Lua 子集。不支持：外部即时存档/PNG 状态/extdata、`.mvl` 视频日志、其它前端/Qt 配置、完整强类型对象模型。行中光栅未建模（HBlank 合成）；无线/RFU 无传输实现。
+**兼容策略：** Miyu 原生格式：`MIYU` v32 快照、`MSL1` 存档槽、`MYM1` 输入影片。共享/标准格式：原始电池存档、标准 16/48 字节 RTC 尾数据、`.cheats` 文本/`.cht`/EZ Flash CHT、override INI、Lua 子集。不支持：外部即时存档/PNG 状态/extdata、`.mvl` 视频日志、其它前端/Qt 配置、完整强类型对象模型。行中光栅未建模（HBlank 合成）；无线/RFU 无传输实现。
 
 [架构与代码约定](docs/architecture.md) · [验证与格式说明](docs/verification.md) · [路线图](docs/roadmap.md) · [性能锚点](docs/performance.md) · [更新日志](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md)
 

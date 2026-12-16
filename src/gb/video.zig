@@ -238,6 +238,7 @@ pub fn tick(s: *Self, cycles: u8) u8 {
             s.dot += step;
             left -= step;
             if (s.x == 160) {
+                if (s.sgb.enabled) s.sgb.noteScanline(s.line);
                 if (s.window) s.window_y += 1;
                 s.mode = 0;
                 s.hblank = s.dot;

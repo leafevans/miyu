@@ -900,23 +900,22 @@ pub const Core = union(enum) {
         if (self.* == .gba) self.gba.bus.sio.gbp = null;
     }
 
-    /// Returns the HuC3 buzzer tone (0..3) when the speaker-enable nibble is 1
-    /// and a HuC3 mapper is active, otherwise null. Host alarm policy only; the
-    /// tone state lives in the mapped registers and is snapshotted normally.
+    /// HuC3 buzzer tone (0..3) when the speaker-enable nibble is 1 and a HuC3
+    /// mapper is active, else null. Host alarm policy only; tone state lives
+    /// in the mapped registers and is snapshotted normally.
     pub fn huc3BuzzerTone(self: *const Core) ?u8 {
         if (self.* == .gb and self.gb.bus.mapper == .huc3) return self.gb.bus.clock_mapper.buzzerTone();
         return null;
     }
 
-    /// Shows or hides the Super Game Boy border for SGB frames. Disabling it
-    /// makes `frame()` report the 160x144 Game Boy window; border rendering
-    /// state is still maintained so re-enabling is immediate. Host-local and
-    /// not serialized. Non-GB models ignore the call.
+    /// Show/hide the SGB border. When disabled, `frame()` reports the 160x144
+    /// Game Boy window; border state is kept so re-enabling is immediate.
+    /// Host-local, not serialized. Non-GB models ignore the call.
     pub fn setSgbBorder(self: *Core, enabled: bool) void {
         if (self.* == .gb) self.gb.bus.video.sgb_border = enabled;
     }
 
-    /// Selects independent BG/OBJ palettes (per-title colorization overrides).
+    /// Independent BG/OBJ palettes (per-title colorization overrides).
     /// Host presentation setting.
     pub fn setDmgColors(self: *Core, colors: DmgColors) !void {
         switch (self.*) {
@@ -925,9 +924,9 @@ pub const Core = union(enum) {
         }
     }
 
-    /// Selects one of the 48 built-in GB color presets (uniform DMG tints or
-    /// the 44 GBC/SGB 12-shade sets) by case-insensitive name. Host presentation
-    /// setting; errors: `InvalidPalette`, `InvalidModel` on GBA.
+    /// One of 48 built-in GB color presets (uniform DMG tints or the 44 GBC/SGB
+    /// 12-shade sets) by case-insensitive name. Host presentation setting;
+    /// errors: `InvalidPalette`, `InvalidModel` on GBA.
     pub fn setDmgColorsByName(self: *Core, name: []const u8) !void {
         const preset = GbColorPresets.byName(name) orelse return error.InvalidPalette;
         try self.setDmgColors(preset.colors);

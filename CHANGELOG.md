@@ -6,6 +6,7 @@ Changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ### Added
 
+- Implement SGB per-scanline transfer capture: `Sgb.noteScanline` freezes each visible row into `captured_lines` with a per-row `captured_mask` while the second post-command frame renders (PPU hook when a line reaches x=160); `captureTransfer` prefers captured rows and keeps the legacy `screen_indices` fallback for directly-driven tests. Snapshot v32 persists the new buffers. Adds a per-row freeze test.
 - Add HuC3 buzzer observability: `ClockMapper.buzzerTone()`/`Core.huc3BuzzerTone()` return the selected tone (0..3) while the speaker-enable nibble is 1 and null otherwise, without adding snapshot fields. Adds nibble/tone tests.
 - Align MBC3 RTC latch writes with the reference level state machine: the first write of 1 latches without a prior 0, repeated 1 or unrelated values while latched are ignored, and writing 0 releases the snapshot to live registers; writes to held clocks update live state only. Adds latch test coverage.
 - Add BIOS ROM CRC32 checksum model detection for DMG0/DMG/MGB/SGB/SGB2/CGB/CGB0/CGBE/AGB/AGB0, with family-compatible firmware validation alongside the legacy MD5 table (`firmwareModelByChecksum`). Adds checksum-table tests.
@@ -130,6 +131,7 @@ Changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ### Changed
 
+- Bump the snapshot version from 31 to 32: SGB per-scanline capture buffer and row mask are now persistent; v32 rejects older snapshots.
 - Bump the snapshot version from 30 to 31: the GB hardware model enum is now persistent and validated by exact model tag; v31 rejects older snapshots. Update README/verification/roadmap version references.
 - Code-quality and discoverability pass (no emulation behavior change): added `gba/register_map.zig` for named MMIO offsets, scanline geometry and DMA block constants and adopted them in the GBA bus, DMA and keypad; replaced inline `@import` type/signature expressions in `gba.zig`/`core.zig` with top-level module aliases; renamed `features/codes.zig` to `features/cheat_crypto.zig` with `crypto` imports; added strongly-biased `@branchHint(.unlikely)` on GB OAM-DMA blocking and GBA DMA-completion cold paths; refreshed architecture/performance/tools docs and recorded current ReleaseFast benchmark medians/ranges. The expanded `core` benchmark table supersedes the pre-v14 historical anchors as the current reference.
 - Bump the snapshot version from 29 to 30: the GBA SOUNDBIAS internal DAC grid phase, held stereo sample and validity flag are now persistent; decode rejects a phase outside the resolution's sample interval, and v30 rejects older snapshots. Host-local RTC clock/offset/pin state stays outside the snapshot. Update README/verification/roadmap version references.
