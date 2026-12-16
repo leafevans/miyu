@@ -14,11 +14,11 @@ const Rtc = @import("gb/rtc.zig").Rtc;
 const hw = @import("gb/io.zig");
 const header_overrides = @import("gb/overrides.zig");
 const color_overrides = @import("gb/color_overrides.zig");
-// `mbc5_rumble` is appended last so existing snapshot enum tags stay valid;
-// it's only chosen via an explicit `mbc` override.
-/// Concrete Game Boy hardware revision or family member. The distinction is
-/// persisted in snapshots and survives reset; `sgb`/`sgb2`/`scgb` drive the ICD2
-/// JOYP protocol, while `cgb*`/`agb`/`scgb` expose CGB registers.
+// `mbc5_rumble` is appended last so existing snapshot enum tags stay stable;
+// it's only selected via an explicit `mbc` override.
+/// Concrete Game Boy hardware revision / family member. The distinction persists
+/// in snapshots and survives reset; `sgb`/`sgb2`/`scgb` drive the ICD2 JOYP
+/// protocol, while `cgb*`/`agb`/`scgb` expose CGB registers.
 pub const HardwareModel = enum {
     dmg,
     dmg0,

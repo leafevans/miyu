@@ -74,7 +74,39 @@ pub fn firmwareModel(bytes: []const u8) ?Model {
     for (known_firmware) |entry| {
         if (std.mem.eql(u8, &actual, entry.md5)) return entry.model;
     }
-    return null;
+    return firmwareModelByChecksum(bytes);
+}
+
+// Reference BIOS ROM CRC32 values (DMG/SGB/CGB/AGB families and revisions).
+fn firmwareModelForCrc(crc: u32) ?Model {
+    return switch (crc) {
+        0xc2f5cc97 => .dmg0,
+        0x59c8598e => .gb,
+        0xe6920754 => .mgb,
+        0xec8a83b9 => .sgb,
+        0x53d0dd63 => .sgb2,
+        0x41884e46 => .gbc,
+        0xe8ef5318 => .cgb0,
+        0xe95dc95d => .cgbe,
+        0xffd6b0f1, 0x570337ea => .agb,
+        else => null,
+    };
+}
+
+/// Identifies a BIOS dump by its CRC32 canonical checksum. This catches known
+/// revision ROMs even when their MD5 is not in the legacy five-entry table.
+pub fn firmwareModelByChecksum(bytes: []const u8) ?Model {
+    if (bytes.len != 256 and bytes.len != 2304 and bytes.len != 16384) return null;
+    return firmwareModelForCrc(std.hash.Crc32.hash(bytes));
+}
+
+fn firmwareFamily(model: Model) u8 {
+    return switch (model) {
+        .gb, .mgb, .sgb, .sgb2, .dmg0 => 0,
+        .gbc, .gbc_auto, .cgb0, .cgbe, .agb, .scgb => 1,
+        .gba => 2,
+        .auto => 255,
+    };
 }
 
 /// Detects the Game Boy family from the cartridge header: CGB flag first
@@ -112,7 +144,9 @@ pub fn knownFirmware(model: Model, bytes: []const u8) !bool {
         .gba => known_firmware[4].md5,
         .auto => unreachable,
     };
-    return std.mem.eql(u8, &firmwareMd5(bytes), expected);
+    if (std.mem.eql(u8, &firmwareMd5(bytes), expected)) return true;
+    if (firmwareModelByChecksum(bytes)) |detected| return firmwareFamily(detected) == firmwareFamily(model);
+    return false;
 }
 
 /// One displayed frame; pixel storage belongs to the machine.
@@ -1085,6 +1119,25 @@ test "firmwareModel rejects unknown images and knownFirmware(.auto) validates si
     try std.testing.expectError(error.InvalidBiosSize, knownFirmware(.gbc, &zeros256));
     // A known digest is required for `.auto`: custom bytes of a valid size stay false.
     try std.testing.expect(!try knownFirmware(.auto, &zeros256));
+}
+
+test "BIOS CRC32 checksums identify DMG/SGB/CGB/AGB revisions and families" {
+    try std.testing.expectEqual(@as(?Model, .dmg0), firmwareModelForCrc(0xc2f5cc97));
+    try std.testing.expectEqual(@as(?Model, .gb), firmwareModelForCrc(0x59c8598e));
+    try std.testing.expectEqual(@as(?Model, .mgb), firmwareModelForCrc(0xe6920754));
+    try std.testing.expectEqual(@as(?Model, .sgb), firmwareModelForCrc(0xec8a83b9));
+    try std.testing.expectEqual(@as(?Model, .sgb2), firmwareModelForCrc(0x53d0dd63));
+    try std.testing.expectEqual(@as(?Model, .gbc), firmwareModelForCrc(0x41884e46));
+    try std.testing.expectEqual(@as(?Model, .cgb0), firmwareModelForCrc(0xe8ef5318));
+    try std.testing.expectEqual(@as(?Model, .cgbe), firmwareModelForCrc(0xe95dc95d));
+    try std.testing.expectEqual(@as(?Model, .agb), firmwareModelForCrc(0xffd6b0f1));
+    try std.testing.expect(firmwareModelForCrc(0) == null);
+    const zeros256: [256]u8 = @splat(0);
+    try std.testing.expect(firmwareModelByChecksum(&zeros256) == null);
+    try std.testing.expectEqual(@as(u8, 0), firmwareFamily(.mgb));
+    try std.testing.expectEqual(@as(u8, 0), firmwareFamily(.sgb2));
+    try std.testing.expectEqual(@as(u8, 1), firmwareFamily(.cgbe));
+    try std.testing.expectEqual(@as(u8, 1), firmwareFamily(.agb));
 }
 
 test "auto boot resolves custom firmware by its size via the header fallback" {

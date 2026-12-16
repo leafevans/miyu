@@ -72,7 +72,7 @@ This page records what Miyu has built and what remains, ordered as a sequence of
 **Priority:** M1 queue (see above), worked from concrete differential probes and repros; the deeper sub-M-cycle timing item comes after the cheaper edges.
 
 **Next, in order:**
-1. **Models, overrides and boards.** MGB/AGB/SCGB/DMG0/CGB0/CGBE model variants are selectable (CLI/config lowercase or INI names, revision CPU/post-boot state, reset preservation, snapshot v31 tags); completed: 44 non-DMG presets, SGB border toggle, GBX v1.0 metadata footer (explicit MB1M mapper; config MBC1M remains detection-only; no GBX writer). BIOS checksum detection beyond known MD5 dumps remains a follow-up.
+1. **Models, overrides and boards.** MGB/AGB/SCGB/DMG0/CGB0/CGBE model variants are selectable (CLI/config lowercase or INI names, revision CPU/post-boot state, reset preservation, snapshot v31 tags); completed: 44 non-DMG presets, SGB border toggle, GBX v1.0 metadata footer (explicit MB1M mapper; config MBC1M remains detection-only; no GBX writer). BIOS CRC32 checksum detection identifies the known DMG/SGB/CGB/AGB revision ROMs in addition to MD5 (all remaining items in this group are closed).
 2. **Timing, audio and RTC accuracy.** S-APU PCM mixing (envelope/state are tracked); sub-M-cycle bus timing; SGB per-scanline transfer capture; MBC3 RTC clock/latch/unlatched-read semantics; residual MBC1M/MBC2/MBC7 details; HuC3 IR/buzzer and MBC6 flash writes.
 3. **Companion files.** GB cheat files (see Cheats and search).
 
