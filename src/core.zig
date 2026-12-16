@@ -1320,6 +1320,27 @@ test "runtime save width probes keep loaded bytes across grow and shrink" {
     try std.testing.expect(std.mem.allEqual(u8, flash[65536..], 0xff));
 }
 
+test "hooked runFrame visits every instruction and allows guest writes" {
+    const a = std.testing.allocator;
+    const Probe = struct {
+        calls: u32 = 0,
+        fn on(ctx: *anyopaque, core: *Core) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            if (core.pc() == 0x100 and core.* == .gb) core.gb.bus.write(0xc000, 0x5a);
+        }
+    };
+    var rom: [0x8000]u8 = @splat(0);
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    try initTestCore(core, .gb, &rom);
+    var probe: Probe = .{};
+    core.setStepHook(.{ .context = &probe, .callback = Probe.on });
+    _ = try core.runFrame();
+    try std.testing.expect(probe.calls > 1000);
+    try std.testing.expectEqual(@as(u8, 0x5a), core.gb.bus.read(0xc000));
+}
+
 test "host step hook runs before each step, survives reset and is excluded from snapshots" {
     const a = std.testing.allocator;
     const Probe = struct {
