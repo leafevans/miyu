@@ -6,6 +6,7 @@ Changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ### Added
 
+- Split `Gb.tick` at serial-transfer completion as well as the next DIV falling edge, so a serial IF assertion on the boundary is interleaved with audio/PPU advances at segment granularity instead of after a whole instruction. Full suite passes.
 - Split `Gb.tick` at the next DIV falling-edge boundary: timer/serial/PPU/audio advances are processed per segment ending on the edge (or instruction end), so TIMA reload and timer overflows on the edge interleave with audio frame-edge callbacks in the correct order; half-dot rounding is preserved across segments. Full suite passes.
 - Expand S-APU PCM synthesis: `Sgb.Sound.pcmSample` mixes two voices from live A/B envelopes and pitch (2048/1024/512 Hz), uses bytes at the SOU_TRN jump table as a 256-entry signed wavetable when a program image is present, otherwise a square wave; GB bus advances a shared phase and injects the result into both audio channels. Adds two-voice/wavetable/mute tests.
 - Implement HuC3 IR mode 0xE (low-nibble mode select): guest writes bit 0 to `ir_output`; reads return 0x80 plus the host-supplied receiver bit. Add `Core.setHuc3IrInput`/`Core.huc3IrOutput`, persist both bits in snapshot v34, and add IR read/write test.

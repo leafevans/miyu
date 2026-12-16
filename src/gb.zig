@@ -1050,7 +1050,11 @@ pub fn tick(self: *Self, cycles: u8) void {
         const speed_bit = self.speed();
         const period: u16 = @as(u16, 0x2000) << speed_bit;
         const to_edge: u16 = period - (self.timer.divider & (period - 1));
-        const part: u8 = @intCast(@min(@as(u16, remaining), to_edge));
+        // Also end a segment exactly when an active serial transfer completes,
+        // so its IF bit is raised between segments rather than after a whole
+        // instruction's PPU/audio advance.
+        const to_serial: u16 = if (self.serial.remaining != 0) self.serial.remaining else 0xffff;
+        const part: u8 = @intCast(@min(@as(u16, remaining), @min(to_edge, to_serial)));
         const total = @as(u16, part) + self.half_dot;
         const dots: u8 = @intCast(total >> speed_bit);
         self.half_dot = @truncate(total & speed_bit);
