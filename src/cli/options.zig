@@ -14,6 +14,9 @@ pub const Options = struct {
     input: ?[]const u8 = null,
     save_path: ?[]const u8 = null,
     card: ?[]const u8 = null,
+    card_out: ?[]const u8 = null,
+    card_scale: ?u8 = null,
+    card_margin: ?u16 = null,
     imported: ?[]const u8 = null,
     exported: ?[]const u8 = null,
     mapper: ?miyu.MapperKind = null,
@@ -41,7 +44,7 @@ pub const Options = struct {
     gdb_port: ?u16 = null,
     config_path: ?[]const u8 = null,
 
-    pub const usage = "miyu [--bios FILE] [--patch FILE] [--card FILE] [--mapper TYPE] [--import-save FILE] [--export-save FILE.sps|FILE.gsv] [--input FRAME:KEYS,...] [--save FILE] [--state-in FILE] [--state-out FILE] [--save-kind TYPE] [--rtc-time UNIX] [--tilt X,Y] [--gyro RATE] [--solar LEVEL] [--palette NAME] [--wav FILE] [--avi FILE] [--mp4 FILE] [--mp4-preset NAME] [--mp4-crf 0..51] [--mp4-audio-bitrate KBPS] [--webm FILE] [--webm-crf 0..63] [--webm-cpu-used 0..5] [--webm-audio-bitrate KBPS] [--script FILE] [--cheats FILE] [--symbols FILE] [--gdb PORT] [--config FILE] auto|gb|gbc|gbc_auto|sgb|sgb2|gba ROM [frames] [output.ppm|output.png]\n";
+    pub const usage = "miyu [--bios FILE] [--patch FILE] [--card FILE] [--card-out FILE.png] [--card-scale 1..16] [--card-margin N] [--mapper TYPE] [--import-save FILE] [--export-save FILE.sps|FILE.gsv] [--input FRAME:KEYS,...] [--save FILE] [--state-in FILE] [--state-out FILE] [--save-kind TYPE] [--rtc-time UNIX] [--tilt X,Y] [--gyro RATE] [--solar LEVEL] [--palette NAME] [--wav FILE] [--avi FILE] [--mp4 FILE] [--mp4-preset NAME] [--mp4-crf 0..51] [--mp4-audio-bitrate KBPS] [--webm FILE] [--webm-crf 0..63] [--webm-cpu-used 0..5] [--webm-audio-bitrate KBPS] [--script FILE] [--cheats FILE] [--symbols FILE] [--gdb PORT] [--config FILE] auto|gb|gbc|gbc_auto|sgb|sgb2|gba ROM [frames] [output.ppm|output.png]\n";
 
     /// Parse `args` (including argv[0]) and validate model/path constraints.
     pub fn parse(args: []const []const u8) !Options {
@@ -59,6 +62,16 @@ pub const Options = struct {
                 opts.input = value;
             } else if (std.mem.eql(u8, option, "--card")) {
                 opts.card = value;
+            } else if (std.mem.eql(u8, option, "--card-out")) {
+                opts.card_out = value;
+            } else if (std.mem.eql(u8, option, "--card-scale")) {
+                const scale = std.fmt.parseInt(u8, value, 10) catch return error.InvalidCardScale;
+                if (scale == 0 or @as(u32, scale) > miyu.EReaderScan.max_png_scale) return error.InvalidCardScale;
+                opts.card_scale = scale;
+            } else if (std.mem.eql(u8, option, "--card-margin")) {
+                const margin = std.fmt.parseInt(u16, value, 10) catch return error.InvalidCardMargin;
+                if (@as(u32, margin) > miyu.EReaderScan.max_png_margin) return error.InvalidCardMargin;
+                opts.card_margin = margin;
             } else if (std.mem.eql(u8, option, "--mapper")) {
                 opts.mapper = std.meta.stringToEnum(miyu.MapperKind, value) orelse return error.InvalidMapper;
             } else if (std.mem.eql(u8, option, "--import-save")) {
@@ -146,11 +159,13 @@ pub const Options = struct {
     }
 
     fn validate(opts: *const Options) !void {
-        const gba_only = opts.card != null or opts.imported != null or opts.exported != null or
-            opts.tilt != null or opts.gyro != null or opts.solar != null or opts.rtc_time != null;
+        const gba_only = opts.card != null or opts.card_out != null or opts.card_scale != null or opts.card_margin != null or
+            opts.imported != null or opts.exported != null or opts.tilt != null or opts.gyro != null or opts.solar != null or opts.rtc_time != null;
         if (gba_only and opts.model != .gba) return error.ExpectedGba;
         if (opts.palette != null and opts.model == .gba) return error.ExpectedGameBoy;
         if (opts.gdb_port != null and opts.model != .gba) return error.GdbRequiresGba;
+        if (opts.card_out != null and opts.card == null) return error.CardOutRequiresCard;
+        if (opts.card_out == null and (opts.card_scale != null or opts.card_margin != null)) return error.CardOptionsRequireCardOut;
         if (opts.imported != null and (opts.state_in != null or opts.save_path != null)) return error.ConflictingSaveSources;
         if (opts.state_in != null and opts.save_path != null) return error.ConflictingSaveSources;
         if (opts.mp4_path != null and opts.webm_path != null) return error.ConflictingMediaOutputs;
@@ -159,7 +174,7 @@ pub const Options = struct {
             return error.Mp4OptionsRequireMp4;
         if (opts.webm_path == null and (opts.webm_crf != null or opts.webm_cpu_used != null or opts.webm_audio_bitrate != null))
             return error.WebmOptionsRequireWebm;
-        const outputs = [_]?[]const u8{ opts.output, opts.state_out, opts.save_path, opts.exported, opts.wav_path, opts.avi_path, opts.mp4_path, opts.webm_path };
+        const outputs = [_]?[]const u8{ opts.output, opts.state_out, opts.save_path, opts.exported, opts.wav_path, opts.avi_path, opts.mp4_path, opts.webm_path, opts.card_out };
         const sources = [_]?[]const u8{ opts.rom_path, opts.bios_path, opts.patch_path, opts.imported, opts.card, opts.script_path, opts.cheats_path, opts.symbols_path, opts.config_path };
         for (outputs, 0..) |maybe, n| {
             const dest = maybe orelse continue;
@@ -291,6 +306,29 @@ test "parse model auto and keep GBA-only options rejected on it" {
     // Unknown model names are still rejected as InvalidModel.
     const bad = [_][]const u8{ "miyu", "MGB", "rom.gb" };
     try std.testing.expectError(error.InvalidModel, Options.parse(&bad));
+}
+
+test "parse e-Reader PNG export options and reject invalid combinations" {
+    const args = [_][]const u8{ "miyu", "--card", "card.bin", "--card-out", "card.png", "--card-scale", "3", "--card-margin", "12", "gba", "rom.gba" };
+    const opts = try Options.parse(&args);
+    try std.testing.expectEqualStrings("card.bin", opts.card.?);
+    try std.testing.expectEqualStrings("card.png", opts.card_out.?);
+    try expect(3, opts.card_scale.?);
+    try expect(12, opts.card_margin.?);
+    const bad_scale = [_][]const u8{ "miyu", "--card", "card.bin", "--card-out", "card.png", "--card-scale", "0", "gba", "rom.gba" };
+    try std.testing.expectError(error.InvalidCardScale, Options.parse(&bad_scale));
+    const huge_scale = [_][]const u8{ "miyu", "--card", "card.bin", "--card-out", "card.png", "--card-scale", "17", "gba", "rom.gba" };
+    try std.testing.expectError(error.InvalidCardScale, Options.parse(&huge_scale));
+    const bad_margin = [_][]const u8{ "miyu", "--card", "card.bin", "--card-out", "card.png", "--card-margin", "4097", "gba", "rom.gba" };
+    try std.testing.expectError(error.InvalidCardMargin, Options.parse(&bad_margin));
+    const no_card = [_][]const u8{ "miyu", "--card-out", "card.png", "gba", "rom.gba" };
+    try std.testing.expectError(error.CardOutRequiresCard, Options.parse(&no_card));
+    const orphan_scale = [_][]const u8{ "miyu", "--card", "card.bin", "--card-scale", "2", "gba", "rom.gba" };
+    try std.testing.expectError(error.CardOptionsRequireCardOut, Options.parse(&orphan_scale));
+    const collision = [_][]const u8{ "miyu", "--card", "same.png", "--card-out", "same.png", "gba", "rom.gba" };
+    try std.testing.expectError(error.ConflictingPaths, Options.parse(&collision));
+    const gb = [_][]const u8{ "miyu", "--card", "card.bin", "--card-out", "card.png", "gb", "rom.gb" };
+    try std.testing.expectError(error.ExpectedGba, Options.parse(&gb));
 }
 
 test "parse --mp4 and reject combined or colliding media outputs" {

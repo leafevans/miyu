@@ -32,6 +32,13 @@ def gb_loop_rom():
     return bytes(rom)
 
 
+def ereader_rom():
+    rom = bytearray(0x200)
+    struct.pack_into("<I", rom, 0, 0xEAFFFFFE)  # B self
+    rom[0xAC:0xB0] = b"PEAJ"  # e-Reader cartridge ID
+    return bytes(rom)
+
+
 def decode_png(data):
     """Decode a non-interlaced 8-bit RGB/RGBA PNG; checks CRC, zlib and filters."""
     assert data[:8] == b"\x89PNG\r\n\x1a\n", "not a PNG"
@@ -161,6 +168,66 @@ def main():
         assert (gw, gh) == (160, 144), (gw, gh)
         print("CLI PNG screenshots (GBA/GB, lossless vs PPM): OK")
 
+        # e-Reader packaging: raw card -> PNG -> scan back -> PNG, plus scale/margin.
+        ereader = root / "ereader.gba"
+        ereader.write_bytes(ereader_rom())
+        raw_card = root / "card.bin"
+        raw_card.write_bytes(bytes((i * 41 + i // 3 + 7) & 0xFF for i in range(1308)))
+        card_png = root / "card.png"
+        card_back = root / "card-back.png"
+        subprocess.run(
+            [miyu, "--card", str(raw_card), "--card-out", str(card_png), "gba", str(ereader), "1"],
+            check=True,
+            timeout=60,
+        )
+        cw, ch, cmode, crgb = decode_png(card_png.read_bytes())
+        assert (cw, ch, cmode) == (992, 40, "rgb"), (cw, ch, cmode)
+        assert set(crgb) <= {0, 255}, "card PNG is not strictly black/white"
+        ink = sum(1 for value in crgb if value == 0)
+        assert 0 < ink < cw * ch, ink
+        subprocess.run(
+            [miyu, "--card", str(card_png), "--card-out", str(card_back), "gba", str(ereader), "1"],
+            check=True,
+            timeout=60,
+        )
+        assert decode_png(card_back.read_bytes())[3] == crgb, "PNG card scan changed the dot pattern"
+        big_png = root / "card-big.png"
+        subprocess.run(
+            [
+                miyu,
+                "--card",
+                str(raw_card),
+                "--card-scale",
+                "2",
+                "--card-margin",
+                "5",
+                "--card-out",
+                str(big_png),
+                "gba",
+                str(ereader),
+                "1",
+            ],
+            check=True,
+            timeout=60,
+        )
+        bw, bh, bmode, brgb = decode_png(big_png.read_bytes())
+        assert (bw, bh, bmode) == (992 * 2 + 10, 40 * 2 + 10, "rgb"), (bw, bh, bmode)
+        assert brgb[0:3] == b"\xff\xff\xff"  # white margin
+        for y in range(40):
+            for x in range(992):
+                src = (y * 992 + x) * 3
+                dst = ((5 + y * 2) * bw + 5 + x * 2) * 3
+                assert brgb[dst : dst + 3] == crgb[src : src + 3], (x, y)
+        no_card = subprocess.run(
+            [miyu, "--card-out", str(root / "none.png"), "gba", str(ereader), "1"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert no_card.returncode != 0 and "CardOutRequiresCard" in no_card.stderr, no_card.stderr
+        print("e-Reader PNG packaging (raw/PNG round trip, scale/margin, option guard): OK")
+
         # Lua image API: construct/edit/crop/copy, raw and PNG round trips, save and screenshot.
         lua_saved = root / "lua-image.png"
         lua_shot = root / "lua-shot.png"
@@ -169,53 +236,59 @@ def main():
         script.write_text(
             "".join(
                 [
-                    ("local img = image.new(3, 2, 10, 20, 30, 40)\n"
-                    "assert(img.width == 3 and img.height == 2)\n"
-                    "local r, g, b, a = img:getPixel(1, 1)\n"
-                    "assert(r == 10 and g == 20 and b == 30 and a == 40)\n"
-                    "img:setPixel(1, 1, 200, 150, 100)\n"
-                    "r, g, b, a = img:getPixel(1, 1)\n"
-                    "assert(r == 200 and g == 150 and b == 100 and a == 255)\n"
-                    "local rgba = img:toRgba()\n"
-                    "assert(#rgba == 24 and string.byte(rgba, 1) == 10 and string.byte(rgba, 17) == 200 and string.byte(rgba, 20) == 255)\n"
-                    "local rgb = img:toRgb24()\n"
-                    "assert(#rgb == 18 and string.byte(rgb, 13) == 200)\n"
-                    "local copy = img:copy()\n"
-                    "copy:setPixel(0, 0, 1, 2, 3, 4)\n"
-                    "assert(select(1, img:getPixel(0, 0)) == 10 and select(1, copy:getPixel(0, 0)) == 1)\n"
-                    "local crop = img:crop(1, 0, 2, 2)\n"
-                    "assert(crop.width == 2 and crop.height == 2)\n"
-                    "r, g, b, a = crop:getPixel(0, 1)\n"
-                    "assert(r == 200 and g == 150 and b == 100 and a == 255)\n"
-                    "local png = img:toPng()\n"
-                    "local back = image.fromPng(png)\n"
-                    "assert(back.width == 3 and back.height == 2)\n"
-                    "r, g, b, a = back:getPixel(1, 1)\n"
-                    "assert(r == 200 and g == 150 and b == 100 and a == 255)\n"
-                    "local raw = image.fromRgba(1, 1, string.char(9, 8, 7, 6))\n"
-                    "r, g, b, a = raw:getPixel(0, 0)\n"
-                    "assert(r == 9 and g == 8 and b == 7 and a == 6)\n"
-                    "local rgb_img = image.fromRgb24(1, 1, string.char(4, 5, 6))\n"
-                    "rgb_img:fill(33, 44, 55)\n"
-                    "r, g, b, a = rgb_img:getPixel(0, 0)\n"
-                    "assert(r == 33 and g == 44 and b == 55 and a == 255)\n"
-                    f"assert(img:savePng('{lua_path(lua_saved)}'))\n"),
-                    ("emu:runFrame()\n"
-                    "local shot = emu:screenshot()\n"
-                    "assert(shot.width == 240 and shot.height == 160)\n"
-                    "r, g, b, a = shot:getPixel(0, 0)\n"
-                    "assert(r > 200 and g < 40 and b < 40 and a == 255)\n"
-                    "local shot_png = shot:toPng()\n"
-                    "local shot_back = image.fromPng(shot_png)\n"
-                    "assert(shot_back.width == 240 and shot_back.height == 160)\n"
-                    f"assert(shot:savePng('{lua_path(lua_shot)}'))\n"),
-                    ("assert(not pcall(function() img:getPixel(3, 0) end))\n"
-                    "assert(not pcall(function() img:crop(2, 1, 2, 1) end))\n"
-                    "assert(not pcall(image.fromPng, 'not png'))\n"
-                    "assert(not pcall(image.new, 0, 4))\n"
-                    "assert(not pcall(function() img:setPixel(0, 0, 300, 0, 0) end))\n"
-                    "assert(not pcall(function() image.fromRgba(1, 1, 'bad') end))\n"
-                    "print('LUA_IMAGE_OK')\n"),
+                    (
+                        "local img = image.new(3, 2, 10, 20, 30, 40)\n"
+                        "assert(img.width == 3 and img.height == 2)\n"
+                        "local r, g, b, a = img:getPixel(1, 1)\n"
+                        "assert(r == 10 and g == 20 and b == 30 and a == 40)\n"
+                        "img:setPixel(1, 1, 200, 150, 100)\n"
+                        "r, g, b, a = img:getPixel(1, 1)\n"
+                        "assert(r == 200 and g == 150 and b == 100 and a == 255)\n"
+                        "local rgba = img:toRgba()\n"
+                        "assert(#rgba == 24 and string.byte(rgba, 1) == 10 and string.byte(rgba, 17) == 200 and string.byte(rgba, 20) == 255)\n"
+                        "local rgb = img:toRgb24()\n"
+                        "assert(#rgb == 18 and string.byte(rgb, 13) == 200)\n"
+                        "local copy = img:copy()\n"
+                        "copy:setPixel(0, 0, 1, 2, 3, 4)\n"
+                        "assert(select(1, img:getPixel(0, 0)) == 10 and select(1, copy:getPixel(0, 0)) == 1)\n"
+                        "local crop = img:crop(1, 0, 2, 2)\n"
+                        "assert(crop.width == 2 and crop.height == 2)\n"
+                        "r, g, b, a = crop:getPixel(0, 1)\n"
+                        "assert(r == 200 and g == 150 and b == 100 and a == 255)\n"
+                        "local png = img:toPng()\n"
+                        "local back = image.fromPng(png)\n"
+                        "assert(back.width == 3 and back.height == 2)\n"
+                        "r, g, b, a = back:getPixel(1, 1)\n"
+                        "assert(r == 200 and g == 150 and b == 100 and a == 255)\n"
+                        "local raw = image.fromRgba(1, 1, string.char(9, 8, 7, 6))\n"
+                        "r, g, b, a = raw:getPixel(0, 0)\n"
+                        "assert(r == 9 and g == 8 and b == 7 and a == 6)\n"
+                        "local rgb_img = image.fromRgb24(1, 1, string.char(4, 5, 6))\n"
+                        "rgb_img:fill(33, 44, 55)\n"
+                        "r, g, b, a = rgb_img:getPixel(0, 0)\n"
+                        "assert(r == 33 and g == 44 and b == 55 and a == 255)\n"
+                        f"assert(img:savePng('{lua_path(lua_saved)}'))\n"
+                    ),
+                    (
+                        "emu:runFrame()\n"
+                        "local shot = emu:screenshot()\n"
+                        "assert(shot.width == 240 and shot.height == 160)\n"
+                        "r, g, b, a = shot:getPixel(0, 0)\n"
+                        "assert(r > 200 and g < 40 and b < 40 and a == 255)\n"
+                        "local shot_png = shot:toPng()\n"
+                        "local shot_back = image.fromPng(shot_png)\n"
+                        "assert(shot_back.width == 240 and shot_back.height == 160)\n"
+                        f"assert(shot:savePng('{lua_path(lua_shot)}'))\n"
+                    ),
+                    (
+                        "assert(not pcall(function() img:getPixel(3, 0) end))\n"
+                        "assert(not pcall(function() img:crop(2, 1, 2, 1) end))\n"
+                        "assert(not pcall(image.fromPng, 'not png'))\n"
+                        "assert(not pcall(image.new, 0, 4))\n"
+                        "assert(not pcall(function() img:setPixel(0, 0, 300, 0, 0) end))\n"
+                        "assert(not pcall(function() image.fromRgba(1, 1, 'bad') end))\n"
+                        "print('LUA_IMAGE_OK')\n"
+                    ),
                 ]
             ),
             encoding="utf-8",

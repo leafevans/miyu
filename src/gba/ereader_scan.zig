@@ -69,6 +69,18 @@ pub const Scan = struct {
     ink_dots: u32,
 };
 
+/// Maximum `scale` and `margin` accepted by `encodePng`; the rendered image is
+/// also capped by `Png.max_pixels`.
+pub const max_png_scale: u32 = 16;
+pub const max_png_margin: u32 = 4096;
+
+/// Rendering controls for `encodePng`: integer dot upscale and white border in
+/// output pixels (applied on all four sides).
+pub const PngOptions = struct {
+    scale: u32 = 1,
+    margin: u32 = 0,
+};
+
 /// Samples `image` into a dot strip. Uses the whole image unless `region` marks
 /// a pre-aligned rectangle. Region must be ≥992x40 so every dot has ≥1 source
 /// sample; larger rects are box-filtered by ink coverage over the whole cell.
@@ -127,6 +139,39 @@ pub fn scanPngDots(allocator: std.mem.Allocator, bytes: []const u8, options: Opt
     defer allocator.free(luma);
     try image.luminance(luma);
     return scanDots(.{ .pixels = luma, .width = image.width, .height = image.height }, options);
+}
+
+/// Renders a decoded strip as a black-on-white RGB PNG ready for printing or
+/// feeding back into `scanPng`. `scale` enlarges every dot and `margin` adds a
+/// white border; with a non-zero margin, scan the result with `region` set to
+/// `{ .x = margin, .y = margin, .width = 992 * scale, .height = 40 * scale }`.
+/// Errors: `InvalidScale`, `InvalidMargin`, `ImageTooLarge`, `OutOfMemory`.
+pub fn encodePng(allocator: std.mem.Allocator, strip: Strip, options: PngOptions) ![]u8 {
+    if (options.scale == 0 or options.scale > max_png_scale) return error.InvalidScale;
+    if (options.margin > max_png_margin) return error.InvalidMargin;
+    const width64 = @as(u64, dot_width) * options.scale + 2 * @as(u64, options.margin);
+    const height64 = @as(u64, dot_height) * options.scale + 2 * @as(u64, options.margin);
+    if (width64 * height64 > png.max_pixels) return error.ImageTooLarge;
+    const width: u32 = @intCast(width64);
+    const height: u32 = @intCast(height64);
+    const scale: usize = options.scale;
+    const margin: usize = options.margin;
+    const stride: usize = @as(usize, width) * 3;
+    const pixels = try allocator.alloc(u8, stride * @as(usize, height));
+    defer allocator.free(pixels);
+    @memset(pixels, 255);
+    for (0..dot_height) |y| {
+        for (0..dot_width) |x| {
+            if (strip.get(x, y) == 0) continue;
+            for (0..scale) |dy| {
+                const row = (margin + y * scale + dy) * stride + margin * 3;
+                for (0..scale) |dx| {
+                    pixels[row + (x * scale + dx) * 3 ..][0..3].* = .{ 0, 0, 0 };
+                }
+            }
+        }
+    }
+    return png.encode(allocator, pixels, width, height, .rgb);
 }
 
 fn countInk(strip: *const Strip) u32 {
@@ -296,4 +341,68 @@ test "PNG card scan recovers a strip from RGB and scaled RGBA images" {
     const tiny = try png.encode(a, &[_]u8{ 0, 0, 0 }, 1, 1, .rgb);
     defer a.free(tiny);
     try std.testing.expectError(error.ImageTooSmall, scanPng(a, tiny, .{}));
+}
+
+test "PNG card packaging round trips a strip with scale and margin" {
+    const a = std.testing.allocator;
+    var input: [1308]u8 = undefined;
+    for (&input, 0..) |*b, i| b.* = @truncate(i * 41 + i / 3);
+    var strip: Strip = undefined;
+    strip.load(&input);
+
+    const plain_png = try encodePng(a, strip, .{});
+    defer a.free(plain_png);
+    var plain = try png.decode(a, plain_png);
+    defer plain.deinit();
+    try std.testing.expectEqual(@as(u32, dot_width), plain.width);
+    try std.testing.expectEqual(@as(u32, dot_height), plain.height);
+    for (0..dot_height) |y| {
+        for (0..dot_width) |x| {
+            const p = plain.pixels[(y * dot_width + x) * 4 ..][0..4];
+            const expected: u8 = if (strip.get(x, y) != 0) 0 else 255;
+            try std.testing.expectEqual(expected, p[0]);
+            try std.testing.expectEqual(expected, p[1]);
+            try std.testing.expectEqual(expected, p[2]);
+            try std.testing.expectEqual(@as(u8, 255), p[3]);
+        }
+    }
+    try std.testing.expectEqualDeep(strip, try scanPng(a, plain_png, .{}));
+
+    const scale: u32 = 2;
+    const margin: u32 = 5;
+    const scaled_png = try encodePng(a, strip, .{ .scale = scale, .margin = margin });
+    defer a.free(scaled_png);
+    var scaled = try png.decode(a, scaled_png);
+    defer scaled.deinit();
+    const expected_width = dot_width * scale + 2 * margin;
+    const expected_height = dot_height * scale + 2 * margin;
+    try std.testing.expectEqual(expected_width, scaled.width);
+    try std.testing.expectEqual(expected_height, scaled.height);
+    // White border, and every dot cell is uniformly black or white.
+    for (0..scaled.height) |y| {
+        for (0..scaled.width) |x| {
+            const p = scaled.pixels[(@as(usize, y) * scaled.width + x) * 4 ..][0..4];
+            try std.testing.expectEqual(@as(u8, 255), p[3]);
+            if (x < margin or y < margin or x >= expected_width - margin or y >= expected_height - margin) {
+                try std.testing.expectEqual([3]u8{ 255, 255, 255 }, p[0..3].*);
+                continue;
+            }
+            const dx = (x - margin) / scale;
+            const dy = (y - margin) / scale;
+            const expected: u8 = if (strip.get(dx, dy) != 0) 0 else 255;
+            try std.testing.expectEqual([3]u8{ expected, expected, expected }, p[0..3].*);
+        }
+    }
+    const back = try scanPng(a, scaled_png, .{ .region = .{
+        .x = margin,
+        .y = margin,
+        .width = dot_width * scale,
+        .height = dot_height * scale,
+    } });
+    try std.testing.expectEqualDeep(strip, back);
+
+    try std.testing.expectError(error.InvalidScale, encodePng(a, strip, .{ .scale = 0 }));
+    try std.testing.expectError(error.InvalidScale, encodePng(a, strip, .{ .scale = max_png_scale + 1 }));
+    try std.testing.expectError(error.InvalidMargin, encodePng(a, strip, .{ .margin = max_png_margin + 1 }));
+    try std.testing.expectError(error.ImageTooLarge, encodePng(a, strip, .{ .scale = max_png_scale, .margin = max_png_margin }));
 }

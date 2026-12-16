@@ -43,6 +43,9 @@ pub fn main(init: std.process.Init) !void {
     const input = opts.input;
     var save_path = opts.save_path;
     const card = opts.card;
+    const card_out = opts.card_out;
+    const card_scale: u32 = opts.card_scale orelse 1;
+    const card_margin: u32 = opts.card_margin orelse 0;
     const imported = opts.imported;
     const exported = opts.exported;
     const mapper = opts.mapper;
@@ -206,9 +209,19 @@ pub fn main(init: std.process.Init) !void {
     if (card) |path| {
         const reader = if (core.gba.bus.reader) |*device| device else return error.ExpectedEReader;
         const card_data = try cwd.readFileAlloc(init.io, path, arena, .limited(32 * 1024 * 1024));
+        var strip: miyu.EReaderScan.Strip = undefined;
         if (miyu.Png.isPng(card_data)) {
-            try core.queueEreaderPng(arena, card_data, .{});
-        } else if (!reader.queueCard(card_data)) return error.InvalidCard;
+            strip = try miyu.EReaderScan.scanPng(arena, card_data, .{});
+            if (!reader.queueStrip(strip)) return error.CardQueueFull;
+        } else {
+            const slot: u4 = @truncate(@as(u8, reader.head) +% reader.queued);
+            if (!reader.queueCard(card_data)) return error.InvalidCard;
+            strip = reader.cards[@intCast(slot)];
+        }
+        if (card_out) |out_path| {
+            const rendered = try miyu.EReaderScan.encodePng(arena, strip, .{ .scale = card_scale, .margin = card_margin });
+            try persistence.writeAtomic(init.io, out_path, rendered);
+        }
     }
     var script: ?miyu.Script = null;
     defer if (script) |*s| s.deinit();
