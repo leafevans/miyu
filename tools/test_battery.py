@@ -135,7 +135,13 @@ def check_clock(cmd):
     first = run(cmd)
     # Standard RTC trailer: 5 live u32, 5 latched u32 and a u64 Unix
     # timestamp (48 bytes) after the 8 KiB battery image.
-    if len(first) != 8192 + 48 or struct.unpack_from("<5I", first, 8192) != (0, 1, 0, 0, 0):
+    if len(first) != 8192 + 48 or struct.unpack_from("<5I", first, 8192) != (
+        0,
+        1,
+        0,
+        0,
+        0,
+    ):
         raise AssertionError(f"bad initial MBC3 clock: {first[8192:]!r}")
     # Move the timestamp forward instead of changing the host clock.
     future = first[:-8] + struct.pack("<q", int(time.time()) + 86400)

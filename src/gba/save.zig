@@ -254,11 +254,11 @@ pub fn isEeprom(self: *const Self, addr: u32) bool {
     return (self.serial() or self.kind == .auto) and addr >> 24 == 0x0d and (!self.large_rom or addr >= 0x0dffff00);
 }
 
-/// Called once per DMA transfer to EEPROM (not per halfword): the length
-/// selects the 6- or 14-bit address field and starts a new command.
-/// 6-bit lengths identify the 512-byte part, correcting an earlier wide probe
-/// before save serialization; 14-bit reads may still upgrade on high-block
-/// data. Other lengths are ignored, preserving a pending 68-bit reply.
+/// Called once per EEPROM DMA transfer (not per halfword): `count` selects
+/// the 6- or 14-bit address field and starts a new command. 6-bit identifies
+/// the 512-byte part (correcting an earlier wide probe pre-serialization);
+/// 14-bit reads may still upgrade on high-block data. Other lengths are
+/// ignored, leaving a pending 68-bit reply intact.
 pub fn dmaCount(self: *Self, count: u32) void {
     // Any DMA3 transfer into the EEPROM window selects EEPROM.
     if (self.kind == .auto) {

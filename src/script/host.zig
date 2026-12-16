@@ -220,18 +220,18 @@ pub const Script = struct {
         lua.lua_settop(self.state, top);
     }
 
-    /// Resets the emulated machine and then dispatches the `reset` callback
-    /// event. This is the host-facing equivalent of `emu:reset()`, which also
-    /// dispatches `reset` after a successful reset.
+    /// Reset the emulated machine, then dispatch the `reset` callback event.
+    /// Host-facing equivalent of `emu:reset()`, which also dispatches `reset`
+    /// after a successful reset.
     pub fn reset(self: *Script, now: i64) !void {
         try self.core.reset(std.heap.c_allocator, now);
         self.setStarted(true);
         try self.dispatch("reset");
     }
 
-    /// Dispatches a named callbacks-manager event to Lua callbacks. Hosts can
-    /// use this for events they observe (for example `reset` after resetting
-    /// the Core); `frame()` remains the convenience frame hook.
+    /// Dispatch a named callbacks-manager event to Lua callbacks. Hosts use
+    /// this for observed events (e.g. `reset` after resetting the Core);
+    /// `frame()` stays the convenience frame hook.
     pub fn dispatch(self: *Script, event: []const u8) !void {
         try self.dispatchArgs(event, &.{});
     }
@@ -259,13 +259,13 @@ pub const Script = struct {
         lua.lua_settop(self.state, top);
     }
 
-    /// Runs the automatic per-frame callback events, then the `frame` callback
-    /// manager event and the global `on_frame` if defined. Order: `start`
-    /// (first frame only), `keysRead` (once per frame), `rumble` (only when the
-    /// motor level changed; numeric 0/1 payload), `savedataUpdated` (only when
-    /// raw battery bytes changed) and `frame`. Rumble and battery state are
-    /// latched at init so the first frame reports no spurious changes. Hosts
-    /// normally invoke this after `Core.runFrame`.
+    /// Run the automatic per-frame callbacks, then the `frame` manager event
+    /// and global `on_frame` if defined. Order: `start` (first frame only),
+    /// `keysRead` (once per frame), `rumble` (only on motor-level change;
+    /// numeric 0/1 payload), `savedataUpdated` (only on raw battery-byte
+    /// change), and `frame`. Rumble and battery state latch at init so the
+    /// first frame reports no spurious changes. Hosts usually call this after
+    /// `Core.runFrame`.
     pub fn frame(self: *Script) !void {
         self.clearError();
         if (!self.started()) {

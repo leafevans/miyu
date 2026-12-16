@@ -78,10 +78,17 @@ def check_gba_inferred(miyu, root):
     raw = bytearray([0xA5]) * 65536
     raw[0], raw[-1] = 9, 0x5A
     save.write_bytes(raw)
-    subprocess.run([miyu, "--save", save, "gba", rom, "1"], check=True, timeout=30, stdout=subprocess.DEVNULL)
+    subprocess.run(
+        [miyu, "--save", save, "gba", rom, "1"],
+        check=True,
+        timeout=30,
+        stdout=subprocess.DEVNULL,
+    )
     out = save.read_bytes()
     if out != bytes([10]) + bytes(raw[1:]):
-        raise AssertionError(f"ambiguous 64 KiB image was not treated as SRAM64: {len(out)} bytes")
+        raise AssertionError(
+            f"ambiguous 64 KiB image was not treated as SRAM64: {len(out)} bytes"
+        )
 
     # An unmarked EEPROM cart with an inferred 512-byte image: a later 14-bit DMA
     # probe widens the chip and the writer follows it instead of failing.
@@ -94,10 +101,17 @@ def check_gba_inferred(miyu, root):
     rom2.write_bytes(data)
     raw512 = bytes([0x3C]) * 512
     save2.write_bytes(raw512)
-    subprocess.run([miyu, "--save", save2, "gba", rom2, "1"], check=True, timeout=30, stdout=subprocess.DEVNULL)
+    subprocess.run(
+        [miyu, "--save", save2, "gba", rom2, "1"],
+        check=True,
+        timeout=30,
+        stdout=subprocess.DEVNULL,
+    )
     out = save2.read_bytes()
     if len(out) != 8192 or out[:512] != raw512:
-        raise AssertionError(f"inferred EEPROM probe did not grow the image: {len(out)} bytes")
+        raise AssertionError(
+            f"inferred EEPROM probe did not grow the image: {len(out)} bytes"
+        )
     print("gba: ambiguous 64 KiB and runtime probe growth OK")
 
 
