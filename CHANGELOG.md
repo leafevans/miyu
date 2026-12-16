@@ -6,6 +6,7 @@ Changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ### Added
 
+- Add HuC3 buzzer observability: `ClockMapper.buzzerTone()`/`Core.huc3BuzzerTone()` return the selected tone (0..3) while the speaker-enable nibble is 1 and null otherwise, without adding snapshot fields. Adds nibble/tone tests.
 - Align MBC3 RTC latch writes with the reference level state machine: the first write of 1 latches without a prior 0, repeated 1 or unrelated values while latched are ignored, and writing 0 releases the snapshot to live registers; writes to held clocks update live state only. Adds latch test coverage.
 - Add BIOS ROM CRC32 checksum model detection for DMG0/DMG/MGB/SGB/SGB2/CGB/CGB0/CGBE/AGB/AGB0, with family-compatible firmware validation alongside the legacy MD5 table (`firmwareModelByChecksum`). Adds checksum-table tests.
 - Add GB hardware revision model variants (`mgb`, `agb`, `scgb`, `dmg0`, `cgb0`, `cgbe`): `Model`/CLI/INI accept them, `Gb.HardwareModel` tracks exact family/revision, selects CGB/SGB hardware visibility and revision SM83 post-boot registers (MGB A=FF, AGB B=1 CGB-style state, SGB/SCGB ICD2), survives reset, and persists in snapshot v31 model tags 0–11. Adds all-variant init/reset/snapshot tests and config model-name tests.

@@ -900,6 +900,14 @@ pub const Core = union(enum) {
         if (self.* == .gba) self.gba.bus.sio.gbp = null;
     }
 
+    /// Returns the HuC3 buzzer tone (0..3) when the speaker-enable nibble is 1
+    /// and a HuC3 mapper is active, otherwise null. Host alarm policy only; the
+    /// tone state lives in the mapped registers and is snapshotted normally.
+    pub fn huc3BuzzerTone(self: *const Core) ?u8 {
+        if (self.* == .gb and self.gb.bus.mapper == .huc3) return self.gb.bus.clock_mapper.buzzerTone();
+        return null;
+    }
+
     /// Shows or hides the Super Game Boy border for SGB frames. Disabling it
     /// makes `frame()` report the 160x144 Game Boy window; border rendering
     /// state is still maintained so re-enabling is immediate. Host-local and

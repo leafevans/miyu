@@ -83,6 +83,14 @@ pub const ClockMapper = struct {
         return 0xff;
     }
 
+    /// HuC3 speaker request: tone 0..3 when the speaker-enable nibble (0x27)
+    /// equals 1, else null. The tone command latches the same registers; hosts
+    /// can use this for alarm/buzzer policy without changing snapshot state.
+    pub fn buzzerTone(self: *const ClockMapper) ?u8 {
+        if (self.tama or self.huc[0x27] != 1) return null;
+        return self.huc[0x26] & 3;
+    }
+
     // Executes the latched command: 0x1x reads and 0x3x writes the nibble at
     // `index` (advancing it), 0x4x/0x5x set the low/high index nibble, 0x6x
     // swaps clock nibbles with the 0x00 copies.
@@ -336,6 +344,21 @@ test "HuC3 ROM and read-only SRAM banks" {
     b.select(0);
     _ = b.io(0x61);
     try expect(b.io(null) == 0x51 and b.ram[0] == 0);
+}
+
+test "HuC3 speaker nibbles expose the active buzzer tone" {
+    var m: ClockMapper = .{};
+    try std.testing.expect(m.buzzerTone() == null);
+    m.huc[0x27] = 1;
+    m.huc[0x26] = 2;
+    try std.testing.expectEqual(@as(?u8, 2), m.buzzerTone());
+    m.huc[0x26] = 0xfe; // only the low two bits select the tone
+    try std.testing.expectEqual(@as(?u8, 2), m.buzzerTone());
+    m.huc[0x27] = 0;
+    try std.testing.expect(m.buzzerTone() == null);
+    var tama: ClockMapper = .{ .tama = true };
+    tama.huc[0x27] = 1;
+    try std.testing.expect(tama.buzzerTone() == null);
 }
 
 test "HuC3 set, latch and wrap after 4096 days" {
