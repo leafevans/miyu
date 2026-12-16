@@ -147,6 +147,37 @@ pub const Sound = struct {
         return @intCast((@as(u16, self.fade) * @as(u16, level)) / 16);
     }
 
+    fn voiceSample(self: *const Sound, active: bool, level: u8, pitch: u8, phase: u32) i32 {
+        if (!active or level == 0) return 0;
+        const freq: u32 = switch (pitch) {
+            0 => 2048,
+            1 => 1024,
+            2 => 512,
+            else => 0,
+        };
+        if (freq == 0) return 0;
+        const ph = phase *% freq;
+        var sample: i32 = if (ph & 0x80000000 != 0) 256 else -256;
+        if (self.transfers > 0 and self.apu_jump != 0) {
+            const addr = (@as(usize, self.apu_jump) + ((ph >> 24) & 0xff)) & 0xfff;
+            sample = (@as(i32, self.apu_program[addr]) - 128) * 2;
+        }
+        return sample * @as(i32, level);
+    }
+
+    /// Deterministic S-APU PCM output for the given oscillator phase.
+    /// Voices A/B use pitch + live envelope; a SOU_TRN image's jump table acts
+    /// as a 256-entry signed wavetable, else a square wave. Host-side timbre
+    /// path for uploaded programs, not a general SPC700 interpreter.
+    pub fn pcmSample(self: *const Sound, phase: u32) i16 {
+        if (self.mute or self.fade == 0) return 0;
+        var total: i32 = 0;
+        total += self.voiceSample(self.a_active, self.a_level, self.pitch_a, phase);
+        total += self.voiceSample(self.b_active, self.b_level, self.pitch_b, phase);
+        total = @divTrunc(total * @as(i32, self.fade), 16);
+        return @intCast(std.math.clamp(total, -8192, 8191));
+    }
+
     fn loadData(self: *Sound, data: []const u8) void {
         @memcpy(self.apu_data[0..], data);
         var off: usize = 0;
@@ -1115,6 +1146,24 @@ test "SGB per-scanline capture freezes rows before later screen changes" {
     sgb.finishFrame();
     try expect(sgb.char_ram[0] == 0xff and sgb.char_ram[1] == 0x00);
     try expect(sgb.char_ram[0x800] == 0xff and sgb.char_ram[0x801] == 0x00);
+}
+
+test "S-APU pcmSample mixes two voices and uses uploaded program bytes as a wavetable" {
+    var s: Sound = .{ .a_active = true, .a_level = 16, .pitch_a = 0, .fade = 16 };
+    const neg = s.pcmSample(0);
+    const pos = s.pcmSample(1 << 20);
+    try expect(neg < 0 and pos > 0);
+    // Two voices add, and a program image changes the timbre at the jump table.
+    s.b_active = true;
+    s.b_level = 8;
+    s.pitch_b = 1;
+    try expect(s.pcmSample(0) < neg);
+    s.transfers = 1;
+    s.apu_jump = 0x100;
+    s.apu_program[0x100] = 0xff;
+    try expect(s.pcmSample(0) > 0);
+    s.mute = true;
+    try expect(s.pcmSample(0) == 0);
 }
 
 test "SGB SOU_TRN transfers the screen into the S-APU program image" {

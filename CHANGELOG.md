@@ -6,6 +6,7 @@ Changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ### Added
 
+- Expand S-APU PCM synthesis: `Sgb.Sound.pcmSample` mixes two voices from live A/B envelopes and pitch (2048/1024/512 Hz), uses bytes at the SOU_TRN jump table as a 256-entry signed wavetable when a program image is present, otherwise a square wave; GB bus advances a shared phase and injects the result into both audio channels. Adds two-voice/wavetable/mute tests.
 - Implement HuC3 IR mode 0xE (low-nibble mode select): guest writes bit 0 to `ir_output`; reads return 0x80 plus the host-supplied receiver bit. Add `Core.setHuc3IrInput`/`Core.huc3IrOutput`, persist both bits in snapshot v34, and add IR read/write test.
 - Implement MBC6 flash writes: window-relative unlock sequence (0x0AAA/0x0555), 0xA0 byte programming (AND into external flash), 0x30 4 KiB sector erase and 0x10 whole-chip erase, gated by the selected flash half. Flash command state/target offset persist in snapshot v33. Adds program and erase test.
 - Add minimal S-APU PCM mixing: the GB bus derives a square-wave sample from the existing SOUND envelope (`gain`, pitch/volume, mute) into `Audio.sgb_mix` before the GB high-pass filters; both stereo channels receive it, GBA path is unchanged. Phase/mix fields are transient (excluded from snapshots). Adds mixer injection and tick tests.

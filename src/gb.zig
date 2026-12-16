@@ -990,14 +990,14 @@ pub fn speed(self: *const Self) u1 {
     return @intCast(self.io[0x4d] >> 7);
 }
 
-/// Advances in one batch only when VBlank is the sole possible wake event.
-/// Returns 0 if another source could fire within `budget`; else the skipped
+/// Advance in one batch only when VBlank is the sole possible wake event.
+/// Return 0 if another source could fire within `budget`; else the skipped
 /// base-clock dots, which the caller adds to its cycle count.
 pub fn idleFrame(self: *Self, budget: u64) u8 {
-    // IE bit 1 only enables the STAT source; it can't wake the CPU unless STAT
-    // also enables one (bits 6..3). Ignore the stale IE bit so a VBlank-only
-    // HALT loop still batches. STAT lives in `video.stat`; the `io` mirror is
-    // never written for LCD regs, so io[0x41] reads no source here.
+    // IE bit 1 only enables the STAT source; it can't wake the CPU unless
+    // STAT also enables one (bits 6..3). Ignore the stale IE bit so a
+    // VBlank-only HALT loop still batches. STAT lives in `video.stat`; the
+    // `io` mirror is never written for LCD regs, so io[0x41] reads no source.
     const stat_can_wake = self.io[255] & 2 != 0 and self.video.stat & 0x78 != 0;
     if (self.stopped or self.switch_wait != 0 or self.serial.remaining != 0 or self.io[7] & 4 != 0 or
         self.timer.reload != 0 or self.dma.remaining != 0 or self.dma.delay != 0 or self.dma.left != 0 or
@@ -1053,22 +1053,8 @@ fn updateSgbPcm(self: *Self, dots: u8) void {
         self.audio.sgb_mix = 0;
         return;
     }
-    const snd = self.video.sgb.sound;
-    const gain = snd.gain();
-    const pitch = @max(snd.pitch_a, snd.pitch_b);
-    const freq: u32 = switch (pitch) {
-        0 => 2048,
-        1 => 1024,
-        2 => 512,
-        else => 0,
-    };
-    if (gain == 0 or snd.mute or freq == 0) {
-        self.audio.sgb_mix = 0;
-        return;
-    }
-    self.sgb_phase +%= @as(u32, dots) * freq * 1024;
-    const amp: i32 = @as(i32, gain) * 256;
-    self.audio.sgb_mix = if (self.sgb_phase & 0x80000000 != 0) amp else -amp;
+    self.sgb_phase +%= @as(u32, dots) * 1024;
+    self.audio.sgb_mix = @as(i32, self.video.sgb.sound.pcmSample(self.sgb_phase)) >> 1;
 }
 
 fn tickBase(self: *Self, dots: u8, old_div: u16, advance: u16) void {
