@@ -346,6 +346,7 @@ fn fields(io: anytype, ptr: anytype) !void {
                 return;
             }
             inline for (s.field_names) |name| {
+                if (@hasField(T, "step_hook") and comptime std.mem.eql(u8, name, "step_hook")) continue;
                 // MBC6 flash is a borrowed, read-only cart image.
                 if (comptime T == GB and std.mem.eql(u8, name, "flash")) continue;
                 if (comptime T == GB and (std.mem.eql(u8, name, "rom") or std.mem.eql(u8, name, "firmware") or std.mem.eql(u8, name, "sgb_phase"))) continue;

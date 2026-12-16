@@ -178,11 +178,20 @@ pub const GameBoy = Machine(@import("cpu/sm83.zig"), @import("gb.zig"), 456 * 15
 pub const Advance = Machine(@import("cpu/arm.zig"), @import("gba.zig"), 1232 * 228);
 
 /// Pairs a CPU with its bus in lockstep; `period` is the nominal dots per frame.
+/// Host-only callback invoked before every machine step. `context` is opaque to
+/// the core; errors must be handled by the host (the callback returns void).
+pub const StepHook = struct {
+    context: *anyopaque,
+    callback: *const fn (*anyopaque, *Core) void,
+};
+
 fn Machine(comptime Cpu: type, comptime Bus: type, comptime period: u32) type {
     return struct {
         cpu: Cpu,
         bus: Bus,
         cycles: u64 = 0,
+        /// Host-only execution hook; never serialized into snapshots.
+        step_hook: ?StepHook = null,
 
         /// Runs one instruction or wait step, returning elapsed cycles; CPU and
         /// bus errors propagate.
@@ -403,9 +412,21 @@ pub const Core = union(enum) {
 
     /// Execute one instruction or wait step and return the elapsed cycles.
     pub fn step(self: *Core) !u8 {
-        return switch (self.*) {
-            inline else => |*machine| machine.step(),
-        };
+        switch (self.*) {
+            inline else => |*machine| {
+                if (machine.step_hook) |hook| hook.callback(hook.context, self);
+                return machine.step();
+            },
+        }
+    }
+
+    /// Installs or clears a host-only pre-step hook for both machine kinds.
+    /// The hook is not part of snapshots; the callback receives the Core so it
+    /// can inspect the PC and mutate guest state through public APIs.
+    pub fn setStepHook(self: *Core, hook: ?StepHook) void {
+        switch (self.*) {
+            inline else => |*machine| machine.step_hook = hook,
+        }
     }
 
     /// Advance to the next nominal frame boundary even when the LCD is off.
@@ -1282,6 +1303,44 @@ test "runtime save width probes keep loaded bytes across grow and shrink" {
     try core.writeSave(flash, 0);
     try std.testing.expectEqualSlices(u8, &raw64, flash[0..65536]);
     try std.testing.expect(std.mem.allEqual(u8, flash[65536..], 0xff));
+}
+
+test "host step hook runs before each step, survives reset and is excluded from snapshots" {
+    const a = std.testing.allocator;
+    const Probe = struct {
+        calls: u32 = 0,
+        pc: u32 = 0,
+        fn on(ctx: *anyopaque, core: *Core) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            self.pc = core.pc();
+        }
+    };
+    var rom: [0x8000]u8 = @splat(0);
+    rom[0x100] = 0x00;
+    const hooked = try a.create(Core);
+    defer a.destroy(hooked);
+    const plain = try a.create(Core);
+    defer a.destroy(plain);
+    try initTestCore(hooked, .gb, &rom);
+    try initTestCore(plain, .gb, &rom);
+    var probe: Probe = .{};
+    hooked.setStepHook(.{ .context = &probe, .callback = Probe.on });
+    // Host-only hook bytes are not part of the snapshot wire (compare the
+    // untouched machines before stepping either one).
+    const a_state = try hooked.saveState(a);
+    defer a.free(a_state);
+    const b_state = try plain.saveState(a);
+    defer a.free(b_state);
+    try std.testing.expectEqualSlices(u8, a_state, b_state);
+    const before = hooked.pc();
+    _ = try hooked.step();
+    try std.testing.expectEqual(@as(u32, 1), probe.calls);
+    try std.testing.expectEqual(before, probe.pc);
+    try hooked.reset(a, 0);
+    _ = try hooked.step();
+    try std.testing.expectEqual(@as(u32, 2), probe.calls);
+    hooked.setStepHook(null);
 }
 
 test "GB revision hardware models initialize, reset and snapshot with distinct tags" {
