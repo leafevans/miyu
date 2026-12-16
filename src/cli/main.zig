@@ -57,6 +57,7 @@ pub fn main(init: std.process.Init) !void {
     const avi_path = opts.avi_path;
     const script_path = opts.script_path;
     var cheats_path = opts.cheats_path;
+    var symbols_path = opts.symbols_path;
     const gdb_port = opts.gdb_port;
     const config_path = opts.config_path;
     const replay = input != null;
@@ -67,6 +68,7 @@ pub fn main(init: std.process.Init) !void {
     if (save_path == null) save_path = try sidecar.findFirst(init.io, cwd, arena, opts.rom_path, &sidecar.save_extensions);
     if (cheats_path == null) cheats_path = try sidecar.findFirst(init.io, cwd, arena, opts.rom_path, &sidecar.cheats_extensions);
     if (state_in == null) state_in = try sidecar.findFirst(init.io, cwd, arena, opts.rom_path, &sidecar.state_extensions);
+    if (symbols_path == null) symbols_path = try sidecar.findFirst(init.io, cwd, arena, opts.rom_path, &sidecar.symbols_extensions);
     const source = try cwd.readFileAlloc(init.io, opts.rom_path, arena, .limited(64 * 1024 * 1024 + 1));
     // GBX images carry a 64-byte metadata footer after the ROM. Strip it before
     // header/model detection and patching; plain GB images raise NotGbx and pass
@@ -218,7 +220,17 @@ pub fn main(init: std.process.Init) !void {
         defer server.deinit();
         std.debug.print("GDB server listening on 127.0.0.1:{d}\n", .{server.port()});
         try server.accept();
+        var symbols: ?miyu.Symbols.Symbols = null;
+        defer if (symbols) |*s| s.deinit(arena);
+        if (symbols_path) |path| {
+            const data = try cwd.readFileAlloc(init.io, path, arena, .limited(4 * 1024 * 1024));
+            symbols = miyu.Symbols.Symbols.loadAny(arena, data) catch |err| {
+                std.debug.print("Symbols error: {s}\n", .{@errorName(err)});
+                return err;
+            };
+        }
         var debugger = miyu.Debugger.init(core);
+        if (symbols) |*s| debugger.setSymbols(s);
         var stub = miyu.Gdb.GdbStub.init(&debugger);
         while (true) {
             switch (try server.pump(&stub, 200_000)) {

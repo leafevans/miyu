@@ -7,6 +7,7 @@ pub const patch_extensions = [_][]const u8{ ".ips", ".ups", ".bps" };
 pub const save_extensions = [_][]const u8{ ".sav", ".srm" };
 pub const cheats_extensions = [_][]const u8{".cheats"};
 pub const state_extensions = [_][]const u8{".state"};
+pub const symbols_extensions = [_][]const u8{ ".sym", ".elf" };
 
 /// Replaces the final extension of `rom_path` (after the last separator) with
 /// `suffix`, preserving its directory and any earlier dots.
