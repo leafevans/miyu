@@ -117,9 +117,9 @@ pub fn main(init: std.process.Init) !void {
         }
     }
     const core = try arena.create(miyu.Core);
-    // GB mapper override: an explicit `--mapper` wins over the config `mbc`
-    // key, which wins over header/board detection. GBA keeps the old path and
-    // ignores GB sections; an explicit GBA mapper still fails in the core.
+    // GB mapper override priority: explicit `--mapper` > config `mbc` key >
+    // header/board detection. GBA keeps the old path, ignores GB sections; an
+    // explicit GBA mapper still fails in the core.
     const gb_mbc: ?miyu.Core.GbMbc = if (model == .gba or mapper != null)
         null
     else if (config_opt) |*config| config.gbMbcOverride(rom) orelse (if (gbx_meta) |meta| gbxMapper(meta) else null) else if (gbx_meta) |meta| gbxMapper(meta) else null;
