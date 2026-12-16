@@ -500,7 +500,7 @@ pub fn flashSize(self: *const Self) usize {
 /// Serialise the cart clock into caller-owned `out` (`clockSize()` bytes).
 /// `now` (Unix seconds) is stored for next load. MBC3 writes a 48-byte
 /// trailer; HuC3/TAMA5 keep their 40/136-byte packed images.
-pub fn writeClock(self: *const Self, out: []u8, now: i64) void {
+pub fn writeClock(self: *Self, out: []u8, now: i64) void {
     if (self.mapper == .huc3 or self.mapper == .tama5) return self.clock_mapper.save(out, now);
     self.rtc.save(out, now);
 }
@@ -527,8 +527,12 @@ pub fn clockSize(self: *const Self) usize {
 
 /// Returns whether the mapper exposes an RTC (MBC3 timer carts, HuC3 or TAMA5).
 pub fn hasClock(self: *const Self) bool {
-    return self.mapper == .huc3 or self.mapper == .tama5 or
-        self.mapper == .mbc3_rtc or
+    return self.mapper == .huc3 or self.mapper == .tama5 or self.hasMbc3Rtc();
+}
+
+/// Returns whether the cart exposes the MBC3 RTC register/latch interface.
+pub fn hasMbc3Rtc(self: *const Self) bool {
+    return self.mapper == .mbc3_rtc or
         (self.mapper == .mbc3 and (self.rom[0x147] == 0x0f or self.rom[0x147] == 0x10));
 }
 

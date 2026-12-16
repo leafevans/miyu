@@ -656,6 +656,7 @@ pub const Core = union(enum) {
         const camera_image = m.bus.camera.image;
         const printer_enabled = m.bus.printer.enabled;
         const serial_peer = m.bus.serial.peer;
+        const rtc_host = m.bus.rtc.host_clock;
         const mbc7_tilt_x = m.bus.mbc7.tilt_x;
         const mbc7_tilt_y = m.bus.mbc7.tilt_y;
         const mbc7_has_tilt = m.bus.mbc7.has_tilt;
@@ -669,6 +670,7 @@ pub const Core = union(enum) {
         m.bus.camera.image = camera_image;
         m.bus.printer.enabled = printer_enabled;
         m.bus.serial.peer = serial_peer;
+        m.bus.rtc.setHostClock(rtc_host);
         m.bus.mbc7.tilt_x = mbc7_tilt_x;
         m.bus.mbc7.tilt_y = mbc7_tilt_y;
         m.bus.mbc7.has_tilt = mbc7_has_tilt;
@@ -857,15 +859,26 @@ pub const Core = union(enum) {
     pub const RtcHostClock = GbaRtc.HostClock;
 
     /// Enables, replaces or clears (`null`) the host wall-clock RTC source.
-    /// While active, date/time latches sample the callback's UTC Unix seconds
-    /// instead of advancing with emulated cycles, so the clock stays correct
-    /// under fast-forward and pause. `setRtcTime` pins the displayed time even
-    /// in host mode. Passing null resumes deterministic emulated ticking from
-    /// the current calendar. Host-local: not part of snapshots. GBA RTC only;
-    /// errors: `RtcUnavailable`.
+    /// While active, GBA date/time latches sample the callback's UTC Unix
+    /// seconds instead of advancing with emulated cycles, so the clock stays
+    /// correct under fast-forward and pause. `setRtcTime` pins the displayed
+    /// time even in host mode. For MBC3 RTC carts the callback supplies elapsed
+    /// Unix seconds between synchronizations (latch, RTC write, save) instead;
+    /// its register interface has no absolute calendar. Passing null resumes
+    /// deterministic emulated ticking from the current registers. Host-local:
+    /// not part of snapshots. Errors: `RtcUnavailable` when the cart has no
+    /// GBA RTC or MBC3 RTC interface (HuC3/TAMA5 clocks are separate).
     pub fn setRtcHostClock(self: *Core, clock: ?RtcHostClock) !void {
-        if (self.* != .gba or !self.gba.bus.rtc.enabled) return error.RtcUnavailable;
-        self.gba.bus.rtc.setHostClock(clock);
+        switch (self.*) {
+            .gba => |*m| {
+                if (!m.bus.rtc.enabled) return error.RtcUnavailable;
+                m.bus.rtc.setHostClock(clock);
+            },
+            .gb => |*m| {
+                if (!m.bus.hasMbc3Rtc()) return error.RtcUnavailable;
+                m.bus.rtc.setHostClock(if (clock) |c| .{ .context = c.context, .now = c.now } else null);
+            },
+        }
     }
 
     /// Sets the RTC local offset in minutes east of UTC (-720..+840). Applied
@@ -1537,6 +1550,7 @@ test "GB MBC3 RTC save uses one 48-byte trailer; HuC3 and TAMA5 keep fixed sizes
     try std.testing.expectEqual(base + 48, core.saveSize());
 
     core.gb.bus.rtc.regs = .{ 59, 59, 23, 255, 1 };
+    core.gb.bus.rtc.snapshot = .{ 59, 59, 23, 255, 1 };
     core.gb.bus.sram[1] = 42;
     const image = try a.alloc(u8, base + 48);
     defer a.free(image);
@@ -1573,6 +1587,40 @@ test "GB MBC3 RTC save uses one 48-byte trailer; HuC3 and TAMA5 keep fixed sizes
         try initTestCore(core, .gbc, &rom);
         try core.loadSave(clock_image, 101);
     }
+}
+
+test "MBC3 RTC host clock API is optional, survives reset and stays host-local" {
+    const a = std.testing.allocator;
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    var rom: [0x8000]u8 = @splat(0);
+    rom[0x147] = 0x10;
+    rom[0x149] = 2;
+    try initTestCore(core, .gb, &rom);
+    const Host = struct {
+        var now: i64 = 1000;
+        fn read(_: ?*anyopaque) i64 {
+            return now;
+        }
+    };
+    Host.now = 1000;
+    const clock: Core.RtcHostClock = .{ .now = &Host.read };
+    try core.setRtcHostClock(clock);
+    try std.testing.expect(core.gb.bus.rtc.host_clock != null);
+    try core.reset(a, 0);
+    try std.testing.expect(core.gb.bus.rtc.host_clock != null);
+    // Host source is not part of a snapshot; guest RTC registers still are.
+    const data = try core.saveState(a);
+    defer a.free(data);
+    try core.setRtcHostClock(null);
+    try core.loadState(a, data);
+    try std.testing.expect(core.gb.bus.rtc.host_clock == null);
+    var plain_rom: [0x8000]u8 = @splat(0);
+    try initTestCore(core, .gb, &plain_rom);
+    try std.testing.expectError(error.RtcUnavailable, core.setRtcHostClock(clock));
+    plain_rom[0x147] = 0xfd; // HuC3 keeps its own packed clock mapper.
+    try initTestCore(core, .gb, &plain_rom);
+    try std.testing.expectError(error.RtcUnavailable, core.setRtcHostClock(clock));
 }
 
 test "sgb model reports a 256x224 frame with border and centered window" {

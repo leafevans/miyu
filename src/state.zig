@@ -12,6 +12,7 @@ const GbaSave = @import("gba/save.zig");
 const GbaIdle = @import("gba/idle.zig");
 const GbaSio = @import("gba/sio.zig");
 const GbSerial = @import("gb/serial.zig").Serial;
+const GbRtc = @import("gb/rtc.zig").Rtc;
 const AgbPrint = @import("gba/cartridge/agbprint.zig");
 const GbaRtc = @import("gba/rtc.zig");
 
@@ -306,6 +307,14 @@ fn fields(io: anytype, ptr: anytype) !void {
             } else for (ptr) |*item| try fields(io, item);
         },
         .@"struct" => |s| {
+            if (T == GbRtc) {
+                // Host wall-clock source and its last sample are host wiring.
+                inline for (s.field_names) |name| {
+                    if (comptime std.mem.eql(u8, name, "host_clock") or std.mem.eql(u8, name, "host_last")) continue;
+                    try fields(io, &@field(ptr.*, name));
+                }
+                return;
+            }
             if (T == GbSerial) {
                 // The cable peer pointer is host wiring, not guest state.
                 inline for (s.field_names) |name| {

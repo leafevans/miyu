@@ -616,7 +616,7 @@ test "HDMA address masks, readback, VRAM source rejection and LCD-off block" {
     try expect(bus.video.vram[0][0x810] == 0);
 }
 
-test "MBC3 RTC latch releases on a zero write" {
+test "MBC3 RTC reads visible registers and relatches only on a fresh 0-to-1" {
     var rom: [0x8000]u8 = @splat(0);
     rom[0x147] = 0x10;
     var bus = try init(&rom, false);
@@ -629,8 +629,100 @@ test "MBC3 RTC latch releases on a zero write" {
     bus.rtc.cycles = 4194300;
     bus.tick(4);
     try expect(bus.rtc.regs[0] == 6 and bus.read(0xa000) == 5);
+    // Writing 0 re-arms the latch but the visible registers stay latched.
     bus.write(0x6000, 0);
-    try expect(!bus.rtc.latched and bus.read(0xa000) == 6);
+    try expect(!bus.rtc.latched and bus.read(0xa000) == 5);
+    bus.write(0x6000, 1);
+    try expect(bus.read(0xa000) == 6);
+    // Register writes update both the live counter and the visible registers.
+    bus.write(0xa000, 42);
+    try expect(bus.rtc.regs[0] == 42 and bus.read(0xa000) == 42);
+}
+
+test "MBC3 RTC writes require RAM enable and day carry sets overflow sticky" {
+    var rom: [0x8000]u8 = @splat(0);
+    rom[0x147] = 0x10;
+    var bus = try init(&rom, false);
+    bus.write(0x4000, 8);
+    bus.write(0xa000, 9); // RAM disabled: ignored, reads are not RTC data.
+    try expect(bus.rtc.regs[0] == 0 and bus.rtc.snapshot[0] == 0 and bus.read(0xa000) != 9);
+    bus.write(0x0000, 0x0a);
+    bus.write(0xa000, 9);
+    try expect(bus.read(0xa000) == 9);
+    // 23:59:59 on day 511 rolls to day 0 and sets the day overflow flag; the
+    // flag stays set until software clears it.
+    bus.rtc.regs = .{ 59, 59, 23, 255, 0x01 };
+    bus.rtc.snapshot = .{ 59, 59, 23, 255, 0x01 };
+    bus.rtc.cycles = 4194303;
+    bus.tick(1);
+    try expect(std.mem.eql(u8, &bus.rtc.regs, &.{ 0, 0, 0, 0, 0x80 }));
+    bus.rtc.cycles = 4194304;
+    bus.tick(4);
+    try expect(bus.rtc.regs[4] & 0x80 != 0);
+    bus.write(0x4000, 12);
+    bus.write(0xa000, 0x00);
+    try expect(bus.rtc.regs[4] == 0 and bus.rtc.snapshot[4] == 0);
+    // Halt freezes the accumulator; clearing halt resumes from the frozen count.
+    bus.rtc.regs = .{ 10, 0, 0, 0, 0x40 };
+    bus.rtc.snapshot = .{ 10, 0, 0, 0, 0x40 };
+    bus.rtc.cycles = 4194300;
+    bus.tick(4);
+    try expect(bus.rtc.regs[0] == 10 and bus.rtc.cycles == 4194300);
+    bus.write(0x4000, 12);
+    bus.write(0xa000, 0x00);
+    bus.tick(4);
+    bus.write(0x4000, 8);
+    try expect(bus.rtc.regs[0] == 11 and bus.read(0xa000) == 10);
+    bus.write(0x4000, 8);
+    bus.write(0x6000, 0);
+    bus.write(0x6000, 1);
+    try expect(bus.read(0xa000) == 11);
+}
+
+test "MBC3 host clock syncs at latch and halt boundaries" {
+    const Host = struct {
+        var now: i64 = 1000;
+        fn read(_: ?*anyopaque) i64 {
+            return now;
+        }
+    };
+    var rom: [0x8000]u8 = @splat(0);
+    rom[0x147] = 0x10;
+    var bus = try init(&rom, false);
+    Host.now = 1000;
+    bus.rtc.setHostClock(.{ .now = &Host.read });
+    bus.write(0x0000, 0x0a);
+    bus.write(0x4000, 8);
+    Host.now = 1010;
+    bus.write(0x6000, 0);
+    bus.write(0x6000, 1);
+    try expect(bus.read(0xa000) == 10);
+    // Host mode ignores emulated cycles entirely.
+    bus.rtc.cycles = 4194300;
+    bus.tick(4);
+    try expect(bus.rtc.cycles == 4194300 and bus.rtc.regs[0] == 10);
+    // Setting halt first folds elapsed host time into both register files.
+    Host.now = 1020;
+    bus.write(0x4000, 12);
+    bus.write(0xa000, 0x40);
+    try expect(bus.rtc.regs[0] == 20 and bus.rtc.regs[4] & 0x40 != 0);
+    Host.now = 5000;
+    bus.write(0x6000, 0);
+    bus.write(0x6000, 1);
+    bus.write(0x4000, 8);
+    try expect(bus.read(0xa000) == 20);
+    // Clearing halt discards the halted interval; later host time accrues again.
+    bus.write(0x4000, 12);
+    bus.write(0xa000, 0x00);
+    Host.now = 5030;
+    bus.write(0x6000, 0);
+    bus.write(0x6000, 1);
+    bus.write(0x4000, 8);
+    try expect(bus.read(0xa000) == 50);
+    // Disabling host mode resumes deterministic ticking from the current counter.
+    bus.rtc.setHostClock(null);
+    bus.tick(4);
+    try expect(bus.rtc.regs[0] == 51 and bus.read(0xa000) == 50);
 }
 
 test "RAM-capable cartridge type with zero RAM size keeps an 8 KiB bank" {

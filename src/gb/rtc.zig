@@ -2,9 +2,13 @@
 //! MBC3 real-time clock registers, latch handling and host-clock persistence.
 //!
 //! Seconds tick every 4194304 base-clock cycles while the day-counter halt flag
-//! (reg 4 bit 6) is clear. A 0-to-1 write to the MBC3 latch register snapshots
-//! the five registers; writing 0 releases the snapshot so reads see live values
-//! again. HuC3/TAMA5 clocks live in the cartridge `clock_mapper`.
+//! (reg 4 bit 6) is clear. A 0-to-1 write to the MBC3 latch register copies the
+//! live counter into the visible RTC registers; reads always return those
+//! visible registers, while the live counter keeps ticking until the next
+//! latch. Writes update both live and visible registers. An optional host wall
+//! clock can replace emulated-cycle ticking and synchronize on latch/write/save
+//! so the clock stays correct under pause or fast-forward. HuC3/TAMA5 clocks
+//! live in the cartridge `clock_mapper`.
 const std = @import("std");
 
 /// Bytes of the MBC3 battery trailer: five u32 LE live registers, five u32 LE
@@ -12,6 +16,13 @@ const std = @import("std");
 pub const trailer_size: usize = 48;
 /// Trailer size written by `save` and expected by `Core.saveSize`.
 pub const save_size: usize = trailer_size;
+
+/// Optional host wall-clock source. `now` returns Unix seconds; `context` is
+/// borrowed for the lifetime of the source and never serialized.
+pub const HostClock = struct {
+    context: ?*anyopaque = null,
+    now: *const fn (context: ?*anyopaque) i64,
+};
 
 /// MBC3 RTC state owned by the GB bus.
 pub const Rtc = struct {
@@ -21,36 +32,73 @@ pub const Rtc = struct {
     snapshot: [5]u8 = @splat(0),
     /// True while `snapshot` holds a value latched by the 0-to-1 latch write.
     latched: bool = false,
-    /// Previous MBC3 latch-register value, used to detect the 0-to-1 edge.
+    /// Last MBC3 latch-register value (retained in the snapshot layout).
     latch_cmd: u8 = 0xff,
     /// Base-clock cycles accumulated toward the next RTC second at 4194304 Hz.
     cycles: u32 = 0,
+    /// Optional host wall-clock source. While set, emulated cycles don't advance
+    /// the clock; latching, register writes and saves add elapsed host seconds
+    /// instead. Host-local: never serialized.
+    host_clock: ?HostClock = null,
+    /// Host Unix seconds at the last synchronization. Host-local.
+    host_last: i64 = 0,
 
     // Per-register write masks: 6-bit seconds/minutes, 5-bit hours, 8-bit day
     // low byte and the day-high byte with carry/halt flags.
     const write_masks = [5]u8{ 63, 63, 31, 255, 193 };
 
-    /// MBC3 latch state machine: write 1 to snapshot the live registers,
-    /// write 0 to release. Other/repeated writes are ignored, so the first
-    /// 1 after reset latches without a prior 0.
+    /// MBC3 latch state machine: writing 1 while unlatched copies the live
+    /// counter into the visible registers; writing 0 re-arms the next latch
+    /// without changing the visible registers. Other/repeated writes are
+    /// ignored, so the first 1 after reset latches without a prior 0.
     pub fn latchWrite(self: *Rtc, v: u8) void {
         if (self.latched and v == 0) {
             self.latched = false;
         } else if (!self.latched and v == 1) {
+            self.syncHost();
             self.snapshot = self.regs;
             self.latched = true;
         }
         self.latch_cmd = v;
     }
 
-    /// Writes RTC register `i` (0..4) with the per-register bit mask applied.
+    /// Writes RTC register `i` (0..4) with the per-register bit mask applied to
+    /// both the live counter and the visible registers. Running host time is
+    /// synchronized first so writes operate on the current calendar.
     pub fn writeReg(self: *Rtc, i: usize, v: u8) void {
-        self.regs[i] = v & write_masks[i];
+        self.syncHost();
+        const masked = v & write_masks[i];
+        self.regs[i] = masked;
+        self.snapshot[i] = masked;
     }
 
-    /// Reads RTC register `i`, returning the latched snapshot while active.
+    /// Reads RTC register `i`; MBC3 exposes the visible register file, which
+    /// changes only on a latch or a register write, not as the live counter
+    /// ticks past it.
     pub fn readReg(self: *const Rtc, i: usize) u8 {
-        return if (self.latched) self.snapshot[i] else self.regs[i];
+        return self.snapshot[i];
+    }
+
+    /// Enables, replaces or clears (`null`) the host wall-clock source. Replacing
+    /// a source first folds elapsed host time into the live counter; the new
+    /// source becomes the baseline for later latches. Host-local.
+    pub fn setHostClock(self: *Rtc, clock: ?HostClock) void {
+        if (self.host_clock != null) self.syncHost();
+        self.host_clock = clock;
+        if (clock) |host| self.host_last = host.now(host.context) else self.host_last = 0;
+    }
+
+    fn syncHost(self: *Rtc) void {
+        const host = self.host_clock orelse return;
+        self.syncHostAt(host.now(host.context));
+    }
+
+    fn syncHostAt(self: *Rtc, now: i64) void {
+        if (now > self.host_last) {
+            const elapsed: u64 = @intCast(now - self.host_last);
+            if (self.regs[4] & 64 == 0) self.advanceBy(elapsed);
+        }
+        self.host_last = now;
     }
 
     /// Advances the RTC by `cycles` base-clock cycles. Seconds tick at 4194304
@@ -58,6 +106,8 @@ pub const Rtc = struct {
     /// advanced through the cartridge clock mapper instead.
     pub fn tick(self: *Rtc, bus: anytype, cycles: u8) void {
         if (bus.mapper == .huc3 or bus.mapper == .tama5) return bus.clock_mapper.tick(cycles);
+        // Host mode samples wall time on latch/write/save instead.
+        if (self.host_clock != null) return;
         if (bus.hasClock() and self.regs[4] & 64 == 0) {
             self.cycles += cycles;
             if (self.cycles >= 4194304) {
@@ -83,13 +133,13 @@ pub const Rtc = struct {
     }
 
     /// Serialises MBC3 clock into caller-owned `out`, which must hold
-    /// `trailer_size` bytes: five u32 LE live registers, five u32 LE latched
-    /// registers (snapshot while latch held, otherwise live registers) and a
-    /// u64 LE Unix timestamp.
-    pub fn save(self: *const Rtc, out: []u8, now: i64) void {
+    /// `trailer_size` bytes: five u32 LE live registers, five u32 LE visible
+    /// registers and a u64 LE Unix timestamp. In host mode the live counter is
+    /// first synchronized to `now`.
+    pub fn save(self: *Rtc, out: []u8, now: i64) void {
+        if (self.host_clock != null) self.syncHostAt(now);
         for (self.regs, 0..) |v, i| putU32(out, i * 4, v);
-        const latched_regs = if (self.latched) self.snapshot else self.regs;
-        for (latched_regs, 0..) |v, i| putU32(out, 20 + i * 4, v);
+        for (self.snapshot, 0..) |v, i| putU32(out, 20 + i * 4, v);
         std.mem.writeInt(u64, out[40..48], @intCast(@max(now, 0)), .little);
     }
 
@@ -117,6 +167,7 @@ pub const Rtc = struct {
         self.latched = false;
         self.latch_cmd = 0xff;
         self.cycles = 0;
+        if (self.host_clock != null) self.host_last = now;
         if (self.regs[4] & 64 != 0 or now <= 0) return;
         const current: u64 = @intCast(now);
         if (current > saved) self.advanceBy(current - saved);
@@ -153,8 +204,10 @@ fn trailerBytes(live: [5]u8, latched: [5]u8, unix_time: u64) [trailer_size]u8 {
     return out;
 }
 
-test "MBC3 latch uses latched state, ignores other values and relatches after 0" {
+test "MBC3 reads use visible registers, ignore other latch values and relatch after 0" {
     var rtc: Rtc = .{ .regs = .{ 1, 2, 3, 4, 0 }, .snapshot = .{ 0, 0, 0, 0, 0 } };
+    // Before the first latch the visible register file is still its reset value.
+    try std.testing.expectEqual(@as(u8, 0), rtc.readReg(0));
     // First write of 1 latches even with no preceding 0.
     rtc.latchWrite(1);
     try std.testing.expect(rtc.latched);
@@ -163,19 +216,20 @@ test "MBC3 latch uses latched state, ignores other values and relatches after 0"
     rtc.latchWrite(2); // ignored while latched: still returns old snapshot
     rtc.latchWrite(1); // repeated 1 ignored
     try std.testing.expectEqual(@as(u8, 1), rtc.readReg(0));
-    // Level 0 releases; the live register is visible immediately.
+    // Level 0 re-arms the latch but does not expose the live counter.
     rtc.latchWrite(0);
     try std.testing.expect(!rtc.latched);
-    try std.testing.expectEqual(@as(u8, 9), rtc.readReg(0));
+    try std.testing.expectEqual(@as(u8, 1), rtc.readReg(0));
     rtc.latchWrite(3); // non-1 while released does not latch
     try std.testing.expect(!rtc.latched);
     rtc.regs[1] = 7;
     rtc.latchWrite(1); // relatches the current live values
     try std.testing.expectEqual([5]u8{ 9, 7, 3, 4, 0 }, rtc.snapshot);
-    // Writes while held update the live clock but not the snapshot.
+    // Register writes update the live counter and the visible registers.
     rtc.writeReg(0, 70);
     try std.testing.expectEqual(@as(u8, 6), rtc.regs[0]);
-    try std.testing.expectEqual(@as(u8, 9), rtc.readReg(0));
+    try std.testing.expectEqual(@as(u8, 6), rtc.readReg(0));
+    try std.testing.expectEqual(@as(u8, 6), rtc.snapshot[0]);
 }
 
 test "RTC trailer loads live and latched registers and fast-forwards" {
@@ -185,6 +239,7 @@ test "RTC trailer loads live and latched registers and fast-forwards" {
     try rtc.load(&trailer, 1001);
     try std.testing.expectEqual([5]u8{ 0, 0, 0, 0, 0x80 }, rtc.regs);
     try std.testing.expectEqual([5]u8{ 10, 20, 3, 40, 0x40 }, rtc.snapshot);
+    try std.testing.expectEqual(@as(u8, 10), rtc.readReg(0));
     try std.testing.expect(!rtc.latched);
     try std.testing.expectEqual(@as(u32, 0), rtc.cycles);
     // A halted trailer is restored as-is even when the host clock is later.
@@ -226,18 +281,19 @@ test "RTC trailer rejects malformed fields without touching state" {
     try std.testing.expectEqual(@as(u32, 99), rtc.cycles);
 }
 
-test "RTC trailer writes live, latched-or-live registers and timestamp" {
+test "RTC trailer writes live and visible registers plus timestamp" {
     // While a latch is held the second half stores the snapshot.
     var rtc: Rtc = .{ .regs = .{ 11, 22, 33, 44, 1 }, .snapshot = .{ 1, 2, 3, 4, 0 }, .latched = true, .cycles = 55 };
     var data: [save_size]u8 = undefined;
     rtc.save(&data, 1_700_000_000);
     const expected_latched = trailerBytes(.{ 11, 22, 33, 44, 1 }, .{ 1, 2, 3, 4, 0 }, 1_700_000_000);
     try std.testing.expectEqualSlices(u8, &expected_latched, &data);
-    // Without a held latch both halves carry the live registers.
+    // The second half always stores the visible registers, even after release.
     rtc.latched = false;
     rtc.save(&data, 1_700_000_000);
-    const expected_live = trailerBytes(.{ 11, 22, 33, 44, 1 }, .{ 11, 22, 33, 44, 1 }, 1_700_000_000);
-    try std.testing.expectEqualSlices(u8, &expected_live, &data);
+    const expected_visible = trailerBytes(.{ 11, 22, 33, 44, 1 }, .{ 1, 2, 3, 4, 0 }, 1_700_000_000);
+    try std.testing.expectEqualSlices(u8, &expected_visible, &data);
+    try std.testing.expectEqual(@as(u8, 1), rtc.readReg(0));
     // Writing and loading round-trips without drift.
     rtc = .{ .regs = .{ 59, 59, 23, 255, 1 }, .cycles = 0 };
     rtc.save(&data, 1_700_000_000);
@@ -245,4 +301,42 @@ test "RTC trailer writes live, latched-or-live registers and timestamp" {
     try std.testing.expectEqual([5]u8{ 59, 59, 23, 255, 1 }, rtc.regs);
     try rtc.load(&data, 1_700_000_001);
     try std.testing.expectEqual([5]u8{ 0, 0, 0, 0, 0x80 }, rtc.regs);
+}
+
+test "MBC3 host clock synchronizes on latch, write, save and load" {
+    const Host = struct {
+        var now: i64 = 1000;
+        fn read(_: ?*anyopaque) i64 {
+            return now;
+        }
+    };
+    var rtc: Rtc = .{};
+    Host.now = 1000;
+    rtc.setHostClock(.{ .now = &Host.read });
+    Host.now = 1090;
+    rtc.latchWrite(1);
+    try std.testing.expectEqual([5]u8{ 30, 1, 0, 0, 0 }, rtc.regs);
+    try std.testing.expectEqual([5]u8{ 30, 1, 0, 0, 0 }, rtc.snapshot);
+    try std.testing.expectEqual(@as(u8, 30), rtc.readReg(0));
+    // Saving at a later time folds elapsed host seconds into the live counter,
+    // while the visible registers stay at the last latch.
+    Host.now = 1120;
+    var data: [save_size]u8 = undefined;
+    rtc.save(&data, Host.now);
+    try std.testing.expectEqual([5]u8{ 0, 2, 0, 0, 0 }, rtc.regs);
+    try std.testing.expectEqual([5]u8{ 30, 1, 0, 0, 0 }, rtc.snapshot);
+    // Loading fast-forwards the live counter to the new timestamp and resets the
+    // host baseline; the visible trailer half remains readable immediately.
+    Host.now = 1180;
+    try rtc.load(&data, Host.now);
+    try std.testing.expectEqual([5]u8{ 0, 3, 0, 0, 0 }, rtc.regs);
+    try std.testing.expectEqual(@as(u8, 30), rtc.readReg(0));
+    Host.now = 1240;
+    rtc.latchWrite(0);
+    rtc.latchWrite(1);
+    try std.testing.expectEqual([5]u8{ 0, 4, 0, 0, 0 }, rtc.snapshot);
+    // Disabling host mode keeps the current counter and resumes deterministic ticking.
+    rtc.setHostClock(null);
+    try std.testing.expect(rtc.host_clock == null);
+    try std.testing.expectEqual([5]u8{ 0, 4, 0, 0, 0 }, rtc.regs);
 }
