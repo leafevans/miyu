@@ -929,3 +929,39 @@ test "GB header RAM code 1, camera sizing and MBC2 packed layout" {
     try expect(b.read(0xa000) == 0xfb and b.read(0xa001) == 0xf4);
     try expect(b.read(0xbfff) == 0xff); // cell 0x1FF untouched: reads 0xF0|0x0F
 }
+
+test "CGB KEY0 at or above 0x80 keeps CGB mode and FF50 latches the first write" {
+    var rom: [0x8000]u8 = @splat(0);
+    var bus = try init(&rom, true);
+    try expect(bus.cgb_hw and bus.video.cgb and bus.video.cgb_hw and bus.audio.cgb);
+    try expect(bus.key0 == 0);
+    try expect(bus.read(0xff4c) == 0xff); // KEY0 is write-only
+    bus.write(0xff4c, 0x80);
+    try expect(bus.key0 == 0x80 and bus.read(0xff4c) == 0xff);
+    bus.write(0xff50, 0x01);
+    try expect(bus.cgb_hw and bus.video.cgb and bus.video.cgb_hw and bus.audio.cgb);
+    try expect(bus.io[0x50] == 1);
+    // Later FF50 writes are ignored even if KEY0 changes back below 0x80.
+    bus.write(0xff4c, 0x04);
+    bus.write(0xff50, 0x00);
+    try expect(bus.io[0x50] == 1 and bus.cgb_hw and bus.video.cgb);
+}
+
+test "CGB KEY0 below 0x80 drops to DMG on the first FF50 write and converts palettes" {
+    var rom: [0x8000]u8 = @splat(0);
+    var bus = try init(&rom, true);
+    const bg = [_]u8{ 0x11, 0x01, 0x22, 0x02, 0x33, 0x03, 0x44, 0x04 };
+    const obj = [_]u8{ 0x55, 0x05, 0x66, 0x06, 0x77, 0x07, 0x88, 0x08, 0x99, 0x09, 0xaa, 0x0a, 0xbb, 0x0b, 0xcc, 0x0c };
+    @memcpy(bus.video.pal[0][0..8], &bg);
+    @memcpy(bus.video.pal[1][0..16], &obj);
+    bus.write(0xff4c, 0x04);
+    try expect(bus.key0 == 0x04);
+    bus.io[0x4d] = 0x80; // pretend double speed was active
+    bus.write(0xff50, 1);
+    try expect(!bus.cgb_hw and !bus.video.cgb and !bus.video.cgb_hw and !bus.audio.cgb);
+    try std.testing.expectEqualSlices(u16, &.{ 0x0111, 0x0222, 0x0333, 0x0444, 0x0555, 0x0666, 0x0777, 0x0888, 0x0999, 0x0aaa, 0x0bbb, 0x0ccc }, &bus.video.dmg_palette);
+    try expect(bus.io[0x4d] & 0xc1 == 0 and bus.speed() == 0);
+    try expect(bus.read(0xff4f) == 0xff); // CGB-only VRAM bank register gone
+    bus.write(0xff4c, 0x80); // ignored once DMG
+    try expect(bus.key0 == 0x04);
+}

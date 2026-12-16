@@ -316,8 +316,8 @@ fn height(s: *const Self) u8 {
 
 fn scan(s: *Self, i: u8) void {
     if ((s.line + 16) -% s.oam[i] >= s.height()) return;
-    // Fetch order is left to right even on CGB, where OAM index wins ties
-    // between overlapping nontransparent pixels regardless of X.
+    // Fetch order is left to right, even on CGB — where overlapping
+    // nontransparent pixels tie-break on OAM index, not X.
     var j = s.count;
     while (j > 0 and s.oam[s.sprites[j - 1] + 1] > s.oam[i + 1]) : (j -= 1)
         s.sprites[j] = s.sprites[j - 1];
@@ -341,6 +341,23 @@ fn color(s: *const Self, obj: bool, attr: u8, id: u8) u16 {
     const palette_index: usize = if (obj) 4 + 4 * ((attr >> 4) & 1) else 0;
     const reg = if (obj) s.obp[(attr >> 4) & 1] else s.bgp;
     return s.dmg_palette[palette_index + ((reg >> @intCast(id * 2)) & 3)];
+}
+
+fn cgbPaletteColor(pal: *const [64]u8, index: usize) u16 {
+    return pal[index * 2] | (@as(u16, pal[index * 2 + 1] & 0x7f) << 8);
+}
+
+/// Switches a CGB-capable PPU to DMG mode when the boot ROM unmaps without a
+/// CGB request: BG palette 0 and OBJ palettes 0/1 become the 12 DMG shades,
+/// and the CGB mode/hardware flags clear.
+pub fn disableCgb(s: *Self) void {
+    for (0..4) |i| {
+        s.dmg_palette[i] = cgbPaletteColor(&s.pal[0], i);
+        s.dmg_palette[4 + i] = cgbPaletteColor(&s.pal[1], i);
+        s.dmg_palette[8 + i] = cgbPaletteColor(&s.pal[1], 4 + i);
+    }
+    s.cgb = false;
+    s.cgb_hw = false;
 }
 
 /// SGB window colour for a palette-mapped DMG colour index (0..3): the 8x8

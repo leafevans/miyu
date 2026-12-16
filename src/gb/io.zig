@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Post-boot I/O/HRAM image and register read masks for the GB bus.
 //!
-//! The boot ROM leaves a machine-specific register and HRAM image behind, and
-//! several I/O registers only implement some bits: unused bits read back as
-//! ones. The constants here keep those hardware facts together so the bus
-//! dispatcher stays a thin mapping from address to register.
+//! The boot ROM leaves a machine-specific register + HRAM image behind, and
+//! some I/O registers implement only some bits: unused bits read back as 1.
+//! These constants keep those hardware facts together so the bus dispatcher
+//! stays a thin address→register map.
 
 /// Post-boot HRAM left by the CGB boot ROM (FF80-FFFE).
 pub const cgb_bios_hram = [127]u8{
@@ -18,33 +18,32 @@ pub const cgb_bios_hram = [127]u8{
     0x00, 0x00, 0x71, 0x02, 0x4D, 0x01, 0xC1, 0xFF, 0x0D, 0x00, 0xD3, 0x05, 0xF9, 0x00, 0x00,
 };
 
-/// Read masks ORed into I/O registers: bits the hardware does not implement
-/// (or always reads back) return one. Each constant documents one register.
-pub const sc_mask: u8 = 0x7e; // SC: bits 1-6 read 1, shift-clock phase bit reads 0 here
-pub const tac_mask: u8 = 0xf8; // TAC: only clock select and enable exist
+/// Read masks ORed into I/O registers: unimplemented / always-1 bits read 1.
+/// Each constant documents one register.
+pub const sc_mask: u8 = 0x7e; // SC: bits 1-6 read 1, shift-clock phase reads 0
+pub const tac_mask: u8 = 0xf8; // TAC: only clock select + enable exist
 pub const if_mask: u8 = 0xe0; // IF: only the five interrupt flags exist
-pub const key1_mask: u8 = 0x7e; // KEY1: speed flag in bit 7, speed switch in bit 0
-pub const opri_mask: u8 = 0xfe; // OPRI: only bit 0 is stored
-pub const svbk_mask: u8 = 0xf8; // SVBK: only three WRAM bank bits exist
-pub const unk75_mask: u8 = 0x8f; // FF75: PCM12/34 latch bits, unused bits read 1
+pub const key1_mask: u8 = 0x7e; // KEY1: speed flag bit 7, switch bit 0
+pub const opri_mask: u8 = 0xfe; // OPRI: only bit 0 stored
+pub const svbk_mask: u8 = 0xf8; // SVBK: only 3 WRAM bank bits exist
+pub const unk75_mask: u8 = 0x8f; // FF75: PCM12/34 latch bits, unused read 1
 
-/// Applies the post-boot I/O and HRAM image left by the boot ROM.
+/// Applies the post-boot I/O + HRAM image left by the boot ROM.
 ///
-/// DMG hardware leaves IF=1 and the unused HDMA/SVBK defaults (0xFF/1). CGB
-/// hardware additionally initialises its exclusive registers and HRAM image;
-/// in CGB mode DIV is 0x2F with palette indices at 0x80/0x00, while DMG
-/// compatibility leaves DIV at 0x26 with its phase (mooneye boot_div-cgbABCDE)
-/// and the boot ROM's faked 4-entry BG / 8-entry OBJ palette writes leave
-/// BGPI=0x88 and OBPI=0x90.
+/// DMG leaves IF=1 and the unused HDMA/SVBK defaults (0xFF/1). CGB also
+/// inits its exclusive regs + HRAM image: CGB mode sets DIV=0x2F with palette
+/// indices 0x80/0x00; DMG compat leaves DIV=0x26 with its phase (mooneye
+/// boot_div-cgbABCDE) and the boot ROM's faked 4-entry BG / 8-entry OBJ
+/// palette writes leave BGPI=0x88, OBPI=0x90.
 pub fn initPostBoot(bus: anytype, cgb_hw: bool, cgb_mode: bool) void {
     bus.io[0x0f] = 1;
     bus.io[0x46] = 0xff;
+    bus.io[0x50] = 0xff;
     bus.io[0x55] = 0xff;
     bus.io[0x70] = 1;
     if (!cgb_hw) return;
-    // CGB state shared by CGB mode and DMG compatibility: JOYP reads 0xFF,
-    // the HDMA registers read 0xFF, VRAM bank 0 is mapped and the boot ROM's
-    // HRAM image is left behind.
+    // CGB state shared by both modes: JOYP reads 0xFF, HDMA regs read 0xFF,
+    // VRAM bank 0 mapped, and the boot ROM's HRAM image left behind.
     bus.io[0x00] = 0xff;
     bus.io[0x4f] = 0;
     bus.io[0x50] = 0xff;
@@ -53,17 +52,15 @@ pub fn initPostBoot(bus: anytype, cgb_hw: bool, cgb_mode: bool) void {
     bus.io[0x53] = 0xff;
     bus.io[0x54] = 0xff;
     if (cgb_mode) {
-        // CGB mode: the boot ROM leaves DIV at 0x2F and palette indices at
-        // 0x80/0x00.
+        // CGB mode: DIV=0x2F, palette indices 0x80/0x00.
         bus.timer.divider = 0x2f00;
         bus.io[0x68] = 0x80;
         bus.io[0x6a] = 0;
         bus.video.index[0] = 0x80;
         bus.video.index[1] = 0;
     } else {
-        // DMG compatibility: the CGB boot ROM leaves DIV at 0x26 with this
-        // phase (mooneye boot_div-cgbABCDE) and its faked 4-entry BG /
-        // 8-entry OBJ palette writes leave BGPI=0x88 and OBPI=0x90.
+        // DMG compat: DIV=0x26 + phase (mooneye boot_div-cgbABCDE); faked
+        // 4-entry BG / 8-entry OBJ palette writes leave BGPI=0x88, OBPI=0x90.
         bus.timer.divider = 0x2674;
         bus.io[0x68] = 0x88;
         bus.io[0x6a] = 0x90;

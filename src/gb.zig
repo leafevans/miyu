@@ -137,6 +137,9 @@ boot: ?[]const u8 = null,
 /// registers (BGPI/OBPI, PCM, VRAM bank readback) stay visible; `video.cgb`
 /// selects CGB mode.
 cgb_hw: bool = false,
+/// CGB boot-ROM KEY0 latch (FF4C, write-only): >= 0x80 keeps CGB mode when
+/// FF50 unmaps the boot ROM; below 0x80 switches the machine to DMG mode.
+key0: u8 = 0,
 /// True for the Super Game Boy 2 variant (SGB ICD2 plus SGB2 boot state).
 sgb2: bool = false,
 /// Cartridge mapper from the header, or forced by `initWithMapper`.
@@ -708,11 +711,32 @@ fn readMappedAt(self: *Self, addr: u16, pc: ?u16) u8 {
     };
 }
 
-/// Writes `addr` through the CPU bus, applying mapper, boot-ROM and I/O side
-/// effects.
+/// Drops a CGB-capable machine to DMG mode after the boot ROM unmaps without
+/// requesting CGB mode: convert BG palette 0 plus OBJ palettes 0/1 to the DMG
+/// shade set, clear CGB mode/hardware flags and drop any double-speed state.
+fn disableCgbMode(self: *Self) void {
+    self.video.disableCgb();
+    self.cgb_hw = false;
+    self.audio.cgb = false;
+    self.io[0x4d] &= 0x7e;
+    self.half_dot = 0;
+    self.switch_wait = 0;
+}
+
+/// Writes to `addr` through the CPU bus, applying mapper, boot ROM and I/O
+/// side effects.
 pub fn write(self: *Self, addr: u16, v: u8) void {
     if (self.dma.blocked(self, addr, true)) return;
-    if (addr == 0xff50 and v != 0) self.boot = null;
+    if (addr == 0xff50) {
+        // First write unmaps the boot ROM and latches FF50; later writes
+        // ignored. Without a CGB request in KEY0, drops to DMG.
+        if (self.io[0x50] == 0xff) {
+            self.boot = null;
+            if (self.cgb_hw and self.key0 < 0x80) self.disableCgbMode();
+            self.io[0x50] = v;
+        }
+        return;
+    }
     if (addr >= 0xc000 and addr < 0xe000 and self.mapper == .unlicensed and self.unlicensed.kind == .sachen_mmc2)
         self.unlicensed.write(self.sram[0..self.ram_size], addr, v);
     const reg = &self.io[addr & 255];
@@ -732,6 +756,9 @@ pub fn write(self: *Self, addr: u16, v: u8) void {
         0xff02 => self.serial.write(self, v),
         0xff04...0xff07 => self.timer.write(self, addr, v),
         0xff46 => self.dma.writeOam(self, v),
+        0xff4c => if (self.cgb_hw) {
+            self.key0 = v;
+        },
         0xff4d => if (self.video.cgb) {
             reg.* = (reg.* & 0x80) | (v & 1);
         },
@@ -823,13 +850,13 @@ pub fn speed(self: *const Self) u1 {
 }
 
 /// Advances in one batch only when VBlank is the sole possible wake event.
-/// Returns 0 if another source could fire within `budget`; else the base-clock
-/// dots skipped, which the caller adds to its cycle count.
+/// Returns 0 if another source could fire within `budget`; else the skipped
+/// base-clock dots, which the caller adds to its cycle count.
 pub fn idleFrame(self: *Self, budget: u64) u8 {
     // IE bit 1 only enables the STAT source; it can't wake the CPU unless STAT
-    // also enables a source (bits 6..3). Ignore the stale IE bit so a
-    // VBlank-only HALT loop still batches. STAT lives in `video.stat`; the `io`
-    // mirror is never written for LCD regs, so io[0x41] here reads no source.
+    // also enables one (bits 6..3). Ignore the stale IE bit so a VBlank-only
+    // HALT loop still batches. STAT lives in `video.stat`; the `io` mirror is
+    // never written for LCD regs, so io[0x41] reads no source here.
     const stat_can_wake = self.io[255] & 2 != 0 and self.video.stat & 0x78 != 0;
     if (self.stopped or self.switch_wait != 0 or self.serial.remaining != 0 or self.io[7] & 4 != 0 or
         self.timer.reload != 0 or self.dma.remaining != 0 or self.dma.delay != 0 or self.dma.left != 0 or
@@ -846,6 +873,7 @@ pub fn idleFrame(self: *Self, budget: u64) u8 {
 /// Advances one instruction or wait step, returning base-clock dots (not CPU
 /// T-cycles). Devices advance as each memory access consumes cycles.
 pub fn step(self: *Self, cpu: *Cpu) !u8 {
+    cpu.cgb_mode = self.video.cgb;
     const shift = self.speed();
     if (self.stopped) {
         self.tickClock(4);

@@ -18,11 +18,18 @@ test "boot image sizes and irreversible CGB overlay with cartridge header gap" {
     const bus = &core.gb.bus;
     try expect(core.pc() == 0 and bus.read(0) == 7 and bus.read(0x100) == 42);
     try expect(bus.read(0x200) == 7 and bus.read(0x8ff) == 7 and bus.read(0x900) == 0);
-    bus.write(0xff50, 0);
-    try expect(bus.read(0) == 7);
-    bus.write(0xff50, 0x11);
+    // The first FF50 write unmaps the boot ROM regardless of value; with no CGB
+    // request latched in KEY0 the machine drops to DMG mode and later writes are ignored.
+    try expect(bus.key0 == 0 and bus.cgb_hw and bus.video.cgb);
     bus.write(0xff50, 0);
     try expect(bus.read(0) == 0 and bus.read(0x200) == 0);
+    try expect(!bus.cgb_hw and !bus.video.cgb and !bus.video.cgb_hw and !bus.audio.cgb);
+    try expect(bus.io[0x50] == 0);
+    _ = try core.step();
+    try expect(!core.gb.cpu.cgb_mode);
+    bus.write(0xff50, 0x11);
+    bus.write(0xff50, 0xff);
+    try expect(bus.io[0x50] == 0);
 }
 
 test "native ARM and Thumb SWI and IRQ return through firmware vectors" {
