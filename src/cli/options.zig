@@ -41,7 +41,7 @@ pub const Options = struct {
     gdb_port: ?u16 = null,
     config_path: ?[]const u8 = null,
 
-    pub const usage = "miyu [--bios FILE] [--patch FILE] [--card FILE] [--mapper TYPE] [--import-save FILE] [--export-save FILE.sps|FILE.gsv] [--input FRAME:KEYS,...] [--save FILE] [--state-in FILE] [--state-out FILE] [--save-kind TYPE] [--rtc-time UNIX] [--tilt X,Y] [--gyro RATE] [--solar LEVEL] [--palette NAME] [--wav FILE] [--avi FILE] [--mp4 FILE] [--mp4-preset NAME] [--mp4-crf 0..51] [--mp4-audio-bitrate KBPS] [--webm FILE] [--webm-crf 0..63] [--webm-cpu-used 0..5] [--webm-audio-bitrate KBPS] [--script FILE] [--cheats FILE] [--symbols FILE] [--gdb PORT] [--config FILE] auto|gb|gbc|gbc_auto|sgb|sgb2|gba ROM [frames] [output.ppm]\n";
+    pub const usage = "miyu [--bios FILE] [--patch FILE] [--card FILE] [--mapper TYPE] [--import-save FILE] [--export-save FILE.sps|FILE.gsv] [--input FRAME:KEYS,...] [--save FILE] [--state-in FILE] [--state-out FILE] [--save-kind TYPE] [--rtc-time UNIX] [--tilt X,Y] [--gyro RATE] [--solar LEVEL] [--palette NAME] [--wav FILE] [--avi FILE] [--mp4 FILE] [--mp4-preset NAME] [--mp4-crf 0..51] [--mp4-audio-bitrate KBPS] [--webm FILE] [--webm-crf 0..63] [--webm-cpu-used 0..5] [--webm-audio-bitrate KBPS] [--script FILE] [--cheats FILE] [--symbols FILE] [--gdb PORT] [--config FILE] auto|gb|gbc|gbc_auto|sgb|sgb2|gba ROM [frames] [output.ppm|output.png]\n";
 
     /// Parse `args` (including argv[0]) and validate model/path constraints.
     pub fn parse(args: []const []const u8) !Options {

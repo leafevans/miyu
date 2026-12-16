@@ -334,11 +334,18 @@ pub fn main(init: std.process.Init) !void {
     const frame = core.frame();
     std.debug.print("{s} {d}x{d} frames={d}\n", .{ @tagName(model), frame.width, frame.height, count });
     if (output) |path| {
-        const data = try arena.alloc(u8, 32 + frame.pixels.len * 3);
-        const header = try std.fmt.bufPrint(data, "P6\n{d} {d}\n255\n", .{ frame.width, frame.height });
-        const end = header.len + frame.pixels.len * 3;
-        frame.rgb24(data[header.len..end]);
-        try cwd.writeFile(init.io, .{ .sub_path = path, .data = data[0..end] });
+        if (std.ascii.eqlIgnoreCase(std.fs.path.extension(path), ".png")) {
+            const rgb = try arena.alloc(u8, frame.pixels.len * 3);
+            frame.rgb24(rgb);
+            const encoded = try miyu.Png.encode(arena, rgb, frame.width, frame.height, .rgb);
+            try cwd.writeFile(init.io, .{ .sub_path = path, .data = encoded });
+        } else {
+            const data = try arena.alloc(u8, 32 + frame.pixels.len * 3);
+            const header = try std.fmt.bufPrint(data, "P6\n{d} {d}\n255\n", .{ frame.width, frame.height });
+            const end = header.len + frame.pixels.len * 3;
+            frame.rgb24(data[header.len..end]);
+            try cwd.writeFile(init.io, .{ .sub_path = path, .data = data[0..end] });
+        }
     }
 }
 

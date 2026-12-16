@@ -5,6 +5,7 @@ const std = @import("std");
 const Core = @import("../core.zig").Core;
 const Debugger = @import("../debugger/debug.zig");
 const script_memory = @import("memory.zig");
+const image_api = @import("image.zig");
 /// Translated from vendor/lua headers by build.zig (`addTranslateC`).
 const lua = @import("lua_c");
 const callbacks_lua = @embedFile("callbacks.lua");
@@ -45,6 +46,7 @@ pub const Script = struct {
             lua.lua_close(vm);
         }
         self.registerEmu();
+        image_api.register(vm);
         self.registerStorageHost();
         self.load(callbacks_lua, "=miyu_callbacks") catch {
             self.clearError();
@@ -308,7 +310,7 @@ pub const Script = struct {
             .{ "romSize", luaRomSize },                 .{ "getGameTitle", luaGameTitle },          .{ "getGameCode", luaGameCode },
             .{ "saveStateBuffer", luaSaveStateBuffer }, .{ "loadStateBuffer", luaLoadStateBuffer }, .{ "getSaveData", luaGetSaveData },
             .{ "setSaveData", luaSetSaveData },         .{ "readRegister", luaReadRegister },       .{ "writeRegister", luaWriteRegister },
-            .{ "checksum", luaChecksum },               .{ "reset", luaReset },
+            .{ "checksum", luaChecksum },               .{ "reset", luaReset },                     .{ "screenshot", image_api.luaScreenshot },
         };
         inline for (functions) |function| {
             lua.lua_pushcclosure(self.state, function[1], 0);
@@ -1152,6 +1154,77 @@ test "Lua script reads and writes emulator memory and runs a frame callback" {
     try testing.expectEqual(@as(u8, 6), core.gb.bus.read(0xc020));
     try script.frame();
     try testing.expectEqual(@as(u8, 7), core.gb.bus.read(0xc020));
+}
+
+test "Lua image API constructs, edits, crops, encodes, saves and screenshots" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(dir);
+    var slash_buf: [std.fs.max_path_bytes]u8 = undefined;
+    for (dir, 0..) |c, i| slash_buf[i] = if (c == '\\') '/' else c;
+    const lua_dir = slash_buf[0..dir.len];
+    var rom: [0x200]u8 = @splat(0);
+    var core = try Core.init(.gba, &rom);
+    var script = try Script.init(&core);
+    defer script.deinit();
+    const source = try std.fmt.allocPrint(allocator,
+        \\local img = image.new(3, 2, 10, 20, 30, 40)
+        \\assert(img.width == 3 and img.height == 2)
+        \\local r, g, b, a = img:getPixel(1, 1)
+        \\assert(r == 10 and g == 20 and b == 30 and a == 40)
+        \\img:setPixel(1, 1, 200, 150, 100)
+        \\r, g, b, a = img:getPixel(1, 1)
+        \\assert(r == 200 and g == 150 and b == 100 and a == 255)
+        \\local rgba = img:toRgba()
+        \\assert(#rgba == 24 and string.byte(rgba, 1) == 10 and string.byte(rgba, 17) == 200 and string.byte(rgba, 20) == 255)
+        \\local rgb = img:toRgb24()
+        \\assert(#rgb == 18 and string.byte(rgb, 13) == 200)
+        \\local copy = img:copy()
+        \\copy:setPixel(0, 0, 1, 2, 3, 4)
+        \\assert(select(1, img:getPixel(0, 0)) == 10 and select(1, copy:getPixel(0, 0)) == 1)
+        \\local crop = img:crop(1, 0, 2, 2)
+        \\assert(crop.width == 2 and crop.height == 2)
+        \\r, g, b, a = crop:getPixel(0, 1)
+        \\assert(r == 200 and g == 150 and b == 100 and a == 255)
+        \\local png = img:toPng()
+        \\local back = image.fromPng(png)
+        \\assert(back.width == 3 and back.height == 2)
+        \\r, g, b, a = back:getPixel(1, 1)
+        \\assert(r == 200 and g == 150 and b == 100 and a == 255)
+        \\local raw = image.fromRgba(1, 1, string.char(9, 8, 7, 6))
+        \\r, g, b, a = raw:getPixel(0, 0)
+        \\assert(r == 9 and g == 8 and b == 7 and a == 6)
+        \\local rgb_img = image.fromRgb24(1, 1, string.char(4, 5, 6))
+        \\rgb_img:fill(33, 44, 55)
+        \\r, g, b, a = rgb_img:getPixel(0, 0)
+        \\assert(r == 33 and g == 44 and b == 55 and a == 255)
+        \\assert(img:savePng('{s}/image.png'))
+        \\local shot = emu:screenshot()
+        \\assert(shot.width == 240 and shot.height == 160 and #shot:toPng() > 100)
+        \\assert(not pcall(function() img:getPixel(3, 0) end))
+        \\assert(not pcall(function() img:crop(2, 1, 2, 1) end))
+        \\assert(not pcall(image.fromPng, 'not png'))
+        \\assert(not pcall(image.new, 0, 4))
+        \\assert(not pcall(function() img:setPixel(0, 0, 300, 0, 0) end))
+        \\assert(not pcall(function() image.fromRgba(1, 1, 'bad') end))
+    , .{lua_dir});
+    defer allocator.free(source);
+    try expectLua(&script, source, "image_test");
+    const image_path = try std.fs.path.join(allocator, &.{ dir, "image.png" });
+    defer allocator.free(image_path);
+    const saved = try std.Io.Dir.cwd().readFileAlloc(io, image_path, allocator, .limited(1024 * 1024));
+    defer allocator.free(saved);
+    var decoded = try @import("../format/png.zig").decode(allocator, saved);
+    defer decoded.deinit();
+    try testing.expectEqual(@as(u32, 3), decoded.width);
+    try testing.expectEqual(@as(u32, 2), decoded.height);
+    try testing.expectEqualSlices(u8, &.{
+        10, 20, 30, 40, 10,  20,  30,  40,  10, 20, 30, 40,
+        10, 20, 30, 40, 200, 150, 100, 255, 10, 20, 30, 40,
+    }, decoded.pixels);
 }
 
 test "Lua script errors keep a message and a later load recovers" {
