@@ -238,7 +238,7 @@ pub fn activeMbc(self: *const Self) ?GbMbc {
 
 fn headerRamSize(code: u8) usize {
     return switch (code) {
-        1 => 0x800,
+        1 => 0x2000,
         2 => 0x2000,
         3 => 0x8000,
         4 => 0x20000,
@@ -373,8 +373,13 @@ pub noinline fn initWithModesIntoMbc(self: *Self, rom: []const u8, cgb_hw: bool,
         if (color_overrides.find(table, rom[0x100..0x150])) |colors| self.video.dmg_palette = colors;
     }
     switch (mapper) {
-        .camera => self.ram_size = 0x20000,
-        .mbc2 => self.ram_size = 512,
+        // Pocket Camera exposes cart RAM sized by the header, with an 8 KiB
+        // minimum (matching the reference when the header RAM byte is zero).
+        .camera => if (self.ram_size == 0) {
+            self.ram_size = 0x2000;
+        },
+        // MBC2 always has 256 bytes, stored as two 4-bit cells per byte.
+        .mbc2 => self.ram_size = 0x100,
         .mbc7 => self.ram_size = 256,
         .mbc6 => self.ram_size = std.math.clamp(self.ram_size, 0x2000, 0x8000),
         .mmm01 => self.rom_bank = @truncate(rom.len / 0x4000 -| 1),
@@ -532,6 +537,18 @@ fn cartRam(self: *Self, addr: u16, value: ?u8, pc: ?u16) u8 {
         return if (value == null) self.finishCartRead(v, pc) else v;
     }
     if (!self.ram_enabled) return if (value != null) 0xff else self.openBusRam(pc);
+    if (self.mapper == .mbc2) {
+        // MBC2: 512 four-bit cells packed into 256 bytes; address mirrors every
+        // 512 bytes and reads return the nibble in the low bits with 0xF0 set.
+        const offset = addr & 0x1ff;
+        const cell = &self.sram[offset >> 1];
+        const shift: u3 = @intCast((offset & 1) * 4);
+        if (value) |v| {
+            cell.* = (cell.* & ~(@as(u8, 0x0f) << shift)) | ((v & 0x0f) << shift);
+            return v;
+        }
+        return self.finishCartRead((cell.* >> shift) | 0xf0, pc);
+    }
     if (self.mapper == .mbc7) {
         if (self.ram_bank == 0 or addr >= 0xb000) return if (value != null) 0xff else self.openBusRam(pc);
         if (value) |v| self.mbc7.write(addr, v, self.sram[0..256]);
@@ -555,7 +572,7 @@ fn cartRam(self: *Self, addr: u16, value: ?u8, pc: ?u16) u8 {
     if (self.ram_size == 0) return if (value != null) 0xff else self.openBusRam(pc);
     const ptr = &self.sram[(bank * 0x2000 + (addr & 0x1fff)) % self.ram_size];
     if (value) |v| {
-        ptr.* = if (self.mapper == .mbc2) v | 0xf0 else v;
+        ptr.* = v;
         return v;
     }
     return self.finishCartRead(ptr.*, pc);

@@ -935,8 +935,9 @@ test "GB forced MBC1 override uses standard MBC1, RAM enable and survives reset"
     @memcpy(rom[0x134..][0..8], "MIYUMBC1");
     rom[0x147] = 0x01; // MBC1 header
     rom[0x149] = 0x03; // 32 KiB cart RAM
-    @memcpy(rom[0x40104..][0..4], "\xce\xed\x66\x66");
-    @memcpy(rom[0x80104..][0..4], "\xce\xed\x66\x66");
+    const logo = "\xce\xedff\xcc\x0d\x00\x0b\x03s\x00\x83\x00\x0c\x00\x0d\x00\x08\x11\x1f\x88\x89\x00\x0e\xdc\xccn\xe6\xdd\xdd\xd9\x99\xbb\xbbgcn\x0e\xec\xcc\xdd\xdc\x99\x9f\xbb\xb93>";
+    @memcpy(rom[0x40000 + 0x104 ..][0..48], logo);
+    @memcpy(rom[0x80000 + 0x104 ..][0..48], logo);
     for (0..64) |bank| rom[bank * 0x4000] = @intCast(bank);
     const core = try a.create(Core);
     defer a.destroy(core);
@@ -994,7 +995,7 @@ test "GB mbc entry points honor explicit mapper priority and reject GBA override
     // `initWithMbc` returns a Core with the forced mapper.
     core.* = try Core.initWithMbc(.gb, &rom, null, .mbc2);
     try expect(core.gb.bus.mapper == .mbc2);
-    try std.testing.expectEqual(@as(usize, 512), core.gb.bus.ram_size);
+    try std.testing.expectEqual(@as(usize, 256), core.gb.bus.ram_size);
     // `bootIntoWithMbc` resolves firmware as before, keeps forced mapper; unlicensed still wins.
     var fw: [256]u8 = @splat(0);
     try Core.bootIntoWithMbc(core, .gb, &rom, &fw, null, .mbc5);
@@ -1075,14 +1076,14 @@ test "GB forced mbc override applies per-mapper RAM sizes, clocks and devices" {
     const cases = [_]struct { mbc: Core.GbMbc, mapper: Mapper, ram: usize, clock: usize, flash: usize = 0 }{
         .{ .mbc = .none, .mapper = .plain, .ram = 0x8000, .clock = 0 },
         .{ .mbc = .mbc1, .mapper = .mbc1, .ram = 0x8000, .clock = 0 },
-        .{ .mbc = .mbc2, .mapper = .mbc2, .ram = 512, .clock = 0 },
+        .{ .mbc = .mbc2, .mapper = .mbc2, .ram = 256, .clock = 0 },
         .{ .mbc = .mbc3, .mapper = .mbc3, .ram = 0x8000, .clock = 0 },
         .{ .mbc = .mbc5, .mapper = .mbc5, .ram = 0x8000, .clock = 0 },
         .{ .mbc = .mbc6, .mapper = .mbc6, .ram = 0x8000, .clock = 0, .flash = 0x100000 },
         .{ .mbc = .mbc7, .mapper = .mbc7, .ram = 256, .clock = 0 },
         .{ .mbc = .mbc3_rtc, .mapper = .mbc3_rtc, .ram = 0x8000, .clock = 48 },
         .{ .mbc = .mbc5_rumble, .mapper = .mbc5_rumble, .ram = 0x8000, .clock = 0 },
-        .{ .mbc = .camera, .mapper = .camera, .ram = 0x20000, .clock = 0 },
+        .{ .mbc = .camera, .mapper = .camera, .ram = 0x8000, .clock = 0 },
         .{ .mbc = .tama5, .mapper = .tama5, .ram = 32, .clock = 40 },
         .{ .mbc = .huc3, .mapper = .huc3, .ram = 0x8000, .clock = 136 },
         .{ .mbc = .m161, .mapper = .m161, .ram = 0, .clock = 0 },
@@ -1118,13 +1119,33 @@ test "GB forced mbc override applies per-mapper RAM sizes, clocks and devices" {
     try core.writeSave(save, 1_700_000_000);
     try std.testing.expectEqual(@as(u32, 0x1b), std.mem.readInt(u32, save[0x8000..0x8004], .little));
     try std.testing.expectEqual(@as(u64, 1_700_000_000), std.mem.readInt(u64, save[0x8028..0x8030], .little));
-    // MBC2: 512-byte nibble RAM, disabled until 0x0A; upper nibble reads ones.
+    // MBC2: 256-byte packed nibble RAM (512 cells), disabled until 0x0A;
+    // the addressed nibble is returned in the low bits with 0xF0 set.
     try core.initIntoWithMbc(.gb, &rom, null, .mbc2);
     const m2 = &core.gb.bus;
+    try std.testing.expectEqual(@as(usize, 0x100), m2.ram_size);
     try std.testing.expectEqual(@as(u8, 0xff), m2.read(0xa000));
     m2.write(0x0000, 0x0a);
     m2.write(0xa000, 0x12);
     try std.testing.expectEqual(@as(u8, 0xf2), m2.read(0xa000));
+    m2.write(0xa001, 0x34);
+    try std.testing.expectEqual(@as(u8, 0x42), m2.sram[0]);
+    try std.testing.expectEqual(@as(u8, 0xf4), m2.read(0xa001));
+    try std.testing.expectEqual(@as(u8, 0xf2), m2.read(0xa200)); // 512-cell mirror
+    try std.testing.expectEqual(@as(u8, 0xf4), m2.read(0xa201));
+    // 256 packed bytes; legacy 512-byte Miyu images are repacked on load.
+    const m2save = try a.alloc(u8, core.saveSize());
+    defer a.free(m2save);
+    try std.testing.expectEqual(@as(usize, 256), m2save.len);
+    try core.writeSave(m2save, 1_700_000_000);
+    try std.testing.expectEqual(@as(u8, 0x42), m2save[0]);
+    var legacy: [512]u8 = @splat(0xf0);
+    legacy[0] = 0xf2;
+    legacy[1] = 0xf4;
+    try core.loadSave(&legacy, 1_700_000_000);
+    try std.testing.expectEqual(@as(u8, 0x42), m2.sram[0]);
+    try std.testing.expectEqual(@as(u8, 0xf2), m2.read(0xa000));
+    try std.testing.expectEqual(@as(u8, 0xf4), m2.read(0xa001));
     // MBC7: 256-byte EEPROM with tilt latch and the committed Core.setTilt API.
     try core.initIntoWithMbc(.gb, &rom, null, .mbc7);
     core.setTilt(0x8271, 0x8123);
@@ -1138,11 +1159,11 @@ test "GB forced mbc override applies per-mapper RAM sizes, clocks and devices" {
     try std.testing.expectEqual(@as(u8, 0x82), m7.read(0xa030));
     try std.testing.expectEqual(@as(u8, 0x23), m7.read(0xa040));
     try std.testing.expectEqual(@as(u8, 0x81), m7.read(0xa050));
-    // Camera: 128 KiB RAM and register/capture path through the committed
+    // Camera: header-sized RAM (rom header code 3 -> 8 KiB) and register/capture path through the committed
     // Core.setCameraImage API.
     try core.initIntoWithMbc(.gb, &rom, null, .camera);
     const cam = &core.gb.bus;
-    try std.testing.expectEqual(@as(usize, 0x20000), cam.ram_size);
+    try std.testing.expectEqual(@as(usize, 0x8000), cam.ram_size);
     var image: @import("../cartridge/camera.zig").Image = @splat(@splat(255));
     image[0][0] = 0;
     image[0][1] = 80;

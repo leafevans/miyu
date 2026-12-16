@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Special GB cartridge boards: MBC1M multicarts, MMM01, MBC6 and the M161
+//! Special GB cart boards: MBC1M multicarts, MMM01, MBC6 and the M161
 //! mapper (recognised by its header checksum, since it has no cart type).
 //! ROM images are borrowed, never copied.
 const std = @import("std");
 const crc = std.hash.Crc32.hash;
 
-/// Cartridge header to read: `rom` itself, or the final 32 KiB block of a
+/// Cartridge header to read: `rom` itself, or the last 32 KiB block of a
 /// multicart when it carries type 0x0b-0x0d and the Nintendo logo. Always a
 /// subslice of `rom`.
 pub fn header(rom: []const u8) []const u8 {
@@ -23,12 +23,19 @@ pub fn isM161(rom: []const u8) bool {
     return crc(rom[0x100..0x150]) == 0xa61f3ee1;
 }
 
-/// True when `rom` is >= 0xC4000 bytes and repeats the Nintendo logo at 0x40104
-/// and at 0x80104 or 0xC0104 — the MBC1M multicart layout.
+/// True when the 48-byte Nintendo logo (CRC of bytes 0x104-0x133) is present at
+/// `base + 0x104` of a full 0x150-byte cart header inside `rom`.
+fn hasLogoAt(rom: []const u8, base: usize) bool {
+    return rom.len >= base + 0x134 and crc(rom[base + 0x104 ..][0..48]) == 0x46195417;
+}
+
+/// True when `rom` is >= 0xC4000 bytes and carries valid full cart headers
+/// (Nintendo logo, like the reference GBIsROM check) at 0x40000 and at 0x80000
+/// or 0xC0000 — the MBC1M multicart layout. A bare 4-byte logo prefix is not
+/// enough.
 pub fn isMulticart(rom: []const u8) bool {
-    const logo = "\xce\xed\x66\x66";
-    return rom.len >= 0xc4000 and std.mem.startsWith(u8, rom[0x40104..], logo) and
-        (std.mem.startsWith(u8, rom[0x80104..], logo) or std.mem.startsWith(u8, rom[0xc0104..], logo));
+    return rom.len >= 0xc4000 and hasLogoAt(rom, 0x40000) and
+        (hasLogoAt(rom, 0x80000) or hasLogoAt(rom, 0xc0000));
 }
 
 /// Size of the external MBC6 flash chip. Never allocated by the machine; hosts
@@ -41,16 +48,16 @@ pub const flash_size = 0x100000;
 pub const Banks = struct {
     /// First bank of the latched 32 KiB pair (M161) or the MMM01 base.
     base: u16 = 0,
-    /// True once the M161 pair or MMM01 base has been latched.
+    /// Once the M161 pair or MMM01 base has been latched.
     locked: bool = false,
     /// Current 8 KiB ROM bank per half of 0x4000-0x7FFF.
     rom: [2]u8 = .{ 2, 3 },
     /// Current 4 KiB RAM bank per half of 0xA000-0xBFFF.
     ram: [2]u8 = .{ 0, 1 },
-    /// True when that half reads the external flash instead of ROM.
+    /// When that half reads external flash instead of ROM.
     flash: [2]bool = .{ false, false },
 
-    /// Latches the 32 KiB pair selected by the low three bits of `value`. M161
+    /// Latches the 32 KiB pair selected by the low 3 bits of `value`. M161
     /// accepts only the first write; later calls do nothing.
     pub fn selectM161(self: *Banks, value: u8) void {
         if (self.locked) return;
@@ -61,7 +68,7 @@ pub const Banks = struct {
     /// Decodes one MMM01 write. Before lock, writes to 0x2000-0x5FFF build both
     /// halves of `base`, and the first write to 0x0000-0x1FFF locks it; after,
     /// writes enable RAM, set `upper` to `base + value` and select the RAM bank.
-    /// `upper`, `ram` and `enabled` are caller-owned out-parameters.
+    /// `upper`, `ram` and `enabled` are caller-owned out-params.
     pub fn selectMmm01(self: *Banks, addr: u16, value: u8, upper: *u16, ram: *u8, enabled: *bool) void {
         if (!self.locked) {
             switch (addr >> 13) {
@@ -97,8 +104,8 @@ pub const Banks = struct {
         }
     }
 
-    /// Byte at `addr` in the 0x4000-0x7FFF window from the bank chosen for that
-    /// half; reads the flash chip when its select bit is set. `image` (ROM) and
+    /// Byte at `addr` in the 0x4000-0x7FFF window from that half's chosen bank;
+    /// reads the flash chip when its select bit is set. `image` (ROM) and
     /// `flash_data` are borrowed; empty slices read as 0xFF.
     pub fn readMbc6(self: *const Banks, image: []const u8, flash_data: []const u8, addr: u16) u8 {
         const half = (addr >> 13) & 1;

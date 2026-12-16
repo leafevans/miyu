@@ -457,14 +457,21 @@ pub const Core = union(enum) {
     /// Applies a battery image: raw battery, optionally + standard clock trailer
     /// (GBA 16 bytes, GB MBC3 48). HuC3/TAMA5 use exact 136/40-byte images. Any
     /// other length, incl. retired legacy trailer lengths, is rejected with
-    /// `error.InvalidSaveSize`. A 512-byte EEPROM may carry the 7680-byte tail of
-    /// an 8 KiB save (upgrading type). `now` is Unix seconds; length/RTC
+    /// `error.InvalidSaveSize`. A 512-byte EEPROM may carry the 7680-byte tail
+    /// of an 8 KiB save (upgrading type); legacy 512-byte MBC2 images repack
+    /// into the 256-byte packed format. `now` is Unix seconds; length/RTC
     /// validation runs before RAM changes and EEPROM upgrade.
     pub fn loadSave(self: *Core, data: []const u8, now: i64) !void {
         switch (self.*) {
             .gb => |*m| {
                 const b = &m.bus;
                 const base = b.ram_size + b.flashSize();
+                // Legacy Miyu MBC2 images: 512 bytes, one nibble per byte;
+                // accept on load and repack into the 256-byte cart layout.
+                if (b.mapper == .mbc2 and b.flashSize() == 0 and !b.hasClock() and base == 0x100 and data.len == 512) {
+                    for (0..0x100) |i| b.sram[i] = (data[2 * i] & 0x0f) | ((data[2 * i + 1] & 0x0f) << 4);
+                    return;
+                }
                 if (b.hasClock()) {
                     if (data.len != base + b.clockSize()) return error.InvalidSaveSize;
                     try b.loadClock(data[base..], now);

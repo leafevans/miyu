@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 //! GB bus regression tests: timer, serial, DMA/HDMA, RTC, post-boot I/O,
-//! KEY1/STOP, cartridge mappers and cart RAM behaviour.
+//! KEY1/STOP, cart mappers and cart RAM behaviour.
 //!
-//! Lives beside the gb package modules (referenced from gb.zig's test block) so
-//! both test-core and the full test run include it.
+//! Sits beside the gb package modules (referenced from gb.zig's test block) so
+//! both test-core and the full test run pick it up.
 const std = @import("std");
 const expect = std.testing.expect;
 const GB = @import("../gb.zig");
@@ -20,7 +20,10 @@ test "MBC1M decodes four bank lines after checking all five for zero" {
     @memset(rom, 0);
     rom[0x147] = 1;
     for (0..64) |i| rom[i * 0x4000] = @intCast(i);
-    for ([_]usize{ 0x40104, 0xc0104 }) |off| @memcpy(rom[off..][0..4], "\xce\xed\x66\x66");
+    // A bare four-byte logo prefix is not a valid header: stay standard MBC1.
+    try expect((try init(rom, false)).mapper == .mbc1);
+    const logo = "\xce\xedff\xcc\x0d\x00\x0b\x03s\x00\x83\x00\x0c\x00\x0d\x00\x08\x11\x1f\x88\x89\x00\x0e\xdc\xccn\xe6\xdd\xdd\xd9\x99\xbb\xbbgcn\x0e\xec\xcc\xdd\xdc\x99\x9f\xbb\xb93>";
+    for ([_]usize{ 0x40000, 0xc0000 }) |base| @memcpy(rom[base + 0x104 ..][0..48], logo);
     var bus = try init(rom, false);
     try expect(bus.mapper == .mbc1m);
     bus.write(0x4000, 2);
@@ -880,4 +883,49 @@ test "OAM DMA keeps VRAM and CGB WRAM accessible during a ROM-sourced transfer" 
     for (0..3) |_| bus.tick(212);
     bus.tick(4);
     try expect(bus.read(0xc000) == 0x66); // blocked WRAM write was dropped
+}
+
+test "GB header RAM code 1, camera sizing and MBC2 packed layout" {
+    var rom: [0x8000]u8 = @splat(0);
+    // Header RAM code 1 now selects the standard 8 KiB RAM size.
+    rom[0x147] = 0x03;
+    rom[0x149] = 1;
+    var b = try init(&rom, false);
+    try expect(b.mapper == .mbc1);
+    try expect(b.ram_size == 0x2000);
+
+    // Camera uses the header RAM size, 8 KiB min only when zero.
+    rom[0x147] = 0xfc;
+    rom[0x149] = 0;
+    b = try init(&rom, false);
+    try expect(b.mapper == .camera);
+    try expect(b.ram_size == 0x2000);
+    rom[0x149] = 4;
+    b = try init(&rom, false);
+    try expect(b.ram_size == 0x20000);
+    rom[0x149] = 3;
+    b = try init(&rom, false);
+    try expect(b.ram_size == 0x8000);
+
+    // MBC2 packs two 4-bit cells per byte; header RAM size is ignored and the
+    // 512-cell window mirrors every 512 bytes.
+    @memset(&rom, 0);
+    rom[0x147] = 0x05;
+    rom[0x149] = 3;
+    b = try init(&rom, false);
+    try expect(b.mapper == .mbc2);
+    try expect(b.ram_size == 0x100);
+    try expect(!b.ram_enabled);
+    try expect(b.read(0xa000) == 0xff);
+    b.write(0xa000, 0x12); // disabled: ignored
+    try expect(b.read(0xa000) == 0xff);
+    b.write(0x0000, 0x0a);
+    b.write(0xa000, 0x12);
+    b.write(0xa001, 0x34);
+    try expect(b.sram[0] == 0x42);
+    try expect(b.read(0xa000) == 0xf2 and b.read(0xa001) == 0xf4);
+    b.write(0xa200, 0x0b); // 0xA200 mirrors cell 0; low nibble replaced
+    try expect(b.sram[0] == 0x4b);
+    try expect(b.read(0xa000) == 0xfb and b.read(0xa001) == 0xf4);
+    try expect(b.read(0xbfff) == 0xff); // cell 0x1FF untouched: reads 0xF0|0x0F
 }
