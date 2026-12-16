@@ -8,6 +8,7 @@ const std = @import("std");
 const miyu = @import("miyu");
 const Options = @import("options.zig").Options;
 const persistence = @import("persistence.zig");
+const sidecar = @import("sidecar.zig");
 
 // Maps GBX mapper metadata onto the GB mapper override table. Special boards take
 // rumble/timer behavior from the GBX flags; unknown ids leave header detection as-is.
@@ -37,14 +38,14 @@ pub fn main(init: std.process.Init) !void {
     const count = opts.count;
     const output = opts.output;
     const bios_path = opts.bios_path;
-    const patch_path = opts.patch_path;
+    var patch_path = opts.patch_path;
     const input = opts.input;
-    const save_path = opts.save_path;
+    var save_path = opts.save_path;
     const card = opts.card;
     const imported = opts.imported;
     const exported = opts.exported;
     const mapper = opts.mapper;
-    const state_in = opts.state_in;
+    var state_in = opts.state_in;
     const state_out = opts.state_out;
     const kind = opts.kind;
     const rtc_time = opts.rtc_time;
@@ -55,11 +56,17 @@ pub fn main(init: std.process.Init) !void {
     const wav_path = opts.wav_path;
     const avi_path = opts.avi_path;
     const script_path = opts.script_path;
-    const cheats_path = opts.cheats_path;
+    var cheats_path = opts.cheats_path;
     const gdb_port = opts.gdb_port;
     const config_path = opts.config_path;
     const replay = input != null;
     const cwd = std.Io.Dir.cwd();
+    // ROM-adjacent sidecars: explicit flags above always win. Discover the
+    // first existing same-stem patch/save/cheats/state beside the ROM.
+    if (patch_path == null) patch_path = try sidecar.findFirst(init.io, cwd, arena, opts.rom_path, &sidecar.patch_extensions);
+    if (save_path == null) save_path = try sidecar.findFirst(init.io, cwd, arena, opts.rom_path, &sidecar.save_extensions);
+    if (cheats_path == null) cheats_path = try sidecar.findFirst(init.io, cwd, arena, opts.rom_path, &sidecar.cheats_extensions);
+    if (state_in == null) state_in = try sidecar.findFirst(init.io, cwd, arena, opts.rom_path, &sidecar.state_extensions);
     const source = try cwd.readFileAlloc(init.io, opts.rom_path, arena, .limited(64 * 1024 * 1024 + 1));
     // GBX images carry a 64-byte metadata footer after the ROM. Strip it before
     // header/model detection and patching; plain GB images raise NotGbx and pass
