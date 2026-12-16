@@ -11,14 +11,14 @@ zig build test-core
 zig build test -Doptimize=ReleaseFast
 zig build bench -Doptimize=ReleaseFast
 python tools/test_save.py && python tools/test_battery.py && python tools/test_exchange.py
-python tools/suite.py .zig-cache/cinema/gb/blargg/cpu_instrs --output report.json
-python tools/stability.py
+python tools/suite.py path/to/cinema/gb/blargg/cpu_instrs --output report.json
+python tools/stability.py path/to/cinema
 python tools/compatibility.py --frames 3600 game.gba
-zig build regress -Doptimize=ReleaseFast -- .zig-cache/cinema/gb/acid
-python tools/cinema.py .zig-cache/cinema/gba --bgr555
+zig build regress -Doptimize=ReleaseFast -- path/to/cinema/gb/acid
+python tools/cinema.py path/to/cinema/gba --bgr555
 ```
 
-`.zig-cache/cinema` is a local fixture cache for ROMs and PNG baselines; pass any ROM/fixture root explicitly (`*.gba` selects the GBA suite mode automatically). No ROMs or baselines are bundled.
+Test ROMs and PNG baselines are not bundled; pass any local fixture root explicitly (examples use `path/to/cinema`; `*.gba` selects the GBA suite mode automatically).
 
 Latest (2026-12-16, after the core correctness pass and the GBA save busy-timing pass below): `test-core` **281/281**; aggregate **508/508** = 498 main + 2 suite + 8 CLI-option tests, passing in both Debug and ReleaseFast. `zig build regress -Doptimize=ReleaseFast` passes both pinned Acid2 digests. GBA suite **6,994/7,002** (13 scored groups, 442 frames; video tests excluded; SIO register R/W **90/90** and SIO timing **8/8** — the four unconnected multi cases are now exercised and pass instead of being skipped as timeouts; the 8 remaining failures are the `10b, 0x0012` timer count-up `16xs` value and seven Misc edge values — DMA Prefetch Break and HBlank/Flip 1–5); GBA cinema **3/3**; `zig build bench -Doptimize=ReleaseFast` exits 0; `test_save`, `test_battery`, `test_exchange` and `zig fmt --check` pass. External ROM-suite figures from the prior campaign were not re-run for this pass: Mooneye **99 pass / 14 unsupported** (acceptance 66 pass, 9 unsupported, 0 timeouts); Blargg **40 pass / 1 fail / 0 timeouts** (`dmg_sound/10-wave trigger while on`); SameSuite **12 pass / 62 fail / 5 unsupported / 0 timeouts**; 3600-frame stability was not re-run. Performance A/B is recorded in [performance.md](performance.md): GBA blend ~21× faster, `keyirq` ~15% faster, `2d-wrap` ~16% faster, GB/GBC acid2 ~3× faster; r94 startup is ~4% slower (follow-up target). Performance anchors before the pass are historical.
 
@@ -28,7 +28,7 @@ Targeted core fixes from a fresh parity audit against the reference implementati
 
 - **GBA background addressing.** Text and affine map fetches are linear across VRAM past the 32-block index / 64 KiB map boundary instead of wrapping to block zero. Text tile rows starting at or beyond `0x10000` are transparent instead of wrapping to low VRAM. The scanline fast path and per-pixel `sample` agree, including clearing transparent pixels of skipped tiles. Tests: `gba.video.background` (text map past block 31, 4/8 bpp tile bounds, affine map past 64 KiB).
 - **GBA GPIO readback.** While the control register leaves readback disabled, `0x080000C4`/`C6`/`C8` halfword and byte reads return 0 instead of cartridge ROM; while a cartridge GPIO device is present, byte loads overlay the same words as halfword loads. Test: `gba.tests` "GPIO readback returns zero while the control bit is clear". Direction-write latch and shared RTC+solar pin semantics remain approximate.
-- **Debug console.** Registers `0x04FFF600` text, `0x04FFF700` flags (bit 8 sends; level bits 0–2) and `0x04FFF780` enable (write `0xC0DE`, read `0x1DEA`). A sent message calls `Advance.debug_sink(ctx, level, text)` synchronously; enable, buffer and sink are host debug state (`Core.reset` keeps the sink; snapshots exclude them). `zig build suite -- advance ROM` now prints `FAIL` debug-console lines to stderr. Test: `gba.tests` "debug console latches, buffers text and calls the host sink".
+- **Debug console.** Registers `0x04FFF600` text, `0x04FFF700` flags (bit 8 sends; level bits 0–2) and `0x04FFF780` enable (write `0xC0DE`, read `0x1DEA`). A sent message calls `Advance.debug_sink(ctx, level, text)` synchronously; enable, buffer and sink are host debug state (`Core.reset` keeps the sink; snapshots exclude them). `zig build suite -- mgba ROM` now prints `FAIL` debug-console lines to stderr. Test: `gba.tests` "debug console latches, buffers text and calls the host sink".
 - **GBA SIO dummy completion.** Unconnected normal transfers complete on internal and external clocks (8-bit 64/512, 32-bit 256/2048 cycles; the 2 MHz speed bit applies only with the internal clock) and finish with zero data instead of `0xFF`. Unconnected multi transfers arm the no-device delay (31,976/8,378/5,750/3,140 cycles by baud), expose `0xFF` words while busy, finish with zero words, clear busy and raise SIO IRQ when enabled; multi slots keep the last received words after a cable detaches. Linked normal/multi scheduling, Battle Chip Gate and Game Boy Player paths are unchanged. Tests updated or added in `gba.sio`, `features.link` and `tests.integration`.
   In the GBA suite this makes the four unconnected multi timing cases run and pass instead of timing out and being skipped: the SIO timing group is now 8/8 (previously 4/4 scored) and the total is 7,002. SIO register R/W remains 90/90.
 - **DMG STAT-write quirk.** On DMG hardware (not CGB), writing STAT with the line low pulses LCDSTAT when the PPU is in mode 0/1 or the LYC coincidence flag is set, independent of the written enable bits; a line already held high does not pulse again. Test: `gb.video` "DMG STAT writes pulse LCDSTAT for one cycle".

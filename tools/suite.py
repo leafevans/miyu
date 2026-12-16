@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
 """Run hardware test ROMs recursively. Exit 0 only when every ROM passed.
 
-python tools/suite.py .zig-cache/cinema/gb/blargg --output report.json
+python tools/suite.py path/to/cinema/gb/blargg --output report.json
 python tools/suite.py --suite mooneye --model gb path/to/individual.gb
 python tools/suite.py path/to/suite.gba --frames 3600 --timeout 120
 """
@@ -43,7 +43,7 @@ def classify(rom, forced, model):
     name = rom.parent.name if rom.stem.lower() == "test" else rom.stem
     suite = forced
     if rom.suffix.lower() == ".gba":
-        return suite or "advance", model or "gba"
+        return suite or "mgba", model or "gba"
     if not suite:
         if any(p.startswith(("mooneye", "samesuite")) for p in parts):
             suite = "mooneye"
@@ -106,7 +106,7 @@ def run(rom, runner, args):
         return dict(
             case, reason="unknown protocol, manual test or unsupported hardware"
         )
-    if (suite == "advance") != (rom.suffix.lower() == ".gba"):
+    if (suite == "mgba") != (rom.suffix.lower() == ".gba"):
         return dict(case, reason="suite and ROM type mismatch")
     try:
         proc = subprocess.run(
@@ -142,9 +142,12 @@ def main():
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument(
-        "paths", nargs="*", type=Path, default=[ROOT / ".zig-cache/cinema"]
+        "paths",
+        nargs="+",
+        type=Path,
+        help="ROM file or fixture root (fixtures are not bundled)",
     )
-    parser.add_argument("--suite", choices=("blargg", "mooneye", "advance"))
+    parser.add_argument("--suite", choices=("blargg", "mooneye", "mgba"))
     parser.add_argument(
         "--model",
         choices=("gb", "gbc", "gbc_auto", "sgb", "gba"),

@@ -31,7 +31,7 @@ This page records what Miyu has built and what remains, ordered as a sequence of
 4. **Remaining GBA peripherals and timing.** RTC local-time source, SOUNDBIAS resolution, AGB Print and SWI 0x2A, Matrix Memory, GBP keypad/`inputsPosted`, e-Reader photo scan. HBlank/Misc/SIO timing edges are diagnostic items; do not chase the GBA suite to full pass (the reference core also leaves scored cases failing).
 5. **GB deeper timing.** Sub-M-cycle bus/event timing (high effort, after the cheaper edges); SGB border colour-0/refresh cadence; 44 presets and border toggle.
 
-**GBA suite policy:** the suite in `.zig-cache/phase10/suite9` is a regression and diagnostic signal. Current score is **6,994/7,002** with SIO R/W 90/90 and SIO timing 8/8; the eight remaining cases are timing-edge probes (Timer count-up `10b, 0x0012`, DMA Prefetch Break, HBlank/Flip 1–5). Do not trade correctness or clarity for suite points, and do not require 100% before moving on.
+**GBA suite policy:** the local GBA suite fixture is a regression and diagnostic signal. Current score is **6,994/7,002** with SIO R/W 90/90 and SIO timing 8/8; the eight remaining cases are timing-edge probes (Timer count-up `10b, 0x0012`, DMA Prefetch Break, HBlank/Flip 1–5). Do not trade correctness or clarity for suite points, and do not require 100% before moving on.
 
 ## Frontends and embedding (M2–M4)
 

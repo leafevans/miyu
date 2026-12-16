@@ -28,7 +28,9 @@ def play(runner, model, rom, start: int, count: int, path: Path) -> list[str]:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "cinema", type=Path, nargs="?", default=ROOT / ".zig-cache/cinema"
+        "cinema",
+        type=Path,
+        help="fixture root containing the gb/ and gba/ trees",
     )
     args = parser.parse_args()
     runner = subprocess.check_output(
