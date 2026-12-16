@@ -15,7 +15,7 @@ const Fifo = struct {
     /// Word being played and bytes left in it.
     internal: u32 = 0,
     remaining: u8 = 0,
-    // Last byte handed to the mixer; zeroed when the FIFO runs dry.
+    // Last byte handed to the mixer; cleared when the FIFO runs dry.
     sample: i8 = 0,
     /// FIFO IO latch composing 8/16-bit writes into 32-bit words; every FIFO
     /// access funnels through the 32-bit write path.
@@ -32,15 +32,15 @@ const Fifo = struct {
         self.write +%= 1;
     }
 
-    // One timer overflow consumes one byte. A fresh word is popped only when
-    // the previous one is exhausted; an empty FIFO feeds silence.
+    // One timer overflow consumes one byte. A fresh word pops only once the
+    // previous one is exhausted; an empty FIFO feeds silence.
     fn consume(self: *Fifo, count: u32) void {
         var n = count;
         while (n != 0) : (n -= 1) {
             if (self.remaining == 0) {
                 if (self.words() == 0) {
-                    // The internal word is shifted to zero after its fourth byte;
-                    // a dry FIFO therefore feeds silence, not the last sample.
+                    // The internal word shifts to zero after its fourth byte;
+                    // a dry FIFO thus feeds silence, not the last sample.
                     self.sample = 0;
                     return;
                 }
@@ -59,7 +59,7 @@ const Psg = @import("../audio.zig");
 
 /// GB PSG state, silent until SOUNDCNT_X enables it.
 psg: Psg = .{ .powered = false, .regs = @splat(0), .gba_style = true },
-/// One eight-word (32-byte) FIFO per Direct Sound channel.
+/// One 8-word (32B) FIFO per Direct Sound channel.
 fifo: [2]Fifo = @splat(.{}),
 /// SOUNDCNT_X master enable (bit 7).
 enabled: bool = false,
@@ -99,7 +99,7 @@ pub fn read(self: *Self, offset: u16) u8 {
         0x65, 0x6d, 0x75, 0x7d => 0x40,
         0x70 => return self.dac.control,
         0x73 => return self.dac.volume,
-        0x80 => 0x77,
+        0x80 => return self.psg.regs[20],
         0x82 => return self.volume,
         0x83 => return self.routing,
         0x84 => return self.psg.read(0xff26) & 0x8f,
@@ -224,17 +224,17 @@ inline fn mix(self: *const Self) [2]i32 {
 }
 
 /// Advances the audio clock by `cycles` GBA CPU cycles, emitting one 48 kHz
-/// stereo frame per sample boundary. Four CPU cycles make one PSG dot; the
-/// remainder below four is carried in `phase`.
+/// stereo frame per sample boundary. Four CPU cycles = one PSG dot; the
+/// sub-4 remainder carries in `phase`.
 pub inline fn tick(self: *Self, cycles: u8) void {
     const total = @as(u16, cycles) + self.phase;
     self.phase = @truncate(total);
     if (total < 4) return;
     const dots = total >> 2;
-    // With SOUNDCNT_X clear the PSG is powered down and mix() always returns
-    // zeros: advance time and queue silent frames without running voices,
-    // mixer or SOUNDBIAS. `enabled` mirrors psg.powered (both start false and
-    // are written together on every SOUNDCNT_X write).
+    // With SOUNDCNT_X clear the PSG is powered down and mix() returns zeros:
+    // advance time and queue silent frames, skipping voices, mixer and
+    // SOUNDBIAS. `enabled` mirrors psg.powered (both start false, written
+    // together on every SOUNDCNT_X write).
     if (!self.enabled and !self.psg.powered) {
         self.psg.tickSilentGba(dots);
         return;
@@ -297,6 +297,19 @@ test "64-sample wave swaps the CPU bank at wrap and honors forced volume" {
     a.tick(255);
     a.tick(1);
     try std.testing.expectEqual(0x80, a.read(0x70));
+}
+
+test "NR50 reads back the written value and clears across a sound power cycle" {
+    var a: Self = .{};
+    try std.testing.expectEqual(0x00, a.read(0x80));
+    a.write(0x84, 0x80);
+    a.write(0x80, 0x23);
+    try std.testing.expectEqual(0x23, a.read(0x80));
+    a.write(0x80, 0xff);
+    try std.testing.expectEqual(0x77, a.read(0x80));
+    a.write(0x84, 0); // power down clears PSG registers
+    a.write(0x84, 0x80); // power up without rewriting NR50
+    try std.testing.expectEqual(0x00, a.read(0x80));
 }
 
 test "SOUNDBIAS applies bias clamp and 48x scaling" {
