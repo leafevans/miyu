@@ -23,25 +23,33 @@ pub fn load(io: std.Io, arena: std.mem.Allocator, core: *miyu.Core, path: []cons
 // Unmarked GBA carts start in the lazy `.auto` state. When an existing battery
 // image is loaded before the game touches a save register, its length is the
 // only clue; adopt the matching chip so the file can be restored (and rewritten
-// with the standard trailer). Ambiguous 64 KiB images pick Flash64; pass
-// --save-kind sram64 for a 64 KiB SRAM cart.
+// with the standard trailer). A 64 KiB image is ambiguous: it starts as Flash64
+// (the historical default, still forcing --save-kind sram64 explicitly if
+// wanted) but keeps a provisional hint; the first save-window store selects
+// SRAM64 when it is not the 0xAA flash-unlock write. Runtime chip probes may
+// still change the final size; `save` writes the current chip image instead of
+// rejecting that valid refinement.
 fn inferUnmarkedSaveKind(core: *miyu.Core, data_len: usize) void {
     switch (core.*) {
         .gb => {},
         .gba => |*m| {
             if (m.bus.save.kind != .auto) return;
+            m.bus.save.inferred = false;
+            m.bus.save.ambiguous = false;
             const rtc_sizes = [_]usize{ 0, if (m.bus.rtc.enabled) 16 else 0 };
-            const candidates = [_]struct { len: usize, kind: @TypeOf(m.bus.save.kind) }{
-                .{ .len = 512, .kind = .eeprom512 },
-                .{ .len = 8192, .kind = .eeprom8k },
-                .{ .len = 32768, .kind = .sram },
-                .{ .len = 65536, .kind = .flash64 },
-                .{ .len = 131072, .kind = .flash128 },
+            const candidates = [_]struct { len: usize, kind: @TypeOf(m.bus.save.kind), ambiguous: bool }{
+                .{ .len = 512, .kind = .eeprom512, .ambiguous = false },
+                .{ .len = 8192, .kind = .eeprom8k, .ambiguous = false },
+                .{ .len = 32768, .kind = .sram, .ambiguous = false },
+                .{ .len = 65536, .kind = .flash64, .ambiguous = true },
+                .{ .len = 131072, .kind = .flash128, .ambiguous = false },
             };
             for (candidates) |candidate| {
                 for (rtc_sizes) |trailer| {
                     if (data_len == candidate.len + trailer) {
                         m.bus.save.kind = candidate.kind;
+                        m.bus.save.inferred = true;
+                        m.bus.save.ambiguous = candidate.ambiguous;
                         return;
                     }
                 }
@@ -50,14 +58,25 @@ fn inferUnmarkedSaveKind(core: *miyu.Core, data_len: usize) void {
     }
 }
 
-/// Replace battery image at `path`. `loaded_size` guards against save type
-/// that changed after original file was read; mismatch fails before file touched.
+/// Replace the battery image at `path`. A runtime save-type probe may change
+/// the chip width after an image chosen by length was loaded (for example an
+/// inferred 512-byte EEPROM widened by a 14-bit DMA command, or an inferred
+/// Flash64 widened to Flash128). For those host-inferred kinds the current
+/// chip image is written with the already loaded bytes preserved; growth keeps
+/// the backing store's erased 0xFF tail, while narrowing writes the bytes used
+/// by the detected part. Hardware-marker kinds still reject a mismatched
+/// original image with `InvalidSaveSize` so a wrong-sized external save is not
+/// silently resized.
 pub fn save(io: std.Io, arena: std.mem.Allocator, core: *miyu.Core, path: []const u8, loaded_size: ?usize, now: i64) !void {
     const size = core.saveSize();
-    // Later DMA probe can contradict size inferred from original save.
-    // Only standard image size accepted for size guard.
     if (loaded_size) |original| {
-        if (original != core.saveSize()) return error.InvalidSaveSize;
+        if (original != size) {
+            const inferred = switch (core.*) {
+                .gba => |*m| m.bus.save.inferred,
+                .gb => false,
+            };
+            if (!inferred) return error.InvalidSaveSize;
+        }
     }
     if (size == 0) return;
     const data = try arena.alloc(u8, size);

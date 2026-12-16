@@ -1,20 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
-//! GBA Game Pak save types: 32/64 KiB SRAM, 64/128 KiB flash with its unlock and
-//! erase state machine, and bit-serial 512 B/8 KiB EEPROM. The type is detected
-//! from library marker strings in the ROM; unmarked cartridges stay in `.auto`
-//! and are promoted lazily from bus behaviour: a read or ordinary write in the
-//! SRAM window selects SRAM, a write to 0x0E005555 selects 64 KiB
-//! flash (upgraded to 128 KiB when bank 1 is selected), and an EEPROM-window
-//! write or DMA selects EEPROM. Flash program/sector-erase and EEPROM write
-//! settling windows are modelled: reads of the settling flash sector report
-//! DQ7 data# polling and EEPROM reads return zero while the write settles.
+//! GBA save types: 32/64 KiB SRAM, 64/128 KiB flash (unlock/erase state machine),
+//! and bit-serial 512 B/8 KiB EEPROM. Type is detected from ROM marker strings;
+//! unmarked carts stay in `.auto` and promote lazily from bus behaviour: an
+//! SRAM-window access selects SRAM, a write to 0x0E005555 selects 64 KiB flash
+//! (upgraded to 128 KiB when bank 1 is selected), an EEPROM-window access selects
+//! EEPROM. Program/erase and EEPROM write-settle windows are modelled: settling
+//! flash reads report DQ7 data# polling, EEPROM reads return zero while settling.
 const std = @import("std");
 const Self = @This();
 
-/// Detected save type. `.auto` is the pending state of an unmarked cartridge
-/// (backed by 32 KiB SRAM until the first save-bus access promotes it).
-/// `eeprom512` is provisional until the first 14-bit command or a wide DMA
-/// transfer selects the 8 KiB part.
+/// Detected save type. `.auto` = unmarked cart pending (backed by 32 KiB SRAM until first save-bus access).
+/// `eeprom512` is provisional until a 14-bit command or wide DMA selects the 8 KiB part.
 pub const Kind = enum { none, sram, sram64, flash64, flash128, eeprom512, eeprom8k, auto };
 
 /// Flash program busy window (CPU cycles).
@@ -25,31 +21,36 @@ pub const flash_erase_cycles: u32 = 30000;
 pub const eeprom_settle_cycles: u32 = 115000;
 
 kind: Kind = .none,
-/// Backing store sized for the largest part (128 KiB flash); `bytes` exposes
-/// only the active region.
+/// Host hint: CLI picked this kind from a battery image's length (no ROM marker). Runtime probes may
+/// refine width; for an inferred kind the exit image follows the detected chip instead of rejecting
+/// the size change. Host-local, not snapshotted.
+inferred: bool = false,
+/// Host hint: an inferred 64 KiB image is ambiguous between SRAM64 and Flash64. Starts as Flash64
+/// (historical default); first save-window write resolves it: 0xAA to offset 0x5555 confirms Flash64,
+/// any other first store selects SRAM64. Host-local.
+ambiguous: bool = false,
+/// Backing store sized for the largest part (128 KiB flash); `bytes` exposes only the active region.
 data: [0x20000]u8 = @splat(0xff),
 /// ROMs over 16 MiB decode only the last 256 bytes of the EEPROM window.
 large_rom: bool = false,
 
-/// Flash 128 KiB bank offset, switched with command 0xB0.
+/// Flash 128 KiB bank offset, switched via command 0xB0.
 bank: usize = 0,
 /// Flash command state machine.
 flash: enum { idle, unlock, command, program, select } = .idle,
-/// 0x80 seen; the next command selects chip or sector erase.
+/// 0x80 seen; next command selects chip or sector erase.
 erase: bool = false,
 /// ID mode: reads return the two manufacturer bytes.
 identify: bool = false,
 
-/// EEPROM transmits a two-bit opcode, a block number, optional data and a stop
-/// bit; this counts the bits of the current command received so far.
+/// EEPROM command = 2-bit opcode + block number + optional data + stop bit; counts bits received so far.
 input_bits: u8 = 0,
-/// Command direction: 1 reads the part, 0 writes it.
+/// Command direction: 1 reads, 0 writes.
 reading: bool = false,
 /// Block address, masked to 6 or 14 bits.
 block: usize = 0,
-/// Address width of the current DMA EEPROM command: 6 for the 512-byte part
-/// or 14 for the 8 KiB part. Chosen from the transfer length, not from the
-/// provisional size, so a wide read can discover the larger part.
+/// Address width of current DMA EEPROM command: 6 (512-byte part) or 14 (8 KiB part). Chosen from
+/// transfer length, not provisional size, so a wide read can discover the larger part.
 address_bits: u8 = 6,
 /// 64-bit data word being shifted in or out.
 payload: u64 = 0,
@@ -137,15 +138,13 @@ pub fn read(self: *Self, addr: u32) u8 {
     }
 }
 
-/// Writes one byte through the save port at `addr`. SRAM stores it directly and
-/// flash runs its command state machine; EEPROM is bit-serial and uses
-/// `writeBit` instead.
+/// Writes one byte via the save port at `addr`. SRAM stores directly, flash runs its command
+/// state machine; EEPROM is bit-serial and uses `writeBit` instead.
 pub fn write(self: *Self, addr: u32, v: u8) void {
     const offset = addr & 0xffff;
     switch (self.kind) {
         .auto => {
-            // Flash is selected only for a store to 0x0E005555; any other first
-            // store in the SRAM window selects 32 KiB SRAM.
+            // Flash only on a store to 0x0E005555; any other first store picks 32 KiB SRAM.
             if (addr == 0x0e005555) {
                 self.kind = .flash64;
                 self.writeFlash(0x5555, v);
@@ -156,7 +155,19 @@ pub fn write(self: *Self, addr: u32, v: u8) void {
         },
         .sram => self.data[offset & 0x7fff] = v,
         .sram64 => self.data[offset] = v,
-        .flash64, .flash128 => self.writeFlash(offset, v),
+        .flash64 => {
+            if (self.ambiguous) {
+                self.ambiguous = false;
+                if (offset != 0x5555 or v != 0xaa) {
+                    // Unmarked 64 KiB image behaved as SRAM; keep bytes, switch semantics.
+                    self.kind = .sram64;
+                    self.data[offset] = v;
+                    return;
+                }
+            }
+            self.writeFlash(offset, v);
+        },
+        .flash128 => self.writeFlash(offset, v),
         else => {},
     }
 }
@@ -358,6 +369,29 @@ test "unmarked cartridges stay pending until the first save-bus access" {
         marked.write(0x0e005555, 0xaa);
         try expect(marked.kind == .sram);
     }
+}
+
+test "inferred 64 KiB image disambiguates Flash64 and SRAM64 on first write" {
+    // Non-unlock first store selects 64 KiB SRAM, keeping loaded bytes.
+    var sram: Self = .{ .kind = .flash64, .inferred = true, .ambiguous = true };
+    sram.data[0x1234] = 0x5a;
+    sram.data[0x5555] = 0xcc;
+    sram.write(0x0e001234, 0x77);
+    try expect(sram.kind == .sram64 and !sram.ambiguous and sram.inferred);
+    try expect(sram.read(0x1234) == 0x77);
+    try expect(sram.read(0x5555) == 0xcc);
+    sram.write(0x0e00ffff, 0x99);
+    try expect(sram.read(0xffff) == 0x99);
+    // First flash unlock store confirms Flash64 and is a command, not save data.
+    var flash: Self = .{ .kind = .flash64, .inferred = true, .ambiguous = true };
+    flash.data[0x5555] = 0x11;
+    flash.write(0x0e005555, 0xaa);
+    try expect(flash.kind == .flash64 and !flash.ambiguous and flash.inferred);
+    try expect(flash.flash == .unlock);
+    try expect(flash.data[0x5555] == 0x11);
+    // Once confirmed, later ordinary writes aren't misread as SRAM.
+    flash.write(0x0e001000, 0x33);
+    try expect(flash.kind == .flash64 and flash.flash == .idle);
 }
 
 test "unmarked cartridges detect EEPROM from a window write or DMA" {

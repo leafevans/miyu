@@ -58,6 +58,12 @@ fn bit(ch: u2) u4 {
     return @as(u4, 1) << ch;
 }
 
+/// Extra cycles after the final beat: the reference adds 2 clocks when either
+/// endpoint is below ROM (EWRAM/IWRAM/IO/palette/VRAM/OAM).
+pub fn completionTail(src: u32, dst: u32) u8 {
+    return if (src < 0x08000000 or dst < 0x08000000) 2 else 0;
+}
+
 fn base(ch: u2) u32 {
     return 0x040000b0 + 12 * @as(u32, ch);
 }
@@ -123,12 +129,12 @@ pub fn disableVideo(self: *Dma, bus: anytype) void {
     if (self.owner == 3) self.owner = null;
 }
 
-/// VCOUNT 162 hook: stop the capture latched for the frame just ended, then
-/// latch whether DMA3 is enabled for capture. Disabling first means a capture
-/// runs exactly one frame and auto-clears; the game must re-enable DMA3 after
-/// VCOUNT 162 for another frame.
+/// VCOUNT 162 hook: latch whether DMA3 is enabled for the next capture frame.
+/// A capture that already finished its final (line 161) beat clears its own
+/// enable bit there, matching the reference. A transfer still draining at
+/// VCOUNT 162 isn't cancelled: its final beat decides repeat/clear when it
+/// actually finishes, so long or slow capture tails complete intact.
 pub fn endVideo(self: *Dma, bus: anytype) void {
-    if (self.video_active) self.disableVideo(bus);
     self.video_active = self.hasVideo(bus);
 }
 
@@ -139,16 +145,13 @@ fn request(self: *Dma, bus: anytype, ch: u2, event: Trigger) void {
     if (control & 0x8000 == 0 or (control >> 12) & 3 != @backingInt(event)) return;
     const c = &self.channels[ch];
     const limit: u32 = if (ch == 3) 65536 else 16384;
-    // The first transfer uses the count latched at enable; a repeat reloads
-    // from DMAxCNT_L, which the game may have rewritten meanwhile.
+    // First transfer uses latched count; repeats reload from DMAxCNT_L (may be rewritten).
     const count = if (c.first) c.start_count else bus.read16(addr + 8) & (limit - 1);
     c.control = control;
     c.left = if (count == 0) limit else count;
     c.first = false;
     if (ch == 3 and bus.save.isEeprom(c.dst)) bus.save.dmaCount(c.left);
-    // Timing 3 on DMA1/DMA2 is the sound-FIFO special case: four 32-bit words
-    // with a fixed destination. On DMA3 timing 3 is video capture, which uses
-    // the normal programmed count, width and address modes.
+    // DMA1/2 timing 3 = sound FIFO (4×32-bit, fixed dest). DMA3 timing 3 = video capture (normal).
     if (event == .special and ch < 3) {
         c.left = 4;
         c.control = (control & ~@as(u16, 0x60)) | 0x440;
@@ -181,7 +184,7 @@ fn beatCost(self: *const Dma, bus: anytype, ch: u2, sequential: bool) u8 {
 
 /// Advances an overlapping DMA by `cycles` wall clocks while the CPU keeps
 /// running from IWRAM. Startup delays and beats are paid from this budget, so
-/// they do not extend the CPU's timeline; a partial beat is carried over.
+/// they don't extend the CPU's timeline; a partial beat carries over.
 pub fn background(self: *Dma, bus: anytype, cycles: u8) void {
     var budget: u16 = @as(u16, cycles) + self.carry;
     self.carry = 0;
@@ -217,9 +220,9 @@ pub fn background(self: *Dma, bus: anytype, cycles: u8) void {
     }
 }
 
-/// Advances one startup delay or one bus beat and returns the CPU cycles it
-/// costs. Lower channel numbers win each arbitration boundary, and a finished
-/// channel's IRQ is queued on `completion_irq` instead of IF.
+/// Advances one startup delay or one bus beat, returning the CPU cycles it
+/// costs. Lower channel numbers win each arbitration boundary; a finished
+/// channel's IRQ queues on `completion_irq` instead of IF.
 pub fn step(self: *Dma, bus: anytype) u8 {
     self.overlap = false;
     var candidates = self.ready;
@@ -250,8 +253,8 @@ fn beat(self: *Dma, bus: anytype, ch: u2, sequential: bool, exclusive: bool) u8 
     const dst = c.dst & ~(width - 1);
     const cart_src = src >= 0x08000000;
     const cart_dst = dst >= 0x08000000;
-    // When the enabling store overlaps startup, DMA still needs two
-    // handoff clocks to take the bus from an active CPU pipeline.
+    // When the enabling store overlaps startup, DMA still needs two handoff
+    // clocks to take the bus from an active CPU pipeline.
     const takeover = exclusive and !sequential and control & 0x3000 == 0 and bus.timing.pipeline;
     // A fetch already in progress when DMA takes the bus completes first.
     if (exclusive and !sequential and (!bus.timing.prefetch or bus.timing.credit == 0)) bus.timing.flush();
@@ -259,8 +262,8 @@ fn beat(self: *Dma, bus: anytype, ch: u2, sequential: bool, exclusive: bool) u8 
     const read_cycles = bus.timing.cost(src, width, sequential);
     var cycles = read_cycles + bus.timing.cost(dst, width, sequential or (cart_src and cart_dst));
     if (takeover) cycles += 2;
-    // Stopping the Game Pak prefetch for a DMA fetch costs one clock on the
-    // first beat once the prefetch engine is running at the fast setting.
+    // Stopping Game Pak prefetch for a DMA fetch costs one clock on the first
+    // beat, once the prefetch engine runs at the fast setting.
     if (exclusive and !sequential and control & 0x3000 == 0 and bus.timing.prefetch and bus.timing.pipeline) {
         if (cart_src and bus.timing.seq[(src >> 25) - 4] == 2) cycles +|= 1;
         if (cart_dst and !cart_src and bus.timing.seq[(dst >> 25) - 4] == 3) cycles +|= 1;
@@ -268,7 +271,8 @@ fn beat(self: *Dma, bus: anytype, ch: u2, sequential: bool, exclusive: bool) u8 
     c.src +%= if (src >= 0x08000000 and src < 0x0e000000) width else steps[src_mode];
     c.dst +%= steps[dst_mode];
     c.left -= 1;
-    // DMA cannot read BIOS. An inaccessible source leaves this channel’s data latch intact.
+    // DMA can't read BIOS. An inaccessible source leaves this channel's data
+    // latch intact.
     if (src >= 0x02000000) {
         c.latch = if (width == 4) bus.read32(src) else @as(u32, bus.read16(src)) * 0x10001;
     }
@@ -285,7 +289,14 @@ fn beat(self: *Dma, bus: anytype, ch: u2, sequential: bool, exclusive: bool) u8 
     self.ready &= ~bit(ch);
     self.owner = null;
     if (control & 0x4000 != 0) self.completion_irq = @as(u16, 0x100) << ch;
-    if (control & 0x3000 == 0 or control & 0x200 == 0) {
+    // The reference adds a two-cycle completion tail when either side is below
+    // ROM (EWRAM/IWRAM/IO/palette/VRAM/OAM). It delays the completion IRQ,
+    // repeat reload/trigger visibility and the return to the CPU.
+    cycles +|= completionTail(src, dst);
+    // A repeat video-capture transfer ends after its final beat on VCOUNT 161;
+    // later lines have no display-start trigger. Don't clear other repeat modes.
+    const video_last_line = ch == 3 and (control >> 12) & 3 == @backingInt(Trigger.special) and bus.io[6] == 161;
+    if (control & 0x3000 == 0 or control & 0x200 == 0 or video_last_line) {
         bus.io[(base(ch) & 0x3ff) + 11] &= 0x7f;
     } else if (dst_mode == 3) c.dst = c.reload;
     return cycles;

@@ -69,6 +69,38 @@ def check(miyu, root, model):
         raise AssertionError(f"{model}: raw SRAM round trip failed")
 
 
+def check_gba_inferred(miyu, root):
+    # An unmarked 64 KiB SRAM cart: a full-size image starts as ambiguous Flash64
+    # but its first ordinary save-window write switches to SRAM64.
+    rom = root / "ambiguous64.gba"
+    save = root / "ambiguous64.sav"
+    rom.write_bytes(gba_rom())
+    raw = bytearray([0xA5]) * 65536
+    raw[0], raw[-1] = 9, 0x5A
+    save.write_bytes(raw)
+    subprocess.run([miyu, "--save", save, "gba", rom, "1"], check=True, timeout=30, stdout=subprocess.DEVNULL)
+    out = save.read_bytes()
+    if out != bytes([10]) + bytes(raw[1:]):
+        raise AssertionError(f"ambiguous 64 KiB image was not treated as SRAM64: {len(out)} bytes")
+
+    # An unmarked EEPROM cart with an inferred 512-byte image: a later 14-bit DMA
+    # probe widens the chip and the writer follows it instead of failing.
+    import test_battery
+
+    data = bytearray(test_battery.eeprom(8192))
+    data[0xE0:0xEC] = b"\x00" * 12  # remove the EEPROM_V marker so length is the clue
+    rom2 = root / "inferred-eeprom.gba"
+    save2 = root / "inferred-eeprom.sav"
+    rom2.write_bytes(data)
+    raw512 = bytes([0x3C]) * 512
+    save2.write_bytes(raw512)
+    subprocess.run([miyu, "--save", save2, "gba", rom2, "1"], check=True, timeout=30, stdout=subprocess.DEVNULL)
+    out = save2.read_bytes()
+    if len(out) != 8192 or out[:512] != raw512:
+        raise AssertionError(f"inferred EEPROM probe did not grow the image: {len(out)} bytes")
+    print("gba: ambiguous 64 KiB and runtime probe growth OK")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--miyu", type=Path, default=MIYU)
@@ -77,6 +109,7 @@ def main():
         for model in ("gb", "gbc", "gba"):
             check(args.miyu.resolve(), Path(tmp), model)
             print(f"{model}: save OK")
+        check_gba_inferred(args.miyu.resolve(), Path(tmp))
 
 
 if __name__ == "__main__":

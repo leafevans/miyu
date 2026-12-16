@@ -49,7 +49,7 @@ test "HALT follows prescaler phase, LCD boundaries and IRQ propagation" {
     try expect(0x18, cpu.r[15]);
 }
 
-test "DMA startup counts from HBlank and IRQ delay from completion" {
+test "DMA startup counts from HBlank and completion tail delays IRQ" {
     var b = try init(&.{ 0, 0, 0, 0 });
     var cpu: Cpu = .{};
     b.write16(0x04000200, 0x100);
@@ -60,11 +60,78 @@ test "DMA startup counts from HBlank and IRQ delay from completion" {
     b.tick(10);
     try expect(1, (try b.servicePending(&cpu)).?);
     b.tick(1);
-    try expect(7, (try b.servicePending(&cpu)).?);
+    try expect(9, (try b.servicePending(&cpu)).?);
     try expect(0, b.io[0x202]);
-    b.tick(7);
+    b.tick(9);
     try expect(0x100, b.read16(0x04000202));
     try expect(7, b.irq_delay);
+}
+
+test "DMA final-beat completion tail depends on memory regions" {
+    const Dma = @import("../gba/dma.zig");
+    try expect(@as(u8, 2), Dma.completionTail(0x02000000, 0x06000000)); // EWRAM -> VRAM
+    try expect(@as(u8, 2), Dma.completionTail(0x08000000, 0x03000000)); // ROM -> IWRAM
+    try expect(@as(u8, 2), Dma.completionTail(0x0e000000, 0x06000000)); // SRAM -> VRAM
+    try expect(@as(u8, 0), Dma.completionTail(0x08000000, 0x0e000000)); // ROM -> SRAM
+    try expect(@as(u8, 0), Dma.completionTail(0x0e000000, 0x08000000)); // SRAM -> ROM
+}
+
+test "DMA final beat on VCOUNT 161 clears repeat video capture" {
+    var b = try init(&.{ 1, 2, 3, 4 });
+    b.write32(0x02000000, 0x11223344);
+    b.write32(0x040000d4, 0x02000000);
+    b.write32(0x040000d8, 0x03000000);
+    b.write32(0x040000dc, 0xb6000001); // repeat, video timing, 32-bit, count 1
+    // VCOUNT 162 latches the enabled capture for the following frame.
+    b.io[6] = 161;
+    b.dot = 1231;
+    b.tick(1);
+    try std.testing.expectEqual(@as(u8, 162), b.io[6]);
+    try std.testing.expect(b.dma.video_active);
+    b.io[6] = 160;
+    b.dot = 1231;
+    b.tick(1);
+    try std.testing.expectEqual(@as(u8, 161), b.io[6]);
+    try std.testing.expect(b.dma.ready & 8 != 0);
+    b.dma.tick(3);
+    while (b.dma.ready != 0) _ = b.dma.step(&b);
+    try std.testing.expectEqual(@as(u8, 0), b.io[0xdf] & 0x80);
+    try std.testing.expectEqual(@as(u32, 0x11223344), b.read32(0x03000000));
+}
+
+test "DMA video capture tail survives VCOUNT 162 and repeats while enabled" {
+    var b = try init(&.{ 1, 2, 3, 4 });
+    for (0..8) |i| b.write32(0x02000000 + @as(u32, @intCast(i * 4)), @intCast(i + 1));
+    b.write32(0x040000d4, 0x02000000);
+    b.write32(0x040000d8, 0x03000000);
+    b.write32(0x040000dc, 0xb6000008); // repeat, video timing, 32-bit, count 8
+    b.io[6] = 161;
+    b.dot = 1231;
+    b.tick(1);
+    try std.testing.expectEqual(@as(u8, 162), b.io[6]);
+    try std.testing.expect(b.dma.video_active);
+    b.io[6] = 160;
+    b.dot = 1231;
+    b.tick(1);
+    try std.testing.expectEqual(@as(u8, 161), b.io[6]);
+    try std.testing.expect(b.dma.ready & 8 != 0);
+    b.dma.tick(3);
+    // One beat only, so the line-161 transfer is still draining at VCOUNT 162.
+    _ = b.dma.step(&b);
+    try std.testing.expectEqual(@as(u32, 1), b.read32(0x03000000));
+    b.io[6] = 161;
+    b.dot = 1231;
+    b.tick(1);
+    try std.testing.expectEqual(@as(u8, 162), b.io[6]);
+    try std.testing.expect(b.dma.ready & 8 != 0);
+    try std.testing.expect(b.io[0xdf] & 0x80 != 0);
+    try std.testing.expect(b.dma.video_active);
+    // Finish the remaining beats after VCOUNT 162: repeat reloads the count
+    // and keeps the channel enabled for the next frame instead of cancelling.
+    while (b.dma.ready != 0) _ = b.dma.step(&b);
+    try std.testing.expectEqual(@as(u32, 8), b.read32(0x03000000 + 7 * 4));
+    try std.testing.expect(b.io[0xdf] & 0x80 != 0);
+    try std.testing.expect(b.dma.video_active);
 }
 
 test "KEYCNT recognizes held keys and does not retrigger a held chord" {
@@ -223,7 +290,7 @@ test "memory, keys and immediate DMA3" {
     b.write32(0x040000dc, 0x84000001);
     try expect(@as(u8, 3), b.dma.step(&b));
     b.tick(3);
-    try expect(@as(u8, 8), b.dma.step(&b));
+    try expect(@as(u8, 10), b.dma.step(&b));
     try expect(@as(u32, 0x12345678), b.read32(0x06018000));
     try expect(@as(u8, 4), b.read8(0x040000df));
 }

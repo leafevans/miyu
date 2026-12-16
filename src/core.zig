@@ -392,6 +392,8 @@ pub const Core = union(enum) {
     pub fn setSaveKind(self: *Core, kind: SaveKind) !void {
         if (self.* != .gba or self.gba.cycles != 0) return error.InvalidSaveOverride;
         self.gba.bus.save.kind = kind;
+        self.gba.bus.save.inferred = false;
+        self.gba.bus.save.ambiguous = false;
     }
 
     /// Battery image size: cartridge RAM plus the standard clock trailer when
@@ -572,6 +574,8 @@ pub const Core = union(enum) {
     noinline fn resetGba(m: anytype) !void {
         const rom = m.bus.rom;
         const save_kind = m.bus.save.kind;
+        const save_inferred = m.bus.save.inferred;
+        const save_ambiguous = m.bus.save.ambiguous;
         const gpio = m.bus.gpio;
         const rtc = m.bus.rtc;
         const gbp = m.bus.sio.gbp;
@@ -585,6 +589,8 @@ pub const Core = union(enum) {
         try m.bus.initInto(rom);
         m.bus.idle.configure(if (idle_override == @import("gba/idle.zig").Idle.none) null else idle_override);
         m.bus.save.kind = save_kind;
+        m.bus.save.inferred = save_inferred;
+        m.bus.save.ambiguous = save_ambiguous;
         m.bus.gpio = gpio;
         m.bus.rtc = rtc;
         // Host debug sinks survive reset; console latch/buffer don't.
@@ -1115,6 +1121,52 @@ test "host sensor API drives GBA tilt, gyro, solar and rumble and snapshots" {
     try std.testing.expectEqual(@as(u16, 0x123), restored.gpio.tilt_input_x);
     try std.testing.expectEqual(@as(u16, 0xa4c1), restored.gpio.gyro_rate);
     try std.testing.expectEqual(@as(u8, 7), restored.gpio.solar_level);
+}
+
+test "runtime save width probes keep loaded bytes across grow and shrink" {
+    const a = std.testing.allocator;
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    var rom: [512]u8 = @splat(0);
+    core.* = try .init(.gba, &rom);
+    var raw512: [512]u8 = undefined;
+    for (&raw512, 0..) |*v, i| v.* = @truncate(i * 7 + 1);
+    core.gba.bus.save.kind = .eeprom512;
+    try core.loadSave(&raw512, 0);
+    try std.testing.expectEqual(@as(usize, 512), core.saveSize());
+    // 14-bit DMA probe widens the part; old bytes stay in front.
+    core.gba.bus.save.dmaCount(81);
+    try std.testing.expectEqual(Core.SaveKind.eeprom8k, core.gba.bus.save.kind);
+    try std.testing.expectEqual(@as(usize, 8192), core.saveSize());
+    const wide = try a.alloc(u8, 8192);
+    defer a.free(wide);
+    try core.writeSave(wide, 0);
+    try std.testing.expectEqualSlices(u8, &raw512, wide[0..512]);
+    try std.testing.expect(std.mem.allEqual(u8, wide[512..], 0xff));
+    // Later 6-bit probe narrows it again, leaving the first 512 B untouched.
+    core.gba.bus.save.dmaCount(9);
+    try std.testing.expectEqual(Core.SaveKind.eeprom512, core.gba.bus.save.kind);
+    const narrow = try a.alloc(u8, 512);
+    defer a.free(narrow);
+    try core.writeSave(narrow, 0);
+    try std.testing.expectEqualSlices(u8, &raw512, narrow);
+    // Flash64 -> Flash128 via bank select keeps the original 64 KiB at offset 0.
+    core.* = try .init(.gba, &rom);
+    core.gba.bus.save.kind = .flash64;
+    var raw64: [65536]u8 = undefined;
+    for (&raw64, 0..) |*v, i| v.* = @truncate(i * 13 + 3);
+    try core.loadSave(&raw64, 0);
+    core.gba.bus.save.write(0x0e005555, 0xaa);
+    core.gba.bus.save.write(0x0e002aaa, 0x55);
+    core.gba.bus.save.write(0x0e005555, 0xb0);
+    core.gba.bus.save.write(0x0e000000, 1);
+    try std.testing.expectEqual(Core.SaveKind.flash128, core.gba.bus.save.kind);
+    try std.testing.expectEqual(@as(usize, 131072), core.saveSize());
+    const flash = try a.alloc(u8, 131072);
+    defer a.free(flash);
+    try core.writeSave(flash, 0);
+    try std.testing.expectEqualSlices(u8, &raw64, flash[0..65536]);
+    try std.testing.expect(std.mem.allEqual(u8, flash[65536..], 0xff));
 }
 
 test "setTiltNormalized drives GBA and MBC7 raw sensors" {

@@ -303,11 +303,11 @@ test "HBlank DMA0 preempts DMA3 while CPU stalls and timers advance" {
     try expect(b.dot == 1008 and b.read16(0x03000020) == 0x0201);
     try std.testing.expectEqual(3, try core.step());
     try expect(b.read16(0x04000202) == 0 and b.read16(0x03000022) == 0x0403);
-    try std.testing.expectEqual(2, try core.step());
+    try std.testing.expectEqual(4, try core.step());
     try expect(b.read16(0x03000010) == 0xabcd and b.read16(0x04000202) == 0x100);
-    try std.testing.expectEqual(4, try core.step()); // restart non-sequentially
+    try std.testing.expectEqual(6, try core.step()); // restart non-sequentially + completion tail
     try expect(b.read16(0x04000202) == 0x900 and b.read16(0x03000024) == 0x0605);
-    try expect(core.pc() == 0x08000000 and b.read16(0x04000100) == 16);
+    try expect(core.pc() == 0x08000000 and b.read16(0x04000100) == 20);
     b.write16(0x04000200, 0x900);
     b.write16(0x04000208, 1);
     b.halted = true;
@@ -330,7 +330,7 @@ test "VBlank repeat reloads destination and stops after disable" {
         b.dot = 1231;
         b.tick(1);
         try std.testing.expectEqual(3, try core.step());
-        try std.testing.expectEqual(4, try core.step());
+        try std.testing.expectEqual(6, try core.step());
         try expect(b.read32(0x03000000) == value and b.read8(0x040000c7) == 0x92);
     }
     b.write8(0x040000c7, 0);

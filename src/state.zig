@@ -287,6 +287,15 @@ fn fields(io: anytype, ptr: anytype) !void {
             } else for (ptr) |*item| try fields(io, item);
         },
         .@"struct" => |s| {
+            if (T == GbaSave) {
+                // `inferred`/`ambiguous` are host loading hints from the CLI,
+                // not guest state; the wire keeps the v30 save layout unchanged.
+                inline for (s.field_names) |name| {
+                    if (comptime (std.mem.eql(u8, name, "inferred") or std.mem.eql(u8, name, "ambiguous"))) continue;
+                    try fields(io, &@field(ptr.*, name));
+                }
+                return;
+            }
             if (T == GbaRtc) {
                 // Host-local RTC source, UTC offset and pin bias are never
                 // guest state; the wire keeps the pre-host-clock v29 fields.
@@ -641,6 +650,35 @@ test "v30 snapshot round trips SOUNDBIAS DAC grid state and rejects a bad phase"
 
 noinline fn initGbaTestCore(core: *Core, rom: []const u8) !void {
     try core.initInto(.gba, rom, null);
+}
+
+test "v30 snapshot wire omits the host-local inferred save hints" {
+    const a = std.testing.allocator;
+    const rom: [512]u8 = @splat(0);
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    try initGbaTestCore(core, &rom);
+    core.gba.bus.save.kind = .flash64;
+    core.gba.bus.save.inferred = false;
+    core.gba.bus.save.ambiguous = false;
+    const plain = try encode(a, core);
+    defer a.free(plain);
+    core.gba.bus.save.inferred = true;
+    core.gba.bus.save.ambiguous = true;
+    const hinted = try encode(a, core);
+    defer a.free(hinted);
+    try std.testing.expectEqualSlices(u8, plain, hinted);
+    // Decode preserves the receiving host's hint instead of reading it from wire.
+    core.gba.bus.save.inferred = true;
+    core.gba.bus.save.ambiguous = true;
+    const plain_copy = try a.dupe(u8, plain);
+    defer a.free(plain_copy);
+    try decode(a, core, plain_copy);
+    try std.testing.expect(core.gba.bus.save.inferred and core.gba.bus.save.ambiguous);
+    core.gba.bus.save.inferred = false;
+    core.gba.bus.save.ambiguous = false;
+    try decode(a, core, plain_copy);
+    try std.testing.expect(!core.gba.bus.save.inferred and !core.gba.bus.save.ambiguous);
 }
 
 test "v30 snapshot round trips pending auto save kind" {
