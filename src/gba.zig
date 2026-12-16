@@ -691,8 +691,8 @@ pub inline fn read32(self: *Self, addr: u32) u32 {
 }
 
 /// Clamps a WIN0H/WIN1H pair like the PPU: an end past 240 reads back as 240,
-/// and a start past 240 wraps to 0 if also beyond the end. A halfword store
-/// lands the end byte first, so the pair resolves when the start byte arrives.
+/// and a start past 240 wraps to 0 if it's also past the end. A halfword store
+/// lands the end byte first, so the pair resolves once the start byte arrives.
 fn clampWindowH(io: *[0x400]u8, i: usize) void {
     if (i & 1 == 0) return;
     const base = i & ~@as(usize, 1);
@@ -787,9 +787,10 @@ fn writeByte(self: *Self, addr: u32, v: u8) void {
                                 @memcpy(self.io[i - 2 .. i], self.timer_reload[offset..][0..2]);
                                 const shift = shifts[v & 3];
                                 const phase_mask: u32 = (@as(u32, 1) << shift) - 1;
-                                // Enabling a non-cascade timer from stopped adds one
-                                // clock before the first prescaler tick, except for
-                                // the documented 0xFFFF-at-boundary pulse case.
+                                // Enabling a non-cascade timer from stopped adds
+                                // one clock before the first prescaler tick,
+                                // except for the documented 0xFFFF-at-boundary
+                                // pulse case.
                                 self.timer_offset[ch] = if (v & 4 == 0 and !(half(&self.timer_reload, 2 * ch) == 0xffff and self.timer_phase & phase_mask == 0)) 1 else 0;
                             }
                         },
@@ -821,7 +822,7 @@ fn writeByte(self: *Self, addr: u32, v: u8) void {
         7 => self.video_cache.store(&self.oam[addr & 0x3ff], v),
         14, 15 => if (self.gpio.tilt) self.gpio.tiltWrite(@truncate(addr), v) else if (self.vfame) |*vfame| {
             // VFame carts use SRAM; an unmarked pending cart is promoted by the
-            // first protocol write rather than bypassing the board logic.
+            // first protocol write, not by bypassing the board logic.
             if (self.save.kind == .auto) self.save.kind = .sram;
             if (self.save.kind == .sram) vfame.writeSram(@truncate(addr), v, self.save.bytes()) else self.save.write(addr, v);
         } else {
