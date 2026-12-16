@@ -6,6 +6,7 @@ Changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ### Added
 
+- Wire cheat PC hooks into CLI and `Core.runFrame`: when a host step hook is installed, `runFrame` bypasses instruction batching/idle skipping and loops `Core.step` to the frame boundary (GB/GBA) so hooks fire per instruction; CLI installs `CheatHook` from a merged `!hook` cheat set (matching PC applies the set) and skips the normal once-per-frame apply. Adds build/full-suite coverage.
 - Extend cheat sets with host-only `hook_pc` and text `!hook HEX` directive parsing; merged `Cheats` carries one hook (conflicting hooks error `MultipleHooks`). This defines the hook file syntax and storage; installing it in the CLI run loop is still pending.
 - Add host-only execution hook infrastructure: `Core.StepHook`/`Core.setStepHook` invokes a callback before every GB or GBA step with the opaque context and `*Core` (so hosts can inspect PC and mutate guest state), survives reset, and is excluded from snapshots/field byte comparisons. Adds callback timing, reset-survival and snapshot-exclusion tests.
 - Add CLI `--symbols FILE` and same-stem `.sym`/`.elf` sidecar discovery; `Symbols.loadAny` accepts WLA-DX/RGBDS/armips/no$gba-style text maps or ELF symbol tables and the loaded map is attached to the GDB debugger for symbol-aware traces/stacks.

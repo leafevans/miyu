@@ -430,9 +430,24 @@ pub const Core = union(enum) {
     }
 
     /// Advance to the next nominal frame boundary even when the LCD is off.
+    /// With a host step hook installed, instruction batching/idle skipping is
+    /// bypassed so the hook sees every instruction on both machine kinds.
     pub fn runFrame(self: *Core) !Frame {
         switch (self.*) {
-            inline else => |*machine| try machine.runFrame(),
+            inline else => |*machine| if (machine.step_hook == null) try machine.runFrame() else switch (self.*) {
+                .gb => |*m| {
+                    const period: u64 = 456 * 154;
+                    const start = m.cycles;
+                    const left = period - start % period;
+                    while (m.cycles -% start < left) _ = try self.step();
+                },
+                .gba => |*m| {
+                    const period: u64 = 1232 * 228;
+                    const start = m.cycles;
+                    const left = period - start % period;
+                    while (m.cycles -% start < left) _ = try self.step();
+                },
+            },
         }
         return self.frame();
     }

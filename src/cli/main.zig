@@ -30,6 +30,16 @@ fn gbxMapper(meta: miyu.Gbx.Meta) ?miyu.Core.GbMbc {
     };
 }
 
+/// Host-side per-instruction runner for a cheat set with a PC hook.
+const CheatHook = struct {
+    cheats: *const miyu.Cheats,
+    fn run(ctx: *anyopaque, core: *miyu.Core) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        const pc = self.cheats.hook_pc orelse return;
+        if (core.pc() == pc) self.cheats.apply(core);
+    }
+};
+
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const raw = try init.minimal.args.toSlice(arena);
@@ -137,6 +147,8 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("BIOS: {s}\n", .{if (known) "known" else "custom"});
         try core.bootIntoWithMbc(model, rom, image, mapper, gb_mbc);
     } else try core.initIntoWithMbc(model, rom, mapper, gb_mbc);
+    var cheat_hook: CheatHook = .{ .cheats = &cheats };
+    if (cheats.hook_pc != null) core.setStepHook(.{ .context = &cheat_hook, .callback = CheatHook.run });
     if (gbx_meta) |meta| {
         if (isGb(core) and meta.ram_size > 0 and meta.ram_size <= core.gb.bus.sram.len)
             core.gb.bus.ram_size = @intCast(meta.ram_size);
@@ -316,7 +328,7 @@ fn isGba(core: *const miyu.Core) bool {
 }
 
 fn stepFrame(core: *miyu.Core, cheats: *const miyu.Cheats, video: *?miyu.AviRecorder, audio: *?miyu.WavRecorder, script: *?miyu.Script) !void {
-    cheats.apply(core);
+    if (cheats.hook_pc == null) cheats.apply(core);
     _ = try core.runFrame();
     try captureFrame(core, video, audio, script);
 }
