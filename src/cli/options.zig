@@ -113,7 +113,6 @@ pub const Options = struct {
         if (gba_only and opts.model != .gba) return error.ExpectedGba;
         if (opts.palette != null and opts.model == .gba) return error.ExpectedGameBoy;
         if (opts.gdb_port != null and opts.model != .gba) return error.GdbRequiresGba;
-        if (opts.cheats_path != null and opts.model != .gba) return error.CheatsRequireGba;
         if (opts.imported != null and (opts.state_in != null or opts.save_path != null)) return error.ConflictingSaveSources;
         if (opts.state_in != null and opts.save_path != null) return error.ConflictingSaveSources;
         const outputs = [_]?[]const u8{ opts.output, opts.state_out, opts.save_path, opts.exported, opts.wav_path, opts.avi_path };
@@ -188,9 +187,10 @@ test "parse --cheats and --gdb, rejecting bad ports and GB targets" {
     try std.testing.expectError(error.GdbRequiresGba, Options.parse(&gb));
 }
 
-test "cheat files require GBA" {
+test "cheat files accept GB targets" {
     const gb = [_][]const u8{ "miyu", "--cheats", "codes.cheats", "gb", "rom.gb" };
-    try std.testing.expectError(error.CheatsRequireGba, Options.parse(&gb));
+    const opts = try Options.parse(&gb);
+    try std.testing.expectEqualStrings("codes.cheats", opts.cheats_path.?);
 }
 
 test "parse --config as a source path" {
@@ -236,7 +236,7 @@ test "parse model auto and keep GBA-only options rejected on it" {
     const gdb = [_][]const u8{ "miyu", "--gdb", "2345", "auto", "rom.gb" };
     try std.testing.expectError(error.GdbRequiresGba, Options.parse(&gdb));
     const cheats = [_][]const u8{ "miyu", "--cheats", "codes.cheats", "auto", "rom.gb" };
-    try std.testing.expectError(error.CheatsRequireGba, Options.parse(&cheats));
+    try std.testing.expectEqualStrings("codes.cheats", (try Options.parse(&cheats)).cheats_path.?);
     // Unknown model names are still rejected as InvalidModel.
     const bad = [_][]const u8{ "miyu", "MGB", "rom.gb" };
     try std.testing.expectError(error.InvalidModel, Options.parse(&bad));

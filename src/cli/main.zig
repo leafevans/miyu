@@ -69,7 +69,7 @@ pub fn main(init: std.process.Init) !void {
         error.InvalidGbx => return err,
     };
     const rom_image = if (gbx_meta) |meta| meta.romBytes(source) else source;
-    const rom = if (patch_path) |path| try miyu.Patch.apply(arena, rom_image, try cwd.readFileAlloc(init.io, path, arena, .limited(64 * 1024 * 1024))) else rom_image;
+    var rom: []const u8 = if (patch_path) |path| try miyu.Patch.apply(arena, rom_image, try cwd.readFileAlloc(init.io, path, arena, .limited(64 * 1024 * 1024))) else rom_image;
     // The override INI is parsed once before construction: a GB section may
     // pick the model and the `mbc` mapper override, and `applyGba`/`applyGb` run
     // right after init, before save/RTC loading and `--save-kind`.
@@ -101,6 +101,21 @@ pub fn main(init: std.process.Init) !void {
         }
         break :blk miyu.autoModelForRom(rom);
     };
+    // Load cheats before construction so GB Game Genie static patches can alter
+    // the ROM copy used for header/model detection and Core.init.
+    var cheats: miyu.Cheats = .{};
+    if (cheats_path) |path| {
+        const cheat_source = try cwd.readFileAlloc(init.io, path, arena, .limited(4 * 1024 * 1024));
+        _ = miyu.CheatFiles.loadIntoAlloc(arena, &cheats, cheat_source) catch |err| {
+            std.debug.print("Cheat file error: {s}\n", .{@errorName(err)});
+            return err;
+        };
+        if (cheats.gb and model != .gba) {
+            const patched = try arena.dupe(u8, rom);
+            cheats.patchRom(patched);
+            rom = patched;
+        }
+    }
     const core = try arena.create(miyu.Core);
     // GB mapper override: an explicit `--mapper` wins over the config `mbc`
     // key, which wins over header/board detection. GBA keeps the old path and
@@ -188,14 +203,6 @@ pub fn main(init: std.process.Init) !void {
         script = try miyu.Script.initWithScriptPath(core, path);
         script.?.load(script_source, path) catch |err| {
             std.debug.print("Script error: {s}\n", .{script.?.lastError() orelse @errorName(err)});
-            return err;
-        };
-    }
-    var cheats: miyu.Cheats = .{};
-    if (cheats_path) |path| {
-        const cheat_source = try cwd.readFileAlloc(init.io, path, arena, .limited(4 * 1024 * 1024));
-        _ = miyu.CheatFiles.loadIntoAlloc(arena, &cheats, cheat_source) catch |err| {
-            std.debug.print("Cheat file error: {s}\n", .{@errorName(err)});
             return err;
         };
     }
