@@ -317,7 +317,8 @@ pub fn View(comptime Bus: type) type {
         }
 
         inline fn instruction(self: *Self, addr: u32, width: u32) u32 {
-            return if (width == 2) self.bus.read16(addr) else self.bus.read32(addr);
+            if (width == 2) return self.ramLoad(u16, addr) orelse self.bus.read16(addr);
+            return self.ramLoad(u32, addr) orelse self.bus.read32(addr);
         }
 
         /// Latches the instruction at `addr` plus the two upcoming fetches
@@ -519,12 +520,42 @@ pub fn View(comptime Bus: type) type {
             return @truncate(word >> @as(u5, @intCast(lane * 8)));
         }
 
+        /// Direct EWRAM/IWRAM load/store fast paths. These RAM regions have no
+        /// device side effects; billing/timing still goes through `access`.
+        inline fn ramLoad(self: *Self, comptime T: type, addr: u32) ?T {
+            if (comptime @hasField(@TypeOf(self.bus.*), "iwram")) {
+                const a = addr & ~@as(u32, @sizeOf(T) - 1);
+                const data: *const [@sizeOf(T)]u8 = switch (a >> 24) {
+                    2 => self.bus.ewram[a & 0x3ffff ..][0..@sizeOf(T)],
+                    3 => self.bus.iwram[a & 0x7fff ..][0..@sizeOf(T)],
+                    else => return null,
+                };
+                return std.mem.readInt(T, data, .little);
+            }
+            return null;
+        }
+
+        inline fn ramStore(self: *Self, comptime T: type, addr: u32, value: T) bool {
+            if (comptime @hasField(@TypeOf(self.bus.*), "iwram")) {
+                const a = addr & ~@as(u32, @sizeOf(T) - 1);
+                const data: *[@sizeOf(T)]u8 = switch (a >> 24) {
+                    2 => self.bus.ewram[a & 0x3ffff ..][0..@sizeOf(T)],
+                    3 => self.bus.iwram[a & 0x7fff ..][0..@sizeOf(T)],
+                    else => return false,
+                };
+                std.mem.writeInt(T, data, value, .little);
+                return true;
+            }
+            return false;
+        }
+
         /// Read one byte through the timed bus and charge the access. A BIOS
         /// read below 0x4000 returns the protected fetch value, not firmware.
         pub fn read8(self: *Self, addr: u32) u8 {
             self.noteIdleRead(addr);
             self.access(addr, 1, true);
             const value: u8 = blk: {
+                if (self.ramLoad(u8, addr)) |v| break :blk v;
                 if (addr < 0x02000000 or addr >= 0x10000000) {
                     if (self.protectedRead(u8, addr)) |v| break :blk v;
                 }
@@ -539,6 +570,10 @@ pub fn View(comptime Bus: type) type {
         pub fn write8(self: *Self, addr: u32, value: u8) void {
             self.noteIdleWrite();
             self.access(addr, 1, false);
+            if (self.ramStore(u8, addr, value)) {
+                hook.note(self.bus, addr, 1, true, value);
+                return;
+            }
             self.bus.dma.cpu_write = true;
             self.beginBiosWrite();
             self.bus.write8(addr, value);
@@ -552,6 +587,7 @@ pub fn View(comptime Bus: type) type {
             self.noteIdleRead(addr);
             self.access(addr, 2, true);
             const value: u16 = blk: {
+                if (self.ramLoad(u16, addr)) |v| break :blk v;
                 if (addr < 0x02000000 or addr >= 0x10000000) {
                     if (self.protectedRead(u16, addr)) |v| break :blk v;
                 }
@@ -566,6 +602,10 @@ pub fn View(comptime Bus: type) type {
         pub inline fn write16(self: *Self, addr: u32, value: u16) void {
             self.noteIdleWrite();
             self.access(addr, 2, false);
+            if (self.ramStore(u16, addr, value)) {
+                hook.note(self.bus, addr, 2, true, value);
+                return;
+            }
             self.bus.dma.cpu_write = true;
             self.beginBiosWrite();
             self.bus.write16(addr, value);
@@ -579,6 +619,7 @@ pub fn View(comptime Bus: type) type {
             self.noteIdleRead(addr);
             self.access(addr, 4, true);
             const value: u32 = blk: {
+                if (self.ramLoad(u32, addr)) |v| break :blk v;
                 if (addr < 0x02000000 or addr >= 0x10000000) {
                     if (self.protectedRead(u32, addr)) |v| break :blk v;
                 }
@@ -596,6 +637,10 @@ pub fn View(comptime Bus: type) type {
         pub inline fn write32(self: *Self, addr: u32, value: u32) void {
             self.noteIdleWrite();
             self.access(addr, 4, false);
+            if (self.ramStore(u32, addr, value)) {
+                hook.note(self.bus, addr, 4, true, value);
+                return;
+            }
             self.bus.dma.cpu_write = true;
             self.beginBiosWrite();
             self.bus.write32(addr, value);

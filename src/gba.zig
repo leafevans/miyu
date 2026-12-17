@@ -399,12 +399,14 @@ inline fn linear(self: *const Self, comptime T: type, addr: u32) ?T {
 /// select the aligned halfword and leave rotation to the CPU. EEPROM and RTC
 /// cartridge reads can change device state.
 pub inline fn read16(self: *Self, addr: u32) u16 {
+    // Linear RAM/ROM is the overwhelmingly common case; fall back to the
+    // device-specific halfword paths only when the direct map declines the access.
+    if (self.linear(u16, addr)) |value| return value;
     if (addr >> 19 == 0x1bf) {
         @branchHint(.unlikely);
         if (self.reader) |*reader| return reader.read(addr);
     }
     if (self.agbPrintRead16(addr & ~@as(u32, 1))) |value| return value;
-    if (self.linear(u16, addr)) |value| return value;
     if (addr >> 24 == 13 and self.save.isEeprom(addr) and self.save.isSerial()) {
         @branchHint(.unlikely);
         return self.save.readBit();
