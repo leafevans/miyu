@@ -16,9 +16,9 @@ CI also runs `python -m compileall -q tools`, `python tools/format_c.py --check`
 
 ## Module boundaries
 
-- `src/core.zig`, `src/state.zig`, `src/root.zig` are the public machine API, snapshot format and package exports; `miyu-core` must stay independent of host features.
-- `src/gb.zig`/`src/gba.zig` are the machine facades; blocks live under `src/gb/`, `src/gba/`, `src/gba/cartridge/` and `src/cartridge/`.
-- `src/cpu/` holds the interpreters; `src/audio.zig` the PSG/FIFO/DAC engine; `src/debugger/` the debugger, GDB and symbols; `src/media/` recorders; `src/script/` the Lua host, memory adapter, preludes and C shim; `src/features/` host managers; `src/format/` patches and save-exchange formats.
+- `src/core.zig`, `src/model.zig`, `src/snapshot.zig`, `src/root.zig` are the public machine API, model/firmware identity, snapshot format and package exports; `miyu-core` must stay independent of host features.
+- `src/gb.zig`/`src/gba.zig` are the machine facades; blocks live under `src/gb/`, `src/gba/` (with `gba/ereader/` and `gba/video/`), `src/gba/cartridge/` and `src/cartridge/`.
+- `src/cpu/` holds `arm7tdmi.zig` and `sm83.zig`; `src/audio.zig` the PSG/FIFO/DAC engine; `src/debugger/` the debugger facade, disassembly, conditions, stack/registers/memory, GDB stub/TCP transport and symbols; `src/host/` config/log/paths; `src/media/` recorders; `src/script/` the Lua facade, `api/` modules, preludes and C shim; `src/features/` grouped host managers (`cheats/`, `session/`, `link/`, `search.zig`); `src/format/` patches and save-exchange formats.
 - `src/cli/` holds parsing, cheat preparation, persistence and the benchmark/regression/suite runners; `src/tests/` holds cross-module tests.
 - The `miyu` module alone links vendored Lua (`vendor/lua` via `src/script/lua_c.h` and `build.zig` translate-c). Never import Lua or `src/script/` from `core.zig`, machine hardware, `debugger/` or `media/`.
 See [docs/architecture.md](docs/architecture.md) for the dependency map and feature-addition steps.
