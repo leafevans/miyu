@@ -206,9 +206,9 @@ const char *miyu_last_error(const miyu_core *core);
  * the first step (GB and late calls report SAVE_OVERRIDE). Battery functions take
  * raw bytes at exact miyu_battery_size() lengths; save functions add the standard
  * RTC trailer at miyu_save_size() lengths (`now` = Unix seconds). miyu_save_state
- * writes v37 MIYU snapshots: pass out=NULL (or smaller capacity) to query the
- * required *out_len (returns BUFFER_TOO_SMALL). A failed load leaves
- * state/battery intact.
+ * writes MIYU snapshot format v1 (independent of MIYU_ABI_VERSION): pass out=NULL
+ * (or smaller capacity) to query the required *out_len (returns BUFFER_TOO_SMALL).
+ * A failed load leaves state/battery intact.
  */
 miyu_status miyu_set_save_kind(miyu_core *core, miyu_save_kind kind);
 size_t miyu_battery_size(const miyu_core *core);

@@ -2,7 +2,7 @@
 //! GBA idle-loop optimization: detect register-stable polling loops or use a
 //! configured address, then halt the CPU until an interrupt or relevant event
 //! instead of running the loop body each cycle. Host timing policy: snapshots
-//! keep only the armed loops and park wake subset (`Wake`, v23+); the configured
+//! keep only the armed loops and park wake subset (`Wake`); the configured
 //! override, probe state, failure caches and halt counters stay host-local.
 const std = @import("std");
 
@@ -347,7 +347,7 @@ pub const Idle = struct {
     }
 };
 
-/// Wake-relevant idle state kept in snapshots (v23+).
+/// Wake-relevant idle state kept in snapshots.
 pub const Wake = struct {
     loop_addr: u32 = Idle.none,
     extra_loops: [Idle.max_loops - 1]u32 = @splat(Idle.none),

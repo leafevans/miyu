@@ -34,8 +34,8 @@ The CLI has **38 options**:
 | `--export-save FILE` | Export GBA battery bytes as SPS/GSV; `.xps` names write SPS (no XPS codec). |
 | `--input FRAME:KEYS,...` | Scripted keys: comma-separated `frame:hexmask` (`setKeys` order), held until the next event. |
 | `--save FILE` | Load battery data; atomically replace it on normal exit. |
-| `--state-in FILE` | Resume a trusted v37 snapshot. |
-| `--state-out FILE` | Save a v37 snapshot on exit. |
+| `--state-in FILE` | Resume a trusted MIYU v1 snapshot. |
+| `--state-out FILE` | Save a MIYU v1 snapshot on exit. |
 | `--save-kind TYPE` | Force GBA save: `none`, `sram`, `sram64`, `flash64`, `flash128`, `eeprom512`, `eeprom8k` or `auto`. |
 | `--rtc-time UNIX` | Seed a fresh GBA RTC and use it as save/load host clock (default: wall clock). |
 | `--tilt X,Y` | Raw GBA tilt readings (12-bit, centre `0x3a0`). |
@@ -68,7 +68,7 @@ Sidecars load when the matching flag is absent: same-stem `.ips`/`.ups`/`.bps`, 
 
 ## C ABI
 
-`zig build` also installs a versioned C ABI (v1; phase 1 plus additive persistence/clock APIs) for non-Zig hosts: `zig-out/include/miyu.h`, shared library `miyu` (`zig-out/bin/miyu.dll` on Windows; `libmiyu.so`/`libmiyu.dylib` under `zig-out/lib` elsewhere) and static library `miyu_static` (`zig-out/lib/miyu_static.lib` or `libmiyu_static.a`). `miyu_create`/`miyu_destroy` own an opaque handle; `miyu_load_rom` copies the ROM and accepts a model plus an optional GB `miyu_mapper`; `miyu_reset`, `miyu_run_frame`, `miyu_frame_width`/`height`, borrowed `miyu_frame_bgr555`, `miyu_frame_rgb24`, `miyu_set_keys`/`miyu_get_keys`, `miyu_audio_sample_rate`/`miyu_set_audio_sample_rate`/`miyu_drain_audio` (interleaved stereo `int16_t`), `miyu_last_error`, `miyu_status_string` and `miyu_abi_version`/`miyu_version_string` complete phase 1. Additive phase-2 persistence/clock APIs: `miyu_boot_rom` (copies a model BIOS and boots from it), `miyu_set_save_kind` (GBA, before the first step), `miyu_battery_size`/`miyu_save_size`, `miyu_read_battery`/`miyu_write_battery`, `miyu_write_save`/`miyu_load_save` (standard RTC trailers), `miyu_save_state`/`miyu_load_state` (v37 `MIYU` snapshots; pass `out=NULL` or a small buffer to query the required size and receive `BUFFER_TOO_SMALL`), and RTC `miyu_set_rtc_time`/`miyu_set_rtc_utc_offset_minutes`/`miyu_set_rtc_host_clock` (host callback covers GBA and MBC3 RTC). Host/e-Reader APIs: `miyu_queue_ereader_card`, `miyu_queue_ereader_png` (optional `miyu_ereader_scan_options` for a rectified region/threshold/ink), `miyu_set_tilt`, `miyu_set_gyro`, `miyu_set_solar`, `miyu_rumble`, `miyu_set_sgb_border` and `miyu_set_dmg_palette`. See `include/miyu.h` for ownership, single-thread-per-handle, exact-buffer-size and error contracts. Still pending in M2: log callbacks; there is no frontend adapter or Python binding yet.
+`zig build` also installs a versioned C ABI (v1; phase 1 plus additive persistence/clock APIs) for non-Zig hosts: `zig-out/include/miyu.h`, shared library `miyu` (`zig-out/bin/miyu.dll` on Windows; `libmiyu.so`/`libmiyu.dylib` under `zig-out/lib` elsewhere) and static library `miyu_static` (`zig-out/lib/miyu_static.lib` or `libmiyu_static.a`). `miyu_create`/`miyu_destroy` own an opaque handle; `miyu_load_rom` copies the ROM and accepts a model plus an optional GB `miyu_mapper`; `miyu_reset`, `miyu_run_frame`, `miyu_frame_width`/`height`, borrowed `miyu_frame_bgr555`, `miyu_frame_rgb24`, `miyu_set_keys`/`miyu_get_keys`, `miyu_audio_sample_rate`/`miyu_set_audio_sample_rate`/`miyu_drain_audio` (interleaved stereo `int16_t`), `miyu_last_error`, `miyu_status_string` and `miyu_abi_version`/`miyu_version_string` complete phase 1. Additive phase-2 persistence/clock APIs: `miyu_boot_rom` (copies a model BIOS and boots from it), `miyu_set_save_kind` (GBA, before the first step), `miyu_battery_size`/`miyu_save_size`, `miyu_read_battery`/`miyu_write_battery`, `miyu_write_save`/`miyu_load_save` (standard RTC trailers), `miyu_save_state`/`miyu_load_state` (`MIYU` snapshot format v1, independent of the ABI version; pass `out=NULL` or a small buffer to query the required size and receive `BUFFER_TOO_SMALL`), and RTC `miyu_set_rtc_time`/`miyu_set_rtc_utc_offset_minutes`/`miyu_set_rtc_host_clock` (host callback covers GBA and MBC3 RTC). Host/e-Reader APIs: `miyu_queue_ereader_card`, `miyu_queue_ereader_png` (optional `miyu_ereader_scan_options` for a rectified region/threshold/ink), `miyu_set_tilt`, `miyu_set_gyro`, `miyu_set_solar`, `miyu_rumble`, `miyu_set_sgb_border` and `miyu_set_dmg_palette`. See `include/miyu.h` for ownership, single-thread-per-handle, exact-buffer-size and error contracts. Still pending in M2: log callbacks; there is no frontend adapter or Python binding yet.
 
 ```c
 #include "miyu.h"
@@ -115,7 +115,7 @@ miyu_destroy(core);
 
 | Data | Interoperability |
 | --- | --- |
-| Save states | Miyu **v37** private `MIYU` format; no foreign `.ss*`/PNG states or reverse import; v37 rejects older Miyu snapshots; BLAKE3 checks integrity, not authenticity. |
+| Save states | Miyu **v1** private `MIYU` format (independent of the C ABI version); no foreign `.ss*`/PNG states or reverse import; v1 rejects other versions; BLAKE3 checks integrity, not authenticity. |
 | Battery saves | Raw SRAM/Flash/EEPROM byte-compatible at standard sizes. RTC saves are raw bytes plus the standard trailer (GBA 16 B; GB MBC3 48 B); HuC3/TAMA5 keep 136/40 B (timestamps unverified). Legacy `RTC1`/`MB1` trailers gone. |
 | Save exchange | SPS/GSV only; no XPS (`.xps` export writes SPS). |
 | Cheat files | `.cheats`, libretro `.cht`, EZ Flash CHT; GB forms auto-detect; GBK names convert; static patches, native PC-hit hooks, sidecar `.cheats`. |
@@ -124,6 +124,6 @@ miyu_destroy(core);
 | e-Reader | Raw cards (`--card`, eight sizes), PNG card scans (`--card` or `queueEreaderPng`; rectified 992x40 grid, optional host `region`), luminance `queueEreaderScan`/`EReaderScan`, PNG packaging (`EReaderScan.encodePng`/`--card-out`; `--card-scale`/`--card-margin`, optional region rescan), and the `Png` codec; no automatic perspective/rotation correction. |
 | GBX | v1.0 footer reader (mapper id, flags, big-endian ROM/RAM sizes, mapper variables); CLI strips and applies overrides; no writer; unknown ids fall back. |
 
-**Policy:** Miyu-native: `MIYU` v37, `MSL1`, `MYM1`. Shared: raw battery saves, 16/48-byte RTC trailers, `.cheats`/`.cht`/EZ Flash CHT, override INI, Lua subset. Everything else listed as unsupported above is out of scope. Mid-line raster is not modelled; wireless/RFU has no transport.
+**Policy:** Miyu-native: `MIYU` v1, `MSL1`, `MYM1`. Shared: raw battery saves, 16/48-byte RTC trailers, `.cheats`/`.cht`/EZ Flash CHT, override INI, Lua subset. Everything else listed as unsupported above is out of scope. Mid-line raster is not modelled; wireless/RFU has no transport.
 
 [Architecture](docs/architecture.md) · [Verification and formats](docs/verification.md) · [Roadmap](docs/roadmap.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Notices](THIRD_PARTY_NOTICES.md) · [MPL-2.0](LICENSE)

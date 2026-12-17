@@ -43,6 +43,6 @@ Miyu is split into a hardware layer, host-facing features and thin command-line 
 
 1. Put pure hardware behaviour under the matching machine directory and add a regression test beside it (or in `src/tests/` if it spans machines).
 2. Add host-facing APIs to `root.zig` only after the hardware layer is independent.
-3. Bump `src/state.zig` when a persistent field changes the wire layout; add a round-trip test and explicit old-version rejection. Host-local hints/configuration (`Save.inferred`/`ambiguous`, `Rtc.host_clock`, DMG tints) stay out of the wire and are documented as such.
+3. Bump `src/state.zig` when a persistent field changes the wire layout; add a round-trip test and explicit old-version rejection. The snapshot format version is independent of `MIYU_ABI_VERSION`; it is currently v1 (reset when the C ABI exposed snapshots; earlier files are rejected, no migration). Host-local hints/configuration (`Save.inferred`/`ambiguous`, `Rtc.host_clock`, DMG tints) stay out of the wire and are documented as such.
 4. Update [README.md](../README.md)/[README.zh-CN.md](../README.zh-CN.md), [CHANGELOG.md](../CHANGELOG.md) and [verification.md](verification.md) when user-visible behaviour, formats or coverage change; keep [roadmap.md](roadmap.md) current.
 5. Keep third-party code under `vendor/` unchanged and update [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md).

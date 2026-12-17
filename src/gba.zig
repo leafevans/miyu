@@ -99,13 +99,12 @@ oam: [0x400]u8 = @splat(0),
 video_cache: VideoCache = .{},
 pixels: [240 * 160]u16 = @splat(0),
 /// Idle-loop policy and wake state. Armed loops and the park phase are
-/// serialized in snapshot v23; the configured override, probe state and failure
-/// caches stay host-local. Kept at the end so its growth does not move the hot
-/// bus fields that precede it.
+/// serialized in snapshots; the override, probe state and failure caches stay
+/// host-local. Kept last so its growth doesn't shift the hot bus fields before it.
 idle: Idle = .{},
 /// Debug console outside the 0x400-byte IO block: text at 0x04FFF600, flags at
-/// 0x04FFF700 and enable at 0x04FFF780. Host debug state, not guest hardware
-/// or snapshot content. The sink receives the written level and NUL-free text
+/// 0x04FFF700, enable at 0x04FFF780. Host debug state, not guest hardware or
+/// snapshot content. The sink receives the written level and NUL-free text
 /// synchronously from the writing store.
 debug_enabled: bool = false,
 debug_string: [0x100]u8 = @splat(0),

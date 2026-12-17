@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MPL-2.0
-"""Check CLI --version, logger flags, --frameskip and portable config-directory INI defaults."""
+"""Check CLI --version, logger flags, --frameskip, portable config-directory INI defaults and snapshot v1."""
 
 import argparse
 import os
@@ -220,6 +220,24 @@ def main():
             bad_cfg.stderr
         )
         print("Config directories and [miyu] INI defaults: OK")
+
+        # Snapshot files use MIYU format v1; earlier versions are rejected.
+        state_path = root / "state.bin"
+        saved = run(miyu, ["--state-out", str(state_path), "gba", rom_arg, "2"])
+        assert saved.returncode == 0 and state_path.exists(), saved.stderr
+        payload = state_path.read_bytes()
+        assert payload[:4] == b"MIYU" and int.from_bytes(payload[4:6], "little") == 1
+        restored = run(miyu, ["--state-in", str(state_path), "gba", rom_arg, "1"])
+        assert restored.returncode == 0, restored.stderr
+        old_state = bytearray(payload)
+        old_state[4:6] = (0).to_bytes(2, "little")
+        old_path = root / "old-state.bin"
+        old_path.write_bytes(old_state)
+        rejected = run(miyu, ["--state-in", str(old_path), "gba", rom_arg, "1"])
+        assert (
+            rejected.returncode != 0 and "UnsupportedStateVersion" in rejected.stderr
+        ), rejected.stderr
+        print("CLI snapshot v1 round trip and old-version rejection: OK")
 
 
 if __name__ == "__main__":

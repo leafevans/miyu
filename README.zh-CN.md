@@ -34,8 +34,8 @@ CLI 共 **38 个选项**：
 | `--export-save FILE` | 导出 GBA 电池字节为 SPS/GSV；`.xps` 名称按 SPS 写出（无 XPS 编解码）。 |
 | `--input FRAME:KEYS,...` | 脚本化按键：逗号分隔的 `frame:hexmask`，保持到下一事件。 |
 | `--save FILE` | 载入电池数据，正常退出时原子替换。 |
-| `--state-in FILE` | 恢复可信的 v37 快照。 |
-| `--state-out FILE` | 退出时保存 v37 快照。 |
+| `--state-in FILE` | 恢复可信的 MIYU v1 快照。 |
+| `--state-out FILE` | 退出时保存 MIYU v1 快照。 |
 | `--save-kind TYPE` | 强制 GBA 存档：`none`、`sram`、`sram64`、`flash64`、`flash128`、`eeprom512`、`eeprom8k` 或 `auto`。 |
 | `--rtc-time UNIX` | 初始化全新 GBA RTC 并作为存档读写宿主时钟（默认宿主墙钟）。 |
 | `--tilt X,Y` | GBA 倾斜原始读数（12 位，中心 `0x3a0`）。 |
@@ -68,7 +68,7 @@ CLI 共 **38 个选项**：
 
 ## C ABI
 
-`zig build` 同时安装版本化 C ABI（v1；第一阶段 + 增量持久化/时钟 API），供非 Zig 宿主使用：`zig-out/include/miyu.h`、共享库 `miyu`（Windows 为 `zig-out/bin/miyu.dll`；其他平台为 `zig-out/lib/libmiyu.so`/`libmiyu.dylib`）与静态库 `miyu_static`（`zig-out/lib/miyu_static.lib` 或 `libmiyu_static.a`）。`miyu_create`/`miyu_destroy` 管理不透明句柄；`miyu_load_rom` 复制 ROM 并接受型号与可选 GB `miyu_mapper`；`miyu_reset`、`miyu_run_frame`、`miyu_frame_width`/`height`、借用指针 `miyu_frame_bgr555`、`miyu_frame_rgb24`、`miyu_set_keys`/`miyu_get_keys`、`miyu_audio_sample_rate`/`miyu_set_audio_sample_rate`/`miyu_drain_audio`（交错的立体声 `int16_t`）、`miyu_last_error`、`miyu_status_string` 与 `miyu_abi_version`/`miyu_version_string` 构成第一阶段。增量第二阶段持久化/时钟 API：`miyu_boot_rom`（复制并引导型号 BIOS）、`miyu_set_save_kind`（GBA，首步前）、`miyu_battery_size`/`miyu_save_size`、`miyu_read_battery`/`miyu_write_battery`、`miyu_write_save`/`miyu_load_save`（标准 RTC 尾数据）、`miyu_save_state`/`miyu_load_state`（v37 `MIYU` 快照；传 `out=NULL` 或较小缓冲区可查询所需大小并得到 `BUFFER_TOO_SMALL`），以及 RTC `miyu_set_rtc_time`/`miyu_set_rtc_utc_offset_minutes`/`miyu_set_rtc_host_clock`（宿主回调覆盖 GBA 与 MBC3 RTC）。宿主设备/e-Reader API：`miyu_queue_ereader_card`、`miyu_queue_ereader_png`（可选 `miyu_ereader_scan_options` 指定已校正区域/阈值/墨点比例）、`miyu_set_tilt`、`miyu_set_gyro`、`miyu_set_solar`、`miyu_rumble`、`miyu_set_sgb_border` 与 `miyu_set_dmg_palette`。所有权、单线程使用、精确缓冲区大小与错误契约见 `include/miyu.h`。M2 仍待完成：日志回调；尚无前端适配层或 Python 绑定。
+`zig build` 同时安装版本化 C ABI（v1；第一阶段 + 增量持久化/时钟 API），供非 Zig 宿主使用：`zig-out/include/miyu.h`、共享库 `miyu`（Windows 为 `zig-out/bin/miyu.dll`；其他平台为 `zig-out/lib/libmiyu.so`/`libmiyu.dylib`）与静态库 `miyu_static`（`zig-out/lib/miyu_static.lib` 或 `libmiyu_static.a`）。`miyu_create`/`miyu_destroy` 管理不透明句柄；`miyu_load_rom` 复制 ROM 并接受型号与可选 GB `miyu_mapper`；`miyu_reset`、`miyu_run_frame`、`miyu_frame_width`/`height`、借用指针 `miyu_frame_bgr555`、`miyu_frame_rgb24`、`miyu_set_keys`/`miyu_get_keys`、`miyu_audio_sample_rate`/`miyu_set_audio_sample_rate`/`miyu_drain_audio`（交错的立体声 `int16_t`）、`miyu_last_error`、`miyu_status_string` 与 `miyu_abi_version`/`miyu_version_string` 构成第一阶段。增量第二阶段持久化/时钟 API：`miyu_boot_rom`（复制并引导型号 BIOS）、`miyu_set_save_kind`（GBA，首步前）、`miyu_battery_size`/`miyu_save_size`、`miyu_read_battery`/`miyu_write_battery`、`miyu_write_save`/`miyu_load_save`（标准 RTC 尾数据）、`miyu_save_state`/`miyu_load_state`（`MIYU` 快照格式 v1，与 ABI 版本独立；传 `out=NULL` 或较小缓冲区可查询所需大小并得到 `BUFFER_TOO_SMALL`），以及 RTC `miyu_set_rtc_time`/`miyu_set_rtc_utc_offset_minutes`/`miyu_set_rtc_host_clock`（宿主回调覆盖 GBA 与 MBC3 RTC）。宿主设备/e-Reader API：`miyu_queue_ereader_card`、`miyu_queue_ereader_png`（可选 `miyu_ereader_scan_options` 指定已校正区域/阈值/墨点比例）、`miyu_set_tilt`、`miyu_set_gyro`、`miyu_set_solar`、`miyu_rumble`、`miyu_set_sgb_border` 与 `miyu_set_dmg_palette`。所有权、单线程使用、精确缓冲区大小与错误契约见 `include/miyu.h`。M2 仍待完成：日志回调；尚无前端适配层或 Python 绑定。
 
 ```c
 #include "miyu.h"
@@ -115,7 +115,7 @@ miyu_destroy(core);
 
 | 数据 | 互操作性 |
 | --- | --- |
-| 即时存档 | Miyu **v37** 私有 `MIYU` 格式；不能载入外部 `.ss*`/PNG 状态，也不能反向导入；v37 拒绝更早的 Miyu 快照；BLAKE3 校验完整性而非真实性。 |
+| 即时存档 | Miyu **v1** 私有 `MIYU` 格式（独立于 C ABI 版本）；不能载入外部 `.ss*`/PNG 状态，也不能反向导入；v1 拒绝其他版本；BLAKE3 校验完整性而非真实性。 |
 | 电池存档 | 原始 SRAM/Flash/EEPROM 在标准大小下字节兼容。RTC 存档为原始字节加标准尾数据（GBA 16 B；GB MBC3 48 B）；HuC3/TAMA5 保持 136/40 B（时间戳语义未验证）。旧 `RTC1`/`MB1` 尾数据已不支持。 |
 | 存档交换 | 仅 SPS/GSV；无 XPS（`.xps` 导出按 SPS 写出）。 |
 | 作弊码文件 | `.cheats`、libretro `.cht`、EZ Flash CHT；GB 格式自动识别；GBK 名称转换；静态补丁、原生 PC 命中钩子、sidecar `.cheats`。 |
@@ -124,6 +124,6 @@ miyu_destroy(core);
 | e-Reader | 原始卡（`--card`，8 种大小）、PNG 卡图扫描（`--card` 或 `queueEreaderPng`；已校正 992x40 网格，可传 `region`）、亮度扫描 `queueEreaderScan`/`EReaderScan`、PNG 卡图打包（`EReaderScan.encodePng`/`--card-out`；`--card-scale`/`--card-margin`，可用 `region` 重扫）与 `Png` 编解码；无自动透视/旋转校正。 |
 | GBX | v1.0 尾数据读取（mapper id、标志、大端 ROM/RAM 大小、mapper 变量）；CLI 去尾并应用覆盖；无写入器；未知 id 回退卡带头检测。 |
 
-**策略：** Miyu 原生：`MIYU` v37、`MSL1`、`MYM1`。共享：原始电池存档、16/48 字节 RTC 尾数据、`.cheats`/`.cht`/EZ Flash CHT、override INI、Lua 子集。未列出的不支持项视为范围外；行中光栅未建模；无线/RFU 无传输。
+**策略：** Miyu 原生：`MIYU` v1、`MSL1`、`MYM1`。共享：原始电池存档、16/48 字节 RTC 尾数据、`.cheats`/`.cht`/EZ Flash CHT、override INI、Lua 子集。未列出的不支持项视为范围外；行中光栅未建模；无线/RFU 无传输。
 
 [架构](docs/architecture.md) · [验证与格式](docs/verification.md) · [路线图](docs/roadmap.md) · [更新日志](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md) · [第三方声明](THIRD_PARTY_NOTICES.md) · [MPL-2.0](LICENSE)

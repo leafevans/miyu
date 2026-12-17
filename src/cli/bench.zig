@@ -323,7 +323,7 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("gb HALT {s}: median {d} ns/frame\n", .{ if (batched) "batched" else "scalar", median(&times) });
     }
 
-    // State v12 save/load latency and serialized size, for GB and GBA. Values
+    // Snapshot save/load latency and serialized size, for GB and GBA. Values
     // include caller-owned allocation with the standard SMP allocator.
     {
         const allocator = std.heap.smp_allocator;
