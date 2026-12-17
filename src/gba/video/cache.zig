@@ -5,50 +5,78 @@
 const std = @import("std");
 const Self = @This();
 
+/// Visible scanlines per frame and the number of lines sharing one dirty word.
+const line_count = 160;
+const group_lines = 32;
+const group_count = line_count / group_lines;
+/// Direct bitmap rows are tracked in 1 KiB VRAM pages.
+const vram_page_size = 1024;
+/// Palette entries mirrored from the 1 KiB palette RAM.
+const palette_count = 512;
+
+/// BGR555 pixel layout: 15 color bits and the tag set on opaque pixels of
+/// pre-rasterized text rows.
+pub const color_mask: u16 = 0x7fff;
+pub const opaque_tag: u16 = 0x8000;
+
 const Line = struct {
     display: [4]u8,
     registers: [78]u8,
     origin: [2][2]i28,
 };
 
+const SwapEvent = struct { dot: u16, on: bool };
+
+// Line validity.
 /// One bit per visible scanline, in 32-line groups: a set bit forces a redraw.
-dirty: [5]u32 = @splat(0xffffffff),
+dirty: [group_count]u32 = @splat(0xffffffff),
 /// Scanlines whose result depends on general state such as OAM, palette or
 /// affine sampling; a VRAM write invalidates them all.
-general: [5]u32 = @splat(0xffffffff),
+general: [group_count]u32 = @splat(0xffffffff),
 /// Per-1 KiB VRAM page and 32-line group: a set bit marks a group holding a
 /// direct bitmap row that reads the page.
-pages: [96][5]u32 = @splat(@splat(0)),
+pages: [0x18000 / vram_page_size][group_count]u32 = @splat(@splat(0)),
 /// Saved display, register and affine-origin state for each visible line.
-lines: [160]Line = undefined,
-/// BGR555 palette mirror read by background and object sampling.
-colors: [512]u16 = undefined,
+lines: [line_count]Line = undefined,
+
+// Palette mirrors read by background and object sampling.
+/// BGR555 palette mirror.
+colors: [palette_count]u16 = undefined,
 /// Tagged colors for 4bpp text lookups; palette indices whose low nibble is
 /// zero are transparent.
-text4: [512]u16 = undefined,
+text4: [palette_count]u16 = undefined,
 /// Tagged colors for 8bpp text lookups; only palette index zero is transparent.
-text8: [512]u16 = undefined,
+text8: [palette_count]u16 = undefined,
 /// Set when palette memory changed and `colors` must be reloaded.
 palette_dirty: bool = true,
-/// STEREOCNT green-swap state at dot 0 of the current line and the dots of
-/// its changes during that line. The bit is sampled per output pixel, so a
-/// mid-line write only swaps the pixels already fetched since it changed.
+
+// STEREOCNT green-swap timeline for the current line.
+/// Green-swap state at dot 0 and the dots of its changes during the line. The
+/// bit is sampled per output pixel, so a mid-line write only swaps the pixels
+/// fetched after it changed.
 swap_start: bool = false,
 swap_events: [8]SwapEvent = undefined,
 swap_count: u8 = 0,
-/// On-the-fly pixel capture for simple bitmap/affine lines. Hardware fetches
-/// pixel x at dot 32 + step*x (step 4 for modes 3-4, 2 for mode 2); capturing
-/// at that cycle samples VRAM and the layer enables as they stand then,
-/// which a whole-line HBlank render cannot recover. `capture_line` is the
-/// visible line being sampled (0xff when none), `captured_line` the last line
-/// whose 240 pixels were all sampled.
+
+// Per-pixel capture cursor for simple bitmap/affine lines.
+/// Hardware fetches pixel x at dot 32 + step*x (step 4 in modes 3-4, 2 in
+/// mode 2); capturing at that cycle samples VRAM and the layer enables as they
+/// stand then, which a whole-line HBlank render cannot recover. `capture_line`
+/// is the visible line being sampled (0xff when none), `captured_line` the last
+/// line whose 240 pixels were all sampled.
 capture_line: u8 = 0xff,
 captured_line: u8 = 0xff,
 capture_next: u16 = 0,
 capture_dot: u16 = 32,
 capture_step: u8 = 4,
 
-const SwapEvent = struct { dot: u16, on: bool };
+inline fn lineGroup(y: usize) usize {
+    return y / group_lines;
+}
+
+inline fn lineBit(y: usize) u32 {
+    return @as(u32, 1) << @intCast(y % group_lines);
+}
 
 /// Starts a line's green-swap timeline from the bit visible at dot 0.
 pub fn resetSwap(self: *Self, on: bool) void {
@@ -91,8 +119,8 @@ pub fn swapAt(self: *const Self, dot: u16) bool {
 }
 
 /// Reports whether any pixel of this line can be green-swapped. Lines with a
-/// live timeline bypass the scanline cache because their output depends on
-/// the cycle each change arrived, not only on the register value at HBlank.
+/// live timeline bypass the scanline cache because their output depends on the
+/// cycle each change arrived, not only on the register value at HBlank.
 pub fn swapActive(self: *const Self) bool {
     if (self.swap_start) return true;
     for (self.swap_events[0..self.swap_count]) |event| if (event.on) return true;
@@ -104,9 +132,22 @@ pub fn swapActive(self: *const Self) bool {
 /// The row stops depending on general state and instead depends on every 1 KiB
 /// VRAM page its span touches, so unrelated page writes keep it reusable.
 pub fn bitmap(self: *Self, y: usize, start: usize, len: usize) void {
-    const bit = @as(u32, 1) << @intCast(y % 32);
-    self.general[y / 32] &= ~bit;
-    for (start / 1024..(start + len - 1) / 1024 + 1) |page| self.pages[page][y / 32] |= bit;
+    const bit = lineBit(y);
+    const group = lineGroup(y);
+    self.general[group] &= ~bit;
+    for (start / vram_page_size..(start + len - 1) / vram_page_size + 1) |page| self.pages[page][group] |= bit;
+}
+
+/// Marks line `y` as needing a redraw and depending on general state.
+///
+/// Captured and green-swapped lines depend on the cycle a write arrived rather
+/// than on the final register state, so the cache can neither serve nor keep
+/// them. Page-tracked bitmap rows lose that tracking when they become general.
+pub fn invalidateLine(self: *Self, y: usize) void {
+    const bit = lineBit(y);
+    const group = lineGroup(y);
+    self.dirty[group] |= bit;
+    self.general[group] |= bit;
 }
 
 /// Writes one VRAM byte at `offset` and invalidates every line that could read
@@ -114,7 +155,7 @@ pub fn bitmap(self: *Self, y: usize, start: usize, len: usize) void {
 pub fn vramWrite(self: *Self, vram: *[0x18000]u8, offset: usize, value: u8) void {
     if (vram[offset] == value) return;
     vram[offset] = value;
-    self.invalidatePage(offset / 1024);
+    self.invalidatePage(offset / vram_page_size);
 }
 
 /// Writes an aligned VRAM halfword in one pass. Both bytes usually share a
@@ -125,9 +166,9 @@ pub fn vramWriteHalf(self: *Self, vram: *[0x18000]u8, offset: usize, value: u16)
     if (vram[offset] == lo and vram[offset + 1] == hi) return;
     vram[offset] = lo;
     vram[offset + 1] = hi;
-    const first = offset / 1024;
+    const first = offset / vram_page_size;
     self.invalidatePage(first);
-    const second = (offset + 1) / 1024;
+    const second = (offset + 1) / vram_page_size;
     if (second != first) self.invalidatePage(second);
 }
 
@@ -156,10 +197,39 @@ pub fn paletteWrite(self: *Self, palette: *[1024]u8, offset: usize, value: u8) v
     if (palette[offset] == value) return;
     self.store(&palette[offset], value);
     const index = offset / 2;
-    const color = std.mem.readInt(u16, palette[offset & ~@as(usize, 1) ..][0..2], .little) & 0x7fff;
-    self.colors[index] = color;
-    self.text8[index] = if (index == 0) 0 else 0x8000 | color;
-    self.text4[index] = if (index & 15 == 0) 0 else 0x8000 | color;
+    self.setColor(index, decodeColor(palette, index));
+}
+
+/// Reloads the BGR555 palette mirror after palette memory or a state load.
+pub fn refreshPalette(self: *Self, palette: []const u8) void {
+    if (!self.palette_dirty) return;
+    for (0..palette_count) |index| self.setColor(index, decodeColor(palette, index));
+    self.palette_dirty = false;
+}
+
+/// Stores one BGR555 color and its tagged text-lookup forms.
+fn setColor(self: *Self, index: usize, value: u16) void {
+    self.colors[index] = value;
+    // 8bpp only treats palette index zero as transparent; in 4bpp the first
+    // entry of every 16-color bank is transparent.
+    self.text8[index] = if (index == 0) 0 else opaque_tag | value;
+    self.text4[index] = if (index & 15 == 0) 0 else opaque_tag | value;
+}
+
+fn decodeColor(palette: []const u8, index: usize) u16 {
+    return std.mem.readInt(u16, palette[2 * index ..][0..2], .little) & color_mask;
+}
+
+/// BGR555 color for palette `index`. Buses with a video cache read the mirror;
+/// minimal test buses without one fall back to palette memory.
+pub fn color(bus: anytype, index: usize) u16 {
+    if (@hasField(@TypeOf(bus.*), "video_cache")) return bus.video_cache.colors[index];
+    return decodeColor(&bus.palette, index);
+}
+
+/// BGR555 color of the backdrop (palette index 0).
+pub fn backdrop(bus: anytype) u16 {
+    return color(bus, 0);
 }
 
 /// Reports whether line `y` can reuse its cached pixels.
@@ -171,29 +241,18 @@ pub fn paletteWrite(self: *Self, palette: *[1024]u8, offset: usize, value: u8) v
 /// counter, so it does not need a separate cache key.
 /// On a miss the current state is stored and the line is marked as depending on
 /// general state.
-/// Reloads the BGR555 palette mirror after palette memory or a state load.
-pub fn refreshPalette(self: *Self, palette: []const u8) void {
-    if (!self.palette_dirty) return;
-    for (&self.colors, 0..) |*color, i| {
-        const value = std.mem.readInt(u16, palette[2 * i ..][0..2], .little) & 0x7fff;
-        color.* = value;
-        self.text8[i] = if (i == 0) 0 else 0x8000 | value;
-        self.text4[i] = if (i & 15 == 0) 0 else 0x8000 | value;
-    }
-    self.palette_dirty = false;
-}
-
 pub fn reuse(self: *Self, bus: anytype, y: usize) bool {
     self.refreshPalette(&bus.palette);
-    const bits = &self.dirty[y / 32];
-    const flag = @as(u32, 1) << @intCast(y % 32);
+    const group = lineGroup(y);
+    const bits = &self.dirty[group];
+    const flag = lineBit(y);
     const line = &self.lines[y];
     // DISPSTAT and VCOUNT change even when the line does not, so including
     // them would defeat reuse.
     if (bits.* & flag == 0 and std.mem.eql(u8, &line.display, bus.io[0..4]) and
         std.mem.eql(u8, &line.registers, bus.io[8..0x56]) and std.meta.eql(line.origin, bus.affine.origin)) return true;
     bits.* &= ~flag;
-    self.general[y / 32] |= flag;
+    self.general[group] |= flag;
     line.* = .{ .display = bus.io[0..4].*, .registers = bus.io[8..0x56].*, .origin = bus.affine.origin };
     return false;
 }
@@ -216,4 +275,15 @@ test "bitmap changes invalidate only dependent pages and general rows" {
     try std.testing.expect(cache.dirty[0] & 6 == 6);
     cache.vramWrite(&memory, 4, 1);
     try std.testing.expect(cache.dirty[0] & 1 != 0);
+}
+
+test "invalidated lines become dirty and general while bitmap rows regain page tracking" {
+    var cache: Self = .{};
+    cache.dirty = @splat(0);
+    cache.general = @splat(0);
+    cache.invalidateLine(35);
+    try std.testing.expect(cache.dirty[1] & 8 != 0 and cache.general[1] & 8 != 0);
+    cache.bitmap(35, 0, 240);
+    try std.testing.expect(cache.general[1] & 8 == 0);
+    try std.testing.expect(cache.pages[0][1] & 8 != 0);
 }

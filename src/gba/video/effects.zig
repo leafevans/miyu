@@ -3,16 +3,44 @@
 //! enable bits and `mix` alpha-blends or brightens and darkens the top two
 //! layers into BGR555. EVA, EVB and EVY are clamped to 16 as on hardware.
 const std = @import("std");
+const cache = @import("cache.zig");
+
+// IO byte offsets. WIN0 and WIN1 each have horizontal and vertical bounds;
+// WININ holds their inside masks, WINOUT the outside mask and WINOBJ the
+// OBJ-window mask. BLDCNT is a halfword: its low byte selects the effect mode
+// and first targets, its high byte (0x51) the second targets. BLDALPHA's two
+// bytes are EVA and EVB, and BLDY's low byte is EVY.
+const window_h = [2]usize{ 0x40, 0x42 };
+const window_v = [2]usize{ 0x44, 0x46 };
+const window_inside = [2]usize{ 0x48, 0x49 };
+const window_outside = 0x4a;
+const window_obj = 0x4b;
+const bldcnt = 0x50;
+const bldcnt_hi = 0x51;
+const eva = 0x52;
+const evb = 0x53;
+const evy = 0x54;
 
 /// One layer competing for a pixel.
 ///
 /// `color` is BGR555, `semi` marks a semi-transparent OBJ and `id` selects the
-/// layer for BLDCNT and window tests (BG0-3 are 0-3, OBJ is 4, backdrop 5).
+/// layer for BLDCNT and window tests.
 pub const Layer = struct {
     color: u16,
-    id: u3, // BG0..3, OBJ, backdrop
+    id: u3,
     semi: bool = false,
 };
+
+/// Layer ids used by `Layer.id` and the BLDCNT/window bit positions.
+pub const obj_id: u3 = 4;
+pub const backdrop_id: u3 = 5;
+/// Mask bits returned by `mask`/`uniformMask`: BG0-3, OBJ, then color effects.
+pub const obj_bit: u8 = 0x10;
+pub const effect_bit: u8 = 0x20;
+/// All drawable layers (BG0-3 and OBJ) without the effect-enabled bit.
+pub const layer_bits: u8 = 0x1f;
+/// Every bit of a layer mask: drawable layers plus color effects.
+pub const all_bits: u8 = 0x3f;
 
 // Window bounds are half-open [start, end); a start above the end wraps.
 fn contains(io: []const u8, reg: usize, position: usize) bool {
@@ -35,34 +63,33 @@ fn coversWidth(io: []const u8, reg: usize) bool {
 /// evaluated per pixel.
 pub fn uniformMask(io: []const u8, y: usize) ?u8 {
     const windows = io[1] >> 5;
-    if (windows == 0) return 0x3f;
-    if (windows & 1 != 0 and contains(io, 0x44, y)) {
-        return if (coversWidth(io, 0x40)) io[0x48] & 0x3f else null;
-    }
-    if (windows & 2 != 0 and contains(io, 0x46, y)) {
-        return if (coversWidth(io, 0x42)) io[0x49] & 0x3f else null;
+    if (windows == 0) return all_bits;
+    inline for (0..2) |n| {
+        if (windows & (1 << n) != 0 and contains(io, window_v[n], y)) {
+            return if (coversWidth(io, window_h[n])) io[window_inside[n]] & all_bits else null;
+        }
     }
     // An OBJ window can still change the mask per pixel.
     if (windows & 4 != 0) return null;
-    return io[0x4a] & 0x3f;
+    return io[window_outside] & all_bits;
 }
 
 /// Returns the 6-bit layer enable mask for a pixel: bits 0-3 for BG0-3, bit 4
 /// for OBJ and bit 5 for color effects.
 ///
 /// WIN0 takes precedence over WIN1, then the OBJ window, then WINOUT. When
-/// DISPCNT enables no windows the result is `0x3f`. `obj_window` is true when
-/// the OBJ layer marked this pixel as part of the OBJ window.
+/// DISPCNT enables no windows the result is `all_bits`. `obj_window` is true
+/// when the OBJ layer marked this pixel as part of the OBJ window.
 pub fn mask(io: []const u8, x: usize, y: usize, obj_window: bool) u8 {
     const windows = io[1] >> 5;
-    if (windows == 0) return 0x3f;
+    if (windows == 0) return all_bits;
     inline for (0..2) |n| {
-        if (windows & (1 << n) != 0 and contains(io, 0x40 + 2 * n, x) and contains(io, 0x44 + 2 * n, y)) {
-            return io[0x48 + n] & 0x3f;
+        if (windows & (1 << n) != 0 and contains(io, window_h[n], x) and contains(io, window_v[n], y)) {
+            return io[window_inside[n]] & all_bits;
         }
     }
-    if (windows & 4 != 0 and obj_window) return io[0x4b] & 0x3f;
-    return io[0x4a] & 0x3f;
+    if (windows & 4 != 0 and obj_window) return io[window_obj] & all_bits;
+    return io[window_outside] & all_bits;
 }
 
 // EVA, EVB and EVY are 5-bit registers, but values above 16 act as 16.
@@ -70,25 +97,36 @@ fn coefficient(value: u8) u16 {
     return @min(value & 31, 16);
 }
 
-fn alpha(a: u16, b: u16, eva: u16, evb: u16) u16 {
+fn alpha(a: u16, b: u16, eva_weight: u16, evb_weight: u16) u16 {
     // Each 5-bit channel is weighted separately and saturates at 31.
     var result: u16 = 0;
     inline for (.{ 0, 5, 10 }) |shift| {
-        const sum = ((a >> shift) & 31) * eva + ((b >> shift) & 31) * evb;
+        const sum = ((a >> shift) & 31) * eva_weight + ((b >> shift) & 31) * evb_weight;
         result |= @as(u16, @min(sum >> 4, 31)) << shift;
     }
     return result;
 }
 
-fn brightness(color: u16, evy: u16, brighten: bool) u16 {
+fn brightness(color: u16, evy_weight: u16, brighten: bool) u16 {
     // EVY scales the distance to 31 (brighten) or 0 (darken), rounding down.
     var result: u16 = 0;
     inline for (.{ 0, 5, 10 }) |shift| {
         const channel = (color >> shift) & 31;
-        const delta = (if (brighten) 31 - channel else channel) * evy >> 4;
+        const delta = (if (brighten) 31 - channel else channel) * evy_weight >> 4;
         result |= (if (brighten) channel + delta else channel - delta) << shift;
     }
     return result;
+}
+
+/// Returns the BLDCNT color-effect mode: 0 off, 1 alpha blend, 2/3 brightness.
+pub fn blendMode(io: []const u8) u2 {
+    return @truncate(io[bldcnt] >> 6);
+}
+
+/// Reports whether BLDCNT selects no effect mode and names no second target,
+/// so `mix` would return the top color unchanged.
+pub fn disabled(io: []const u8) bool {
+    return blendMode(io) == 0 and io[bldcnt_hi] & 0x3f == 0;
 }
 
 /// Composes `top` over `below` and returns the BGR555 pixel to display.
@@ -98,19 +136,19 @@ fn brightness(color: u16, evy: u16, brighten: bool) u16 {
 /// even where a window disables effects; two OBJ layers never alpha-blend with
 /// each other. BLDCNT modes 2 and 3 brighten and darken `top` with EVY.
 pub fn mix(io: []const u8, top: Layer, below: ?Layer, enabled: bool) u16 {
-    const color = top.color & 0x7fff;
-    const first = enabled and io[0x50] & (@as(u8, 1) << top.id) != 0;
-    const mode = io[0x50] >> 6;
+    const color = top.color & cache.color_mask;
+    const first = enabled and io[bldcnt] & (@as(u8, 1) << top.id) != 0;
+    const mode = blendMode(io);
     // A semi-transparent OBJ forces alpha even when the window disables effects.
-    if ((top.id == 4 and top.semi) or (first and mode == 1)) {
+    if ((top.id == obj_id and top.semi) or (first and mode == 1)) {
         if (below) |back| {
             // Two OBJ layers do not alpha-blend with each other.
-            if (!(top.id == 4 and back.id == 4) and io[0x51] & (@as(u8, 1) << back.id) != 0) {
-                return alpha(color, back.color, coefficient(io[0x52]), coefficient(io[0x53]));
+            if (!(top.id == obj_id and back.id == obj_id) and io[bldcnt_hi] & (@as(u8, 1) << back.id) != 0) {
+                return alpha(color, back.color, coefficient(io[eva]), coefficient(io[evb]));
             }
         }
     }
-    if (first and mode >= 2) return brightness(color, coefficient(io[0x54]), mode == 2);
+    if (first and mode >= 2) return brightness(color, coefficient(io[evy]), mode == 2);
     return color;
 }
 
@@ -147,7 +185,7 @@ test "alpha requires both targets and saturates after adding weighted channels" 
     var io: [0x56]u8 = @splat(0);
     io[0x50..0x54].* = .{ 0x41, 0x20, 8, 8 };
     const fg: Layer = .{ .id = 0, .color = 0x801f };
-    const bg: Layer = .{ .id = 5, .color = 0x7c01 };
+    const bg: Layer = .{ .id = backdrop_id, .color = 0x7c01 };
     try expectEqual(0x3c10, mix(&io, fg, bg, true));
     try expectEqual(31, mix(&io, fg, bg, false));
     try expectEqual(31, mix(&io, fg, null, true));
@@ -161,7 +199,7 @@ test "alpha requires both targets and saturates after adding weighted channels" 
 
 test "semi-transparent OBJ overrides effects only with a valid second target" {
     var io: [0x56]u8 = @splat(0);
-    const obj: Layer = .{ .id = 4, .color = 31, .semi = true };
+    const obj: Layer = .{ .id = obj_id, .color = 31, .semi = true };
     const bg: Layer = .{ .id = 2, .color = 0x3e0 };
     io[0x50..0x55].* = .{ 0, 0x14, 8, 8, 16 };
     try expectEqual(0x1ef, mix(&io, obj, bg, false));
@@ -173,7 +211,7 @@ test "semi-transparent OBJ overrides effects only with a valid second target" {
 
 test "backdrop brightness rounds the delta down and clamps EVY" {
     var io: [0x56]u8 = @splat(0);
-    const bg: Layer = .{ .id = 5, .color = 0x001f };
+    const bg: Layer = .{ .id = backdrop_id, .color = 0x001f };
     io[0x50] = 0xa0;
     io[0x54] = 8;
     try expectEqual(0x3dff, mix(&io, bg, null, true));
@@ -208,4 +246,16 @@ test "uniformMask detects full-line windows and defers partial ones" {
     io[0x40] = 240;
     io[0x41] = 0;
     try expectEqual(@as(?u8, 0x2a), uniformMask(&io, 20));
+}
+
+test "color effects are off only without a mode or second target" {
+    var io: [0x56]u8 = @splat(0);
+    try std.testing.expect(disabled(&io));
+    try expectEqual(0, blendMode(&io));
+    io[0x51] = 1;
+    try std.testing.expect(!disabled(&io));
+    io[0x51] = 0;
+    io[0x50] = 0x40;
+    try std.testing.expect(!disabled(&io));
+    try expectEqual(1, blendMode(&io));
 }

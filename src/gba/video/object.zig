@@ -12,11 +12,17 @@ const cache = @import("cache.zig");
 /// (lowest), and `semi` marks a mode-1 semi-transparent object.
 pub const Pixel = struct { color: u16, priority: u2, semi: bool };
 
-const sizes = [3][4][2]i32{
+// Sprite dimensions in pixels by shape (square, horizontal, vertical) and size.
+const sprite_sizes = [3][4][2]i32{
     .{ .{ 8, 8 }, .{ 16, 16 }, .{ 32, 32 }, .{ 64, 64 } },
     .{ .{ 16, 8 }, .{ 32, 8 }, .{ 32, 16 }, .{ 64, 32 } },
     .{ .{ 8, 16 }, .{ 8, 32 }, .{ 16, 32 }, .{ 32, 64 } },
 };
+
+// Per-line OBJ cycle budget: 1210 cycles, or 954 when DISPCNT bit 5 frees the
+// HBlank interval for object rendering.
+const normal_budget: i32 = 1210;
+const hblank_free_budget: i32 = 954;
 
 fn half(bytes: []const u8, at: usize) u16 {
     return std.mem.readInt(u16, bytes[at..][0..2], .little);
@@ -26,81 +32,82 @@ fn coeff(oam: []const u8, at: usize) i32 {
     return @as(i16, @bitCast(half(oam, at)));
 }
 
-const Tiles = struct {
+/// Tile lookup state for one object: naming base, map stride and color depth.
+const ObjectTiles = struct {
     base: usize,
     stride: usize,
     bank: usize,
-    wide: bool,
+    eight_bpp: bool,
 
-    fn sample(self: Tiles, vram: []const u8, x: usize, y: usize) usize {
+    fn sampleIndex(self: ObjectTiles, vram: []const u8, x: usize, y: usize) usize {
         // A 2D map wraps within a 32-tile row: a sprite based near the row end
         // continues at its start, while a 1D map keeps the full 1024-tile
         // index.
         const mask: usize = if (self.stride == 32) 31 else 1023;
-        const col = (x / 8) * @as(usize, if (self.wide) 2 else 1);
+        const col = (x / 8) * @as(usize, if (self.eight_bpp) 2 else 1);
         const tile = ((self.base & ~mask) + ((self.base + col) & mask) + y / 8 * self.stride) & 1023;
         const pos = y % 8 * 8 + x % 8;
-        const offset = (tile * 32 + (if (self.wide) pos else pos / 2)) & 0x7fff;
-        const packed_pair = vram[0x10000 + offset];
-        if (self.wide) return packed_pair;
-        const index = cache.nibble(packed_pair, pos);
+        const offset = (tile * 32 + (if (self.eight_bpp) pos else pos / 2)) & 0x7fff;
+        const byte = vram[0x10000 + offset];
+        if (self.eight_bpp) return byte;
+        const index = cache.nibble(byte, pos);
         return if (index == 0) 0 else self.bank + index;
     }
 };
 
-/// Renders the objects visible on scanline `y` into `pixels` and `window`.
+/// Renders the objects visible on scanline `y` into `sprites` and `window`.
 ///
 /// Only the highest-priority object per column is kept: the lower priority
-/// number wins and equal priorities keep the earlier OAM entry. `pixels` and
+/// number wins and equal priorities keep the earlier OAM entry. `sprites` and
 /// `window` are caller-owned arrays of 240 entries that this function writes
 /// but does not clear; initialize them to null/false before the call. The
 /// caller also enables the OBJ layer in DISPCNT. OBJ-window entries are skipped
 /// unless DISPCNT bit 15 is set, and entries are dropped once the per-line
 /// cycle budget is spent.
-pub fn draw(bus: anytype, y: usize, pixels: *[240]?Pixel, window: *[240]bool) void {
+pub fn draw(bus: anytype, y: usize, sprites: *[240]?Pixel, window: *[240]bool) void {
     const control = half(&bus.io, 0);
     const linear = control & 0x40 != 0;
-    const mosaic = bus.io[0x4d];
-    // OAM search charges two clocks per entry, including skipped ones; the
+    const obj_mosaic = bus.io[0x4d];
+    // OAM search charges two cycles per entry, including skipped ones; the
     // budget is checked before each entry, but a started OBJ always finishes.
-    var clocks: i32 = if (control & 0x20 != 0) 954 else 1210;
+    var cycles: i32 = if (control & 0x20 != 0) hblank_free_budget else normal_budget;
     for (0..128) |i| {
-        if (i != 0) clocks -= 2;
-        if (clocks <= 0) break;
-        const a = half(&bus.oam, i * 8);
-        const affine = a & 0x100 != 0;
-        const double = a & 0x200 != 0;
-        if (!affine and double) continue;
-        const mode = (a >> 10) & 3;
-        if (a >> 14 == 3) continue;
-        const b = half(&bus.oam, i * 8 + 2);
-        const width, const height = sizes[a >> 14][b >> 14];
-        const scale: i32 = if (double) 2 else 1;
-        const line: i32 = @intCast((y -% (a & 255)) & 255);
+        if (i != 0) cycles -= 2;
+        if (cycles <= 0) break;
+        const attr0 = half(&bus.oam, i * 8);
+        const affine = attr0 & 0x100 != 0;
+        const double_size = attr0 & 0x200 != 0;
+        if (!affine and double_size) continue;
+        const mode = (attr0 >> 10) & 3;
+        if (attr0 >> 14 == 3) continue;
+        const attr1 = half(&bus.oam, i * 8 + 2);
+        const width, const height = sprite_sizes[attr0 >> 14][attr1 >> 14];
+        const scale: i32 = if (double_size) 2 else 1;
+        const line: i32 = @intCast((y -% (attr0 & 255)) & 255);
         if (line >= height * scale) continue;
-        const left: i32 = @as(i9, @bitCast(@as(u9, @truncate(b))));
+        const left: i32 = @as(i9, @bitCast(@as(u9, @truncate(attr1))));
         const right = @min(240, left + width * scale);
         if (left >= 240 or right < 0) continue;
         const clip = @min(left, 0);
-        clocks -= if (affine) 8 + 2 * width * scale + clip else width - 2 + (clip >> 1);
+        cycles -= if (affine) 8 + 2 * width * scale + clip else width - 2 + (clip >> 1);
         if (right == 0 or mode == 3 or (mode == 2 and control & 0x8000 == 0)) continue;
 
-        const c = half(&bus.oam, i * 8 + 4);
+        const attr2 = half(&bus.oam, i * 8 + 4);
         // In modes 3-5, tile numbers below 512 do not exist in OBJ VRAM.
-        if (control & 7 >= 3 and c & 1023 < 512) continue;
-        const wide = a & 0x2000 != 0;
+        if (control & 7 >= 3 and attr2 & 1023 < 512) continue;
+        const eight_bpp = attr0 & 0x2000 != 0;
         // A 2D 8bpp object ignores the tile number's low bit; 1D keeps it.
-        const tiles: Tiles = .{
-            .base = c & @as(u16, if (wide and !linear) 1022 else 1023),
-            .stride = if (linear) @intCast(@divExact(width, @as(i32, if (wide) 4 else 8))) else 32,
-            .wide = wide,
-            .bank = (c >> 8) & 0xf0,
+        const tiles: ObjectTiles = .{
+            .base = attr2 & @as(u16, if (eight_bpp and !linear) 1022 else 1023),
+            .stride = if (linear) @intCast(@divExact(width, @as(i32, if (eight_bpp) 4 else 8))) else 32,
+            .eight_bpp = eight_bpp,
+            .bank = (attr2 >> 8) & 0xf0,
         };
-        const priority: u2 = @truncate(c >> 10);
-        const mx: i32 = if (a & 0x1000 != 0) (mosaic & 15) + 1 else 1;
-        const my: usize = if (a & 0x1000 != 0) (mosaic >> 4) + 1 else 1;
-        const row = @max(0, line - @as(i32, @intCast(y % my)));
-        const matrix: usize = (b >> 9 & 31) * 32 + 6;
+        const priority: u2 = @truncate(attr2 >> 10);
+        const mosaic_x: i32 = if (attr0 & 0x1000 != 0) (obj_mosaic & 15) + 1 else 1;
+        const mosaic_y: usize = if (attr0 & 0x1000 != 0) (obj_mosaic >> 4) + 1 else 1;
+        const row = @max(0, line - @as(i32, @intCast(y % mosaic_y)));
+        const matrix: usize = (attr1 >> 9 & 31) * 32 + 6;
         const pa = if (affine) coeff(&bus.oam, matrix) else 0;
         const pb = if (affine) coeff(&bus.oam, matrix + 8) else 0;
         const pc = if (affine) coeff(&bus.oam, matrix + 16) else 0;
@@ -112,11 +119,11 @@ pub fn draw(bus: anytype, y: usize, pixels: *[240]?Pixel, window: *[240]bool) vo
             // Earlier OAM entries win equal-priority ties, and OBJ-window
             // entries are tracked separately from visible pixels.
             if (mode != 2) {
-                if (pixels[out]) |old| {
+                if (sprites[out]) |old| {
                     if (old.priority <= priority) continue;
                 }
             }
-            var u: i32 = if (mx == 1) x - left else @max(0, x - left - @mod(x, mx));
+            var u: i32 = if (mosaic_x == 1) x - left else @max(0, x - left - @mod(x, mosaic_x));
             var v: i32 = row;
             if (affine) {
                 const dx = u - (width * scale >> 1);
@@ -125,16 +132,16 @@ pub fn draw(bus: anytype, y: usize, pixels: *[240]?Pixel, window: *[240]bool) vo
                 v = (height >> 1) + ((pc * dx + pd * dy) >> 8);
                 if (u < 0 or v < 0 or u >= width or v >= height) continue;
             } else {
-                if (b & 0x1000 != 0) u = width - 1 - u;
-                if (b & 0x2000 != 0) v = height - 1 - v;
+                if (attr1 & 0x1000 != 0) u = width - 1 - u;
+                if (attr1 & 0x2000 != 0) v = height - 1 - v;
             }
-            const index = tiles.sample(&bus.vram, @intCast(u), @intCast(v));
+            const index = tiles.sampleIndex(&bus.vram, @intCast(u), @intCast(v));
             if (index == 0) continue;
             if (mode == 2) {
                 window[out] = true;
             } else {
-                pixels[out] = .{
-                    .color = if (@hasField(@TypeOf(bus.*), "video_cache")) bus.video_cache.colors[256 + index] else half(&bus.palette, 0x200 + index * 2) & 0x7fff,
+                sprites[out] = .{
+                    .color = cache.color(bus, 256 + index),
                     .priority = priority,
                     .semi = mode == 1,
                 };
@@ -153,7 +160,9 @@ const Fixture = struct {
 
     fn init() Fixture {
         var f: Fixture = .{};
-        f.io[1] = 0x10;
+        f.io[1] = 0x10; // OBJ layer enabled
+        // A non-affine double-size entry is invalid and skipped, so each test
+        // only sees the OAM entries it writes over these 128 placeholders.
         for (0..128) |i| f.oam[i * 8 + 1] = 2;
         return f;
     }
