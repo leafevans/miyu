@@ -708,13 +708,14 @@ fn thumb(s: *Cpu, bus: anytype, o: u32, pc: u32) !u8 {
         },
         9 => s.r[h] = word(bus, (pc & 0xfffffffc) +% (imm * 4)),
         10, 11 => return s.transfer(bus, @truncate(o >> 9), d, s.r[n] +% s.r[m]),
-        12...17 => {
-            const codes = transfer_codes;
-            const i = (o >> 11) - 12;
-            const size = transfer_sizes;
-            return s.transfer(bus, codes[i], d, s.r[n] +% (off * size[i]));
-        },
-        18, 19 => return s.transfer(bus, if (bit(o, 11)) 4 else 0, h, s.r[13] +% (imm * 4)),
+        12 => return s.transfer(bus, 0, d, s.r[n] +% (off * 4)),
+        13 => return s.transfer(bus, 4, d, s.r[n] +% (off * 4)),
+        14 => return s.transfer(bus, 2, d, s.r[n] +% off),
+        15 => return s.transfer(bus, 6, d, s.r[n] +% off),
+        16 => return s.transfer(bus, 1, d, s.r[n] +% (off * 2)),
+        17 => return s.transfer(bus, 5, d, s.r[n] +% (off * 2)),
+        18 => return s.transfer(bus, 0, h, s.r[13] +% (imm * 4)),
+        19 => return s.transfer(bus, 4, h, s.r[13] +% (imm * 4)),
         20, 21 => s.r[h] = (if (bit(o, 11)) s.r[13] else pc & 0xfffffffc) +% (imm * 4),
         22, 23 => {
             if (o & 0xff00 == 0xb000) {
