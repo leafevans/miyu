@@ -395,9 +395,14 @@ fn arm(s: *Cpu, bus: anytype, o: u32, pc: u32) !u8 {
             const offset = if (group == 2) o & 4095 else s.shift(if (m == 15) pc else s.r[m], kind, imm, false, false);
             const dest = if (up) a +% offset else a -% offset;
             const code: u3 = if (bit(o, 22)) (if (set) 6 else 2) else if (set) 4 else 0;
-            if (n == 15 and (!pre or wb)) return s.undef();
+            // On ARM7TDMI the PC can act as base with writeback: the adjusted
+            // address is written back to PC and becomes the next fetch address.
+            // Both PC as base and PC as destination is not modelled.
+            if (n == 15 and wb and d == 15) return s.undef();
             const cycles = s.transfer(bus, code, d, if (pre) dest else a);
-            if ((!pre or wb) and !(set and n == d)) s.r[n] = dest;
+            if ((!pre or wb) and !(set and n == d)) {
+                if (n == 15) s.r[15] = dest & 0xfffffffc else s.r[n] = dest;
+            }
             return cycles;
         },
         4 => return s.block(bus, n, @truncate(o), set, up, pre, wb, bit(o, 22)),
@@ -417,10 +422,12 @@ fn arm(s: *Cpu, bus: anytype, o: u32, pc: u32) !u8 {
     const imm = o >> 7 & 31;
     // Group 0 with bits 4 and 7 set holds multiply, swap and halfword transfers.
     if (group == 0 and o & 0x90 == 0x90) {
-        if (o & 0x0fc000f0 == 0x90) {
-            if (n == 15 or m == 15 or rs == 15) return s.undef();
-            const rhs = s.r[rs];
-            const acc: u32 = if (wb) s.r[d] else 0;
+        // PC operands of multiply instructions read as instruction address + 8.
+        const rhs = if (rs == 15) pc else s.r[rs];
+        // MUL/MLA: bit 22 is ignored by the decoder and shares its encoding
+        // space with long multiplies (discriminated by bit 23).
+        if (o & 0x0f8000f0 == 0x00000090) {
+            const acc: u32 = if (wb) (if (d == 15) pc else s.r[d]) else 0;
             const cycles = mulCycles(rhs, true, false, wb);
             const x = b *% rhs +% acc;
             if (set) {
@@ -428,20 +435,17 @@ fn arm(s: *Cpu, bus: anytype, o: u32, pc: u32) !u8 {
                 const carry = if (mulFull(rhs, true)) multiplyCarrySimple(rhs) else multiplyCarryLo(b, rhs, acc);
                 s.flag(C, carry);
             }
-            s.r[n] = x;
+            // A multiply destination of PC is ignored; execution continues.
+            if (n != 15) s.r[n] = x;
             return cycles;
         }
         if (o & 0x0f8000f0 == 0x00800090) {
-            if (n == 15 or d == 15 or rs == 15 or m == 15 or d == n) return s.undef();
             const signed = bit(o, 22);
-            const rhs = s.r[rs];
-            const accum_lo: u32 = if (wb) s.r[d] else 0;
-            const accum_hi: u32 = if (wb) a else 0;
+            const accum_lo: u32 = if (wb) (if (d == 15) pc else s.r[d]) else 0;
+            const accum_hi: u32 = if (wb) (if (n == 15) pc else a) else 0;
             const cycles = mulCycles(rhs, signed, true, wb);
             var x: u64 = if (signed) @bitCast(@as(i64, @as(i32, @bitCast(b))) * @as(i32, @bitCast(rhs))) else @as(u64, b) * rhs;
-            if (wb) x +%= (@as(u64, a) << 32) | s.r[d];
-            s.r[n] = @truncate(x >> 32);
-            s.r[d] = @truncate(x);
+            if (wb) x +%= (@as(u64, accum_hi) << 32) | accum_lo;
             if (set) {
                 s.flag(N, x >> 63 != 0);
                 s.flag(Z, x == 0);
@@ -451,14 +455,21 @@ fn arm(s: *Cpu, bus: anytype, o: u32, pc: u32) !u8 {
                     multiplyCarryLo(b, rhs, accum_lo);
                 s.flag(C, carry);
             }
+            // Low word is written before the high word, so when RdLo == RdHi
+            // the high word survives. Writes aimed at PC are dropped.
+            if (d != 15) s.r[d] = @truncate(x);
+            if (n != 15) s.r[n] = @truncate(x >> 32);
             return cycles;
         }
-        if (o & 0x0fb00ff0 == 0x01000090) {
-            if (n == 15 or d == 15 or m == 15) return s.undef();
+        // SWP/SWPB: bits 23, 21 and 20 are ignored by the decoder; bit 22 is B.
+        if (o & 0x0f000ff0 == 0x01000090) {
             const byte = bit(o, 22);
+            // PC as address operand is the usual instruction address + 8;
+            // PC as the value operand is instruction address + 12.
+            const value = if (m == 15) s.r[15] +% 8 else b;
             const old = if (byte) @as(u32, bus.read8(a)) else word(bus, a);
-            if (byte) bus.write8(a, @truncate(b)) else bus.write32(a, b);
-            s.r[d] = old;
+            if (byte) bus.write8(a, @truncate(value)) else bus.write32(a, value);
+            if (d == 15) s.r[15] = old & 0xfffffffc else s.r[d] = old;
             return 4;
         }
         const offset = if (bit(o, 22)) ((o >> 4 & 0xf0) | m) else b;
@@ -466,15 +477,19 @@ fn arm(s: *Cpu, bus: anytype, o: u32, pc: u32) !u8 {
         const code: u3 = switch (kind) {
             0 => return s.undef(),
             1 => if (set) 5 else 1,
-            2 => if (set) 3 else return s.undef(),
-            3 => if (set) 7 else return s.undef(),
+            // With L clear the signed variants are ordinary byte/halfword stores.
+            2 => if (set) 3 else 2,
+            3 => if (set) 7 else 1,
         };
-        if (n == 15 and (!pre or wb)) return s.undef();
         const cycles = s.transfer(bus, code, d, if (pre) dest else a);
-        if ((!pre or wb) and !(set and n == d)) s.r[n] = dest;
+        if ((!pre or wb) and !(set and n == d)) {
+            // Halfword transfers write back PC + 4 when the adjusted base is PC.
+            if (n == 15) s.r[15] = (dest +% 4) & 0xfffffffc else s.r[n] = dest;
+        }
         return cycles;
     }
-    if (o & 0x0ffffff0 == 0x012fff10) return s.bx(b);
+    // Bits 5 and 6 of the BX encoding are ignored by the ARM7TDMI decoder.
+    if (o & 0x0fffff90 == 0x012fff10) return s.bx(b);
     const rot: u5 = @truncate(rs * 2);
     const literal = ror(o & 255, rot);
     if (o & 0x0fbf0fff == 0x010f0000 and d != 15) {
@@ -488,7 +503,10 @@ fn arm(s: *Cpu, bus: anytype, o: u32, pc: u32) !u8 {
     const k: u4 = @truncate(o >> 21);
     const test_only = k >= 8 and k <= 11;
     if (test_only and !set) return s.undef();
-    const restore = !test_only and set and d == 15 and hasSpsr(s.cpsr);
+    // Any data-processing op with S=1 and Rd=PC restores CPSR from SPSR in a
+    // privileged mode. For TST/TEQ/CMP/CMN the comparison result is discarded
+    // and execution continues at the next instruction; the restored flags win.
+    const restore = set and d == 15 and hasSpsr(s.cpsr);
     const saved = if (restore) (try s.spsr()).* else 0;
     if (restore) _ = try bank(saved);
     const logic = k < 2 or (k >= 8 and k <= 9) or k >= 12;
@@ -521,6 +539,8 @@ fn arm(s: *Cpu, bus: anytype, o: u32, pc: u32) !u8 {
             s.r[15] &= if (s.cpsr & T != 0) @as(u32, 0xfffffffe) else 0xfffffffc;
             return if (reg) 4 else 3;
         }
+    } else if (d == 15 and restore) {
+        try s.switchStatus(saved);
     }
     return if (reg) 2 else 1;
 }
@@ -559,7 +579,9 @@ fn thumb(s: *Cpu, bus: anytype, o: u32, pc: u32) !u8 {
                     },
                     2 => s.r[dest] = b,
                     else => {
-                        if (o & 0x87 != 0) return s.undef();
+                        // The ARM7TDMI has no BLX register form: bit 7 is
+                        // ignored and the encoding branches like BX.
+                        if (o & 0x07 != 0) return s.undef();
                         return s.bx(b);
                     },
                 }
@@ -881,9 +903,7 @@ test "undefined instruction saves next PC and returns in the original state" {
 test "unpredictable ARM encodings take undefined instead of aborting" {
     const opcodes = [_]u32{
         0xe89f0001, // ldmia pc, {r0}: PC as base is unpredictable.
-        0xe5bf0004, // ldr r0, [pc, #4]!: writeback to PC is unpredictable.
-        0xe00f0291, // mul with PC as destination.
-        0xe10f0091, // swp with PC as base.
+        0xe7f000f0, // permanently undefined encoding space.
     };
     for (opcodes) |opcode| {
         var s: Cpu = .{};
@@ -896,6 +916,184 @@ test "unpredictable ARM encodings take undefined instead of aborting" {
         try std.testing.expectEqual(@as(u32, 0x08000004), s.r[14]);
         try std.testing.expectEqual(old, (try s.spsr()).*);
     }
+}
+
+test "comparison with PC and S restores CPSR from SPSR without branching" {
+    // CMP pc, pc in FIQ mode returns to System via SPSR_fiq. The zero comparison
+    // result is discarded and execution continues at the next instruction.
+    var s: Cpu = .{};
+    var bus: TestBus = .{};
+    s.r[8] = 32;
+    try s.switchStatus(0x11);
+    s.r[8] = 64;
+    s.saved[1] = 0x1f;
+    bus.write32(0, 0xe15ff000); // cmp pc, pc
+    try std.testing.expectEqual(@as(u8, 1), try s.step(&bus));
+    try std.testing.expectEqual(@as(u32, 0x1f), s.cpsr & 0x3f);
+    try std.testing.expectEqual(@as(u32, 32), s.r[8]);
+    try std.testing.expectEqual(@as(u32, 0x08000004), s.r[15]);
+    // Outside a mode with an SPSR there is no restore: PC still flows and the
+    // comparison flags apply.
+    var sys: Cpu = .{};
+    var sys_bus: TestBus = .{};
+    sys.r[0] = 0x08000008; // cmp pc, r0 compares the pipelined PC with itself
+    sys_bus.write32(0, 0xe15ff000);
+    try std.testing.expectEqual(@as(u8, 1), try sys.step(&sys_bus));
+    try std.testing.expectEqual(@as(u32, 0x1f), sys.cpsr & 0x1f);
+    try std.testing.expect(sys.cpsr & Z != 0 and sys.cpsr & N == 0);
+    try std.testing.expectEqual(@as(u32, 0x08000004), sys.r[15]);
+}
+
+test "multiply PC operands, ignored destinations, RdLo==RdHi and bit 22" {
+    // mul pc, r0, r1: the PC write is dropped and execution continues.
+    var s: Cpu = .{ .cpsr = 0x1f };
+    var bus: TestBus = .{};
+    s.r[0] = 3;
+    s.r[1] = 4;
+    bus.write32(0, 0xe00f0190);
+    try std.testing.expectEqual(@as(u8, 2), try s.step(&bus));
+    try std.testing.expectEqual(@as(u32, 0x08000004), s.r[15]);
+    // umull r1, r1, r0, r0: the high word is written last and wins.
+    var l: Cpu = .{ .cpsr = 0x1f };
+    var lbus: TestBus = .{};
+    l.r[0] = 0xffffffff;
+    lbus.write32(0, 0xe0811090);
+    _ = try l.step(&lbus);
+    try std.testing.expectEqual(@as(u32, 0xfffffffe), l.r[1]);
+    try std.testing.expectEqual(@as(u32, 0x08000004), l.r[15]);
+    // Bit 22 is ignored by the MUL decoder: 0xE0400091 is mul r0, r1, r0 too.
+    var b: Cpu = .{ .cpsr = 0x1f };
+    var bbus: TestBus = .{};
+    b.r[0] = 0xfffffffc;
+    b.r[1] = 8;
+    bbus.write32(0, 0xe0400091);
+    _ = try b.step(&bbus);
+    try std.testing.expectEqual(@as(u32, 0xffffffe0), b.r[0]);
+    // mul r1, r3, pc: the PC multiplier reads as instruction address + 8.
+    var p: Cpu = .{ .cpsr = 0x1f };
+    var pbus: TestBus = .{};
+    p.r[3] = 5;
+    pbus.write32(0, 0xe0013f93);
+    _ = try p.step(&pbus);
+    try std.testing.expectEqual(@as(u32, 5 * 0x08000008), p.r[1]);
+}
+
+test "SWP ignores reserved bits and supports PC operands and PC destination" {
+    // Bit 22 selects SWPB; bits 23, 21 and 20 are ignored by the decoder.
+    var s: Cpu = .{ .cpsr = 0x1f };
+    var bus: TestBus = .{};
+    s.r[0] = 0x11;
+    s.r[1] = 0x42;
+    s.r[11] = 0x80;
+    bus.write8(0x80, 0x7f);
+    bus.write32(0, 0xe1fb1090); // swpb r1, r0, [r11] with bits 23/21/20 set
+    _ = try s.step(&bus);
+    try std.testing.expectEqual(@as(u32, 0x7f), s.r[1]);
+    try std.testing.expectEqual(@as(u8, 0x11), bus.read8(0x80));
+    // swp r2, pc, [mem]: the stored PC value is instruction address + 12.
+    var p: Cpu = .{ .cpsr = 0x1f };
+    var pbus: TestBus = .{};
+    p.r[11] = 0x80;
+    pbus.write32(0x80, 0x12345678);
+    pbus.write32(0, 0xe10b209f);
+    _ = try p.step(&pbus);
+    try std.testing.expectEqual(@as(u32, 0x12345678), p.r[2]);
+    try std.testing.expectEqual(@as(u32, 0x0800000c), pbus.read32(0x80));
+    // swp r1, r0, pc: the PC address operand is instruction address + 8.
+    var b: Cpu = .{ .cpsr = 0x1f };
+    var bbus: TestBus = .{};
+    b.r[0] = 0xaa;
+    bbus.write32(0x08, 0xdeadbeef);
+    bbus.write32(0, 0xe10f1090);
+    _ = try b.step(&bbus);
+    try std.testing.expectEqual(@as(u32, 0xdeadbeef), b.r[1]);
+    try std.testing.expectEqual(@as(u32, 0x08000004), b.r[15]);
+    // swp pc, r0, [mem]: the loaded word becomes the next fetch address.
+    var l: Cpu = .{ .cpsr = 0x1f };
+    var lbus: TestBus = .{};
+    l.r[0] = 0x55;
+    l.r[11] = 0x80;
+    lbus.write32(0x80, 0x08000060);
+    lbus.write32(0, 0xe10bf090);
+    _ = try l.step(&lbus);
+    try std.testing.expectEqual(@as(u32, 0x08000060), l.r[15]);
+    try std.testing.expectEqual(@as(u32, 0x55), lbus.read32(0x80));
+}
+
+test "halfword PC base writeback adds 4 and STRH of PC stores instruction address + 12" {
+    // ldrh r0, [pc, 4]! at 0x08000040 reads [0x4c] and writes PC = 0x4c + 4.
+    var s: Cpu = .{ .cpsr = 0x1f };
+    var bus: TestBus = .{};
+    bus.write32(0, 0xe1ff00b4);
+    bus.write16(0x0c, 0x1234);
+    try std.testing.expectEqual(@as(u8, 3), try s.step(&bus));
+    try std.testing.expectEqual(@as(u32, 0x1234), s.r[0]);
+    try std.testing.expectEqual(@as(u32, 0x08000010), s.r[15]);
+    // strh pc, [r11] stores instruction address + 12.
+    var st: Cpu = .{ .cpsr = 0x1f };
+    var stbus: TestBus = .{};
+    st.r[11] = 0x80;
+    stbus.write32(0, 0xe1cbf0b0); // strh pc, [r11, #0]
+    _ = try st.step(&stbus);
+    try std.testing.expectEqual(@as(u16, 0x000c), stbus.read16(0x80));
+    // L=0 signed halfword/byte encodings are plain STRH/STRB.
+    var h: Cpu = .{ .cpsr = 0x1f };
+    var hbus: TestBus = .{};
+    h.r[11] = 0x80;
+    h.r[2] = 0x42;
+    hbus.write32(0x80, 0xffffffff);
+    hbus.write32(0, 0xe1cb20f0); // strsh r2, [r11, #0]
+    _ = try h.step(&hbus);
+    try std.testing.expectEqual(@as(u32, 0xffff0042), hbus.read32(0x80));
+    var b: Cpu = .{ .cpsr = 0x1f };
+    var bbus: TestBus = .{};
+    b.r[11] = 0x80;
+    b.r[2] = 0xffffffbd;
+    bbus.write32(0x80, 0xffffffff);
+    bbus.write32(0, 0xe1cb20d0); // strsb r2, [r11, #0]
+    _ = try b.step(&bbus);
+    try std.testing.expectEqual(@as(u32, 0xffffffbd), bbus.read32(0x80));
+}
+
+test "word transfers with PC base write the adjusted address back to PC" {
+    var s: Cpu = .{ .cpsr = 0x1f };
+    var bus: TestBus = .{};
+    s.r[0] = 0x12345678;
+    bus.write32(0, 0xe5af0004); // str r0, [pc, #4]! at 0x08000000
+    try std.testing.expectEqual(@as(u8, 2), try s.step(&bus));
+    try std.testing.expectEqual(@as(u32, 0x0800000c), s.r[15]);
+    try std.testing.expectEqual(@as(u32, 0x12345678), bus.read32(0x0c));
+    var l: Cpu = .{ .cpsr = 0x1f };
+    var lbus: TestBus = .{};
+    lbus.write32(0x0c, 0x12345678);
+    lbus.write32(0, 0xe5bf0004); // ldr r0, [pc, #4]!
+    try std.testing.expectEqual(@as(u8, 3), try l.step(&lbus));
+    try std.testing.expectEqual(@as(u32, 0x12345678), l.r[0]);
+    try std.testing.expectEqual(@as(u32, 0x0800000c), l.r[15]);
+    // Post-indexed: str r0, [pc], #4 writes back (instr + 8) + 4 to PC.
+    var p: Cpu = .{ .cpsr = 0x1f };
+    var pbus: TestBus = .{};
+    p.r[0] = 0x99;
+    pbus.write32(0, 0xe4af0004);
+    _ = try p.step(&pbus);
+    try std.testing.expectEqual(@as(u32, 0x0800000c), p.r[15]);
+}
+
+test "Thumb 0x4780 branches like BX and ARM BX ignores bits 5 and 6" {
+    var t: Cpu = .{ .cpsr = 0x3f };
+    var tbus: TestBus = .{};
+    t.r[0] = 0x08000040;
+    tbus.write16(0, 0x4780);
+    try std.testing.expectEqual(@as(u8, 3), try t.step(&tbus));
+    try std.testing.expectEqual(@as(u32, 0x08000040), t.r[15]);
+    try std.testing.expect(t.cpsr & T == 0);
+    var a: Cpu = .{ .cpsr = 0x1f };
+    var abus: TestBus = .{};
+    a.r[0] = 0x08000040;
+    abus.write32(0, 0xe12fff30);
+    try std.testing.expectEqual(@as(u8, 3), try a.step(&abus));
+    try std.testing.expectEqual(@as(u32, 0x08000040), a.r[15]);
+    try std.testing.expect(a.cpsr & T == 0);
 }
 
 test "user-mode SPSR access and restore are permissive, bad modes use the user bank" {
