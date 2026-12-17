@@ -521,8 +521,8 @@ fn arm(s: *Cpu, bus: anytype, o: u32, pc: u32) !u8 {
         // SWP/SWPB: bits 23, 21 and 20 are ignored by the decoder; bit 22 is B.
         if (o & 0x0f000ff0 == 0x01000090) {
             const byte = bit(o, 22);
-            // PC as address operand is the usual instruction address + 8;
-            // PC as the value operand is instruction address + 12.
+            // PC as an address operand is the usual instruction address + 8; PC as the
+            // value operand is instruction address + 12.
             // SWP's source Rm is not part of the LDM^ read glitch (only its base is).
             const value = if (m == 15) s.r[15] +% 8 else s.r[m];
             const old = if (byte) @as(u32, bus.read8(a)) else word(bus, a);
@@ -808,6 +808,26 @@ test "FIQ swaps r8-r12; exception modes isolate SP, LR and SPSR" {
     // User/System have no architectural SPSR; this low-level accessor yields
     // saved[0], while MRS mirrors CPSR and MSR ignores SPSR writes.
     try std.testing.expectEqual(@as(u32, 0), (try s.spsr()).*);
+}
+
+test "LDM^ glitch reads banked registers ORed with user values and accumulating MUL uses raw operands" {
+    var s: Cpu = .{ .cpsr = 0x11 };
+    var bus: TestBus = .{};
+    s.r[1] = 0x80;
+    s.r[8] = 0x1248;
+    s.r[9] = 0x8421;
+    s.r[10] = 0x0f;
+    bus.write32(0x80, 0x00002481);
+    bus.write32(0x84, 0x00004218);
+    bus.write32(0x88, 0x000000f0);
+    bus.write32(0, 0xE8D10700); // ldm r1, {r8,r9,r10}^
+    bus.write32(4, 0xE022A998); // mla r2, r8, r9, r10
+    _ = try s.step(&bus);
+    try std.testing.expectEqual(@as(u32, 0x1248), s.r[8]);
+    _ = try s.step(&bus);
+    // Product operands are raw; only the accumulate register (r10) is ORed.
+    try std.testing.expectEqual(@as(u32, 0x096f7c47), s.r[2]);
+    try std.testing.expectEqual(@as(u32, 0x1248), s.r[8]);
 }
 
 test "MSR forces the upper mode bit and System SPSR accesses mirror CPSR" {
