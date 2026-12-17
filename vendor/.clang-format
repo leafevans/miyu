@@ -1,0 +1,5 @@
+---
+# Vendored sources are owned by their upstream projects. Disable formatting for
+# every file under vendor/, including editors that format an explicit buffer
+# (where .clang-format-ignore is not consulted).
+DisableFormat: true

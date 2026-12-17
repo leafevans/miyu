@@ -1,4 +1,6 @@
-# Vendored and generated trees are formatted by their own projects.
+# Only directory-recursive clang-format scans consult this file; formatting an
+# explicit buffer (editors/Zed/clangd) does not check it. vendor/.clang-format
+# sets DisableFormat for every file under vendor/ for all consumers.
 vendor/
 zig-out/
 .zig-cache/

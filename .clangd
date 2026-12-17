@@ -1,0 +1,10 @@
+---
+# Editor diagnostics for the C ABI header and C smoke test (Zed uses clangd).
+# clangd's generic fallback runs from each file's directory, so include both the
+# workspace-root and parent-relative include paths.
+CompileFlags:
+  Add:
+    - -xc
+    - -std=c11
+    - -Iinclude
+    - -I../include
