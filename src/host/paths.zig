@@ -1,27 +1,35 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Portable host directories for Miyu config, data and cache files. Per-directory
-//! order: `MIYU_CONFIG_DIR`/`MIYU_DATA_DIR`/`MIYU_CACHE_DIR` (relative paths OK,
-//! resolved against cwd) > `MIYU_HOME` + `config`/`data`/`cache` children >
-//! platform defaults (APPDATA/LOCALAPPDATA on Windows, Application Support/Caches
-//! on macOS, XDG/HOME elsewhere). No home variables at all → `./.miyu/<kind>`.
+//! Portable host directories for Miyu config, data and cache files.
+//!
+//! Per-directory order: `MIYU_CONFIG_DIR`/`MIYU_DATA_DIR`/`MIYU_CACHE_DIR`
+//! (relative paths are allowed and resolved against the process cwd) >
+//! `MIYU_HOME` + `config`/`data`/`cache` children > platform defaults
+//! (APPDATA/LOCALAPPDATA on Windows, Application Support/Caches on macOS,
+//! XDG_CONFIG_HOME/XDG_DATA_HOME/XDG_CACHE_HOME or HOME elsewhere). With no
+//! home variables at all the fallback is `./.miyu/<kind>`. Whitespace-only
+//! variables count as unset.
 const std = @import("std");
 const builtin = @import("builtin");
 
-/// Well-known filename looked up in the config directory by the CLI when
-/// `--config` is absent.
-pub const config_file_name = "miyu.ini";
-
-/// Owned directory set; free with `deinit`.
+/// Owned directory set returned by `resolve`/`resolveFor`; free with `deinit`.
 pub const Paths = struct {
+    /// Basename looked up in `config_dir` by the CLI when `--config` is absent.
     pub const config_file_name = "miyu.ini";
 
     allocator: std.mem.Allocator,
+    /// Owned directory for `miyu.ini` and other user configuration.
     config_dir: []u8,
+    /// Owned directory for saves, firmware and other user data.
     data_dir: []u8,
+    /// Owned directory for caches that may be recreated.
     cache_dir: []u8,
 
+    /// Host conventions used to choose default directories when environment
+    /// overrides are absent.
     pub const Platform = enum { windows, macos, linux };
 
+    /// Frees the three owned directory strings and leaves the value undefined;
+    /// call it once per resolved set.
     pub fn deinit(self: *Paths) void {
         self.allocator.free(self.config_dir);
         self.allocator.free(self.data_dir);
@@ -35,6 +43,8 @@ pub const Paths = struct {
     }
 
     /// Deterministic resolver for tests and cross-platform embedders.
+    /// Environment variables are read through `env.get`, and every returned
+    /// directory is owned by `allocator`.
     pub fn resolveFor(allocator: std.mem.Allocator, env: anytype, platform: Platform) !Paths {
         const config_dir = if (nonEmpty(env, "MIYU_CONFIG_DIR")) |dir|
             try allocator.dupe(u8, dir)
@@ -59,7 +69,16 @@ fn currentPlatform() Paths.Platform {
     return if (builtin.os.tag == .windows) .windows else if (builtin.os.tag == .macos) .macos else .linux;
 }
 
-const Kind = enum { config, data, cache };
+/// Which of the three well-known directories is being resolved.
+const DirectoryKind = enum { config, data, cache };
+
+fn directoryName(kind: DirectoryKind) []const u8 {
+    return switch (kind) {
+        .config => "config",
+        .data => "data",
+        .cache => "cache",
+    };
+}
 
 fn nonEmpty(env: anytype, key: []const u8) ?[]const u8 {
     const value = env.get(key) orelse return null;
@@ -67,35 +86,27 @@ fn nonEmpty(env: anytype, key: []const u8) ?[]const u8 {
     return if (trimmed.len == 0) null else trimmed;
 }
 
-fn join(allocator: std.mem.Allocator, parts: []const []const u8) ![]u8 {
-    return std.fs.path.join(allocator, parts);
-}
-
-fn defaultDir(allocator: std.mem.Allocator, env: anytype, platform: Paths.Platform, kind: Kind) ![]u8 {
+fn defaultDir(allocator: std.mem.Allocator, env: anytype, platform: Paths.Platform, kind: DirectoryKind) ![]u8 {
     // A single portable root keeps config/data/cache together next to a device
     // or USB stick while retaining the three well-known subdirectories.
     if (nonEmpty(env, "MIYU_HOME")) |root| {
-        return join(allocator, &.{ root, switch (kind) {
-            .config => "config",
-            .data => "data",
-            .cache => "cache",
-        } });
+        return std.fs.path.join(allocator, &.{ root, directoryName(kind) });
     }
     switch (platform) {
         .windows => {
             const home = nonEmpty(env, "USERPROFILE") orelse nonEmpty(env, "HOME");
             if (kind == .cache) {
-                if (nonEmpty(env, "LOCALAPPDATA")) |local| return join(allocator, &.{ local, "miyu", "cache" });
+                if (nonEmpty(env, "LOCALAPPDATA")) |local| return std.fs.path.join(allocator, &.{ local, "miyu", "cache" });
             } else if (nonEmpty(env, "APPDATA")) |roaming| {
-                return join(allocator, &.{ roaming, "miyu" });
+                return std.fs.path.join(allocator, &.{ roaming, "miyu" });
             }
-            if (home) |h| return join(allocator, &.{ h, ".miyu", kindName(kind) });
+            if (home) |h| return std.fs.path.join(allocator, &.{ h, ".miyu", directoryName(kind) });
         },
         .macos => {
             if (nonEmpty(env, "HOME") orelse nonEmpty(env, "USERPROFILE")) |home| {
                 return switch (kind) {
-                    .config, .data => join(allocator, &.{ home, "Library", "Application Support", "miyu" }),
-                    .cache => join(allocator, &.{ home, "Library", "Caches", "miyu" }),
+                    .config, .data => std.fs.path.join(allocator, &.{ home, "Library", "Application Support", "miyu" }),
+                    .cache => std.fs.path.join(allocator, &.{ home, "Library", "Caches", "miyu" }),
                 };
             }
         },
@@ -106,9 +117,9 @@ fn defaultDir(allocator: std.mem.Allocator, env: anytype, platform: Paths.Platfo
                 .data => "XDG_DATA_HOME",
                 .cache => "XDG_CACHE_HOME",
             };
-            if (nonEmpty(env, xdg_key)) |base| return join(allocator, &.{ base, "miyu" });
+            if (nonEmpty(env, xdg_key)) |base| return std.fs.path.join(allocator, &.{ base, "miyu" });
             if (home) |h| {
-                return join(allocator, &.{ h, switch (kind) {
+                return std.fs.path.join(allocator, &.{ h, switch (kind) {
                     .config => ".config",
                     .data => ".local/share",
                     .cache => ".cache",
@@ -116,15 +127,7 @@ fn defaultDir(allocator: std.mem.Allocator, env: anytype, platform: Paths.Platfo
             }
         },
     }
-    return join(allocator, &.{ ".miyu", kindName(kind) });
-}
-
-fn kindName(kind: Kind) []const u8 {
-    return switch (kind) {
-        .config => "config",
-        .data => "data",
-        .cache => "cache",
-    };
+    return std.fs.path.join(allocator, &.{ ".miyu", directoryName(kind) });
 }
 
 const FakeEnv = struct {
@@ -195,7 +198,8 @@ test "paths honor portable root and per-directory overrides" {
     var fallback = try Paths.resolveFor(a, &bare, .linux);
     defer fallback.deinit();
     try expectPaths(&fallback, ".miyu/config", ".miyu/data", ".miyu/cache");
-    // Empty overrides are ignored rather than yielding empty paths.
+
+    // Empty or whitespace-only overrides are ignored rather than yielding empty paths.
     const blanks: FakeEnv = .{ .entries = &.{ .{ "MIYU_HOME", "   " }, .{ "MIYU_CONFIG_DIR", "" } } };
     var blank_paths = try Paths.resolveFor(a, &blanks, .windows);
     defer blank_paths.deinit();
