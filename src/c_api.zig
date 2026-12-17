@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Versioned C ABI, phase 1: opaque handle lifecycle, ROM/model/mapper load,
-//! frame stepping, frame pixels, keys and PCM audio. Keep numeric constants and
-//! signatures in sync with include/miyu.h; bump the ABI version on incompatible
-//! changes. Handles are single-threaded (one caller at a time), own the loaded
-//! ROM copy and expose borrowed frame pixels valid until the next core mutation.
+//! Versioned C ABI (phase 1 + additive phase 2): opaque handle lifecycle,
+//! ROM/BIOS loading, frame stepping, pixels, keys, PCM audio, saves, battery
+//! images, v37 snapshots, RTC controls. Keep constants/signatures in sync with
+//! include/miyu.h and bump the ABI version on incompatible changes. Handles are
+//! single-threaded, own ROM/BIOS copies, and lend frame pixels until the next
+//! core mutation.
 const std = @import("std");
 const Core = @import("core.zig").Core;
 const Model = @import("core.zig").Model;
 const MapperKind = @import("cartridge/unlicensed.zig").Kind;
+const SaveKind = @import("gba/save.zig").Kind;
 const version = @import("version.zig").string;
 
 const allocator = std.heap.page_allocator;
@@ -25,10 +27,34 @@ const STATUS_NOT_LOADED: c_int = 6;
 const STATUS_BUFFER_TOO_SMALL: c_int = 7;
 const STATUS_INVALID_SAMPLE_RATE: c_int = 8;
 const STATUS_EMULATION: c_int = 9;
+const STATUS_INVALID_BIOS: c_int = 10;
+const STATUS_RTC_UNAVAILABLE: c_int = 11;
+const STATUS_INVALID_RTC_TIME: c_int = 12;
+const STATUS_INVALID_RTC_OFFSET: c_int = 13;
+const STATUS_INVALID_SAVE_SIZE: c_int = 14;
+const STATUS_INVALID_SAVE_KIND: c_int = 15;
+const STATUS_SAVE_OVERRIDE: c_int = 16;
+const STATUS_INVALID_SAVE_DATA: c_int = 17;
+const STATUS_INVALID_STATE: c_int = 18;
+
+/// Forwards a C host-clock callback via Core's `HostClock` context pointer.
+/// Stored in Handle (stable address) so copies of HostClock keep a valid context.
+const RtcBridge = struct {
+    callback: ?*const fn (?*anyopaque) callconv(.c) i64 = null,
+    context: ?*anyopaque = null,
+};
+
+fn rtcHostTrampoline(context: ?*anyopaque) i64 {
+    const bridge: *const RtcBridge = @ptrCast(@alignCast(context.?));
+    const callback = bridge.callback orelse return 0;
+    return callback(bridge.context);
+}
 
 const Handle = struct {
     core: ?*Core = null,
     rom: ?[]u8 = null,
+    firmware: ?[]u8 = null,
+    rtc_bridge: RtcBridge = .{},
     last_error: [192]u8 = @splat(0),
     last_error_len: usize = 0,
 
@@ -55,6 +81,47 @@ const Handle = struct {
         return self.core;
     }
 };
+
+fn replaceCore(h: *Handle, next: *Core, rom: []u8, firmware: ?[]u8) void {
+    if (h.core) |old| allocator.destroy(old);
+    if (h.rom) |old_rom| allocator.free(old_rom);
+    if (h.firmware) |old_fw| allocator.free(old_fw);
+    h.core = next;
+    h.rom = rom;
+    h.firmware = firmware;
+}
+
+/// Re-applies a host RTC clock after loading a new cart (if configured). Carts
+/// without an RTC interface ignore it; the bridge stays installed for later loads.
+fn applyHostClock(h: *Handle) void {
+    if (h.rtc_bridge.callback == null) return;
+    const c = h.core orelse return;
+    const clock: Core.RtcHostClock = .{ .context = &h.rtc_bridge, .now = &rtcHostTrampoline };
+    c.setRtcHostClock(clock) catch {};
+}
+
+fn mapSaveKind(value: c_int) ?SaveKind {
+    return switch (value) {
+        0 => .auto,
+        1 => .none,
+        2 => .sram,
+        3 => .sram64,
+        4 => .flash64,
+        5 => .flash128,
+        6 => .eeprom512,
+        7 => .eeprom8k,
+        else => null,
+    };
+}
+
+fn rtcStatus(err: anyerror) c_int {
+    return switch (err) {
+        error.RtcUnavailable => STATUS_RTC_UNAVAILABLE,
+        error.InvalidRtcTime => STATUS_INVALID_RTC_TIME,
+        error.InvalidRtcOffset => STATUS_INVALID_RTC_OFFSET,
+        else => STATUS_EMULATION,
+    };
+}
 
 fn mapModel(value: c_int) ?Model {
     return switch (value) {
@@ -121,6 +188,15 @@ export fn miyu_status_string(status: c_int) callconv(.c) [*:0]const u8 {
         STATUS_BUFFER_TOO_SMALL => "buffer too small",
         STATUS_INVALID_SAMPLE_RATE => "invalid sample rate",
         STATUS_EMULATION => "emulation error",
+        STATUS_INVALID_BIOS => "invalid BIOS",
+        STATUS_RTC_UNAVAILABLE => "RTC unavailable",
+        STATUS_INVALID_RTC_TIME => "invalid RTC time",
+        STATUS_INVALID_RTC_OFFSET => "invalid RTC offset",
+        STATUS_INVALID_SAVE_SIZE => "invalid save size",
+        STATUS_INVALID_SAVE_KIND => "invalid save kind",
+        STATUS_SAVE_OVERRIDE => "save kind cannot change now",
+        STATUS_INVALID_SAVE_DATA => "invalid save data",
+        STATUS_INVALID_STATE => "invalid state",
         else => "unknown status",
     };
 }
@@ -140,6 +216,10 @@ export fn miyu_destroy(core: ?*Handle) callconv(.c) void {
     if (h.rom) |rom| {
         allocator.free(rom);
         h.rom = null;
+    }
+    if (h.firmware) |fw| {
+        allocator.free(fw);
+        h.firmware = null;
     }
     allocator.destroy(h);
 }
@@ -161,10 +241,43 @@ export fn miyu_load_rom(core: ?*Handle, rom_ptr: ?[*]const u8, rom_len: usize, m
         allocator.free(rom);
         return h.fail(loadStatus(err), "load ROM failed: {s}", .{@errorName(err)});
     };
-    if (h.core) |old| allocator.destroy(old);
-    if (h.rom) |old_rom| allocator.free(old_rom);
-    h.core = next;
-    h.rom = rom;
+    replaceCore(h, next, rom, null);
+    applyHostClock(h);
+    return STATUS_OK;
+}
+
+export fn miyu_boot_rom(core: ?*Handle, rom_ptr: ?[*]const u8, rom_len: usize, fw_ptr: ?[*]const u8, fw_len: usize, model_raw: c_int, mapper_raw: c_int) callconv(.c) c_int {
+    const h = core orelse return STATUS_INVALID_ARGUMENT;
+    h.clearError();
+    const rp = rom_ptr orelse return h.fail(STATUS_INVALID_ARGUMENT, "ROM pointer is null", .{});
+    if (rom_len == 0) return h.fail(STATUS_INVALID_ARGUMENT, "ROM is empty", .{});
+    const fp = fw_ptr orelse return h.fail(STATUS_INVALID_BIOS, "firmware pointer is null", .{});
+    if (fw_len == 0) return h.fail(STATUS_INVALID_BIOS, "firmware is empty", .{});
+    const model = mapModel(model_raw) orelse return h.fail(STATUS_INVALID_MODEL, "invalid model id {d}", .{model_raw});
+    const mapper: ?MapperKind = if (mapper_raw == 0) null else mapMapper(mapper_raw) orelse return h.fail(STATUS_INVALID_MAPPER, "invalid mapper id {d}", .{mapper_raw});
+    const rom = allocator.dupe(u8, rp[0..rom_len]) catch return h.fail(STATUS_OUT_OF_MEMORY, "out of memory copying ROM", .{});
+    const firmware = allocator.dupe(u8, fp[0..fw_len]) catch {
+        allocator.free(rom);
+        return h.fail(STATUS_OUT_OF_MEMORY, "out of memory copying firmware", .{});
+    };
+    const next = allocator.create(Core) catch {
+        allocator.free(rom);
+        allocator.free(firmware);
+        return h.fail(STATUS_OUT_OF_MEMORY, "out of memory allocating core", .{});
+    };
+    next.bootIntoWithMbc(model, rom, firmware, mapper, null) catch |err| {
+        allocator.destroy(next);
+        allocator.free(rom);
+        allocator.free(firmware);
+        const status: c_int = switch (err) {
+            error.InvalidMapper => STATUS_INVALID_MAPPER,
+            error.InvalidBiosSize => STATUS_INVALID_BIOS,
+            else => STATUS_INVALID_ROM,
+        };
+        return h.fail(status, "boot ROM failed: {s}", .{@errorName(err)});
+    };
+    replaceCore(h, next, rom, firmware);
+    applyHostClock(h);
     return STATUS_OK;
 }
 
@@ -256,6 +369,143 @@ export fn miyu_drain_audio(core: ?*Handle, out: ?[*]i16, frames: usize) callconv
     return c.drainAudio(slice);
 }
 
+export fn miyu_set_save_kind(core: ?*Handle, kind_raw: c_int) callconv(.c) c_int {
+    const h = core orelse return STATUS_INVALID_ARGUMENT;
+    h.clearError();
+    const kind = mapSaveKind(kind_raw) orelse return h.fail(STATUS_INVALID_SAVE_KIND, "invalid save kind id {d}", .{kind_raw});
+    const c = h.requireCore() orelse return h.fail(STATUS_NOT_LOADED, "no ROM loaded", .{});
+    c.setSaveKind(kind) catch |err| switch (err) {
+        error.InvalidSaveOverride => return h.fail(STATUS_SAVE_OVERRIDE, "save kind cannot change after stepping or for GB", .{}),
+    };
+    return STATUS_OK;
+}
+
+export fn miyu_battery_size(core: ?*const Handle) callconv(.c) usize {
+    const h = core orelse return 0;
+    const c = h.core orelse return 0;
+    return c.batterySize();
+}
+
+export fn miyu_save_size(core: ?*const Handle) callconv(.c) usize {
+    const h = core orelse return 0;
+    const c = h.core orelse return 0;
+    return c.saveSize();
+}
+
+export fn miyu_read_battery(core: ?*Handle, out: ?[*]u8, out_len: usize) callconv(.c) c_int {
+    const h = core orelse return STATUS_INVALID_ARGUMENT;
+    h.clearError();
+    const c = h.requireCore() orelse return h.fail(STATUS_NOT_LOADED, "no ROM loaded", .{});
+    const ptr = out orelse return h.fail(STATUS_INVALID_ARGUMENT, "battery buffer is null", .{});
+    const need = c.batterySize();
+    if (out_len != need) return h.fail(STATUS_INVALID_SAVE_SIZE, "battery buffer needs {d} bytes", .{need});
+    c.readBattery(ptr[0..need]) catch |err| return h.fail(STATUS_INVALID_SAVE_SIZE, "read battery failed: {s}", .{@errorName(err)});
+    return STATUS_OK;
+}
+
+export fn miyu_write_battery(core: ?*Handle, data: ?[*]const u8, data_len: usize) callconv(.c) c_int {
+    const h = core orelse return STATUS_INVALID_ARGUMENT;
+    h.clearError();
+    const c = h.requireCore() orelse return h.fail(STATUS_NOT_LOADED, "no ROM loaded", .{});
+    const ptr = data orelse return h.fail(STATUS_INVALID_ARGUMENT, "battery data is null", .{});
+    const need = c.batterySize();
+    if (data_len != need) return h.fail(STATUS_INVALID_SAVE_SIZE, "battery data needs {d} bytes", .{need});
+    c.writeBattery(ptr[0..need]) catch |err| return h.fail(STATUS_INVALID_SAVE_SIZE, "write battery failed: {s}", .{@errorName(err)});
+    return STATUS_OK;
+}
+
+export fn miyu_write_save(core: ?*Handle, out: ?[*]u8, out_len: usize, unix_seconds: i64) callconv(.c) c_int {
+    const h = core orelse return STATUS_INVALID_ARGUMENT;
+    h.clearError();
+    const c = h.requireCore() orelse return h.fail(STATUS_NOT_LOADED, "no ROM loaded", .{});
+    const ptr = out orelse return h.fail(STATUS_INVALID_ARGUMENT, "save buffer is null", .{});
+    const need = c.saveSize();
+    if (out_len != need) return h.fail(STATUS_INVALID_SAVE_SIZE, "save buffer needs {d} bytes", .{need});
+    c.writeSave(ptr[0..need], unix_seconds) catch |err| {
+        if (err == error.InvalidSaveSize) return h.fail(STATUS_INVALID_SAVE_SIZE, "save buffer needs {d} bytes", .{need});
+        return h.fail(STATUS_INVALID_SAVE_DATA, "write save failed: {s}", .{@errorName(err)});
+    };
+    return STATUS_OK;
+}
+
+export fn miyu_load_save(core: ?*Handle, data: ?[*]const u8, data_len: usize, unix_seconds: i64) callconv(.c) c_int {
+    const h = core orelse return STATUS_INVALID_ARGUMENT;
+    h.clearError();
+    const c = h.requireCore() orelse return h.fail(STATUS_NOT_LOADED, "no ROM loaded", .{});
+    const ptr = data orelse return h.fail(STATUS_INVALID_ARGUMENT, "save data is null", .{});
+    if (data_len == 0) return h.fail(STATUS_INVALID_SAVE_SIZE, "save data is empty", .{});
+    c.loadSave(ptr[0..data_len], unix_seconds) catch |err| {
+        if (err == error.OutOfMemory) return h.fail(STATUS_OUT_OF_MEMORY, "load save failed: {s}", .{@errorName(err)});
+        if (err == error.InvalidSaveSize) return h.fail(STATUS_INVALID_SAVE_SIZE, "load save failed: {s}", .{@errorName(err)});
+        return h.fail(STATUS_INVALID_SAVE_DATA, "load save failed: {s}", .{@errorName(err)});
+    };
+    return STATUS_OK;
+}
+
+export fn miyu_save_state(core: ?*Handle, out: ?[*]u8, out_capacity: usize, out_len: ?*usize) callconv(.c) c_int {
+    const h = core orelse return STATUS_INVALID_ARGUMENT;
+    h.clearError();
+    const len_ptr = out_len orelse return h.fail(STATUS_INVALID_ARGUMENT, "out_len is null", .{});
+    const c = h.requireCore() orelse return h.fail(STATUS_NOT_LOADED, "no ROM loaded", .{});
+    const state = c.saveState(allocator) catch |err| {
+        if (err == error.OutOfMemory) return h.fail(STATUS_OUT_OF_MEMORY, "save state failed: {s}", .{@errorName(err)});
+        return h.fail(STATUS_EMULATION, "save state failed: {s}", .{@errorName(err)});
+    };
+    defer allocator.free(state);
+    len_ptr.* = state.len;
+    if (out == null or out_capacity < state.len) return h.fail(STATUS_BUFFER_TOO_SMALL, "state buffer needs {d} bytes", .{state.len});
+    @memcpy(out.?[0..state.len], state);
+    return STATUS_OK;
+}
+
+export fn miyu_load_state(core: ?*Handle, data: ?[*]const u8, data_len: usize) callconv(.c) c_int {
+    const h = core orelse return STATUS_INVALID_ARGUMENT;
+    h.clearError();
+    const c = h.requireCore() orelse return h.fail(STATUS_NOT_LOADED, "no ROM loaded", .{});
+    const ptr = data orelse return h.fail(STATUS_INVALID_ARGUMENT, "state data is null", .{});
+    if (data_len == 0) return h.fail(STATUS_INVALID_STATE, "state data is empty", .{});
+    c.loadState(allocator, ptr[0..data_len]) catch |err| {
+        if (err == error.OutOfMemory) return h.fail(STATUS_OUT_OF_MEMORY, "load state failed: {s}", .{@errorName(err)});
+        return h.fail(STATUS_INVALID_STATE, "load state failed: {s}", .{@errorName(err)});
+    };
+    return STATUS_OK;
+}
+
+export fn miyu_set_rtc_time(core: ?*Handle, unix_seconds: i64) callconv(.c) c_int {
+    const h = core orelse return STATUS_INVALID_ARGUMENT;
+    h.clearError();
+    const c = h.requireCore() orelse return h.fail(STATUS_NOT_LOADED, "no ROM loaded", .{});
+    c.setRtcTime(unix_seconds) catch |err| return h.fail(rtcStatus(err), "set RTC time failed: {s}", .{@errorName(err)});
+    return STATUS_OK;
+}
+
+export fn miyu_set_rtc_utc_offset_minutes(core: ?*Handle, minutes: i32) callconv(.c) c_int {
+    const h = core orelse return STATUS_INVALID_ARGUMENT;
+    h.clearError();
+    const c = h.requireCore() orelse return h.fail(STATUS_NOT_LOADED, "no ROM loaded", .{});
+    c.setRtcUtcOffsetMinutes(minutes) catch |err| return h.fail(rtcStatus(err), "set RTC offset failed: {s}", .{@errorName(err)});
+    return STATUS_OK;
+}
+
+export fn miyu_set_rtc_host_clock(core: ?*Handle, clock: ?*const fn (?*anyopaque) callconv(.c) i64, context: ?*anyopaque) callconv(.c) c_int {
+    const h = core orelse return STATUS_INVALID_ARGUMENT;
+    h.clearError();
+    const c = h.requireCore() orelse return h.fail(STATUS_NOT_LOADED, "no ROM loaded", .{});
+    if (clock) |callback| {
+        const previous = h.rtc_bridge;
+        h.rtc_bridge = .{ .callback = callback, .context = context };
+        const host: Core.RtcHostClock = .{ .context = &h.rtc_bridge, .now = &rtcHostTrampoline };
+        c.setRtcHostClock(host) catch |err| {
+            h.rtc_bridge = previous;
+            return h.fail(rtcStatus(err), "set RTC host clock failed: {s}", .{@errorName(err)});
+        };
+    } else {
+        c.setRtcHostClock(null) catch |err| return h.fail(rtcStatus(err), "clear RTC host clock failed: {s}", .{@errorName(err)});
+        h.rtc_bridge = .{};
+    }
+    return STATUS_OK;
+}
+
 export fn miyu_last_error(core: ?*const Handle) callconv(.c) [*:0]const u8 {
     const h = core orelse return "";
     if (h.last_error_len == 0) return "";
@@ -275,6 +525,30 @@ fn testRom() [0x8000]u8 {
     return rom;
 }
 
+fn testBatteryRom() [0x8000]u8 {
+    var rom = testRom();
+    rom[0x147] = 0x03; // MBC1 + RAM + battery
+    rom[0x149] = 0x02; // 8 KiB RAM
+    return rom;
+}
+
+fn testMbc3Rom() [0x8000]u8 {
+    var rom = testRom();
+    rom[0x147] = 0x10; // MBC3 + timer + RAM + battery
+    rom[0x149] = 0x02;
+    return rom;
+}
+
+fn testGbaRtcRom() [0x200]u8 {
+    var rom: [0x200]u8 = @splat(0);
+    @memcpy(rom[0x100..0x108], "SIIRTC_V");
+    rom[0] = 0xfe; // B self (ARM branch)
+    rom[1] = 0xff;
+    rom[2] = 0xff;
+    rom[3] = 0xea;
+    return rom;
+}
+
 test "C ABI versions and enum mappings are in range" {
     try testing.expectEqual(abi_version, miyu_abi_version());
     try testing.expectEqualStrings(version, std.mem.span(miyu_version_string()));
@@ -289,6 +563,13 @@ test "C ABI versions and enum mappings are in range" {
         try testing.expect(mapMapper(@intCast(value)) != null);
     }
     try testing.expect(mapMapper(0) == null and mapMapper(13) == null);
+    inline for (0..8) |value| {
+        try testing.expect(mapSaveKind(@intCast(value)) != null);
+    }
+    try testing.expect(mapSaveKind(-1) == null and mapSaveKind(8) == null);
+    try testing.expectEqualStrings("invalid BIOS", std.mem.span(miyu_status_string(STATUS_INVALID_BIOS)));
+    try testing.expectEqualStrings("RTC unavailable", std.mem.span(miyu_status_string(STATUS_RTC_UNAVAILABLE)));
+    try testing.expectEqualStrings("invalid state", std.mem.span(miyu_status_string(STATUS_INVALID_STATE)));
 }
 
 test "C ABI lifecycle, frames, input and audio" {
@@ -346,4 +627,149 @@ test "C ABI lifecycle, frames, input and audio" {
     try testing.expectEqual(@as(c_int, STATUS_OK), miyu_run_frame(h));
     try testing.expectEqual(@as(usize, 0), std.mem.len(miyu_last_error(h)));
     miyu_destroy(null);
+}
+
+test "C ABI BIOS boot, save kinds and battery images" {
+    const h = miyu_create() orelse return error.OutOfMemory;
+    defer miyu_destroy(h);
+    var battery_rom = testBatteryRom();
+    var bios: [256]u8 = @splat(0);
+    try testing.expectEqual(@as(usize, 0), miyu_battery_size(h));
+    try testing.expectEqual(@as(usize, 0), miyu_save_size(h));
+    try testing.expectEqual(@as(c_int, STATUS_NOT_LOADED), miyu_set_rtc_time(h, 946684800));
+    try testing.expectEqual(@as(c_int, STATUS_NOT_LOADED), miyu_set_save_kind(h, 2));
+
+    // Boot from a custom 256-byte GB firmware; reset keeps using it.
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_boot_rom(h, &battery_rom, battery_rom.len, &bios, bios.len, 1, 0));
+    try testing.expectEqual(@as(u32, 160), miyu_frame_width(h));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_run_frame(h));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_reset(h, 0));
+    // Invalid BIOS length fails without disturbing the loaded machine.
+    try testing.expectEqual(@as(c_int, STATUS_INVALID_BIOS), miyu_boot_rom(h, &battery_rom, battery_rom.len, &bios, 10, 1, 0));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_run_frame(h));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_load_rom(h, &battery_rom, battery_rom.len, 1, 0));
+
+    try testing.expectEqual(@as(usize, 8192), miyu_battery_size(h));
+    try testing.expectEqual(@as(usize, 8192), miyu_save_size(h));
+    try testing.expectEqual(@as(c_int, STATUS_SAVE_OVERRIDE), miyu_set_save_kind(h, 2));
+    try testing.expectEqual(@as(c_int, STATUS_INVALID_SAVE_KIND), miyu_set_save_kind(h, 99));
+
+    var battery: [8192]u8 = undefined;
+    for (&battery, 0..) |*b, i| b.* = @truncate(i * 13 + 7);
+    var readback: [8192]u8 = undefined;
+    try testing.expectEqual(@as(c_int, STATUS_INVALID_ARGUMENT), miyu_write_battery(h, null, battery.len));
+    try testing.expectEqual(@as(c_int, STATUS_INVALID_ARGUMENT), miyu_read_battery(h, null, readback.len));
+    try testing.expectEqual(@as(c_int, STATUS_INVALID_SAVE_SIZE), miyu_write_battery(h, &battery, battery.len - 1));
+    try testing.expectEqual(@as(c_int, STATUS_INVALID_SAVE_SIZE), miyu_read_battery(h, &readback, readback.len - 1));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_write_battery(h, &battery, battery.len));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_read_battery(h, &readback, readback.len));
+    try testing.expectEqualSlices(u8, &battery, &readback);
+
+    var image: [8192]u8 = undefined;
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_write_save(h, &image, image.len, 1000));
+    try testing.expectEqualSlices(u8, &battery, &image);
+    var zero: [8192]u8 = @splat(0);
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_write_battery(h, &zero, zero.len));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_read_battery(h, &readback, readback.len));
+    try testing.expectEqualSlices(u8, &zero, &readback);
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_load_save(h, &image, image.len, 1001));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_read_battery(h, &readback, readback.len));
+    try testing.expectEqualSlices(u8, &battery, &readback);
+    try testing.expectEqual(@as(c_int, STATUS_INVALID_SAVE_SIZE), miyu_load_save(h, &image, image.len - 1, 1001));
+
+    // GBA save-kind override before stepping; late calls fail with SAVE_OVERRIDE.
+    var gba = testGbaRtcRom();
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_load_rom(h, &gba, gba.len, 6, 0));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_set_save_kind(h, 5));
+    try testing.expectEqual(@as(usize, 131072), miyu_battery_size(h));
+    try testing.expectEqual(@as(usize, 131088), miyu_save_size(h));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_run_frame(h));
+    try testing.expectEqual(@as(c_int, STATUS_SAVE_OVERRIDE), miyu_set_save_kind(h, 2));
+
+    // MBC3 RTC battery trailer size; time/offset APIs are GBA-only.
+    var mbc3 = testMbc3Rom();
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_load_rom(h, &mbc3, mbc3.len, 1, 0));
+    try testing.expectEqual(@as(usize, 8192), miyu_battery_size(h));
+    try testing.expectEqual(@as(usize, 8240), miyu_save_size(h));
+    try testing.expectEqual(@as(c_int, STATUS_RTC_UNAVAILABLE), miyu_set_rtc_time(h, 946684800));
+    try testing.expectEqual(@as(c_int, STATUS_RTC_UNAVAILABLE), miyu_set_rtc_utc_offset_minutes(h, 60));
+}
+
+test "C ABI snapshots and RTC controls" {
+    const h = miyu_create() orelse return error.OutOfMemory;
+    defer miyu_destroy(h);
+    var rom = testBatteryRom();
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_load_rom(h, &rom, rom.len, 1, 0));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_run_frame(h));
+    const rgb_size = 160 * 144 * 3;
+    const rgb_before = try testing.allocator.alloc(u8, rgb_size);
+    defer testing.allocator.free(rgb_before);
+    const rgb_after = try testing.allocator.alloc(u8, rgb_size);
+    defer testing.allocator.free(rgb_after);
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_frame_rgb24(h, rgb_before.ptr, rgb_before.len));
+
+    var needed: usize = 0;
+    try testing.expectEqual(@as(c_int, STATUS_INVALID_ARGUMENT), miyu_save_state(h, null, 0, null));
+    try testing.expectEqual(@as(c_int, STATUS_BUFFER_TOO_SMALL), miyu_save_state(h, null, 0, &needed));
+    try testing.expect(needed > 0);
+    const state = try testing.allocator.alloc(u8, needed);
+    defer testing.allocator.free(state);
+    var written: usize = 0;
+    var small: [8]u8 = undefined;
+    try testing.expectEqual(@as(c_int, STATUS_BUFFER_TOO_SMALL), miyu_save_state(h, &small, small.len, &written));
+    try testing.expectEqual(needed, written);
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_save_state(h, state.ptr, state.len, &written));
+    try testing.expectEqual(needed, written);
+
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_run_frame(h));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_run_frame(h));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_load_state(h, state.ptr, state.len));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_frame_rgb24(h, rgb_after.ptr, rgb_after.len));
+    try testing.expectEqualSlices(u8, rgb_before, rgb_after);
+
+    // A damaged snapshot is rejected and leaves the current machine runnable.
+    const bad = try testing.allocator.dupe(u8, state);
+    defer testing.allocator.free(bad);
+    bad[0] ^= 1;
+    try testing.expectEqual(@as(c_int, STATUS_INVALID_STATE), miyu_load_state(h, bad.ptr, bad.len));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_run_frame(h));
+    try testing.expectEqual(@as(c_int, STATUS_INVALID_ARGUMENT), miyu_load_state(h, null, 0));
+    try testing.expectEqual(@as(c_int, STATUS_INVALID_STATE), miyu_load_state(h, state.ptr, 0));
+
+    const Host = struct {
+        var calls: u32 = 0;
+        fn read(_: ?*anyopaque) callconv(.c) i64 {
+            calls += 1;
+            return 946684800;
+        }
+    };
+
+    // MBC3 RTC: host clock source is accepted; GBA-only time/offset remain unavailable.
+    var mbc3 = testMbc3Rom();
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_load_rom(h, &mbc3, mbc3.len, 1, 0));
+    Host.calls = 0;
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_set_rtc_host_clock(h, &Host.read, null));
+    try testing.expect(Host.calls >= 1);
+    var rtc_save: [8240]u8 = undefined;
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_write_save(h, &rtc_save, rtc_save.len, 946684870));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_set_rtc_host_clock(h, null, null));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_load_save(h, &rtc_save, rtc_save.len, 946684870));
+
+    // GBA SIIRTC: time/offset validation and host clock callback.
+    var gba = testGbaRtcRom();
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_load_rom(h, &gba, gba.len, 6, 0));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_set_rtc_time(h, 946684800));
+    try testing.expectEqual(@as(c_int, STATUS_INVALID_RTC_TIME), miyu_set_rtc_time(h, 0));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_set_rtc_utc_offset_minutes(h, 60));
+    try testing.expectEqual(@as(c_int, STATUS_INVALID_RTC_OFFSET), miyu_set_rtc_utc_offset_minutes(h, 900));
+    Host.calls = 0;
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_set_rtc_host_clock(h, &Host.read, null));
+    try testing.expect(Host.calls >= 1);
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_set_rtc_host_clock(h, null, null));
+
+    // Plain GB carts have no RTC interface.
+    var plain = testRom();
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_load_rom(h, &plain, plain.len, 1, 0));
+    try testing.expectEqual(@as(c_int, STATUS_RTC_UNAVAILABLE), miyu_set_rtc_time(h, 946684800));
+    try testing.expectEqual(@as(c_int, STATUS_RTC_UNAVAILABLE), miyu_set_rtc_host_clock(h, &Host.read, null));
 }

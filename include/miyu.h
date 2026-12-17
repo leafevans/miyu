@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 /*
- * Miyu C ABI, version 1 (phase 1: lifecycle, ROM loading, frames, input, audio).
+ * Miyu C ABI, version 1 (lifecycle, ROM/BIOS loading, frames, input, audio, saves,
+ * snapshots and RTC).
  *
  * Build with `zig build`: installs include/miyu.h, the shared library `miyu` and the
  * static library `miyu_static` (on Windows `miyu.dll` + `miyu.lib`, `miyu_static.lib`).
@@ -41,7 +42,16 @@ typedef enum miyu_status {
     MIYU_ERROR_NOT_LOADED = 6,
     MIYU_ERROR_BUFFER_TOO_SMALL = 7,
     MIYU_ERROR_INVALID_SAMPLE_RATE = 8,
-    MIYU_ERROR_EMULATION = 9
+    MIYU_ERROR_EMULATION = 9,
+    MIYU_ERROR_INVALID_BIOS = 10,
+    MIYU_ERROR_RTC_UNAVAILABLE = 11,
+    MIYU_ERROR_INVALID_RTC_TIME = 12,
+    MIYU_ERROR_INVALID_RTC_OFFSET = 13,
+    MIYU_ERROR_INVALID_SAVE_SIZE = 14,
+    MIYU_ERROR_INVALID_SAVE_KIND = 15,
+    MIYU_ERROR_SAVE_OVERRIDE = 16,
+    MIYU_ERROR_INVALID_SAVE_DATA = 17,
+    MIYU_ERROR_INVALID_STATE = 18
 } miyu_status;
 
 /* Machine model at load time. Values are ABI-stable. */
@@ -78,6 +88,18 @@ typedef enum miyu_mapper {
     MIYU_MAPPER_NT_NEW = 12
 } miyu_mapper;
 
+/* GBA save chip override; AUTO uses ROM/detection. Values are ABI-stable. */
+typedef enum miyu_save_kind {
+    MIYU_SAVE_AUTO = 0,
+    MIYU_SAVE_NONE = 1,
+    MIYU_SAVE_SRAM = 2,
+    MIYU_SAVE_SRAM64 = 3,
+    MIYU_SAVE_FLASH64 = 4,
+    MIYU_SAVE_FLASH128 = 5,
+    MIYU_SAVE_EEPROM512 = 6,
+    MIYU_SAVE_EEPROM8K = 7
+} miyu_save_kind;
+
 /* Active-high key mask, matching `Core.setKeys`: A, B, Select, Start, Right, Left, Up, Down,
  * R, L. */
 #define MIYU_KEY_A (1u << 0)
@@ -113,9 +135,22 @@ miyu_status miyu_load_rom(
     miyu_core *core, const uint8_t *rom, size_t rom_len, miyu_model model, miyu_mapper mapper);
 
 /*
- * Resets to post-boot CPU/peripheral state, preserving ROM, battery, RTC and
- * attached host devices. `unix_seconds` stamps RTC battery trailers (0 =
- * epoch). Returns MIYU_ERROR_NOT_LOADED before a successful load.
+ * Like miyu_load_rom, but copies and boots from `firmware` (exact model BIOS size;
+ * AUTO picks a known firmware model). Invalid length reports INVALID_BIOS. On
+ * failure the previous machine remains loaded. miyu_reset restarts from firmware.
+ */
+miyu_status miyu_boot_rom(miyu_core *core,
+                          const uint8_t *rom,
+                          size_t rom_len,
+                          const uint8_t *firmware,
+                          size_t firmware_len,
+                          miyu_model model,
+                          miyu_mapper mapper);
+
+/*
+ * Resets to post-boot CPU/peripheral state, keeping ROM, battery, RTC and
+ * attached host devices. `unix_seconds` stamps RTC battery trailers (0 = epoch).
+ * Returns MIYU_ERROR_NOT_LOADED before a successful load.
  */
 miyu_status miyu_reset(miyu_core *core, int64_t unix_seconds);
 
@@ -158,6 +193,33 @@ size_t miyu_drain_audio(miyu_core *core, int16_t *out, size_t frames);
 
 /* Last error text for `core` (empty string when none; NULL handle returns ""). */
 const char *miyu_last_error(const miyu_core *core);
+
+/*
+ * Save type and battery/snapshot persistence. GBA save kind must be set before
+ * the first step (GB and late calls report SAVE_OVERRIDE). Battery functions take
+ * raw battery bytes at exact miyu_battery_size() lengths; save functions include
+ * the standard RTC trailer at miyu_save_size() lengths. `now` is Unix seconds for
+ * RTC trailers. miyu_save_state writes v37 MIYU snapshots: pass out=NULL (or a
+ * smaller capacity) to query the required size in *out_len (returns
+ * BUFFER_TOO_SMALL). A failed load leaves state/battery intact.
+ */
+miyu_status miyu_set_save_kind(miyu_core *core, miyu_save_kind kind);
+size_t miyu_battery_size(const miyu_core *core);
+size_t miyu_save_size(const miyu_core *core);
+miyu_status miyu_read_battery(miyu_core *core, uint8_t *out, size_t out_len);
+miyu_status miyu_write_battery(miyu_core *core, const uint8_t *data, size_t data_len);
+miyu_status miyu_write_save(miyu_core *core, uint8_t *out, size_t out_len, int64_t unix_seconds);
+miyu_status
+miyu_load_save(miyu_core *core, const uint8_t *data, size_t data_len, int64_t unix_seconds);
+miyu_status miyu_save_state(miyu_core *core, uint8_t *out, size_t out_capacity, size_t *out_len);
+miyu_status miyu_load_state(miyu_core *core, const uint8_t *data, size_t data_len);
+
+/* GBA SIIRTC and MBC3 RTC controls; GBA-only time/offset errors are RTC_UNAVAILABLE. */
+miyu_status miyu_set_rtc_time(miyu_core *core, int64_t unix_seconds);
+miyu_status miyu_set_rtc_utc_offset_minutes(miyu_core *core, int32_t minutes);
+/* Optional host wall-clock source: return Unix seconds; NULL clears it. */
+typedef int64_t (*miyu_rtc_host_clock_fn)(void *context);
+miyu_status miyu_set_rtc_host_clock(miyu_core *core, miyu_rtc_host_clock_fn clock, void *context);
 
 #ifdef __cplusplus
 }

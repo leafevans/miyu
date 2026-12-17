@@ -68,7 +68,7 @@ CLI 共 **38 个选项**：
 
 ## C ABI
 
-`zig build` 同时安装版本化 C ABI（v1 第一阶段），供非 Zig 宿主使用：`zig-out/include/miyu.h`、共享库 `miyu`（Windows 为 `zig-out/bin/miyu.dll`；其他平台为 `zig-out/lib/libmiyu.so`/`libmiyu.dylib`）与静态库 `miyu_static`（`zig-out/lib/miyu_static.lib` 或 `libmiyu_static.a`）。`miyu_create`/`miyu_destroy` 管理不透明句柄；`miyu_load_rom` 复制 ROM 并接受型号与可选 GB `miyu_mapper`；`miyu_reset`、`miyu_run_frame`、`miyu_frame_width`/`height`、借用指针 `miyu_frame_bgr555`、`miyu_frame_rgb24`、`miyu_set_keys`/`miyu_get_keys`、`miyu_audio_sample_rate`/`miyu_set_audio_sample_rate`/`miyu_drain_audio`（交错的立体声 `int16_t`）、`miyu_last_error`、`miyu_status_string` 与 `miyu_abi_version`/`miyu_version_string` 构成第一阶段。所有权、单线程使用、缓冲区大小与错误契约见 `include/miyu.h`。M2 仍待完成：BIOS 启动、电池/RTC、快照、e-Reader/设备 API 与日志回调；尚无前端适配层或 Python 绑定。
+`zig build` 同时安装版本化 C ABI（v1；第一阶段 + 增量持久化/时钟 API），供非 Zig 宿主使用：`zig-out/include/miyu.h`、共享库 `miyu`（Windows 为 `zig-out/bin/miyu.dll`；其他平台为 `zig-out/lib/libmiyu.so`/`libmiyu.dylib`）与静态库 `miyu_static`（`zig-out/lib/miyu_static.lib` 或 `libmiyu_static.a`）。`miyu_create`/`miyu_destroy` 管理不透明句柄；`miyu_load_rom` 复制 ROM 并接受型号与可选 GB `miyu_mapper`；`miyu_reset`、`miyu_run_frame`、`miyu_frame_width`/`height`、借用指针 `miyu_frame_bgr555`、`miyu_frame_rgb24`、`miyu_set_keys`/`miyu_get_keys`、`miyu_audio_sample_rate`/`miyu_set_audio_sample_rate`/`miyu_drain_audio`（交错的立体声 `int16_t`）、`miyu_last_error`、`miyu_status_string` 与 `miyu_abi_version`/`miyu_version_string` 构成第一阶段。增量第二阶段持久化/时钟 API：`miyu_boot_rom`（复制并引导型号 BIOS）、`miyu_set_save_kind`（GBA，首步前）、`miyu_battery_size`/`miyu_save_size`、`miyu_read_battery`/`miyu_write_battery`、`miyu_write_save`/`miyu_load_save`（标准 RTC 尾数据）、`miyu_save_state`/`miyu_load_state`（v37 `MIYU` 快照；传 `out=NULL` 或较小缓冲区可查询所需大小并得到 `BUFFER_TOO_SMALL`），以及 RTC `miyu_set_rtc_time`/`miyu_set_rtc_utc_offset_minutes`/`miyu_set_rtc_host_clock`（宿主回调覆盖 GBA 与 MBC3 RTC）。所有权、单线程使用、精确缓冲区大小与错误契约见 `include/miyu.h`。M2 仍待完成：e-Reader/设备 API 与日志回调；尚无前端适配层或 Python 绑定。
 
 ```c
 #include "miyu.h"
@@ -82,7 +82,7 @@ miyu_destroy(core);
 
 ## 嵌入应用
 
-`miyu-core` 提供模拟与快照；`miyu` 额外提供会话、作弊、调试与联机。两者都是 Zig 模块，并提供上述第一阶段 C ABI；格式与详细限制见[验证文档](docs/verification.md)。
+`miyu-core` 提供模拟与快照；`miyu` 额外提供会话、作弊、调试与联机。两者都是 Zig 模块，并提供上述 C ABI；格式与详细限制见[验证文档](docs/verification.md)。
 
 - **Core。** `Core.init(model, rom)` 借用 ROM；`step()` 推进一步，`runFrame()` 推进到下一帧边界。`Frame.pixels` 借用 BGR555（`rgb24(out)` 展开）；画面为 160×144（GB/GBC）、240×160（GBA）或 256×224（SGB，Game Boy 窗口位于 (48, 40)）。`setKeys(mask)` 高有效位依次为 A/B/Select/Start/Right/Left/Up/Down/R/L。`Core.reset(allocator, now)` 保留 ROM、电池/RTC、附件与宿主提供的 GB 设备状态。
 - **音频与录制。** `drainAudio(out)` 按当前采样率输出双声道 `i16`（默认 48 kHz；`setAudioSampleRate` 接受 8,000–192,000 Hz）。GBA PSG/FIFO 在 SOUNDBIAS 相关的内部 DAC 网格（32.768–262.144 kHz）上混合并重采样。`WavRecorder`/`AviRecorder` 写出 WAV 与未压缩 24-bit BGR、60 fps AVI；`MovieRecorder` 把 RGB24/PCM 流式写入临时 raw 文件，再把编码交给外部编码器（`ffmpeg` 或 `MIYU_ENCODER`），不把编解码库链入核心：`--mp4` 用 H.264/AAC（默认 `veryfast`/CRF `18`/192 kbps），`--webm` 用 VP9/Opus（默认 CRF `32`/`cpu-used 2`/128 kbps）。CLI `--wav`/`--avi`/`--mp4`/`--webm` 驱动它们；`--mp4` 与 `--webm` 彼此不能同用，也不能与 `--wav`/`--avi` 同用。
@@ -109,7 +109,7 @@ miyu_destroy(core);
 | 搜索、回退、槽、输入影片 | 搜索/回退/槽仅库内；`--input` 提供影片；搜索缺字符串/guess/对齐/块；含回退；10 个内存 `MSL1` 槽。 |
 | 日志 / 配置 | `Logger` 级别/分类/回调；CLI `--log-level`、`--debug`、`--frameskip`、`--version`；`Paths` 便携/用户目录（`MIYU_HOME`、`MIYU_*_DIR`）与自动发现的 `miyu.ini`；`[miyu]` `log_level`/`frameskip`；INI 键见上；无任意键重映射。 |
 | 联机 / 传输 | 本地 GB/GBC 与 GBA 联机、UART/JoyBus 钩子、Battle Chip Gate 与 Game Boy Player；无 GameCube JoyBus TCP；GB 串行为逐位联机并确定性选举时钟主端；端口固定。 |
-| 集成接口 | Zig + CLI + C ABI v1 第一阶段（不透明句柄、ROM/型号/mapper、帧、输入、PCM、错误；共享/静态库）；无标准前端核心适配层或 Python 绑定；C ABI 的存档/RTC/快照/e-Reader/日志回调 API 待补；无事件回调/AV stream 或内存/寄存器/图层/通道枚举。 |
+| 集成接口 | Zig + CLI + C ABI v1（第一阶段 + BIOS/电池/快照/RTC API；共享/静态库）；无标准前端核心适配层或 Python 绑定；C ABI 的 e-Reader/设备/日志回调 API 待补；无事件回调/AV stream 或内存/寄存器/图层/通道枚举。 |
 
 ### 格式与互操作边界
 

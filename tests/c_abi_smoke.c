@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MPL-2.0 */
-/* Minimal C consumer for the phase-1 Miyu C ABI. Built by `zig build test`. */
+/* Minimal C consumer for the Miyu C ABI (phases 1-2). Built by `zig build test`. */
 #include "miyu.h"
 
 #include <stdint.h>
@@ -15,11 +15,19 @@
         } \
     } while (0)
 
+static int64_t host_now(void *context) {
+    if (context != NULL)
+        (*(int *)context)++;
+    return 946684800;
+}
+
 int main(void) {
     uint8_t rom[0x8000];
     memset(rom, 0, sizeof rom);
     rom[0x100] = 0x18; /* JR -2: stay in a loop */
     rom[0x101] = 0xfe;
+    rom[0x147] = 0x03; /* MBC1 + RAM + battery */
+    rom[0x149] = 0x02; /* 8 KiB RAM */
 
     CHECK(miyu_abi_version() == MIYU_ABI_VERSION);
     CHECK(miyu_version_string() != NULL && miyu_version_string()[0] != 0);
@@ -88,6 +96,86 @@ int main(void) {
           MIYU_ERROR_INVALID_MODEL);
     CHECK(miyu_run_frame(core) == MIYU_OK);
     CHECK(miyu_last_error(core)[0] == 0);
+
+    /* Phase 2: battery images, snapshots, BIOS boot and RTC controls. */
+    CHECK(miyu_battery_size(core) == 8192);
+    CHECK(miyu_save_size(core) == 8192);
+    CHECK(miyu_set_save_kind(core, MIYU_SAVE_SRAM) == MIYU_ERROR_SAVE_OVERRIDE);
+    CHECK(miyu_set_save_kind(core, (miyu_save_kind)99) == MIYU_ERROR_INVALID_SAVE_KIND);
+    uint8_t battery[8192];
+    for (size_t i = 0; i < sizeof battery; i++)
+        battery[i] = (uint8_t)(i * 13u + 7u);
+    uint8_t readback[8192];
+    CHECK(miyu_write_battery(core, battery, sizeof battery) == MIYU_OK);
+    CHECK(miyu_read_battery(core, readback, sizeof readback) == MIYU_OK);
+    CHECK(memcmp(battery, readback, sizeof battery) == 0);
+    CHECK(miyu_read_battery(core, readback, sizeof readback - 1) == MIYU_ERROR_INVALID_SAVE_SIZE);
+    uint8_t save_image[8192];
+    CHECK(miyu_write_save(core, save_image, sizeof save_image, 1000) == MIYU_OK);
+    CHECK(memcmp(save_image, battery, sizeof battery) == 0);
+    memset(readback, 0, sizeof readback);
+    CHECK(miyu_write_battery(core, readback, sizeof readback) == MIYU_OK);
+    CHECK(miyu_load_save(core, save_image, sizeof save_image, 1001) == MIYU_OK);
+    CHECK(miyu_read_battery(core, readback, sizeof readback) == MIYU_OK);
+    CHECK(memcmp(battery, readback, sizeof battery) == 0);
+
+    uint8_t rgb_before[160 * 144 * 3];
+    CHECK(miyu_frame_rgb24(core, rgb_before, sizeof rgb_before) == MIYU_OK);
+    size_t state_len = 0;
+    CHECK(miyu_save_state(core, NULL, 0, &state_len) == MIYU_ERROR_BUFFER_TOO_SMALL);
+    CHECK(state_len > 0);
+    uint8_t *state = (uint8_t *)malloc(state_len);
+    CHECK(state != NULL);
+    size_t written = 0;
+    CHECK(miyu_save_state(core, state, 7, &written) == MIYU_ERROR_BUFFER_TOO_SMALL);
+    CHECK(written == state_len);
+    CHECK(miyu_save_state(core, state, state_len, &written) == MIYU_OK);
+    CHECK(written == state_len);
+    CHECK(miyu_run_frame(core) == MIYU_OK);
+    CHECK(miyu_run_frame(core) == MIYU_OK);
+    CHECK(miyu_load_state(core, state, state_len) == MIYU_OK);
+    uint8_t rgb_after[160 * 144 * 3];
+    CHECK(miyu_frame_rgb24(core, rgb_after, sizeof rgb_after) == MIYU_OK);
+    CHECK(memcmp(rgb_before, rgb_after, sizeof rgb_before) == 0);
+    state[0] ^= 1;
+    CHECK(miyu_load_state(core, state, state_len) == MIYU_ERROR_INVALID_STATE);
+    CHECK(miyu_run_frame(core) == MIYU_OK);
+    free(state);
+
+    uint8_t bios[256] = {0};
+    CHECK(miyu_boot_rom(core, rom, sizeof rom, bios, sizeof bios, MIYU_MODEL_GB,
+                        MIYU_MAPPER_AUTO) == MIYU_OK);
+    CHECK(miyu_run_frame(core) == MIYU_OK);
+    CHECK(miyu_boot_rom(core, rom, sizeof rom, bios, 10, MIYU_MODEL_GB, MIYU_MAPPER_AUTO) ==
+          MIYU_ERROR_INVALID_BIOS);
+    CHECK(miyu_run_frame(core) == MIYU_OK);
+    CHECK(miyu_load_rom(core, rom, sizeof rom, MIYU_MODEL_GB, MIYU_MAPPER_AUTO) == MIYU_OK);
+
+    CHECK(miyu_set_rtc_time(core, 946684800) == MIYU_ERROR_RTC_UNAVAILABLE);
+    CHECK(miyu_set_rtc_utc_offset_minutes(core, 60) == MIYU_ERROR_RTC_UNAVAILABLE);
+    CHECK(miyu_set_rtc_host_clock(core, host_now, NULL) == MIYU_ERROR_RTC_UNAVAILABLE);
+
+    uint8_t gba_rom[0x200] = {0};
+    memcpy(gba_rom + 0x100, "SIIRTC_V", 8);
+    gba_rom[0] = 0xfe; /* B self */
+    gba_rom[1] = 0xff;
+    gba_rom[2] = 0xff;
+    gba_rom[3] = 0xea;
+    CHECK(miyu_load_rom(core, gba_rom, sizeof gba_rom, MIYU_MODEL_GBA, MIYU_MAPPER_AUTO) ==
+          MIYU_OK);
+    CHECK(miyu_set_rtc_time(core, 946684800) == MIYU_OK);
+    CHECK(miyu_set_rtc_time(core, 0) == MIYU_ERROR_INVALID_RTC_TIME);
+    CHECK(miyu_set_rtc_utc_offset_minutes(core, 60) == MIYU_OK);
+    CHECK(miyu_set_rtc_utc_offset_minutes(core, 900) == MIYU_ERROR_INVALID_RTC_OFFSET);
+    int clock_calls = 0;
+    CHECK(miyu_set_rtc_host_clock(core, host_now, &clock_calls) == MIYU_OK);
+    CHECK(clock_calls >= 1);
+    CHECK(miyu_set_rtc_host_clock(core, NULL, NULL) == MIYU_OK);
+    CHECK(miyu_set_save_kind(core, MIYU_SAVE_FLASH128) == MIYU_OK);
+    CHECK(miyu_battery_size(core) == 131072);
+    CHECK(miyu_save_size(core) == 131088);
+    CHECK(miyu_run_frame(core) == MIYU_OK);
+    CHECK(miyu_set_save_kind(core, MIYU_SAVE_SRAM) == MIYU_ERROR_SAVE_OVERRIDE);
 
     miyu_destroy(core);
     miyu_destroy(NULL);
