@@ -268,6 +268,43 @@ test "ROM data access keeps the fetch stage two instructions ahead" {
     try expect(0x08000010, b.timing.next.?);
 }
 
+test "VRAM code keeps two prefetched opcodes across stores to their addresses" {
+    var b = try init(&.{ 0, 0, 0, 0 });
+    const base: u32 = 0x06000000;
+    // r0 starts at 0; r1 points at the two instructions that get overwritten.
+    // Each add is patched to zero after the CPU already latched it.
+    b.write32(base + 0x00, 0xe3a00011); // mov r0, #0x11
+    b.write32(base + 0x04, 0xe5812000); // str r2, [r1]
+    b.write32(base + 0x08, 0xe5812004); // str r2, [r1, #4]
+    b.write32(base + 0x0c, 0xe2800022); // add r0, r0, #0x22 (later overwritten)
+    b.write32(base + 0x10, 0xe2800033); // add r0, r0, #0x33 (later overwritten)
+    b.write32(base + 0x14, 0xe2800044); // add r0, r0, #0x44
+    var cpu: Cpu = .{};
+    cpu.r[15] = base;
+    cpu.r[1] = base + 0x0c;
+    cpu.r[2] = 0;
+    for (0..6) |_| _ = try b.stepCpu(&cpu);
+    try expect(0xaa, cpu.r[0]);
+    // The patched words really are zero; execution used the prefetched copies.
+    try expect(0, b.read32(base + 0x0c));
+    try expect(0, b.read32(base + 0x10));
+}
+
+test "host code writes invalidate stale prefetched opcodes" {
+    var b = try init(&.{ 0, 0, 0, 0 });
+    const base: u32 = 0x03000000;
+    b.write32(base + 0, 0xe3a00011); // mov r0, #0x11
+    b.write32(base + 4, 0xe3a00022); // mov r0, #0x22
+    var cpu: Cpu = .{};
+    cpu.r[15] = base;
+    _ = try b.stepCpu(&cpu);
+    try expect(0x11, cpu.r[0]);
+    // Host/debugger patching the already-prefetched next word must be seen.
+    b.write32(base + 4, 0xe3a00033); // mov r0, #0x33
+    _ = try b.stepCpu(&cpu);
+    try expect(0x33, cpu.r[0]);
+}
+
 test "linear reads preserve mirrored lanes and incomplete ROM tails" {
     var b = try init(&.{ 1, 2, 3, 4, 5 });
     try expect(0x04030201, b.read32(0x0a000003));

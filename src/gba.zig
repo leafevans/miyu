@@ -62,6 +62,8 @@ dot: u16 = 0,
 /// scheduled during it keeps data on the bus for the next sequential instruction
 /// (see `Timing.View.openBus`).
 cpu_fallthrough: u32 = 0,
+/// Transient instruction pipeline cache (not serialized; see Timing.FetchPipe).
+fetch_pipe: Timing.FetchPipe = .{},
 /// Transient: set by `Timing.View` around CPU stores when the storing
 /// instruction fetched from BIOS. POSTFLG/HALTCNT only accept such stores.
 cpu_bios_write: bool = false,
@@ -476,6 +478,7 @@ pub fn swiWithCpu(self: *Self, cpu: anytype, id: u8) !u32 {
     const target: u32 = if (self.iwram[0x7ffa] == 0) 0x08000000 else 0x02000000;
     @memset(self.iwram[0x7e00..0x8000], 0);
     cpu.softReset(target);
+    self.fetch_pipe.valid = false;
     return 3;
 }
 
@@ -668,6 +671,7 @@ pub fn servicePending(self: *Self, cpu: anytype) !?u8 {
     }
     if (self.io[reg.ime] == 0 or cpu.cpsr & 0x80 != 0) return if (waking and self.wait_mask != null) 1 else null;
     try cpu.irq();
+    self.fetch_pipe.valid = false;
     return @as(u8, if (!waking and timer_irq) 5 else 3) + self.timing.refill(cpu.r[15], 4);
 }
 
@@ -893,6 +897,7 @@ fn writeByte(self: *Self, addr: u32, v: u8) void {
 /// Writes one byte at `addr`. Palette and object VRAM widen to halfword stores;
 /// OAM ignores byte writes (halfword-only memories).
 pub fn write8(self: *Self, addr: u32, v: u8) void {
+    if (!self.dma.cpu_write) self.fetch_pipe.valid = false;
     switch (addr >> 24) {
         5 => self.write16(addr, @as(u16, v) * 0x101),
         6 => {
@@ -907,6 +912,7 @@ pub fn write8(self: *Self, addr: u32, v: u8) void {
 /// Writes one halfword at `addr`. IO registers see two separate byte stores,
 /// so this does not behave like half of a 32-bit write.
 pub inline fn write16(self: *Self, addr: u32, v: u16) void {
+    if (!self.dma.cpu_write) self.fetch_pipe.valid = false;
     if ((addr & ~@as(u32, 1)) == 0x04000802) return self.writeExwaitcnt(v);
     if ((addr & ~@as(u32, 1)) == 0x04000800) {
         self.exwaitcnt_lo = v;
@@ -985,6 +991,7 @@ fn debugWrite16(self: *Self, addr: u32, v: u16) void {
 /// Writes a word as two halfword stores, matching IO side effects and save-bus
 /// timing. Save-bus addresses use a single byte store in the addressed lane.
 pub inline fn write32(self: *Self, addr: u32, v: u32) void {
+    if (!self.dma.cpu_write) self.fetch_pipe.valid = false;
     if (addr >> 25 == 7) return self.writeByte(addr, @truncate(v >> @as(u5, @intCast((addr & 3) * 8))));
     if (addr == 0x040000a0 or addr == 0x040000a4) {
         self.audio.writeFifoWord(if (addr == 0x040000a4) 1 else 0, v);

@@ -24,6 +24,20 @@ sram: u8 = 5,
 ewram_wait: u8 = 2,
 prefetch: bool = false,
 
+/// Transient two-slot instruction pipeline cache. While an instruction runs,
+/// the CPU has already latched the following two fetches; stores to writable
+/// code memory therefore cannot change opcodes already in flight. The cache
+/// is rebuilt from memory after branches, exceptions and snapshot restores.
+pub const FetchPipe = struct {
+    /// Opcode that will execute at `addr` on the next step (already latched).
+    current: u32 = 0,
+    /// Opcode at `addr + width` (already latched two fetches ahead).
+    next: u32 = 0,
+    addr: u32 = 0,
+    width: u32 = 0,
+    valid: bool = false,
+};
+
 /// Applies a write to WAITCNT: the SRAM and Game Pak 0-2 first and sequential
 /// waits plus the prefetch enable, then flushes the pipeline.
 pub fn configure(t: *Timing, control: u16) void {
@@ -177,6 +191,9 @@ pub fn View(comptime Bus: type) type {
         synced: u8 = 0,
         next_data: u32 = 0,
         extra: u32 = 0,
+        /// Current instruction fetched from the pipeline cache this step.
+        fetched: u32 = 0,
+        has_fetched: bool = false,
 
         /// Reset per-instruction state. The next fetch overwrites
         /// `fallthrough`, `thumb`, `extra`; `next_data` is meaningful only
@@ -200,6 +217,10 @@ pub fn View(comptime Bus: type) type {
         /// register value even for write-only lanes because DMA needs it.
         pub inline fn fetch(self: *Self, comptime T: type, addr: u32) T {
             self.beginFetch(addr, @sizeOf(T));
+            if (self.has_fetched) {
+                if (T == u16) return @truncate(self.fetched);
+                return self.fetched;
+            }
             if (self.batch) |batch| {
                 if (batch.load(self.bus, T, addr)) |value| return value;
                 if (addr >> 24 == 4) batch.sync(self.bus);
@@ -225,6 +246,49 @@ pub fn View(comptime Bus: type) type {
             const ahead = addr +% (2 * width);
             if (t.pipeline and t.next != null and t.next != ahead) t.flush();
             self.extra = t.fetch(if (t.pipeline) ahead else addr, width) - 1;
+            if (comptime @hasField(@TypeOf(self.bus.*), "fetch_pipe")) self.beginPipe(addr, width) else self.has_fetched = false;
+        }
+
+        inline fn pipeable(addr: u32) bool {
+            return switch (addr >> 24) {
+                2, 3, 5, 6, 7 => true,
+                else => false,
+            };
+        }
+
+        inline fn instruction(self: *Self, addr: u32, width: u32) u32 {
+            return if (width == 2) self.bus.read16(addr) else self.bus.read32(addr);
+        }
+
+        /// Latches the instruction at `addr` plus the two upcoming fetches
+        /// before the decoder performs any data access. Only writable user
+        /// memory (EWRAM, IWRAM, palette, VRAM, OAM) needs the shadow copy:
+        /// ROM cannot change and BIOS/IO fetches keep their open-bus path.
+        inline fn beginPipe(self: *Self, addr: u32, width: u32) void {
+            const pipe = &self.bus.fetch_pipe;
+            self.has_fetched = false;
+            if (!pipeable(addr) or !pipeable(addr +% width) or !pipeable(addr +% (2 * width))) {
+                pipe.valid = false;
+                return;
+            }
+            var current = pipe.current;
+            var next = pipe.next;
+            if (!(pipe.valid and pipe.addr == addr and pipe.width == width)) {
+                current = self.instruction(addr, width);
+                next = self.instruction(addr +% width, width);
+            }
+            const ahead = self.instruction(addr +% (2 * width), width);
+            self.fetched = current;
+            self.has_fetched = true;
+            pipe.current = next;
+            pipe.next = ahead;
+            pipe.addr = addr +% width;
+            pipe.width = width;
+            pipe.valid = true;
+        }
+
+        inline fn invalidatePipe(self: *Self) void {
+            if (comptime @hasField(@TypeOf(self.bus.*), "fetch_pipe")) self.bus.fetch_pipe.valid = false;
         }
 
         inline fn access(self: *Self, addr: u32, width: u32, reading: bool) void {
@@ -276,10 +340,12 @@ pub fn View(comptime Bus: type) type {
         pub inline fn executeMode(self: *Self, cpu: anytype, comptime mode: ?bool) !u8 {
             const t = &self.bus.timing;
             errdefer t.flush();
+            errdefer self.invalidatePipe();
             const base = if (mode) |thumb_mode| try cpu.stepMode(self, thumb_mode) else try cpu.step(self);
             const thumb = cpu.cpsr & 0x20 != 0;
             if (self.fallthrough != cpu.r[15] or self.thumb != thumb) {
                 self.extra += t.refill(cpu.r[15], if (thumb) 2 else 4);
+                self.invalidatePipe();
             } else if (!self.swi_return) {
                 // Internal cycles (multiply, register shift, load completion)
                 // break the sequential fetch unless the prefetcher owns the bus.
@@ -287,6 +353,10 @@ pub fn View(comptime Bus: type) type {
                 if (internal != 0) {
                     if (t.prefetch) t.idle(internal) else t.interruptFetch();
                 }
+            } else {
+                // An HLE BIOS call returns through a refill and must refetch
+                // the resumption instruction instead of reusing old prefetches.
+                self.invalidatePipe();
             }
             // Slow block transfers and BIOS calls can exceed the step budget.
             const total = self.extra + base;
