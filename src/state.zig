@@ -15,6 +15,7 @@ const GbSerial = @import("gb/serial.zig").Serial;
 const GbRtc = @import("gb/rtc.zig").Rtc;
 const AgbPrint = @import("gba/cartridge/agbprint.zig");
 const GbaRtc = @import("gba/rtc.zig");
+const GbaDma = @import("gba/dma.zig");
 
 // Layout: MIYU | version (LE16) | model | ROM/fw digests (0 if absent) |
 // machine fields | BLAKE3 over all prior bytes. Only live audio slots are
@@ -309,6 +310,20 @@ fn fields(io: anytype, ptr: anytype) !void {
                 inline for (s.field_names) |name| {
                     if (comptime (std.mem.eql(u8, name, "inferred") or std.mem.eql(u8, name, "ambiguous"))) continue;
                     try fields(io, &@field(ptr.*, name));
+                }
+                return;
+            }
+            if (T == GbaDma.Channel) {
+                // `intern` and `glitch` are transient ROM-boundary tracking
+                // rebuilt from `src` on restore; the snapshot wire keeps the
+                // original channel layout unchanged.
+                inline for (s.field_names) |name| {
+                    if (comptime (std.mem.eql(u8, name, "intern") or std.mem.eql(u8, name, "glitch"))) continue;
+                    try fields(io, &@field(ptr.*, name));
+                }
+                if (!writing) {
+                    ptr.intern = ptr.src;
+                    ptr.glitch = false;
                 }
                 return;
             }

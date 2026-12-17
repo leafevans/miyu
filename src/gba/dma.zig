@@ -10,7 +10,7 @@ const reg = @import("register_map.zig");
 /// VBlank, HBlank, sound FIFO request or DMA3 video capture.
 pub const Trigger = enum(u2) { immediate, vblank, hblank, special };
 
-const Channel = struct {
+pub const Channel = struct {
     src: u32 = 0,
     latch: u32 = 0,
     dst: u32 = 0,
