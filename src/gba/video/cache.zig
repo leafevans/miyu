@@ -109,7 +109,6 @@ pub fn bitmap(self: *Self, y: usize, start: usize, len: usize) void {
     for (start / 1024..(start + len - 1) / 1024 + 1) |page| self.pages[page][y / 32] |= bit;
 }
 
-
 /// Writes one VRAM byte at `offset` and invalidates every line that could read
 /// its 1 KiB page. A same-value write leaves the cache untouched.
 pub fn vramWrite(self: *Self, vram: *[0x18000]u8, offset: usize, value: u8) void {
