@@ -141,7 +141,11 @@ def main():
                 f"decoded audio is not stereo s16le: {len(audio)} bytes"
             )
 
-        for model, width, height in (("gb", 160, 144), ("gbc", 160, 144), ("sgb", 256, 224)):
+        for model, width, height in (
+            ("gb", 160, 144),
+            ("gbc", 160, 144),
+            ("sgb", 256, 224),
+        ):
             family_rom = root / f"{model}.gb"
             family_rom.write_bytes(gb_loop_rom())
             family_clip = root / f"{model}.mp4"
@@ -191,7 +195,9 @@ def main():
             )
         if list(root.glob("missing.mp4*")):
             raise AssertionError("temp/output files left after missing-encoder failure")
-        print("MP4 H.264/AAC recording, tuning flags, GB/GBC/SGB sizes and fallback: OK")
+        print(
+            "MP4 H.264/AAC recording, tuning flags, GB/GBC/SGB sizes and fallback: OK"
+        )
 
 
 if __name__ == "__main__":

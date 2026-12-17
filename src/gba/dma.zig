@@ -170,11 +170,11 @@ fn request(self: *Dma, bus: anytype, ch: u2, event: Trigger) void {
         c.control = (control & ~@as(u16, 0x60)) | 0x440;
     }
     c.rom_used = false;
-    if (c.dst >= 0x08000000 and c.dst < 0x0e000000) {
+    if (isRomAccess(bus, c.dst)) {
         c.rom_addr = c.dst;
         c.rom_used = true;
     }
-    if (c.src >= 0x08000000 and c.src < 0x0e000000) {
+    if (isRomAccess(bus, c.src)) {
         c.rom_addr = c.src;
         c.rom_used = true;
     }
@@ -191,6 +191,14 @@ pub fn tick(self: *Dma, cycles: u8) void {
     while (ready != 0) : (ready &= ready - 1) {
         self.channels[@ctz(ready)].delay -|= cycles;
     }
+}
+
+/// True for Game Pak ROM windows (0x08-0x0D). An active EEPROM decode at
+/// 0x0D000000 is serial save I/O, not part of the shared ROM address latch.
+fn isRomAccess(bus: anytype, addr: u32) bool {
+    if (addr < 0x08000000 or addr >= 0x0e000000) return false;
+    if (addr >> 24 == 0x0d and bus.save.isEeprom(addr)) return false;
+    return true;
 }
 
 /// Prefetch-stage value on the bus when no device drives a data read. Mirrors
@@ -236,8 +244,8 @@ fn beatCost(self: *const Dma, bus: anytype, ch: u2, sequential: bool) u8 {
     const cart_src = src >= 0x08000000 and src < 0x0e000000;
     const cart_dst = dst >= 0x08000000 and dst < 0x0e000000;
     const seq = sequential and !c.glitch;
-    const read_addr = if (cart_src) c.rom_addr else src;
-    const write_addr = if (cart_dst) c.rom_addr else dst;
+    const read_addr = if (isRomAccess(bus, src)) c.rom_addr else src;
+    const write_addr = if (isRomAccess(bus, dst)) c.rom_addr else dst;
     return bus.timing.cost(read_addr, width, seq) + bus.timing.cost(write_addr, width, seq or (cart_src and cart_dst));
 }
 
@@ -312,8 +320,8 @@ fn beat(self: *Dma, bus: anytype, ch: u2, sequential: bool, exclusive: bool) u8 
     const dst = c.dst & ~(width - 1);
     const cart_src = src >= 0x08000000;
     const cart_dst = dst >= 0x08000000;
-    const src_rom = cart_src and src < 0x0e000000;
-    const dst_rom = cart_dst and dst < 0x0e000000;
+    const src_rom = isRomAccess(bus, src);
+    const dst_rom = isRomAccess(bus, dst);
     // A boundary-adjacent ROM read forces the following access to pay
     // first-access waits; with a fixed/decrementing internal address that is
     // every beat.
@@ -350,7 +358,7 @@ fn beat(self: *Dma, bus: anytype, ch: u2, sequential: bool, exclusive: bool) u8 
     if (src_rom) c.rom_addr +%= width;
     // A source entering ROM from RAM claims the shared latch only if no
     // endpoint has used it yet; otherwise the burst continues where it was.
-    if (c.src >= 0x08000000 and c.src < 0x0e000000) {
+    if (isRomAccess(bus, c.src)) {
         if (!c.rom_used) c.rom_addr = c.src;
         c.rom_used = true;
     }
@@ -368,7 +376,7 @@ fn beat(self: *Dma, bus: anytype, ch: u2, sequential: bool, exclusive: bool) u8 
     }
     if (dst_rom) c.rom_addr +%= width;
     c.dst +%= steps[dst_mode];
-    if (c.dst >= 0x08000000 and c.dst < 0x0e000000) {
+    if (isRomAccess(bus, c.dst)) {
         if (!c.rom_used) c.rom_addr = c.dst;
         c.rom_used = true;
     }

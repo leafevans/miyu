@@ -5,6 +5,8 @@ Use Zig 0.17.1. Run these checks from the repository root:
 ```sh
 zig fmt --check build.zig build.zig.zon src
 python tools/format_c.py --check
+ruff check tools
+ruff format --check tools
 zig build
 zig build test-core
 zig build test
@@ -12,7 +14,7 @@ zig build test -Doptimize=ReleaseFast
 zig build bench -Doptimize=ReleaseFast
 ```
 
-CI also runs `python -m compileall -q tools`, `python tools/format_c.py --check` (clang-format 18.1.8) and the self-contained tool scripts; optional fixture tools are indexed in [tools/README.md](tools/README.md).
+CI also runs `python -m compileall -q tools`, `python tools/format_c.py --check` (clang-format 18.1.8), Ruff (`ruff check tools` and `ruff format --check tools`, pinned to 0.17.7) and the self-contained tool scripts; optional fixture tools are indexed in [tools/README.md](tools/README.md).
 
 ## Module boundaries
 
@@ -34,6 +36,7 @@ See [docs/architecture.md](docs/architecture.md) for the dependency map and feat
 - C sources and headers use LLVM `clang-format` with project overrides in `.clang-format`: 4-space indentation (matching Zig), a 100-column limit, attached braces, right-aligned pointers, sorted includes, multiline function definitions, no reflowed comments, unpadded escaped newlines and non-packed long parameter lists; `.clang-format-ignore` excludes `vendor/` and build/cache output.
 - Run `python tools/format_c.py` to format tracked C/C++/header files (or pass explicit files); `python tools/format_c.py --check` fails with a unified diff when anything is unformatted. It finds `clang-format` on `PATH`, or use `CLANG_FORMAT=/path/to/clang-format`.
 - Keep the public ABI header `include/miyu.h`, `tests/c_abi_smoke.c` and C shims such as `src/script/lua_c.h` formatted. CI runs the check on Ubuntu with `clang-format==18.1.8`; `.editorconfig` mirrors the 4-space C/C++ indentation for editors.
+- Python tools and tests use Ruff with the root `ruff.toml` (88-column default, 4-space indentation, `E4`/`E7`/`E9`/`F`/`I` lint rules). Run `ruff check tools` and `ruff format tools`; CI pins `ruff==0.17.7` and runs both checks on Ubuntu.
 - `.clang-format-ignore` only affects directory-recursive clang-format scans; editors (Zed/clangd) and format-on-save format an explicit buffer and may not consult it. `vendor/.clang-format` sets `DisableFormat: true`, so files under `vendor/` are left untouched even from an editor; `tools/format_c.py` additionally filters them out.
 - `src/script/lua_c.h` intentionally re-exports `lauxlib.h`/`lua.h`/`lualib.h` for `build.zig` translate-c; its includes carry `// IWYU pragma: keep` so clangd's unused-include diagnostic does not remove symbols needed by the Lua host.
 - `.clangd` makes clangd/Zed find `miyu.h`: it forces C11 and adds both `-Iinclude` (workspace-root working directory) and `-I../include` (clangd's per-file generic fallback). Restart the language server after changing it.

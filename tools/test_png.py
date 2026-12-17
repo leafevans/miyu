@@ -176,7 +176,16 @@ def main():
         card_png = root / "card.png"
         card_back = root / "card-back.png"
         subprocess.run(
-            [miyu, "--card", str(raw_card), "--card-out", str(card_png), "gba", str(ereader), "1"],
+            [
+                miyu,
+                "--card",
+                str(raw_card),
+                "--card-out",
+                str(card_png),
+                "gba",
+                str(ereader),
+                "1",
+            ],
             check=True,
             timeout=60,
         )
@@ -186,11 +195,22 @@ def main():
         ink = sum(1 for value in crgb if value == 0)
         assert 0 < ink < cw * ch, ink
         subprocess.run(
-            [miyu, "--card", str(card_png), "--card-out", str(card_back), "gba", str(ereader), "1"],
+            [
+                miyu,
+                "--card",
+                str(card_png),
+                "--card-out",
+                str(card_back),
+                "gba",
+                str(ereader),
+                "1",
+            ],
             check=True,
             timeout=60,
         )
-        assert decode_png(card_back.read_bytes())[3] == crgb, "PNG card scan changed the dot pattern"
+        assert decode_png(card_back.read_bytes())[3] == crgb, (
+            "PNG card scan changed the dot pattern"
+        )
         big_png = root / "card-big.png"
         subprocess.run(
             [
@@ -225,8 +245,12 @@ def main():
             text=True,
             timeout=60,
         )
-        assert no_card.returncode != 0 and "CardOutRequiresCard" in no_card.stderr, no_card.stderr
-        print("e-Reader PNG packaging (raw/PNG round trip, scale/margin, option guard): OK")
+        assert no_card.returncode != 0 and "CardOutRequiresCard" in no_card.stderr, (
+            no_card.stderr
+        )
+        print(
+            "e-Reader PNG packaging (raw/PNG round trip, scale/margin, option guard): OK"
+        )
 
         # Lua image API: construct/edit/crop/copy, raw and PNG round trips, save and screenshot.
         lua_saved = root / "lua-image.png"

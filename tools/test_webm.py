@@ -89,7 +89,9 @@ def main():
             check=False,
         ).stdout
         if len(video) != 2 * 240 * 160 * 3:
-            raise AssertionError(f"expected two decoded 240x160 RGB24 frames, got {len(video)} bytes")
+            raise AssertionError(
+                f"expected two decoded 240x160 RGB24 frames, got {len(video)} bytes"
+            )
         if not (video[0] > 200 and video[1] < 40 and video[2] < 40):
             raise AssertionError(f"decoded frame is not red: {tuple(video[:3])}")
 
@@ -115,7 +117,9 @@ def main():
             check=False,
         ).stdout
         if len(audio) == 0 or len(audio) % 4 != 0:
-            raise AssertionError(f"decoded audio is not stereo s16le: {len(audio)} bytes")
+            raise AssertionError(
+                f"decoded audio is not stereo s16le: {len(audio)} bytes"
+            )
 
         missing = root / "missing.webm"
         bad_env = dict(os.environ, MIYU_ENCODER="miyu-no-such-encoder-xyz")
@@ -128,7 +132,9 @@ def main():
             check=False,
         )
         if failed.returncode == 0 or "WebM encoder not found" not in failed.stderr:
-            raise AssertionError(f"missing encoder was not reported clearly: {failed.stderr.strip()}")
+            raise AssertionError(
+                f"missing encoder was not reported clearly: {failed.stderr.strip()}"
+            )
         if list(root.glob("missing.webm*")):
             raise AssertionError("temp/output files left after missing-encoder failure")
         print("WebM VP9/Opus recording with audio, tuning flags and fallback: OK")

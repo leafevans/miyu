@@ -29,6 +29,12 @@ jobs:
         run: |
           python -m pip install clang-format==18.1.8
           python tools/format_c.py --check
+      - name: Python lint and format (Ruff 0.17.7)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          python -m pip install ruff==0.17.7
+          ruff check tools
+          ruff format --check tools
       - run: zig fmt --check build.zig build.zig.zon src
       - run: zig build
       - run: python tools/test_c_abi.py

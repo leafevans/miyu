@@ -1,0 +1,12 @@
+# Ruff configuration for host-side Python tools and tests.
+target-version = "py310"
+line-length = 88
+indent-width = 4
+extend-exclude = [".cache", ".zig-cache", "zig-out", "vendor", "build"]
+
+[lint]
+select = ["E4", "E7", "E9", "F", "I"]
+
+[format]
+quote-style = "double"
+indent-style = "space"

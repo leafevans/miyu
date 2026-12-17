@@ -229,7 +229,11 @@ def main():
         ctypes.POINTER(ctypes.c_uint16),
     ]
     lib.miyu_set_dmg_palette.restype = ctypes.c_int
-    lib.miyu_set_log_callback.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    lib.miyu_set_log_callback.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
     lib.miyu_set_log_callback.restype = ctypes.c_int
     lib.miyu_set_log_level.argtypes = [ctypes.c_void_p, ctypes.c_int]
     lib.miyu_set_log_level.restype = ctypes.c_int
