@@ -177,6 +177,38 @@ int main(void) {
     CHECK(miyu_run_frame(core) == MIYU_OK);
     CHECK(miyu_set_save_kind(core, MIYU_SAVE_SRAM) == MIYU_ERROR_SAVE_OVERRIDE);
 
+    /* e-Reader and host device inputs. */
+    CHECK(miyu_load_rom(core, rom, sizeof rom, MIYU_MODEL_GB, MIYU_MAPPER_AUTO) == MIYU_OK);
+    uint8_t card[1308] = {0};
+    CHECK(miyu_queue_ereader_card(core, card, sizeof card) == MIYU_ERROR_EXPECTED_EREADER);
+    uint16_t colors[4] = {0x7fff, 0x56b5, 0x294a, 0x0000};
+    CHECK(miyu_set_tilt(core, 0x8100, 0x8200) == MIYU_OK);
+    CHECK(miyu_set_gyro(core, 100) == MIYU_OK);
+    CHECK(miyu_set_solar(core, 9) == MIYU_OK);
+    CHECK(miyu_set_sgb_border(core, 1) == MIYU_OK);
+    CHECK(miyu_set_dmg_palette(core, colors) == MIYU_OK);
+    CHECK(miyu_set_dmg_palette(core, NULL) == MIYU_ERROR_INVALID_ARGUMENT);
+
+    uint8_t ereader_rom[0x200] = {0};
+    memcpy(ereader_rom + 0xAC, "PEAJ", 4);
+    ereader_rom[0] = 0xfe; /* B self */
+    ereader_rom[1] = 0xff;
+    ereader_rom[2] = 0xff;
+    ereader_rom[3] = 0xea;
+    CHECK(miyu_load_rom(core, ereader_rom, sizeof ereader_rom, MIYU_MODEL_GBA, MIYU_MAPPER_AUTO) ==
+          MIYU_OK);
+    CHECK(miyu_queue_ereader_card(core, card, sizeof card) == MIYU_OK);
+    CHECK(miyu_queue_ereader_card(core, card, 10) == MIYU_ERROR_INVALID_CARD);
+    uint8_t tiny_png[3] = {1, 2, 3};
+    CHECK(miyu_queue_ereader_png(core, tiny_png, sizeof tiny_png, NULL) == MIYU_ERROR_INVALID_PNG);
+    CHECK(miyu_queue_ereader_card(core, card, sizeof card) == MIYU_OK);
+    CHECK(miyu_set_tilt(core, 0x3a0, 0x3a0) == MIYU_OK);
+    CHECK(miyu_set_gyro(core, 1200) == MIYU_OK);
+    CHECK(miyu_set_solar(core, 9) == MIYU_OK);
+    CHECK(miyu_rumble(core) == 0 || miyu_rumble(core) == 1);
+    CHECK(miyu_set_sgb_border(core, 0) == MIYU_OK);
+    CHECK(miyu_set_dmg_palette(core, colors) == MIYU_ERROR_INVALID_MODEL);
+
     miyu_destroy(core);
     miyu_destroy(NULL);
     printf("C ABI smoke: OK\n");

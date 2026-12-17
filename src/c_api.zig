@@ -10,6 +10,9 @@ const Core = @import("core.zig").Core;
 const Model = @import("core.zig").Model;
 const MapperKind = @import("cartridge/unlicensed.zig").Kind;
 const SaveKind = @import("gba/save.zig").Kind;
+const DmgPalette = @import("gb/video.zig").DmgPalette;
+const EReaderScan = @import("gba/ereader_scan.zig");
+const Png = @import("format/png.zig");
 const version = @import("version.zig").string;
 
 const allocator = std.heap.page_allocator;
@@ -36,6 +39,13 @@ const STATUS_INVALID_SAVE_KIND: c_int = 15;
 const STATUS_SAVE_OVERRIDE: c_int = 16;
 const STATUS_INVALID_SAVE_DATA: c_int = 17;
 const STATUS_INVALID_STATE: c_int = 18;
+const STATUS_EXPECTED_EREADER: c_int = 19;
+const STATUS_INVALID_CARD: c_int = 20;
+const STATUS_INVALID_PNG: c_int = 21;
+const STATUS_UNSUPPORTED_PNG: c_int = 22;
+const STATUS_INVALID_REGION: c_int = 23;
+const STATUS_IMAGE_TOO_SMALL: c_int = 24;
+const STATUS_CARD_QUEUE_FULL: c_int = 25;
 
 /// Forwards a C host-clock callback via Core's `HostClock` context pointer.
 /// Stored in Handle (stable address) so copies of HostClock keep a valid context.
@@ -123,6 +133,21 @@ fn rtcStatus(err: anyerror) c_int {
     };
 }
 
+fn ereaderStatus(err: anyerror) c_int {
+    return switch (err) {
+        error.ExpectedEReader => STATUS_EXPECTED_EREADER,
+        error.InvalidCard => STATUS_INVALID_CARD,
+        error.InvalidPng => STATUS_INVALID_PNG,
+        error.UnsupportedPng => STATUS_UNSUPPORTED_PNG,
+        error.InvalidRegion => STATUS_INVALID_REGION,
+        error.ImageTooSmall => STATUS_IMAGE_TOO_SMALL,
+        error.InvalidInkPercent => STATUS_INVALID_ARGUMENT,
+        error.CardQueueFull => STATUS_CARD_QUEUE_FULL,
+        error.OutOfMemory => STATUS_OUT_OF_MEMORY,
+        else => STATUS_EMULATION,
+    };
+}
+
 fn mapModel(value: c_int) ?Model {
     return switch (value) {
         0 => .auto,
@@ -197,6 +222,13 @@ export fn miyu_status_string(status: c_int) callconv(.c) [*:0]const u8 {
         STATUS_SAVE_OVERRIDE => "save kind cannot change now",
         STATUS_INVALID_SAVE_DATA => "invalid save data",
         STATUS_INVALID_STATE => "invalid state",
+        STATUS_EXPECTED_EREADER => "e-Reader not attached",
+        STATUS_INVALID_CARD => "invalid e-Reader card",
+        STATUS_INVALID_PNG => "invalid PNG",
+        STATUS_UNSUPPORTED_PNG => "unsupported PNG",
+        STATUS_INVALID_REGION => "invalid scan region",
+        STATUS_IMAGE_TOO_SMALL => "image too small",
+        STATUS_CARD_QUEUE_FULL => "e-Reader card queue full",
         else => "unknown status",
     };
 }
@@ -506,6 +538,95 @@ export fn miyu_set_rtc_host_clock(core: ?*Handle, clock: ?*const fn (?*anyopaque
     return STATUS_OK;
 }
 
+export fn miyu_queue_ereader_card(core: ?*Handle, data: ?[*]const u8, data_len: usize) callconv(.c) c_int {
+    const h = core orelse return STATUS_INVALID_ARGUMENT;
+    h.clearError();
+    const c = h.requireCore() orelse return h.fail(STATUS_NOT_LOADED, "no ROM loaded", .{});
+    const ptr = data orelse return h.fail(STATUS_INVALID_ARGUMENT, "card data is null", .{});
+    c.queueEreaderCard(ptr[0..data_len]) catch |err| return h.fail(ereaderStatus(err), "queue e-Reader card failed: {s}", .{@errorName(err)});
+    return STATUS_OK;
+}
+
+const EReaderScanOptionsC = extern struct {
+    region_x: u32 = 0,
+    region_y: u32 = 0,
+    region_width: u32 = 0,
+    region_height: u32 = 0,
+    threshold: u32 = 0,
+    ink_percent: u32 = 0,
+};
+
+export fn miyu_queue_ereader_png(core: ?*Handle, png: ?[*]const u8, png_len: usize, options: ?*const EReaderScanOptionsC) callconv(.c) c_int {
+    const h = core orelse return STATUS_INVALID_ARGUMENT;
+    h.clearError();
+    const c = h.requireCore() orelse return h.fail(STATUS_NOT_LOADED, "no ROM loaded", .{});
+    const ptr = png orelse return h.fail(STATUS_INVALID_ARGUMENT, "PNG data is null", .{});
+    if (png_len == 0) return h.fail(STATUS_INVALID_PNG, "PNG data is empty", .{});
+    const scan_options: EReaderScan.Options = if (options) |o| blk: {
+        if (o.threshold > 255) return h.fail(STATUS_INVALID_ARGUMENT, "threshold must be 0..255", .{});
+        if (o.ink_percent > 100) return h.fail(STATUS_INVALID_ARGUMENT, "ink_percent must be 0..100", .{});
+        const whole_image = o.region_x == 0 and o.region_y == 0 and o.region_width == 0 and o.region_height == 0;
+        break :blk .{
+            .region = if (whole_image) null else .{ .x = o.region_x, .y = o.region_y, .width = o.region_width, .height = o.region_height },
+            .threshold = if (o.threshold == 0) 128 else @intCast(o.threshold),
+            .ink_percent = if (o.ink_percent == 0) 50 else @intCast(o.ink_percent),
+        };
+    } else .{};
+    c.queueEreaderPng(allocator, ptr[0..png_len], scan_options) catch |err| return h.fail(ereaderStatus(err), "queue e-Reader PNG failed: {s}", .{@errorName(err)});
+    return STATUS_OK;
+}
+
+export fn miyu_set_tilt(core: ?*Handle, x: u16, y: u16) callconv(.c) c_int {
+    const h = core orelse return STATUS_INVALID_ARGUMENT;
+    h.clearError();
+    const c = h.requireCore() orelse return h.fail(STATUS_NOT_LOADED, "no ROM loaded", .{});
+    c.setTilt(x, y);
+    return STATUS_OK;
+}
+
+export fn miyu_set_gyro(core: ?*Handle, rate: u16) callconv(.c) c_int {
+    const h = core orelse return STATUS_INVALID_ARGUMENT;
+    h.clearError();
+    const c = h.requireCore() orelse return h.fail(STATUS_NOT_LOADED, "no ROM loaded", .{});
+    c.setGyro(rate);
+    return STATUS_OK;
+}
+
+export fn miyu_set_solar(core: ?*Handle, light: u8) callconv(.c) c_int {
+    const h = core orelse return STATUS_INVALID_ARGUMENT;
+    h.clearError();
+    const c = h.requireCore() orelse return h.fail(STATUS_NOT_LOADED, "no ROM loaded", .{});
+    c.setSolar(light);
+    return STATUS_OK;
+}
+
+export fn miyu_rumble(core: ?*const Handle) callconv(.c) c_int {
+    const h = core orelse return 0;
+    const c = h.core orelse return 0;
+    return if (c.rumble()) 1 else 0;
+}
+
+export fn miyu_set_sgb_border(core: ?*Handle, enabled: c_int) callconv(.c) c_int {
+    const h = core orelse return STATUS_INVALID_ARGUMENT;
+    h.clearError();
+    const c = h.requireCore() orelse return h.fail(STATUS_NOT_LOADED, "no ROM loaded", .{});
+    c.setSgbBorder(enabled != 0);
+    return STATUS_OK;
+}
+
+export fn miyu_set_dmg_palette(core: ?*Handle, colors: ?[*]const u16) callconv(.c) c_int {
+    const h = core orelse return STATUS_INVALID_ARGUMENT;
+    h.clearError();
+    const c = h.requireCore() orelse return h.fail(STATUS_NOT_LOADED, "no ROM loaded", .{});
+    const ptr = colors orelse return h.fail(STATUS_INVALID_ARGUMENT, "palette pointer is null", .{});
+    const palette: DmgPalette = ptr[0..4].*;
+    c.setDmgPalette(palette) catch |err| {
+        if (err == error.InvalidModel) return h.fail(STATUS_INVALID_MODEL, "DMG palette requires a GB-family machine", .{});
+        return h.fail(STATUS_EMULATION, "set DMG palette failed: {s}", .{@errorName(err)});
+    };
+    return STATUS_OK;
+}
+
 export fn miyu_last_error(core: ?*const Handle) callconv(.c) [*:0]const u8 {
     const h = core orelse return "";
     if (h.last_error_len == 0) return "";
@@ -543,6 +664,16 @@ fn testGbaRtcRom() [0x200]u8 {
     var rom: [0x200]u8 = @splat(0);
     @memcpy(rom[0x100..0x108], "SIIRTC_V");
     rom[0] = 0xfe; // B self (ARM branch)
+    rom[1] = 0xff;
+    rom[2] = 0xff;
+    rom[3] = 0xea;
+    return rom;
+}
+
+fn testEreaderRom() [0x200]u8 {
+    var rom: [0x200]u8 = @splat(0);
+    rom[0xac..0xb0].* = "PEAJ".*;
+    rom[0] = 0xfe; // B self
     rom[1] = 0xff;
     rom[2] = 0xff;
     rom[3] = 0xea;
@@ -772,4 +903,71 @@ test "C ABI snapshots and RTC controls" {
     try testing.expectEqual(@as(c_int, STATUS_OK), miyu_load_rom(h, &plain, plain.len, 1, 0));
     try testing.expectEqual(@as(c_int, STATUS_RTC_UNAVAILABLE), miyu_set_rtc_time(h, 946684800));
     try testing.expectEqual(@as(c_int, STATUS_RTC_UNAVAILABLE), miyu_set_rtc_host_clock(h, &Host.read, null));
+}
+
+test "C ABI e-Reader queue and host device inputs" {
+    const h = miyu_create() orelse return error.OutOfMemory;
+    defer miyu_destroy(h);
+    var card: [1308]u8 = undefined;
+    for (&card, 0..) |*b, i| b.* = @truncate(i * 41 + i / 3 + 7);
+    var bad: [10]u8 = @splat(0);
+    const not_png = [_]u8{ 1, 2, 3 };
+    try testing.expectEqual(@as(c_int, STATUS_NOT_LOADED), miyu_queue_ereader_card(h, null, 0));
+    try testing.expectEqual(@as(c_int, STATUS_NOT_LOADED), miyu_queue_ereader_card(h, &card, card.len));
+    try testing.expectEqual(@as(c_int, STATUS_NOT_LOADED), miyu_set_tilt(h, 0, 0));
+    try testing.expectEqual(@as(c_int, 0), miyu_rumble(h));
+
+    var plain = testRom();
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_load_rom(h, &plain, plain.len, 1, 0));
+    try testing.expectEqual(@as(c_int, STATUS_EXPECTED_EREADER), miyu_queue_ereader_card(h, &card, card.len));
+    try testing.expectEqual(@as(c_int, STATUS_EXPECTED_EREADER), miyu_queue_ereader_png(h, &not_png, not_png.len, null));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_set_tilt(h, 0x8100, 0x8200));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_set_gyro(h, 100));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_set_solar(h, 9));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_set_sgb_border(h, 1));
+    var colors: [4]u16 = .{ 0x7fff, 0x56b5, 0x294a, 0x0000 };
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_set_dmg_palette(h, &colors));
+    try testing.expectEqual(@as(c_int, STATUS_INVALID_ARGUMENT), miyu_set_dmg_palette(h, null));
+    try testing.expectEqual(@as(c_int, 0), miyu_rumble(h));
+
+    var er = testEreaderRom();
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_load_rom(h, &er, er.len, 6, 0));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_queue_ereader_card(h, &card, card.len));
+    try testing.expectEqual(@as(c_int, STATUS_INVALID_CARD), miyu_queue_ereader_card(h, &bad, bad.len));
+    try testing.expectEqual(@as(c_int, STATUS_INVALID_PNG), miyu_queue_ereader_png(h, &not_png, not_png.len, null));
+
+    const rgb = try testing.allocator.alloc(u8, 992 * 40 * 3);
+    defer testing.allocator.free(rgb);
+    for (0..40) |y| {
+        for (0..992) |x| {
+            const v: u8 = if ((x + y) % 3 == 0) 0 else 255;
+            const i = (y * 992 + x) * 3;
+            rgb[i..][0..3].* = .{ v, v, v };
+        }
+    }
+    const png_bytes = try Png.encode(testing.allocator, rgb, 992, 40, .rgb);
+    defer testing.allocator.free(png_bytes);
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_queue_ereader_png(h, png_bytes.ptr, png_bytes.len, null));
+    var region_opts: EReaderScanOptionsC = .{ .region_x = 1, .region_width = 992, .region_height = 40 };
+    try testing.expectEqual(@as(c_int, STATUS_INVALID_REGION), miyu_queue_ereader_png(h, png_bytes.ptr, png_bytes.len, &region_opts));
+    var ink_opts: EReaderScanOptionsC = .{ .ink_percent = 101 };
+    try testing.expectEqual(@as(c_int, STATUS_INVALID_ARGUMENT), miyu_queue_ereader_png(h, png_bytes.ptr, png_bytes.len, &ink_opts));
+    var threshold_opts: EReaderScanOptionsC = .{ .threshold = 300 };
+    try testing.expectEqual(@as(c_int, STATUS_INVALID_ARGUMENT), miyu_queue_ereader_png(h, png_bytes.ptr, png_bytes.len, &threshold_opts));
+    // The first raw card + PNG scan occupy two slots; fill the remaining 14.
+    for (0..14) |_| {
+        try testing.expectEqual(@as(c_int, STATUS_OK), miyu_queue_ereader_card(h, &card, card.len));
+    }
+    try testing.expectEqual(@as(c_int, STATUS_CARD_QUEUE_FULL), miyu_queue_ereader_card(h, &card, card.len));
+
+    var gba = testGbaRtcRom();
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_load_rom(h, &gba, gba.len, 6, 0));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_set_tilt(h, 0x3a0, 0x3b0));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_set_gyro(h, 1234));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_set_solar(h, 9));
+    try testing.expectEqual(@as(c_int, 0), miyu_rumble(h));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_set_sgb_border(h, 0));
+    try testing.expectEqual(@as(c_int, STATUS_INVALID_MODEL), miyu_set_dmg_palette(h, &colors));
+    try testing.expectEqual(@as(c_int, STATUS_INVALID_ARGUMENT), miyu_set_tilt(null, 0, 0));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_run_frame(h));
 }

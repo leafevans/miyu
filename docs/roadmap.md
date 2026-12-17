@@ -2,7 +2,7 @@
 
 [Miyu](../README.md) · [Verification and formats](verification.md) · [Architecture](architecture.md)
 
-**Focus:** C ABI phase 1 and the phase-2 BIOS/save/snapshot/RTC APIs are done; e-Reader/device/log-callback APIs, then the frontend adapter and desktop app are next. Core accuracy is in maintenance and the GBA suite is diagnostic, not a full-pass target. **Baseline also lacks / not compared** marks items that are not capability gaps.
+**Focus:** C ABI phase 1 and the phase-2 BIOS/save/snapshot/RTC and e-Reader/device APIs are done; the log-callback C API, then the frontend adapter and desktop app are next. Core accuracy is in maintenance and the GBA suite is diagnostic, not a full-pass target. **Baseline also lacks / not compared** marks items that are not capability gaps.
 
 ## Milestones
 
@@ -29,9 +29,9 @@
 
 ## Frontends and embedding (M2–M4)
 
-Embedding is Zig + C ABI v1 (handles, ROM/BIOS, frames, input, PCM, errors, saves, snapshots, RTC); e-Reader/device/log-callback C APIs and the frontend adapter, desktop app, Python binding, event callback and AV stream are still pending. Except the desktop app (not compared), these are real gaps where the baseline has equivalents.
+Embedding is Zig + C ABI v1 (handles, ROM/BIOS, frames, input, PCM, errors, saves, snapshots, RTC, e-Reader/device inputs); the log-callback C API and the frontend adapter, desktop app, Python binding, event callback and AV stream are still pending. Except the desktop app (not compared), these are real gaps where the baseline has equivalents.
 
-- **M2 — C ABI:** phase 1 is implemented: `include/miyu.h`, `src/c_api.zig`, shared `miyu` + static `miyu_static` libraries/header install, opaque handles for lifecycle, ROM/model/mapper, reset, `runFrame`, frames (BGR555 borrowed + RGB24), PCM, keys, status/error strings and ABI/version queries; ownership/threading/ABI rules documented in the header. Acceptance is met by `tests/c_abi_smoke.c` (built/run in `zig build test`) and `tools/test_c_abi.py` (`ctypes` against the shared library, CI). Phase 2 persistence/clock group is implemented: BIOS boot (`miyu_boot_rom`), save kinds/battery/full save images, v37 snapshots and GBA/MBC3 RTC controls including host-clock callbacks. Phase 2 remaining: e-Reader/device APIs and optional log callback.
+- **M2 — C ABI:** phase 1 is implemented: `include/miyu.h`, `src/c_api.zig`, shared `miyu` + static `miyu_static` libraries/header install, opaque handles for lifecycle, ROM/model/mapper, reset, `runFrame`, frames (BGR555 borrowed + RGB24), PCM, keys, status/error strings and ABI/version queries; ownership/threading/ABI rules documented in the header. Acceptance is met by `tests/c_abi_smoke.c` (built/run in `zig build test`) and `tools/test_c_abi.py` (`ctypes` against the shared library, CI). Phase 2 persistence/clock group is implemented: BIOS boot (`miyu_boot_rom`), save kinds/battery/full save images, v37 snapshots and GBA/MBC3 RTC controls including host-clock callbacks. e-Reader queue and host device inputs are implemented (`miyu_queue_ereader_card`/`miyu_queue_ereader_png`, tilt/gyro/solar/rumble/SGB-border/DMG-palette). Phase 2 remaining: optional log callback.
 - **M3 — frontend adapter:** init/deinit, load, run, AV/environment, video/audio/input, memory and serialize callbacks; auto models; BGR555 → XRGB8888/RGB565; pad mapping; variable geometry; 48 kHz stereo; battery/RTC and options. Validate in a mature host and a headless CI host.
 - **M4 — desktop app:** native UI on the C ABI owning video/audio/pacing/input/menus/states/rewind; not compared.
 - **Python bindings / host backlog (real gaps):** thin `ctypes` layer after M2; event callbacks/AV stream; public memory-block, register-metadata, layer and audio-channel enumeration; asynchronous stepping.

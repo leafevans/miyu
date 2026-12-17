@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: MPL-2.0
-"""Load the installed shared Miyu library with ctypes and smoke-test the phase-1 C ABI."""
+"""Load the installed shared Miyu library with ctypes and smoke-test the C ABI."""
 
 import argparse
+import binascii
 import ctypes
+import struct
 import sys
+import zlib
 from pathlib import Path
 
 from common import ROOT
@@ -21,6 +24,44 @@ INVALID_SAVE_SIZE = 14
 INVALID_SAVE_KIND = 15
 SAVE_OVERRIDE = 16
 INVALID_STATE = 18
+EXPECTED_EREADER = 19
+INVALID_CARD = 20
+INVALID_PNG = 21
+INVALID_REGION = 23
+CARD_QUEUE_FULL = 25
+
+
+def make_rgb_png(width, height):
+    def chunk(kind, body):
+        crc = binascii.crc32(kind + body) & 0xFFFFFFFF
+        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", crc)
+
+    rows = []
+    for y in range(height):
+        row = bytearray()
+        for x in range(width):
+            v = 0 if (x + y) % 3 == 0 else 255
+            row += bytes((v, v, v))
+        rows.append(bytes([0]) + bytes(row))
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    signature = bytes([137, 80, 78, 71, 13, 10, 26, 10])
+    return (
+        signature
+        + chunk(b"IHDR", ihdr)
+        + chunk(b"IDAT", zlib.compress(b"".join(rows), 9))
+        + chunk(b"IEND", b"")
+    )
+
+
+class EReaderOptions(ctypes.Structure):
+    _fields_ = [
+        ("region_x", ctypes.c_uint32),
+        ("region_y", ctypes.c_uint32),
+        ("region_width", ctypes.c_uint32),
+        ("region_height", ctypes.c_uint32),
+        ("threshold", ctypes.c_uint32),
+        ("ink_percent", ctypes.c_uint32),
+    ]
 
 
 def find_library(explicit):
@@ -154,6 +195,34 @@ def main():
         ctypes.c_void_p,
     ]
     lib.miyu_set_rtc_host_clock.restype = ctypes.c_int
+    lib.miyu_queue_ereader_card.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.c_size_t,
+    ]
+    lib.miyu_queue_ereader_card.restype = ctypes.c_int
+    lib.miyu_queue_ereader_png.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.c_size_t,
+        ctypes.POINTER(EReaderOptions),
+    ]
+    lib.miyu_queue_ereader_png.restype = ctypes.c_int
+    lib.miyu_set_tilt.argtypes = [ctypes.c_void_p, ctypes.c_uint16, ctypes.c_uint16]
+    lib.miyu_set_tilt.restype = ctypes.c_int
+    lib.miyu_set_gyro.argtypes = [ctypes.c_void_p, ctypes.c_uint16]
+    lib.miyu_set_gyro.restype = ctypes.c_int
+    lib.miyu_set_solar.argtypes = [ctypes.c_void_p, ctypes.c_uint8]
+    lib.miyu_set_solar.restype = ctypes.c_int
+    lib.miyu_rumble.argtypes = [ctypes.c_void_p]
+    lib.miyu_rumble.restype = ctypes.c_int
+    lib.miyu_set_sgb_border.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.miyu_set_sgb_border.restype = ctypes.c_int
+    lib.miyu_set_dmg_palette.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint16),
+    ]
+    lib.miyu_set_dmg_palette.restype = ctypes.c_int
 
     assert lib.miyu_abi_version() == 1
     assert lib.miyu_version_string()
@@ -225,13 +294,28 @@ def main():
         rgb_before = (ctypes.c_uint8 * (pixels * 3))()
         assert lib.miyu_frame_rgb24(core, rgb_before, pixels * 3) == MIYU_OK
         needed = ctypes.c_size_t(0)
-        assert lib.miyu_save_state(core, None, 0, ctypes.byref(needed)) == BUFFER_TOO_SMALL
+        assert (
+            lib.miyu_save_state(core, None, 0, ctypes.byref(needed)) == BUFFER_TOO_SMALL
+        )
         assert needed.value > 0
         state = (ctypes.c_uint8 * needed.value)()
         written = ctypes.c_size_t(0)
-        assert lib.miyu_save_state(core, ctypes.cast(state, ctypes.c_void_p), 7, ctypes.byref(written)) == BUFFER_TOO_SMALL
+        assert (
+            lib.miyu_save_state(
+                core, ctypes.cast(state, ctypes.c_void_p), 7, ctypes.byref(written)
+            )
+            == BUFFER_TOO_SMALL
+        )
         assert written.value == needed.value
-        assert lib.miyu_save_state(core, ctypes.cast(state, ctypes.c_void_p), needed.value, ctypes.byref(written)) == MIYU_OK
+        assert (
+            lib.miyu_save_state(
+                core,
+                ctypes.cast(state, ctypes.c_void_p),
+                needed.value,
+                ctypes.byref(written),
+            )
+            == MIYU_OK
+        )
         assert written.value == needed.value
         assert lib.miyu_run_frame(core) == MIYU_OK
         assert lib.miyu_run_frame(core) == MIYU_OK
@@ -269,7 +353,12 @@ def main():
         assert lib.miyu_set_rtc_utc_offset_minutes(core, 60) == MIYU_OK
         assert lib.miyu_set_rtc_utc_offset_minutes(core, 900) == INVALID_RTC_OFFSET
         context = ctypes.c_void_p(0x1234)
-        assert lib.miyu_set_rtc_host_clock(core, ctypes.cast(host_cb, ctypes.c_void_p), context) == MIYU_OK
+        assert (
+            lib.miyu_set_rtc_host_clock(
+                core, ctypes.cast(host_cb, ctypes.c_void_p), context
+            )
+            == MIYU_OK
+        )
         assert calls and all(c == 0x1234 for c in calls), calls
         assert lib.miyu_set_rtc_host_clock(core, None, None) == MIYU_OK
         assert lib.miyu_set_save_kind(core, 5) == MIYU_OK
@@ -277,6 +366,67 @@ def main():
         assert lib.miyu_save_size(core) == 131088
         assert lib.miyu_run_frame(core) == MIYU_OK
         assert lib.miyu_set_save_kind(core, 2) == SAVE_OVERRIDE
+
+        # e-Reader queue and host device inputs.
+        assert lib.miyu_load_rom(core, rom, len(rom), 1, 0) == MIYU_OK
+        card = (ctypes.c_uint8 * 1308)()
+        assert lib.miyu_queue_ereader_card(core, card, len(card)) == EXPECTED_EREADER
+        colors = (ctypes.c_uint16 * 4)(0x7FFF, 0x56B5, 0x294A, 0x0000)
+        assert lib.miyu_set_tilt(core, 0x8100, 0x8200) == MIYU_OK
+        assert lib.miyu_set_gyro(core, 100) == MIYU_OK
+        assert lib.miyu_set_solar(core, 9) == MIYU_OK
+        assert lib.miyu_set_sgb_border(core, 1) == MIYU_OK
+        assert lib.miyu_set_dmg_palette(core, colors) == MIYU_OK
+        assert lib.miyu_set_dmg_palette(core, None) == INVALID_ARGUMENT
+        assert lib.miyu_rumble(core) in (0, 1)
+
+        ereader_rom = (ctypes.c_uint8 * 0x200)()
+        ctypes.memmove(ctypes.byref(ereader_rom, 0xAC), b"PEAJ", 4)
+        ereader_rom[0:4] = (ctypes.c_uint8 * 4)(0xFE, 0xFF, 0xFF, 0xEA)
+        assert lib.miyu_load_rom(core, ereader_rom, len(ereader_rom), 6, 0) == MIYU_OK
+        assert lib.miyu_queue_ereader_card(core, card, len(card)) == MIYU_OK
+        small_card = (ctypes.c_uint8 * 10)()
+        assert (
+            lib.miyu_queue_ereader_card(core, small_card, len(small_card))
+            == INVALID_CARD
+        )
+        tiny_png = (ctypes.c_uint8 * 3)(1, 2, 3)
+        assert (
+            lib.miyu_queue_ereader_png(core, tiny_png, len(tiny_png), None)
+            == INVALID_PNG
+        )
+        assert lib.miyu_queue_ereader_card(core, card, len(card)) == MIYU_OK
+        png = make_rgb_png(992, 40)
+        png_buf = (ctypes.c_uint8 * len(png)).from_buffer_copy(png)
+        assert lib.miyu_queue_ereader_png(core, png_buf, len(png), None) == MIYU_OK
+        region_opts = EReaderOptions(region_x=1, region_width=992, region_height=40)
+        assert (
+            lib.miyu_queue_ereader_png(
+                core, png_buf, len(png), ctypes.byref(region_opts)
+            )
+            == INVALID_REGION
+        )
+        ink_opts = EReaderOptions(ink_percent=101)
+        assert (
+            lib.miyu_queue_ereader_png(core, png_buf, len(png), ctypes.byref(ink_opts))
+            == INVALID_ARGUMENT
+        )
+        threshold_opts = EReaderOptions(threshold=300)
+        assert (
+            lib.miyu_queue_ereader_png(
+                core, png_buf, len(png), ctypes.byref(threshold_opts)
+            )
+            == INVALID_ARGUMENT
+        )
+        for _ in range(13):
+            assert lib.miyu_queue_ereader_card(core, card, len(card)) == MIYU_OK
+        assert lib.miyu_queue_ereader_card(core, card, len(card)) == CARD_QUEUE_FULL
+        assert lib.miyu_set_tilt(core, 0x3A0, 0x3A0) == MIYU_OK
+        assert lib.miyu_set_gyro(core, 1200) == MIYU_OK
+        assert lib.miyu_set_solar(core, 9) == MIYU_OK
+        assert lib.miyu_set_sgb_border(core, 0) == MIYU_OK
+        assert lib.miyu_rumble(core) in (0, 1)
+        assert lib.miyu_set_dmg_palette(core, colors) == INVALID_MODEL
     finally:
         lib.miyu_destroy(core)
         lib.miyu_destroy(None)

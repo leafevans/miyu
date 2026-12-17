@@ -51,7 +51,14 @@ typedef enum miyu_status {
     MIYU_ERROR_INVALID_SAVE_KIND = 15,
     MIYU_ERROR_SAVE_OVERRIDE = 16,
     MIYU_ERROR_INVALID_SAVE_DATA = 17,
-    MIYU_ERROR_INVALID_STATE = 18
+    MIYU_ERROR_INVALID_STATE = 18,
+    MIYU_ERROR_EXPECTED_EREADER = 19,
+    MIYU_ERROR_INVALID_CARD = 20,
+    MIYU_ERROR_INVALID_PNG = 21,
+    MIYU_ERROR_UNSUPPORTED_PNG = 22,
+    MIYU_ERROR_INVALID_REGION = 23,
+    MIYU_ERROR_IMAGE_TOO_SMALL = 24,
+    MIYU_ERROR_CARD_QUEUE_FULL = 25
 } miyu_status;
 
 /* Machine model at load time. Values are ABI-stable. */
@@ -126,10 +133,10 @@ miyu_core *miyu_create(void);
 void miyu_destroy(miyu_core *core);
 
 /*
- * Copies rom_len bytes of ROM and constructs the machine. `model` selects the
+ * Copies rom_len bytes of ROM and builds the machine. `model` selects
  * hardware/revision (AUTO follows the cartridge header); `mapper` optionally
  * forces a GB unlicensed board (ignored for GBA, which reports INVALID_MAPPER).
- * On failure the previous machine is untouched and last_error is set.
+ * On failure the previous machine is left untouched and last_error is set.
  */
 miyu_status miyu_load_rom(
     miyu_core *core, const uint8_t *rom, size_t rom_len, miyu_model model, miyu_mapper mapper);
@@ -197,11 +204,11 @@ const char *miyu_last_error(const miyu_core *core);
 /*
  * Save type and battery/snapshot persistence. GBA save kind must be set before
  * the first step (GB and late calls report SAVE_OVERRIDE). Battery functions take
- * raw battery bytes at exact miyu_battery_size() lengths; save functions include
- * the standard RTC trailer at miyu_save_size() lengths. `now` is Unix seconds for
- * RTC trailers. miyu_save_state writes v37 MIYU snapshots: pass out=NULL (or a
- * smaller capacity) to query the required size in *out_len (returns
- * BUFFER_TOO_SMALL). A failed load leaves state/battery intact.
+ * raw bytes at exact miyu_battery_size() lengths; save functions add the standard
+ * RTC trailer at miyu_save_size() lengths (`now` = Unix seconds). miyu_save_state
+ * writes v37 MIYU snapshots: pass out=NULL (or smaller capacity) to query the
+ * required *out_len (returns BUFFER_TOO_SMALL). A failed load leaves
+ * state/battery intact.
  */
 miyu_status miyu_set_save_kind(miyu_core *core, miyu_save_kind kind);
 size_t miyu_battery_size(const miyu_core *core);
@@ -220,6 +227,40 @@ miyu_status miyu_set_rtc_utc_offset_minutes(miyu_core *core, int32_t minutes);
 /* Optional host wall-clock source: return Unix seconds; NULL clears it. */
 typedef int64_t (*miyu_rtc_host_clock_fn)(void *context);
 miyu_status miyu_set_rtc_host_clock(miyu_core *core, miyu_rtc_host_clock_fn clock, void *context);
+
+/*
+ * e-Reader: enqueue raw card bytes, or scan a PNG into the dot queue.
+ * By default scans whole image; set region_* for a pre-aligned rectified block.
+ * Zero threshold/ink_percent default to 128/50.
+ * Errors: EXPECTED_EREADER, INVALID_CARD, INVALID_PNG, UNSUPPORTED_PNG,
+ * INVALID_REGION, IMAGE_TOO_SMALL, CARD_QUEUE_FULL, INVALID_ARGUMENT (range).
+ */
+typedef struct miyu_ereader_scan_options {
+    uint32_t region_x;
+    uint32_t region_y;
+    uint32_t region_width;
+    uint32_t region_height;
+    uint32_t threshold;   /* 0 = default 128 */
+    uint32_t ink_percent; /* 0 = default 50 */
+} miyu_ereader_scan_options;
+miyu_status miyu_queue_ereader_card(miyu_core *core, const uint8_t *data, size_t data_len);
+miyu_status miyu_queue_ereader_png(miyu_core *core,
+                                   const uint8_t *png,
+                                   size_t png_len,
+                                   const miyu_ereader_scan_options *options);
+
+/*
+ * Host device inputs. Tilt/gyro/solar/SGB-border follow Core semantics: hardware
+ * without that sensor ignores the call (still MIYU_OK). Rumble returns 1 when
+ * the motor is active, else 0 (also 0 when unloaded). DMG palette takes four
+ * BGR555 colors and requires a GB-family machine (GBA reports INVALID_MODEL).
+ */
+miyu_status miyu_set_tilt(miyu_core *core, uint16_t x, uint16_t y);
+miyu_status miyu_set_gyro(miyu_core *core, uint16_t rate);
+miyu_status miyu_set_solar(miyu_core *core, uint8_t light);
+int miyu_rumble(const miyu_core *core);
+miyu_status miyu_set_sgb_border(miyu_core *core, int enabled);
+miyu_status miyu_set_dmg_palette(miyu_core *core, const uint16_t *colors);
 
 #ifdef __cplusplus
 }
