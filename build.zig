@@ -6,6 +6,12 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const llvm = b.option(bool, "llvm", "Override the default Zig code generation backend");
     const lua_enabled = b.option(bool, "lua", "Build the optional Lua scripting host (default: true)") orelse true;
+    // C ABI hosts (Python ctypes, libretro frontends) do not reserve megabyte stacks
+    // for our lazy machine union. Zig Debug lowers union(enum) checks on the ~728 KiB
+    // Core by value, producing multi-megabyte frames (setSaveKind alone needs ~3.6 MiB).
+    // Ship C ABI libraries and their C-side tests at ReleaseSafe in Debug builds; an
+    // explicit Release mode always wins.
+    const c_api_optimize: std.builtin.OptimizeMode = if (optimize == .debug) .safe else optimize;
     const core_module = b.addModule("miyu-core", .{
         .root_source_file = b.path("src/core.zig"),
         .target = target,
@@ -82,7 +88,7 @@ pub fn build(b: *std.Build) void {
     const c_api_module = b.createModule(.{
         .root_source_file = b.path("src/c_api.zig"),
         .target = target,
-        .optimize = optimize,
+        .optimize = c_api_optimize,
     });
     const c_api_static = b.addLibrary(.{
         .name = "miyu_static",
@@ -105,7 +111,7 @@ pub fn build(b: *std.Build) void {
     const libretro_c_api = b.createModule(.{
         .root_source_file = b.path("src/c_api.zig"),
         .target = target,
-        .optimize = optimize,
+        .optimize = c_api_optimize,
     });
     const libretro_module = b.createModule(.{
         .root_source_file = b.path("src/frontend/libretro.zig"),

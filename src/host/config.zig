@@ -76,8 +76,8 @@ pub const Config = struct {
     /// Alias so callers can spell GB override records as `Config.GbOverride`.
     pub const GbOverride = gb.GbOverride;
 
-    /// Parses `text` into an owned override table. `text` is borrowed only for
-    /// the call and may be freed afterwards.
+    /// Parses `text` into an owned override table. `text` is borrowed only for the
+    /// call and may be freed afterwards.
     ///
     /// Errors: `InvalidConfigEncoding` (non-UTF-8; a leading BOM is accepted),
     /// `InvalidConfigLine` (malformed line), `InvalidConfigValue` (recognized key,

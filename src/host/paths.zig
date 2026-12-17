@@ -2,11 +2,11 @@
 //! Portable host directories for Miyu config, data and cache files.
 //!
 //! Per-directory order: `MIYU_CONFIG_DIR`/`MIYU_DATA_DIR`/`MIYU_CACHE_DIR`
-//! (relative paths are allowed and resolved against the process cwd) >
+//! (relative paths allowed, resolved against the process cwd) >
 //! `MIYU_HOME` + `config`/`data`/`cache` children > platform defaults
 //! (APPDATA/LOCALAPPDATA on Windows, Application Support/Caches on macOS,
 //! XDG_CONFIG_HOME/XDG_DATA_HOME/XDG_CACHE_HOME or HOME elsewhere). With no
-//! home variables at all the fallback is `./.miyu/<kind>`. Whitespace-only
+//! home variables set at all, the fallback is `./.miyu/<kind>`. Whitespace-only
 //! variables count as unset.
 const std = @import("std");
 const builtin = @import("builtin");
@@ -42,9 +42,9 @@ pub const Paths = struct {
         return resolveFor(allocator, env, currentPlatform());
     }
 
-    /// Deterministic resolver for tests and cross-platform embedders.
-    /// Environment variables are read through `env.get`, and every returned
-    /// directory is owned by `allocator`.
+    /// Deterministic resolver for tests and cross-platform embedders. Environment
+    /// variables are read through `env.get`, and every returned directory is owned
+    /// by `allocator`.
     pub fn resolveFor(allocator: std.mem.Allocator, env: anytype, platform: Platform) !Paths {
         const config_dir = if (nonEmpty(env, "MIYU_CONFIG_DIR")) |dir|
             try allocator.dupe(u8, dir)
