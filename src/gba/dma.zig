@@ -4,6 +4,7 @@
 //! lower channels win arbitration. DMA can't read BIOS, and EEPROM transfers
 //! update the save device's transfer count.
 const Dma = @This();
+const std = @import("std");
 const reg = @import("register_map.zig");
 /// Start condition from the channel's control register: immediate write,
 /// VBlank, HBlank, sound FIFO request or DMA3 video capture.
@@ -21,6 +22,16 @@ const Channel = struct {
     /// from DMAxCNT_L.
     start_count: u32 = 0,
     first: bool = true,
+    /// Source address as the channel's address-control mode advances it. On
+    /// ROM sources the read pointer itself always increments (even for fixed or
+    /// decrement mode), so this can differ from `src`. Hardware decides the
+    /// boundary-crossing non-sequential penalty from this internal address.
+    intern: u32 = 0,
+    /// Set when a ROM read left the internal source at the last unit before a
+    /// 0x20000 boundary: the next access is forced non-sequential. A fixed or
+    /// decrementing source next to the boundary therefore pays first-access
+    /// waits on every beat.
+    glitch: bool = false,
 };
 
 channels: [4]Channel = @splat(.{}),
@@ -69,6 +80,14 @@ fn base(ch: u2) u32 {
     return 0x04000000 + reg.dma0 + reg.dma_stride * @as(u32, ch);
 }
 
+/// A ROM read whose internal source address is the last unit before a 0x20000
+/// boundary makes the channel's next read non-sequential. The address used is
+/// the mode-controlled internal source (fixed/decrement included), not the
+/// auto-incrementing ROM read pointer.
+fn boundaryGlitch(internal: u32, width: u32) bool {
+    return internal >= 0x08000000 and internal < 0x0e000000 and internal & 0x1ffff == 0x20000 - width;
+}
+
 /// Applies a control-register write: reloads addresses from IO and requests an
 /// immediate transfer when enabled. Disabling drops pending work but keeps the
 /// address registers.
@@ -88,6 +107,8 @@ pub fn configure(self: *Dma, bus: anytype, ch: u2, enabled: bool) void {
         .latch = self.channels[ch].latch,
         .start_count = if (count == 0) limit else count,
         .first = true,
+        .intern = src,
+        .glitch = false,
     };
     if (self.cpu_write) self.cpu_started = true;
     self.request(bus, ch, .immediate);
@@ -163,7 +184,8 @@ fn beatCost(self: *const Dma, bus: anytype, ch: u2, sequential: bool) u8 {
     const dst = c.dst & ~(width - 1);
     const cart_src = src >= 0x08000000;
     const cart_dst = dst >= 0x08000000;
-    return bus.timing.cost(src, width, sequential) + bus.timing.cost(dst, width, sequential or (cart_src and cart_dst));
+    const seq = sequential and !c.glitch;
+    return bus.timing.cost(src, width, seq) + bus.timing.cost(dst, width, seq or (cart_src and cart_dst));
 }
 
 /// Advances an overlapping DMA by `cycles` wall clocks while the CPU keeps
@@ -237,21 +259,31 @@ fn beat(self: *Dma, bus: anytype, ch: u2, sequential: bool, exclusive: bool) u8 
     const dst = c.dst & ~(width - 1);
     const cart_src = src >= 0x08000000;
     const cart_dst = dst >= 0x08000000;
+    // A boundary-adjacent ROM read forces the following access to pay
+    // first-access waits; with a fixed/decrementing internal address that is
+    // every beat.
+    const glitch = c.glitch;
+    c.glitch = false;
+    const seq = sequential and !glitch;
     // When the enabling store overlaps startup, DMA still needs two handoff
     // clocks to take the bus from an active CPU pipeline.
-    const takeover = exclusive and !sequential and control & 0x3000 == 0 and bus.timing.pipeline;
+    const takeover = exclusive and !seq and control & 0x3000 == 0 and bus.timing.pipeline;
     // A fetch already in progress when DMA takes the bus completes first.
-    if (exclusive and !sequential and (!bus.timing.prefetch or bus.timing.credit == 0)) bus.timing.flush();
+    if (exclusive and !seq and (!bus.timing.prefetch or bus.timing.credit == 0)) bus.timing.flush();
     // Both halves share one Game Pak bus burst when both endpoints are ROM.
-    const read_cycles = bus.timing.cost(src, width, sequential);
-    var cycles = read_cycles + bus.timing.cost(dst, width, sequential or (cart_src and cart_dst));
+    const read_cycles = bus.timing.cost(src, width, seq);
+    var cycles = read_cycles + bus.timing.cost(dst, width, seq or (cart_src and cart_dst));
     if (takeover) cycles += 2;
     // Stopping Game Pak prefetch for a DMA fetch costs one clock on the first
     // beat, once the prefetch engine runs at the fast setting.
-    if (exclusive and !sequential and control & 0x3000 == 0 and bus.timing.prefetch and bus.timing.pipeline) {
+    if (exclusive and !seq and control & 0x3000 == 0 and bus.timing.prefetch and bus.timing.pipeline) {
         if (cart_src and bus.timing.seq[(src >> 25) - 4] == 2) cycles +|= 1;
         if (cart_dst and !cart_src and bus.timing.seq[(dst >> 25) - 4] == 3) cycles +|= 1;
     }
+    // Internal source address before this beat decides the next access's
+    // sequential penalty when it sits on a 0x20000 boundary.
+    c.glitch = boundaryGlitch(c.intern, width);
+    c.intern +%= steps[src_mode];
     c.src +%= if (src >= 0x08000000 and src < 0x0e000000) width else steps[src_mode];
     c.dst +%= steps[dst_mode];
     c.left -= 1;
@@ -284,4 +316,14 @@ fn beat(self: *Dma, bus: anytype, ch: u2, sequential: bool, exclusive: bool) u8 
         bus.io[(base(ch) & 0x3ff) + 11] &= 0x7f;
     } else if (dst_mode == 3) c.dst = c.reload;
     return cycles;
+}
+
+test "ROM source next to a 0x20000 boundary forces the next access non-sequential" {
+    const expect = std.testing.expect;
+    try expect(boundaryGlitch(0x0801fffc, 4));
+    try expect(boundaryGlitch(0x0801fffe, 2));
+    try expect(!boundaryGlitch(0x0801fffc, 2)); // last halfword is one unit earlier
+    try expect(!boundaryGlitch(0x08020000, 4)); // first unit is handled by the address check
+    try expect(!boundaryGlitch(0x08000010, 2));
+    try expect(!boundaryGlitch(0x0301fffc, 4)); // internal, not ROM
 }
