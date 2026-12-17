@@ -25,7 +25,7 @@ test "pipeline refill charges target N+S, then fetches sequentially" {
     cpu.r[0] = 0x08000001;
     b.write32(0x03000000, 0xe12fff10); // bx r0
     try expect(6, try b.stepCpu(&cpu));
-    try expect(0x08000004, b.timing.next.?);
+    try expect(0x08000004, b.timing.next_fetch.?);
 }
 
 test "HALT follows prescaler phase, LCD boundaries and IRQ propagation" {
@@ -262,10 +262,10 @@ test "ROM data access keeps the fetch stage two instructions ahead" {
     cpu.r[1] = 0x08000000;
     _ = b.timing.refill(cpu.r[15], 4, false);
     _ = try b.stepCpu(&cpu);
-    try expect(true, b.timing.pipeline);
-    try expect(null, b.timing.next);
+    try expect(true, b.timing.pipeline_active);
+    try expect(null, b.timing.next_fetch);
     try expect(8, try b.stepCpu(&cpu));
-    try expect(0x08000010, b.timing.next.?);
+    try expect(0x08000010, b.timing.next_fetch.?);
 }
 
 test "VRAM code keeps two prefetched opcodes across stores to their addresses" {

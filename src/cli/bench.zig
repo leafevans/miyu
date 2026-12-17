@@ -197,7 +197,7 @@ fn gbaDmaRom() [32768]u8 {
 
 pub fn main(init: std.process.Init) !void {
     const core = try init.arena.allocator().create(miyu.Core);
-    std.debug.print("{s}-{s} {s}, bytes: GB/C={d} GBA={d} Core={d}\n", .{ @tagName(builtin.cpu.arch), @tagName(builtin.os.tag), @tagName(builtin.mode), @sizeOf(miyu.GameBoy), @sizeOf(miyu.Advance), @sizeOf(miyu.Core) });
+    std.debug.print("{s}-{s} {s}, bytes: GB/C={d} GBA={d} Core={d}\n", .{ @tagName(builtin.cpu.arch), @tagName(builtin.os.tag), @tagName(builtin.mode), @sizeOf(miyu.GameBoy), @sizeOf(miyu.GameBoyAdvance), @sizeOf(miyu.Core) });
 
     for (std.enums.values(miyu.Model)) |model| {
         const rom = if (model == .gba) mode3Rom() else loopRom();

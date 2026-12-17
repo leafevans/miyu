@@ -5,13 +5,21 @@
 const std = @import("std");
 const hook = @import("debugger/hook.zig");
 const Self = @This();
-const maps = @import("cartridge/mappers.zig");
-const unl = @import("cartridge/unlicensed.zig");
+const Mappers = @import("cartridge/mappers.zig");
+const Unlicensed = @import("cartridge/unlicensed.zig");
+const Audio = @import("audio.zig");
+const Video = @import("gb/video.zig");
+const ClockMapper = @import("cartridge/clock_mapper.zig").ClockMapper;
+const Camera = @import("cartridge/camera.zig");
+const Devices = @import("cartridge/devices.zig");
+const Mbc7 = Devices.Mbc7;
+const Printer = Devices.Printer;
 const Timer = @import("gb/timer.zig").Timer;
 const Serial = @import("gb/serial.zig").Serial;
 const Dma = @import("gb/dma.zig").Dma;
-const Rtc = @import("gb/rtc.zig").Rtc;
-const hw = @import("gb/io.zig");
+const RtcModule = @import("gb/rtc.zig");
+const Rtc = RtcModule.Rtc;
+const IoImage = @import("gb/io.zig");
 const header_overrides = @import("gb/overrides.zig");
 const color_overrides = @import("gb/color_overrides.zig");
 // `mbc5_rumble` is appended last so existing snapshot enum tags stay stable;
@@ -132,7 +140,7 @@ pub fn gbMbcFromValue(value: u32) ?GbMbc {
 }
 
 // Maps an override `mbc` to its unlicensed board family; null for licensed/special boards.
-fn unlicensedKindForMbc(mbc: GbMbc) ?unl.Kind {
+fn unlicensedKindForMbc(mbc: GbMbc) ?Unlicensed.Kind {
     return switch (mbc) {
         .wisdom_tree => .wisdom_tree,
         .pkjd => .pkjd,
@@ -151,7 +159,7 @@ fn unlicensedKindForMbc(mbc: GbMbc) ?unl.Kind {
 }
 
 // Inverse of `unlicensedKindForMbc`.
-fn mbcForUnlicensedKind(kind: unl.Kind) GbMbc {
+fn mbcForUnlicensedKind(kind: Unlicensed.Kind) GbMbc {
     return switch (kind) {
         .wisdom_tree => .wisdom_tree,
         .pkjd => .pkjd,
@@ -168,9 +176,9 @@ fn mbcForUnlicensedKind(kind: unl.Kind) GbMbc {
     };
 }
 /// Sound state: PSG channels and the 48 kHz sample ring.
-audio: @import("audio.zig") = .{},
+audio: Audio = .{},
 /// Pixel processing unit state, including the owned 160x144 framebuffer.
-video: @import("gb/video.zig") = .{},
+video: Video = .{},
 /// Borrowed cartridge image; must outlive the bus.
 rom: []const u8,
 /// Borrowed firmware image, kept so a snapshot restore can remap boot.
@@ -192,17 +200,17 @@ sgb2: bool = false,
 /// Cartridge mapper from the header, or forced by `initWithMapper`.
 mapper: Mapper,
 /// Latched mapper bank state for MMM01, MBC6 and M161.
-banks: maps.Banks = .{},
+banks: Mappers.Banks = .{},
 /// HuC3 and TAMA5 clock and bank registers.
-clock_mapper: @import("cartridge/clock_mapper.zig").ClockMapper = .{},
+clock_mapper: ClockMapper = .{},
 /// Selected unlicensed mapper state.
-unlicensed: unl.Mapper = unl.Mapper.init(.wisdom_tree),
+unlicensed: Unlicensed.Mapper = Unlicensed.Mapper.init(.wisdom_tree),
 /// Pocket Camera registers and capture state.
-camera: @import("cartridge/camera.zig") = .{},
+camera: Camera = .{},
 /// MBC7 accelerometer and EEPROM state.
-mbc7: @import("cartridge/devices.zig").Mbc7 = .{},
+mbc7: Mbc7 = .{},
 /// Game Boy Printer state used when serial routes to it.
-printer: @import("cartridge/devices.zig").Printer = .{},
+printer: Printer = .{},
 /// Rumble motor state, from the MBC5 bank register or an unlicensed board.
 rumble: bool = false,
 /// HuC1 IR transmitter bit written through the cart RAM port.
@@ -229,7 +237,7 @@ cart_bus_decay: u8 = 4,
 /// Cart RAM; sized by `ram_size`, initialised to 0xff.
 sram: [0x20000]u8 = @splat(0xff),
 /// Optional caller-owned flash buffer for MBC6; null when unattached.
-flash: ?*[maps.flash_size]u8 = null,
+flash: ?*[Mappers.flash_size]u8 = null,
 /// Host-local SGB S-APU PCM oscillator phase; transient, excluded from snapshots.
 sgb_phase: u32 = 0,
 /// MBC6 flash programming state machine and target byte offset.
@@ -262,10 +270,10 @@ stopped: bool = false,
 rtc: Rtc = .{},
 
 /// Switches to an unlicensed mapper and recomputes RAM size from the cartridge header.
-pub fn setMapper(self: *Self, kind: unl.Kind) void {
+pub fn setMapper(self: *Self, kind: Unlicensed.Kind) void {
     self.mapper = .unlicensed;
-    self.unlicensed = unl.Mapper.init(kind);
-    self.ram_size = unl.ramSize(kind, headerRamSize(self.rom[0x149]));
+    self.unlicensed = Unlicensed.Mapper.init(kind);
+    self.ram_size = Unlicensed.ramSize(kind, headerRamSize(self.rom[0x149]));
     self.rumble = false;
 }
 
@@ -322,7 +330,7 @@ pub fn init(rom: []const u8, cgb: bool) !Self {
 
 /// Creates a bus for `rom`, forcing `override` as the unlicensed mapper when
 /// set. Borrows `rom` for the bus's lifetime; same errors as `init`.
-pub fn initWithMapper(rom: []const u8, cgb: bool, override: ?unl.Kind) !Self {
+pub fn initWithMapper(rom: []const u8, cgb: bool, override: ?Unlicensed.Kind) !Self {
     return initWithModes(rom, cgb, cgb, false, false, override);
 }
 
@@ -330,37 +338,37 @@ pub fn initWithMapper(rom: []const u8, cgb: bool, override: ?unl.Kind) !Self {
 /// CGB hardware registers; `cgb_mode` selects CGB mode for PPU/APU/register
 /// writes/speed switch/post-boot values. A DMG-only cart on CGB passes
 /// `cgb_hw = true, cgb_mode = false`. `sgb`/`sgb2` enable the SGB(2) ICD2 on JOYP.
-pub fn initWithModes(rom: []const u8, cgb_hw: bool, cgb_mode: bool, sgb: bool, sgb2: bool, override: ?unl.Kind) !Self {
+pub fn initWithModes(rom: []const u8, cgb_hw: bool, cgb_mode: bool, sgb: bool, sgb2: bool, override: ?Unlicensed.Kind) !Self {
     var bus: Self = undefined;
     try bus.initWithModesInto(rom, cgb_hw, cgb_mode, sgb, sgb2, override);
     return bus;
 }
 
 /// Initializes a caller-owned GB bus in place; see `initWithModes`.
-pub noinline fn initWithModesInto(self: *Self, rom: []const u8, cgb_hw: bool, cgb_mode: bool, sgb: bool, sgb2: bool, override: ?unl.Kind) !void {
+pub noinline fn initWithModesInto(self: *Self, rom: []const u8, cgb_hw: bool, cgb_mode: bool, sgb: bool, sgb2: bool, override: ?Unlicensed.Kind) !void {
     return self.initWithModesIntoMbc(rom, cgb_hw, cgb_mode, sgb, sgb2, override, null);
 }
 
 /// `initWithModes` plus an optional config `mbc` override. Precedence:
 /// unlicensed `override` (CLI `--mapper`) > `mbc` > header/board detection.
 /// Forcing a mapper reuses the detection path's init switch (RAM sizes, clock).
-pub fn initWithModesMbc(rom: []const u8, cgb_hw: bool, cgb_mode: bool, sgb: bool, sgb2: bool, override: ?unl.Kind, mbc: ?GbMbc) !Self {
+pub fn initWithModesMbc(rom: []const u8, cgb_hw: bool, cgb_mode: bool, sgb: bool, sgb2: bool, override: ?Unlicensed.Kind, mbc: ?GbMbc) !Self {
     var bus: Self = undefined;
     try bus.initWithModesIntoMbc(rom, cgb_hw, cgb_mode, sgb, sgb2, override, mbc);
     return bus;
 }
 
 /// Initializes from a concrete hardware model plus the effective CGB mode.
-pub fn initWithHardwareIntoMbc(self: *Self, rom: []const u8, hardware: HardwareModel, cgb_mode: bool, override: ?unl.Kind, mbc: ?GbMbc) !void {
+pub fn initWithHardwareIntoMbc(self: *Self, rom: []const u8, hardware: HardwareModel, cgb_mode: bool, override: ?Unlicensed.Kind, mbc: ?GbMbc) !void {
     try self.initWithModesIntoMbc(rom, hardware.hasCgb(), cgb_mode, hardware.hasSgb(), hardware == .sgb2, override, mbc);
     self.model = hardware;
 }
 
 /// Initializes a caller-owned GB bus in place; see `initWithModesMbc`.
-pub noinline fn initWithModesIntoMbc(self: *Self, rom: []const u8, cgb_hw: bool, cgb_mode: bool, sgb: bool, sgb2: bool, override: ?unl.Kind, mbc: ?GbMbc) !void {
+pub noinline fn initWithModesIntoMbc(self: *Self, rom: []const u8, cgb_hw: bool, cgb_mode: bool, sgb: bool, sgb2: bool, override: ?Unlicensed.Kind, mbc: ?GbMbc) !void {
     if (rom.len < 0x150) return error.InvalidRom;
-    const cart = maps.header(rom);
-    var kind: ?unl.Kind = null;
+    const cart = Mappers.header(rom);
+    var kind: ?Unlicensed.Kind = null;
     var mapper: Mapper = undefined;
     if (override) |explicit| {
         // Explicit unlicensed mapper wins over a config `mbc` value.
@@ -396,16 +404,16 @@ pub noinline fn initWithModesIntoMbc(self: *Self, rom: []const u8, cgb_hw: bool,
                 .unlicensed => |forced_kind| break :blk forced_kind,
                 else => break :blk null,
             };
-            if (cart.len == rom.len) break :blk unl.detect(rom);
+            if (cart.len == rom.len) break :blk Unlicensed.detect(rom);
             break :blk null;
         };
         mapper = if (kind != null) .unlicensed else if (forced) |forced_mapper| switch (forced_mapper) {
             .m161 => .m161,
             .mbc3_rtc => .mbc3_rtc,
             .unlicensed => unreachable,
-        } else if (maps.isM161(rom)) .m161 else switch (cart[0x147]) {
+        } else if (Mappers.isM161(rom)) .m161 else switch (cart[0x147]) {
             0, 8, 9 => .plain,
-            1...3 => if (maps.isMulticart(rom)) .mbc1m else .mbc1,
+            1...3 => if (Mappers.isMulticart(rom)) .mbc1m else .mbc1,
             0x0b...0x0d => .mmm01,
             0x20 => .mbc6,
             0xfd => .tama5,
@@ -465,7 +473,7 @@ pub noinline fn initWithModesIntoMbc(self: *Self, rom: []const u8, cgb_hw: bool,
     self.audio.regs[2] = 0xf3;
     // SGB boot leaves NR52=0xF0 (no channels); DMG/CGB keep ch1 on → NR52=0xF1.
     if (!sgb) self.audio.voices[0].active = true;
-    hw.initPostBoot(self, cgb_hw, cgb_mode);
+    IoImage.initPostBoot(self, cgb_hw, cgb_mode);
     if (sgb) {
         // SGB post-boot JOYP/DIV: the first read after 33 NOPs sees 0xD9.
         self.io[0] = 0x30;
@@ -476,7 +484,7 @@ pub noinline fn initWithModesIntoMbc(self: *Self, rom: []const u8, cgb_hw: bool,
 test "MBC6 flash programs a byte and erases a 4 KiB sector" {
     var rom: [0x8000]u8 = @splat(0xff);
     rom[0x147] = 0x20;
-    var flash: [maps.flash_size]u8 = @splat(0xff);
+    var flash: [Mappers.flash_size]u8 = @splat(0xff);
     var gb = try Self.initWithModesMbc(&rom, false, false, false, false, null, .mbc6);
     gb.flash = &flash;
     gb.write(0x2800, 0x08); // select external flash on half 0
@@ -494,7 +502,7 @@ test "MBC6 flash programs a byte and erases a 4 KiB sector" {
 
 /// Returns the MBC6 external flash size in bytes, or zero for other mappers.
 pub fn flashSize(self: *const Self) usize {
-    return if (self.mapper == .mbc6) maps.flash_size else 0;
+    return if (self.mapper == .mbc6) Mappers.flash_size else 0;
 }
 
 /// Serialise the cart clock into caller-owned `out` (`clockSize()` bytes).
@@ -522,7 +530,7 @@ pub fn loadClock(self: *Self, data: []const u8, now: i64) !void {
 pub fn clockSize(self: *const Self) usize {
     if (self.mapper == .huc3 or self.mapper == .tama5) return self.clock_mapper.saveSize();
     if (!self.hasClock()) return 0;
-    return @import("gb/rtc.zig").trailer_size;
+    return RtcModule.trailer_size;
 }
 
 /// Returns whether the mapper exposes an RTC (MBC3 timer carts, HuC3 or TAMA5).
@@ -852,19 +860,19 @@ fn readMappedAt(self: *Self, addr: u16, pc: ?u16) u8 {
         0xa000...0xbfff => self.cartRam(addr, null, pc),
         0xc000...0xfdff => self.workRam(addr).*,
         0xff00 => self.joypad(),
-        0xff02 => self.io[2] | hw.sc_mask,
+        0xff02 => self.io[2] | IoImage.sc_mask,
         0xff04 => @truncate(self.timer.divider >> 8),
-        0xff07 => self.io[7] | hw.tac_mask,
-        0xff0f => self.io[15] | hw.if_mask,
-        0xff4d => if (self.video.cgb) self.io[0x4d] | hw.key1_mask else 0xff,
+        0xff07 => self.io[7] | IoImage.tac_mask,
+        0xff0f => self.io[15] | IoImage.if_mask,
+        0xff4d => if (self.video.cgb) self.io[0x4d] | IoImage.key1_mask else 0xff,
         0xff51...0xff54 => if (self.video.cgb) self.io[addr & 255] else 0xff,
         0xff55 => if (self.video.cgb) self.io[0x55] else 0xff,
         0xff56 => if (self.video.cgb) 0x3e else 0xff,
-        0xff6c => if (self.video.cgb) self.io[0x6c] | hw.opri_mask else 0xff,
-        0xff70 => if (self.video.cgb) self.io[0x70] | hw.svbk_mask else 0xff,
+        0xff6c => if (self.video.cgb) self.io[0x6c] | IoImage.opri_mask else 0xff,
+        0xff70 => if (self.video.cgb) self.io[0x70] | IoImage.svbk_mask else 0xff,
         0xff72 => if (self.cgb_hw) self.io[0x72] else 0xff,
         0xff73 => if (self.cgb_hw) self.io[0x73] else 0xff,
-        0xff75 => if (self.cgb_hw) self.io[0x75] | hw.unk75_mask else 0xff,
+        0xff75 => if (self.cgb_hw) self.io[0x75] | IoImage.unk75_mask else 0xff,
         0xff76 => if (self.cgb_hw) self.audio.pcm(false) else 0xff,
         0xff77 => if (self.cgb_hw) self.audio.pcm(true) else 0xff,
         0xff10...0xff3f => self.audio.read(addr),

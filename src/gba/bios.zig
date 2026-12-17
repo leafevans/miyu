@@ -13,10 +13,10 @@ const io = 0x04000000;
 /// written into SoundDriverGetJumpList entries. `Gba.read8` supplies its bytes.
 pub const nop_call: u32 = 0x00003ffc;
 
-/// Fixed clocks a SWI adds beyond the instruction fetch. The hardware
-/// GBASwi16 call charges 45 for Div/DivArm/Sqrt/ArcTan/ArcTan2 (two already
-/// counted as refill slots); transfer calls add 48 for setup, failed final
-/// condition and register restore.
+/// Fixed clocks a SWI adds beyond the instruction fetch. The hardware GBASwi16
+/// call charges 45 for Div/DivArm/Sqrt/ArcTan/ArcTan2 (two already counted as
+/// refill slots); transfer calls add 48 for setup, failed final condition, and
+/// register restore.
 pub fn dispatchCycles(id: u8) u32 {
     return switch (id) {
         0x06...0x0a => 45 - 2,
@@ -26,18 +26,17 @@ pub fn dispatchCycles(id: u8) u32 {
 }
 
 /// Runs HLE BIOS call `id` with r0–r3 from `regs`, returning the clocks it
-/// consumes including base dispatch. Results write back through `regs`;
-/// bus accesses go through the borrowed `bus`. Unimplemented services are
-/// safe stubs leaving registers untouched.
+/// consumes including base dispatch. Results write back through `regs`; bus
+/// accesses go through the borrowed `bus`. Unimplemented services are stubs
+/// that leave registers untouched.
 pub fn service(bus: anytype, id: u8, regs: *[4]u32) !u32 {
     var cycles: u32 = 3;
     switch (id) {
         // No-op services: SoundDriver* (0x1a..0x1e), MusicPlayer* (0x20..0x24),
         // SoundDriverVsync* (0x28..0x2a), MultiBoot, HardReset, CustomHalt,
-        // SoundChannelClear. Real BIOS returns at once and the HLE table
-        // treats them as no-ops, so a plain return matches. SoftReset (0x00)
-        // is handled earlier by `Gba.swiWithCpu`; the 0x00 case here is a
-        // defensive no-op.
+        // SoundChannelClear. Real BIOS returns at once and the HLE table treats them
+        // as no-ops, so a plain return matches. SoftReset (0x00) is handled earlier by
+        // `Gba.swiWithCpu`; the 0x00 case here is a defensive no-op.
         0x00, 0x1a...0x1e, 0x20...0x29 => {},
         0x01 => cycles += reset(bus, regs[0]),
         0x06, 0x07 => cycles += divide(regs, id == 0x07),
@@ -69,9 +68,9 @@ pub fn service(bus: anytype, id: u8, regs: *[4]u32) !u32 {
             regs[0] = @intFromFloat(@min(0xffffffff, freq * @exp2((key + fine / 256 - 180) / 12)));
         },
         0x2a => {
-            // SoundDriverGetJumpList: four stmia {r1,r3-r10} write 36 copies of
-            // the NopCall pointer (144 bytes); r0 advances by 144, r1 becomes 0
-            // and r3 is clobbered with the pointer.
+            // SoundDriverGetJumpList: four stmia {r1,r3-r10} write 36 copies of the NopCall
+            // pointer (144 bytes); r0 advances by 144, r1 becomes 0, and r3 is clobbered
+            // with the pointer.
             var addr = regs[0];
             for (0..36) |_| {
                 bus.write32(addr, nop_call);
@@ -322,7 +321,7 @@ pub const Transfer = struct {
             self.dst +%= self.width;
         }
         self.remaining -= count;
-        bus.timing.debt += cycles -| 255;
+        bus.timing.timing_debt += cycles -| 255;
         return @intCast(@min(cycles, 255));
     }
 };

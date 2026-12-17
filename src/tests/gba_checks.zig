@@ -206,11 +206,11 @@ test "GBA probe: Thumb prefetch overlap stops when DMA holds the cartridge bus" 
     b.write32(0x040000dc, 0x80000004);
     try testing.expect(b.dma.ready != 0);
     // No prefetched instruction remains: the CPU must stall while DMA owns ROM.
-    b.timing.credit = 0;
+    b.timing.prefetch_credit = 0;
     try testing.expect((try b.servicePending(cpu)) != null);
     try testing.expect(!b.dma.overlap);
     // With prefetch credit left, the CPU may execute one buffered instruction.
-    b.timing.credit = 2;
+    b.timing.prefetch_credit = 2;
     try testing.expect((try b.servicePending(cpu)) == null);
     try testing.expect(b.dma.overlap);
 }

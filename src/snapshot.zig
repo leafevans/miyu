@@ -17,7 +17,7 @@ const AgbPrint = @import("gba/cartridge/agbprint.zig");
 const GbaRtc = @import("gba/rtc.zig");
 const GbaDma = @import("gba/dma.zig");
 const GbaVideo = @import("gba/video.zig");
-const gba_reg = @import("gba/register_map.zig");
+const registers = @import("gba/register_map.zig");
 
 // Layout: MIYU | version (LE16) | model | ROM/fw digests (0 if absent) |
 // machine fields | BLAKE3 over all prior bytes. Only live audio slots are
@@ -35,7 +35,7 @@ fn digest(bytes: []const u8) Digest {
     return result;
 }
 
-fn model(core: *const Core) u8 {
+fn modelTag(core: *const Core) u8 {
     return switch (core.*) {
         // 0 DMG, 1 CGB, 2 GBA, 4 SGB, 5 SGB2; 6..11 the revision hardware models.
         .gb => |*m| m.bus.model.snapshotTag(),
@@ -43,7 +43,7 @@ fn model(core: *const Core) u8 {
     };
 }
 
-fn imageIds(core: *const Core) [64]u8 {
+fn imageDigests(core: *const Core) [64]u8 {
     switch (core.*) {
         inline else => |*m| return digest(m.bus.rom) ++ (if (m.bus.firmware) |fw| digest(fw) else @as(Digest, @splat(0))),
     }
@@ -57,8 +57,8 @@ pub fn encode(allocator: std.mem.Allocator, core: *const Core) ![]u8 {
     const h = try out.addManyAsSlice(allocator, header);
     h[0..4].* = "MIYU".*;
     std.mem.writeInt(u16, h[4..6], version, .little);
-    h[6] = model(core);
-    h[7..71].* = imageIds(core);
+    h[6] = modelTag(core);
+    h[7..71].* = imageDigests(core);
     var writer: Writer = .{ .out = &out, .allocator = allocator };
     switch (core.*) {
         inline else => |*m| try fields(&writer, m),
@@ -162,7 +162,7 @@ pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void
             if (reader.rest.len != 0) return error.InvalidState;
             b.video_cache = .{};
             b.fetch_pipe = .{};
-            b.affine.latched_line = if (b.io[gba_reg.vcount] < gba_reg.visible_lines) b.io[gba_reg.vcount] else 0xff;
+            b.affine.latched_line = if (b.io[registers.vcount] < registers.visible_lines) b.io[registers.vcount] else 0xff;
         },
     }
     @memcpy(std.mem.asBytes(core), std.mem.asBytes(next));

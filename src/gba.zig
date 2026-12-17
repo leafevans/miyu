@@ -19,11 +19,11 @@ const Sio = @import("gba/sio.zig");
 const Dma = @import("gba/dma.zig");
 const Save = @import("gba/save.zig");
 const Devices = @import("cartridge/devices.zig");
-const GbaRtc = @import("gba/rtc.zig");
-const GbaAudio = @import("gba/audio.zig");
+const Rtc = @import("gba/rtc.zig");
+const Audio = @import("gba/audio.zig");
 const Idle = @import("gba/idle.zig").Idle;
 const GameBoyPlayer = @import("gba/gameboyplayer.zig");
-const reg = @import("gba/register_map.zig");
+const registers = @import("gba/register_map.zig");
 const Self = @This();
 // Frequently accessed execution state precedes the large backing stores.
 reader: ?EReader = null,
@@ -93,8 +93,8 @@ ewram: [0x40000]u8 = @splat(0),
 iwram: [0x8000]u8 = @splat(0),
 save: Save,
 gpio: Devices.Gpio = .{},
-rtc: GbaRtc,
-audio: GbaAudio = .{},
+rtc: Rtc,
+audio: Audio = .{},
 vram: [0x18000]u8 = @splat(0),
 palette: [0x400]u8 = @splat(0),
 oam: [0x400]u8 = @splat(0),
@@ -193,8 +193,8 @@ pub noinline fn initInto(self: *Self, rom: []const u8) !void {
         self.gpio.tilt = false;
         self.gpio.rumble = false;
     }
-    self.io[reg.dispcnt] = 0x80;
-    self.io[reg.dispstat] = 4;
+    self.io[registers.dispcnt] = 0x80;
+    self.io[registers.dispstat] = 4;
     for ([_]usize{ 0x21, 0x27, 0x31, 0x37, 0x300 }) |i| self.io[i] = 1;
     self.setKeys(0);
 }
@@ -246,14 +246,14 @@ fn applyKeys(self: *Self) void {
 fn videoOffset(self: *Self, addr: u32) ?usize {
     const i = addr & 0x1ffff;
     if (i < 0x18000) return i;
-    if (self.io[reg.dispcnt] & 7 >= 3 and i < 0x1c000) return null;
+    if (self.io[registers.dispcnt] & 7 >= 3 and i < 0x1c000) return null;
     return i - 0x8000;
 }
 
 /// Delivers one received UART frame. Raises the serial IRQ (IF bit 7) when
 /// the SIO unit reports a completed frame.
 pub fn uartReceive(self: *Self, byte: u8) void {
-    if (self.sio.uartReceive(byte)) self.io[reg.iflag] |= 0x80;
+    if (self.sio.uartReceive(byte)) self.io[registers.iflag] |= 0x80;
 }
 
 /// Runs one JoyBus command packet against the SIO port and returns the reply,
@@ -261,7 +261,7 @@ pub fn uartReceive(self: *Self, byte: u8) void {
 /// interrupt raise the serial IRQ.
 pub fn joyCommand(self: *Self, packet: []const u8) ?Sio.JoyBus.Reply {
     const reply = self.sio.joyCommand(packet) orelse return null;
-    if (reply.irq) self.io[reg.iflag] |= 0x80;
+    if (reply.irq) self.io[registers.iflag] |= 0x80;
     return reply;
 }
 
@@ -436,7 +436,7 @@ pub fn swi(self: *Self, id: u8, regs: *[4]u32) !u32 {
         0x02, 0x03 => self.haltControl(if (id == 3) 0x80 else 0, true),
         0x04, 0x05 => { // IntrWait, VBlankIntrWait
             const mask: u16 = if (id == 0x05) 1 else @truncate(regs[1]);
-            self.io[reg.ime] = 1;
+            self.io[registers.ime] = 1;
             if (self.consumeFlags(mask) and id == 0x04 and regs[0] == 0) return 3;
             self.wait_mask = mask;
             self.halted = true;
@@ -517,7 +517,7 @@ fn runInstructions(self: *Self, cpu: anytype, cycles: *u64, batch: *Timing.Batch
         if (self.idle.before(cpu.r[15], &cpu.r) == .halt) {
             batch.sync(self);
             self.halted = true;
-            self.idle.park(self.dot, reg.cycles_per_line);
+            self.idle.park(self.dot, registers.cycles_per_line);
             break;
         }
         view.beginInstruction();
@@ -530,7 +530,7 @@ fn runInstructions(self: *Self, cpu: anytype, cycles: *u64, batch: *Timing.Batch
         self.idle.after(pc, cpu.r[15]);
         const due = elapsed - view.synced;
         const span = @as(u16, batch.pending) + due;
-        if (batch.barrier or single or self.timing.debt != 0 or (cpu.cpsr & 0x20 != 0) != thumb or span >= deadline) {
+        if (batch.barrier or single or self.timing.timing_debt != 0 or (cpu.cpsr & 0x20 != 0) != thumb or span >= deadline) {
             // No MMIO/IRQ: deadline already covers every peripheral edge, so
             // only an instruction overrun needs another lookup.
             if (!single and !batch.barrier and span >= deadline) {
@@ -588,12 +588,12 @@ inline fn executeCpu(self: *Self, cpu: anytype, view: *Timing.View(Self), compti
 }
 
 /// Handles what must run between instructions: timing debt, DMA, queued BIOS
-/// transfer, IntrWait wake or IRQ. Returns cycles to charge before the next
-/// step, or null when the CPU may execute normally.
+/// transfer, IntrWait wake, or IRQ. Returns cycles to charge before the next
+/// step, or null when the CPU may run normally.
 pub fn servicePending(self: *Self, cpu: anytype) !?u8 {
-    if (self.timing.debt != 0) {
-        const span = @min(self.timing.debt, 255);
-        self.timing.debt -= span;
+    if (self.timing.timing_debt != 0) {
+        const span = @min(self.timing.timing_debt, 255);
+        self.timing.timing_debt -= span;
         return @intCast(span);
     }
     // An MSR that re-enables interrupts (libgba's dispatcher does this before
@@ -605,7 +605,7 @@ pub fn servicePending(self: *Self, cpu: anytype) !?u8 {
     }
     if (self.stopped) {
         // Only serial, keypad and Game Pak interrupts restart the oscillator.
-        if (half(&self.io, reg.ie) & half(&self.io, reg.iflag) & 0x3080 == 0) return 255;
+        if (half(&self.io, registers.ie) & half(&self.io, registers.iflag) & 0x3080 == 0) return 255;
         self.stopped = false;
     }
     if (self.dma.ready != 0) {
@@ -614,14 +614,13 @@ pub fn servicePending(self: *Self, cpu: anytype) !?u8 {
         // bound the CPU can race through cartridge code and reprogram a live DMA
         // channel. The transfer advances from `tick` in wall-clock time.
         const region = cpu.r[15] >> 24;
-        const thumb_prefetch = cpu.cpsr & 0x20 != 0 and self.timing.prefetch and
-            self.timing.credit != 0 and self.timing.seq[0] == 2 and region >= 8 and region <= 13;
-        // Block transfers (LDM/STM, Thumb LDMIA/STMIA, PUSH/POP) do not lock
-        // the bus. Our IWRAM overlap runs a whole instruction per bus handoff,
-        // so letting a block transfer execute atomically would place the DMA
-        // after all its accesses (SWP is the only instruction that should do
-        // that). Yield a pending CPU-started DMA to the bus before a block
-        // transfer begins so the transfer observes the updated memory.
+        const thumb_prefetch = cpu.cpsr & 0x20 != 0 and self.timing.prefetch_enabled and
+            self.timing.prefetch_credit != 0 and self.timing.seq_wait[0] == 2 and region >= 8 and region <= 13;
+        // Block transfers (LDM/STM, Thumb LDMIA/STMIA, PUSH/POP) don't lock the bus.
+        // Our IWRAM overlap runs a whole instruction per bus handoff, so executing a
+        // block transfer atomically would place the DMA after all its accesses (SWP is
+        // the only instruction that should). Yield a pending CPU-started DMA to the bus
+        // before a block transfer begins so the transfer sees updated memory.
         const block_transfer = region == 3 and if (cpu.cpsr & 0x20 != 0) blk: {
             const op = self.read16(cpu.r[15]);
             break :blk op & 0xf000 == 0xc000 or op & 0xf600 == 0xb400 or op & 0xf600 == 0xbc00;
@@ -636,9 +635,9 @@ pub fn servicePending(self: *Self, cpu: anytype) !?u8 {
             return null;
         }
         const cycles = self.dma.step(self);
-        // DMA completion is an external memory update. Idle-parked polling
-        // loops (not guest HALT) must re-run to observe the new flag bytes,
-        // even when no interrupt is enabled.
+        // DMA completion is an external memory update. Idle-parked polling loops (not
+        // guest HALT) must re-run to observe the new flag bytes, even with no interrupt
+        // enabled.
         if (self.dma.ready == 0 and self.idle.waiting) {
             self.halted = false;
             self.idle.wake();
@@ -655,14 +654,14 @@ pub fn servicePending(self: *Self, cpu: anytype) !?u8 {
     if (self.wait_mask) |mask| {
         // Let the handler finish before resuming the suspended call.
         if (!self.halted and cpu.cpsr & 31 != 0x12) {
-            self.io[reg.ime] = 1;
+            self.io[registers.ime] = 1;
             if (self.consumeFlags(mask)) {
                 self.wait_mask = null;
                 self.bios_prefetch = swi_prefetch;
             } else self.halted = true;
         }
     }
-    const flags = half(&self.io, reg.ie) & half(&self.io, reg.iflag);
+    const flags = half(&self.io, registers.ie) & half(&self.io, registers.iflag);
     // Once scheduled, the wake event survives IF acknowledgement.
     if (self.irq_delay == 7 and flags == 0) {
         return if (self.halted) self.nextEvent(255) else null;
@@ -686,14 +685,14 @@ pub fn servicePending(self: *Self, cpu: anytype) !?u8 {
         self.irq_delay = 7;
         return if (waking and self.wait_mask != null) 1 else null;
     }
-    if (self.io[reg.ime] == 0 or cpu.cpsr & 0x80 != 0) return if (waking and self.wait_mask != null) 1 else null;
+    if (self.io[registers.ime] == 0 or cpu.cpsr & 0x80 != 0) return if (waking and self.wait_mask != null) 1 else null;
     try cpu.irq();
     self.fetch_pipe.valid = false;
     return @as(u8, if (!waking and timer_irq) 5 else 3) + self.timing.refill(cpu.r[15], 4, false);
 }
 
 inline fn irqPending(self: *const Self) bool {
-    return half(&self.io, reg.ie) & half(&self.io, reg.iflag) != 0;
+    return half(&self.io, registers.ie) & half(&self.io, registers.iflag) != 0;
 }
 
 const shifts = [_]u5{ 0, 6, 8, 10 };
@@ -703,7 +702,7 @@ const hle_intr_wait_wake: u8 = 43;
 const hle_halt_sio_wake: u8 = 26;
 
 inline fn nextEvent(self: *const Self, limit: u8) u8 {
-    const edge: u16 = if (self.dot < reg.hblank_start) reg.hblank_start else reg.cycles_per_line;
+    const edge: u16 = if (self.dot < registers.hblank_start) registers.hblank_start else registers.cycles_per_line;
     var left: u32 = @min(limit, edge - self.dot);
     // Stop the halted wait at a scheduled idle VCOUNT wake before its boundary.
     if (self.idle.poll_pending != 0) left = @min(left, self.idle.poll_pending);
@@ -790,7 +789,7 @@ fn writeByte(self: *Self, addr: u32, v: u8) void {
     if (self.reader) |*reader| {
         if (addr >> 25 == 7 and addr & 0xff80 == 0xff80) {
             reader.writeFlash(addr, v);
-            if (reader.tick(0)) self.io[reg.iflag + 1] |= 0x20;
+            if (reader.tick(0)) self.io[registers.iflag + 1] |= 0x20;
             return;
         }
     }
@@ -883,9 +882,9 @@ fn writeByte(self: *Self, addr: u32, v: u8) void {
                     }
                 },
                 0x201 => self.io[i] = v & 0x3f,
-                reg.waitcnt, reg.waitcnt + 1 => {
-                    self.io[i] = if (i == reg.waitcnt + 1) v & 0x5f else v;
-                    self.timing.configure(half(&self.io, reg.waitcnt));
+                registers.waitcnt, registers.waitcnt + 1 => {
+                    self.io[i] = if (i == registers.waitcnt + 1) v & 0x5f else v;
+                    self.timing.configure(half(&self.io, registers.waitcnt));
                 },
                 0x208 => self.io[i] = v & 1,
                 0x209, 0x20a, 0x20b => {},
@@ -894,14 +893,14 @@ fn writeByte(self: *Self, addr: u32, v: u8) void {
                     self.io[i] = v;
                 },
                 0x301 => self.haltControl(v, self.cpu_bios_write),
-                reg.iflag, reg.iflag + 1 => self.io[i] &= ~v,
+                registers.iflag, registers.iflag + 1 => self.io[i] &= ~v,
                 0xbb, 0xc7, 0xd3, 0xdf => {
                     self.io[i] = v;
                     if ((old ^ v) & 0x80 != 0) self.dma.configure(self, @intCast((i - 0xbb) / 12), v & 0x80 != 0);
                 },
                 else => self.io[i] = v,
             }
-            if (i >= reg.ie and i <= reg.iflag + 1 and self.irq_delay == 0 and !self.irqPending()) self.irq_delay = 7;
+            if (i >= registers.ie and i <= registers.iflag + 1 and self.irq_delay == 0 and !self.irqPending()) self.irq_delay = 7;
         },
         5 => self.video_cache.paletteWrite(&self.palette, addr & 0x3ff, v),
         6 => self.video_cache.vramWrite(&self.vram, self.videoOffset(addr) orelse return, v),
@@ -926,7 +925,7 @@ pub fn write8(self: *Self, addr: u32, v: u8) void {
     switch (addr >> 24) {
         5 => self.write16(addr, @as(u16, v) * 0x101),
         6 => {
-            const obj: u32 = if (self.io[reg.dispcnt] & 7 >= 3) 0x14000 else 0x10000;
+            const obj: u32 = if (self.io[registers.dispcnt] & 7 >= 3) 0x14000 else 0x10000;
             if (addr & 0x1ffff < obj) self.write16(addr, @as(u16, v) * 0x101);
         },
         7 => {},
@@ -1032,10 +1031,10 @@ pub inline fn write32(self: *Self, addr: u32, v: u32) void {
 }
 
 fn compareLine(self: *Self) void {
-    if (self.io[reg.vcount] == self.io[reg.dispstat + 1]) {
-        if (self.io[reg.dispstat] & 0x24 == 0x20) self.io[reg.iflag] |= 4;
-        self.io[reg.dispstat] |= 4;
-    } else self.io[reg.dispstat] &= ~@as(u8, 4);
+    if (self.io[registers.vcount] == self.io[registers.dispstat + 1]) {
+        if (self.io[registers.dispstat] & 0x24 == 0x20) self.io[registers.iflag] |= 4;
+        self.io[registers.dispstat] |= 4;
+    } else self.io[registers.dispstat] &= ~@as(u8, 4);
 }
 
 inline fn tickTimers(self: *Self, cycles: u8) void {
@@ -1077,7 +1076,7 @@ inline fn tickTimers(self: *Self, cycles: u8) void {
                 if (requests & 2 != 0) self.dma.requestFifo(self, 0x040000a4);
             }
             value = reload + extra % period;
-            if (control & 0x40 != 0) self.io[reg.iflag] |= @as(u8, 8) << @as(u3, @intCast(ch));
+            if (control & 0x40 != 0) self.io[registers.iflag] |= @as(u8, 8) << @as(u3, @intCast(ch));
         }
         self.io[i] = @truncate(value);
         self.io[i + 1] = @truncate(value >> 8);
@@ -1107,8 +1106,8 @@ pub fn tick(self: *Self, cycles: u8) void {
     // Final beat must finish before its IRQ propagates.
     if (self.dma.completion_irq != 0) {
         @branchHint(.unlikely);
-        self.io[reg.iflag] |= @truncate(self.dma.completion_irq);
-        self.io[reg.iflag + 1] |= @truncate(self.dma.completion_irq >> 8);
+        self.io[registers.iflag] |= @truncate(self.dma.completion_irq);
+        self.io[registers.iflag + 1] |= @truncate(self.dma.completion_irq >> 8);
         self.dma.completion_irq = 0;
     }
 }
@@ -1125,9 +1124,9 @@ inline fn advance(self: *Self, cycles: u8) void {
     }
     if (self.multicart) |*mc| mc.tick(cycles);
     if (self.reader) |*reader| {
-        if (reader.tick(cycles)) self.io[reg.iflag + 1] |= 0x20;
+        if (reader.tick(cycles)) self.io[registers.iflag + 1] |= 0x20;
     }
-    if (self.sio.remaining != 0 and self.sio.tick(cycles)) self.io[reg.iflag] |= 0x80;
+    if (self.sio.remaining != 0 and self.sio.tick(cycles)) self.io[registers.iflag] |= 0x80;
     self.audio.tick(cycles);
     if (self.rtc.enabled) self.rtc.tick(cycles);
     self.save.tick(cycles);
@@ -1135,27 +1134,27 @@ inline fn advance(self: *Self, cycles: u8) void {
     const prev = self.dot;
     self.dot += cycles;
     Video.captureAdvance(self);
-    if (prev < reg.hblank_start and self.dot >= reg.hblank_start) {
-        self.io[reg.dispstat] |= 2;
-        if (self.io[reg.dispstat] & 0x10 != 0) self.io[reg.iflag] |= 2;
-        if (self.io[reg.vcount] < reg.visible_lines) {
-            Video.draw(self, self.io[reg.vcount]);
+    if (prev < registers.hblank_start and self.dot >= registers.hblank_start) {
+        self.io[registers.dispstat] |= 2;
+        if (self.io[registers.dispstat] & 0x10 != 0) self.io[registers.iflag] |= 2;
+        if (self.io[registers.vcount] < registers.visible_lines) {
+            Video.draw(self, self.io[registers.vcount]);
             self.dma.trigger(self, .hblank);
         }
     }
-    if (self.dot < reg.cycles_per_line) return;
-    self.dot -= reg.cycles_per_line;
-    self.io[reg.vcount] = (self.io[reg.vcount] + 1) % reg.lines_per_frame;
+    if (self.dot < registers.cycles_per_line) return;
+    self.dot -= registers.cycles_per_line;
+    self.io[registers.vcount] = (self.io[registers.vcount] + 1) % registers.lines_per_frame;
     self.video_cache.resetCapture();
-    if (self.io[reg.vcount] < reg.visible_lines) {
+    if (self.io[registers.vcount] < registers.visible_lines) {
         // Affine references and their PB/PD step are latched at dot 0 of the
         // visible line, so HBlank DMA writes that arrived before the boundary
         // determine this line's sample origin.
-        self.affine.beginVisible(&self.io, self.io[reg.vcount]);
+        self.affine.beginVisible(&self.io, self.io[registers.vcount]);
         self.video_cache.resetSwap(self.io[2] & 1 != 0);
         // Simple bitmap/affine lines sample each pixel as its fetch dot
         // arrives, so mid-line VRAM/Layer writes only reach later pixels.
-        Video.beginCapture(self, self.io[reg.vcount]);
+        Video.beginCapture(self, self.io[registers.vcount]);
     }
     if (self.idle.pollsVcount()) {
         if (self.idle.poll_delay != 0) {
@@ -1166,9 +1165,9 @@ inline fn advance(self: *Self, cycles: u8) void {
             self.idle.wake();
         }
     }
-    self.io[reg.dispstat] &= 0xfd;
+    self.io[registers.dispstat] &= 0xfd;
     self.compareLine();
-    if (self.io[reg.vcount] == 0) {
+    if (self.io[registers.vcount] == 0) {
         self.keypad.check(&self.io);
         const gbp_mod = GameBoyPlayer;
         if (self.sio.gbp) |*gbp| {
@@ -1182,19 +1181,19 @@ inline fn advance(self: *Self, cycles: u8) void {
             self.applyKeys();
         }
     }
-    if (self.io[reg.vcount] == reg.vblank_start) {
-        self.io[reg.dispstat] |= 1;
-        if (self.io[reg.dispstat] & 8 != 0) self.io[reg.iflag] |= 1;
+    if (self.io[registers.vcount] == registers.vblank_start) {
+        self.io[registers.dispstat] |= 1;
+        if (self.io[registers.dispstat] & 8 != 0) self.io[registers.iflag] |= 1;
         self.dma.trigger(self, .vblank);
-    } else if (self.io[reg.vcount] == reg.lines_per_frame - 1) self.io[reg.dispstat] &= 0xfe;
+    } else if (self.io[registers.vcount] == registers.lines_per_frame - 1) self.io[registers.dispstat] &= 0xfe;
 
     // DMA3 video capture: VCOUNT 2..161 requests one DMA3 transfer per line
     // (the 3-cycle startup puts the first beat after the line start). A repeat
     // capture clears on its final beat at VCOUNT 161; VCOUNT 162 only refreshes
     // the next frame's latch, so a capture tail still draining can complete.
-    if (self.io[reg.vcount] == reg.capture_latch_line) {
+    if (self.io[registers.vcount] == registers.capture_latch_line) {
         self.dma.endVideo(self);
-    } else if (self.io[reg.vcount] >= reg.capture_first_line and self.io[reg.vcount] < reg.capture_latch_line and self.dma.video_active) {
+    } else if (self.io[registers.vcount] >= registers.capture_first_line and self.io[registers.vcount] < registers.capture_latch_line and self.dma.video_active) {
         self.dma.triggerVideo(self);
     }
 }

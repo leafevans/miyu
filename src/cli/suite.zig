@@ -85,7 +85,7 @@ fn runGameBoy(m: *miyu.GameBoy, suite: Suite, limit: u32, result: *Result) !void
 }
 
 // BG1 screen block 1 stores menu text as ASCII offsets from space.
-fn mgbaRow(m: *miyu.Advance, y: usize) [32]u8 {
+fn mgbaRow(m: *miyu.GameBoyAdvance, y: usize) [32]u8 {
     var text: [32]u8 = undefined;
     for (&text, 0..) |*ch, x| {
         const at = 0x800 + 64 * y + 2 * x;

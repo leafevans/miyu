@@ -38,7 +38,7 @@ pub const Frame = core.Frame;
 /// GB/GBC machine type as stored inside `Core`.
 pub const GameBoy = core.GameBoy;
 /// GBA machine type as stored inside `Core`.
-pub const Advance = core.Advance;
+pub const GameBoyAdvance = core.GameBoyAdvance;
 /// Cartridge mapper override for `Core.initWithMapper`.
 pub const MapperKind = core.MapperKind;
 /// Size and MD5 check for boot firmware images.

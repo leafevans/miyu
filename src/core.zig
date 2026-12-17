@@ -5,148 +5,67 @@
 //! shouldn't be copied repeatedly. ROM, firmware and battery buffers stay
 //! borrowed; `Frame.pixels` is valid only until the next step.
 const std = @import("std");
+const model_mod = @import("model.zig");
+const Sm83 = @import("cpu/sm83.zig");
+const Arm7tdmi = @import("cpu/arm7tdmi.zig");
+const Gba = @import("gba.zig");
+const Gb = @import("gb.zig");
+const Snapshot = @import("snapshot.zig");
 const GbaRtc = @import("gba/rtc.zig");
-const GbHardware = @import("gb.zig").HardwareModel;
 const GbaIdle = @import("gba/idle.zig").Idle;
 const Png = @import("format/png.zig");
+const GbHardware = Gb.HardwareModel;
+const GbMapper = Gb.GbMbc;
+const gb_video = @import("gb/video.zig");
+const devices = @import("cartridge/devices.zig");
+const unlicensed = @import("cartridge/unlicensed.zig");
+const camera = @import("cartridge/camera.zig");
+const EReaderScanModule = @import("gba/ereader/scan.zig");
+const BattleChipModule = @import("gba/battlechip.zig");
+const GameBoyPlayerModule = @import("gba/gameboyplayer.zig");
+const GbColorPresetModule = @import("gb/color_presets.zig");
+const SaveKindModule = @import("gba/save.zig");
+
 /// Cartridge mapper override for boards with a missing or wrong header.
-pub const MapperKind = @import("cartridge/unlicensed.zig").Kind;
+pub const MapperKind = unlicensed.Kind;
 /// Supported Game Boy cartridge mapper override (`mbc` in a GB override INI
 /// section). Numeric values map through `gbMbcFromValue`.
-pub const GbMbc = @import("gb.zig").GbMbc;
+pub const GbMbc = Gb.GbMbc;
 /// Maps a numeric `mbc` override value to `GbMbc`, or null if unsupported.
-pub const gbMbcFromValue = @import("gb.zig").gbMbcFromValue;
+pub const gbMbcFromValue = Gb.gbMbcFromValue;
 /// Four BGR555 colors tinting DMG output, lightest to darkest.
-pub const DmgPalette = @import("gb/video.zig").DmgPalette;
+pub const DmgPalette = gb_video.DmgPalette;
 /// Full twelve-color DMG set: BG, OBJ palette 0 and OBJ palette 1 shades.
-pub const DmgColors = @import("gb/video.zig").DmgColors;
+pub const DmgColors = gb_video.DmgColors;
 /// Host luminance frame for the Game Boy Camera (112 rows x 128 samples).
-pub const CameraImage = @import("cartridge/camera.zig").Image;
+pub const CameraImage = camera.Image;
 /// e-Reader photo scanner: rectified luminance image -> dot strip -> queue.
-pub const EReaderScan = @import("gba/ereader/scan.zig");
+pub const EReaderScan = EReaderScanModule;
 /// Borrowed luminance image accepted by `Core.queueEreaderScan`.
 pub const EReaderImage = EReaderScan.Image;
 /// Scanner tuning for `Core.queueEreaderScan`.
 pub const EReaderScanOptions = EReaderScan.Options;
 /// Battle Chip Gate / Progress / Beast Link accessory protocol.
-pub const BattleChip = @import("gba/battlechip.zig").BattleChip;
+pub const BattleChip = BattleChipModule.BattleChip;
 /// Game Boy Player normal-32 serial protocol and rumble state.
-pub const GameBoyPlayer = @import("gba/gameboyplayer.zig").GameBoyPlayer;
+pub const GameBoyPlayer = GameBoyPlayerModule.GameBoyPlayer;
 /// Named DMG palette presets and lookup, shared by embedders and the CLI.
-pub const dmgPresets = @import("gb/video.zig").dmg_presets;
+pub const dmgPresets = gb_video.dmg_presets;
 /// All 48 built-in GB color presets (four uniform DMG tints + 44 GBC/SGB).
-pub const GbColorPresets = @import("gb/color_presets.zig");
+pub const GbColorPresets = GbColorPresetModule;
 /// Looks up a built-in 12-shade GB preset by name (case-insensitive).
 pub const gbColorPresetByName = GbColorPresets.byName;
-pub const dmgPaletteByName = @import("gb/video.zig").dmgPaletteByName;
-
-/// Machine model at construction: `auto` picks the Game Boy family from the
-/// cartridge header (see `autoModelForRom`), or from known boot firmware when
-/// booting with a BIOS; `gb` (DMG), `gbc` (forced CGB), `gbc_auto` (CGB only if
-/// the cart header asks, else DMG compat), `sgb`/`sgb2` (DMG plus Super Game
-/// Boy ICD2, the latter with SGB2 boot registers), `gba`.
-pub const Model = enum { auto, gb, gbc, gbc_auto, sgb, sgb2, gba, mgb, agb, scgb, dmg0, cgb0, cgbe };
-
-/// Known boot firmware dumps: the MD5 digest each one hashes to and the model
-/// it belongs to. `.gbc` also covers the `.gbc_auto` request.
-const known_firmware = [_]struct { model: Model, md5: []const u8 }{
-    .{ .model = .gb, .md5 = "32fbbd84168d3482956eb3c5051637f5" },
-    .{ .model = .sgb, .md5 = "d574d4f9c12f305074798f54c091a8b4" },
-    .{ .model = .sgb2, .md5 = "e0430bca9925fb9882148fd2dc2418c1" },
-    .{ .model = .gbc, .md5 = "dbfce9db9deaa2567f6a84fde55f9680" },
-    .{ .model = .gba, .md5 = "a860e8c0b6d573d191e4ec7db1b1e4f6" },
-};
-
-fn firmwareMd5(bytes: []const u8) [32]u8 {
-    var digest: [16]u8 = undefined;
-    std.crypto.hash.Md5.hash(bytes, &digest, .{});
-    return std.fmt.bytesToHex(digest, .lower);
-}
-
-/// Identifies a known firmware dump by its MD5: returns `.gb`, `.sgb`, `.sgb2`,
-/// `.gbc` or `.gba` for the matching known image, or null for custom/unknown
-/// bytes. Only the three firmware sizes (256, 2304, 16384 bytes) can match.
-/// `.gbc_auto` is never returned; a matching GBC image reports `.gbc`.
-pub fn firmwareModel(bytes: []const u8) ?Model {
-    if (bytes.len != 256 and bytes.len != 2304 and bytes.len != 16384) return null;
-    const actual = firmwareMd5(bytes);
-    for (known_firmware) |entry| {
-        if (std.mem.eql(u8, &actual, entry.md5)) return entry.model;
-    }
-    return firmwareModelByChecksum(bytes);
-}
-
-// Reference BIOS ROM CRC32 values (DMG/SGB/CGB/AGB families and revisions).
-fn firmwareModelForCrc(crc: u32) ?Model {
-    return switch (crc) {
-        0xc2f5cc97 => .dmg0,
-        0x59c8598e => .gb,
-        0xe6920754 => .mgb,
-        0xec8a83b9 => .sgb,
-        0x53d0dd63 => .sgb2,
-        0x41884e46 => .gbc,
-        0xe8ef5318 => .cgb0,
-        0xe95dc95d => .cgbe,
-        0xffd6b0f1, 0x570337ea => .agb,
-        else => null,
-    };
-}
-
-/// Identifies a BIOS dump by its CRC32 canonical checksum. This catches known
-/// revision ROMs even when their MD5 is not in the legacy five-entry table.
-pub fn firmwareModelByChecksum(bytes: []const u8) ?Model {
-    if (bytes.len != 256 and bytes.len != 2304 and bytes.len != 16384) return null;
-    return firmwareModelForCrc(std.hash.Crc32.hash(bytes));
-}
-
-fn firmwareFamily(model: Model) u8 {
-    return switch (model) {
-        .gb, .mgb, .sgb, .sgb2, .dmg0 => 0,
-        .gbc, .gbc_auto, .cgb0, .cgbe, .agb, .scgb => 1,
-        .gba => 2,
-        .auto => 255,
-    };
-}
-
-/// Detects the Game Boy family from the cartridge header: CGB flag first
-/// (0x143 bit 7), then a Super Game Boy title (0x146 = 0x03 and old licensee
-/// 0x14B = 0x33), else DMG. Images shorter than the 0x150-byte header are
-/// treated as DMG.
-pub fn autoModelForRom(rom: []const u8) Model {
-    if (rom.len >= 0x150 and rom[0x143] & 0x80 != 0) return .gbc;
-    if (rom.len >= 0x150 and rom[0x146] == 0x03 and rom[0x14b] == 0x33) return .sgb;
-    return .gb;
-}
-
-/// Validate firmware: true if the MD5 matches a known dump; custom images are
-/// accepted at the right size; other lengths give `error.InvalidBiosSize`.
-/// For `.auto`, 256, 2304 and 16384 bytes are all valid sizes and the result is
-/// true only when the digest matches a known dump (`firmwareModel(bytes) !=
-/// null`). Concrete models keep their single required size and digest.
-pub fn knownFirmware(model: Model, bytes: []const u8) !bool {
-    const size: usize = switch (model) {
-        .gb, .sgb, .sgb2, .mgb, .dmg0 => 256,
-        .gbc, .gbc_auto, .cgb0, .cgbe, .agb, .scgb => 2304,
-        .gba => 16384,
-        .auto => switch (bytes.len) {
-            256, 2304, 16384 => bytes.len,
-            else => return error.InvalidBiosSize,
-        },
-    };
-    if (bytes.len != size) return error.InvalidBiosSize;
-    if (model == .auto) return firmwareModel(bytes) != null;
-    const expected = switch (model) {
-        .gb, .mgb, .dmg0 => known_firmware[0].md5,
-        .sgb => known_firmware[1].md5,
-        .sgb2 => known_firmware[2].md5,
-        .gbc, .gbc_auto, .cgb0, .cgbe, .agb, .scgb => known_firmware[3].md5,
-        .gba => known_firmware[4].md5,
-        .auto => unreachable,
-    };
-    if (std.mem.eql(u8, &firmwareMd5(bytes), expected)) return true;
-    if (firmwareModelByChecksum(bytes)) |detected| return firmwareFamily(detected) == firmwareFamily(model);
-    return false;
-}
+pub const dmgPaletteByName = gb_video.dmgPaletteByName;
+/// `Model` selects the machine hardware; `.auto` resolves from header/firmware.
+pub const Model = model_mod.Model;
+/// Identifies a known boot firmware image by digest or CRC; see `model.zig`.
+pub const firmwareModel = model_mod.firmwareModel;
+/// Identifies a BIOS dump by its CRC32 checksum.
+pub const firmwareModelByChecksum = model_mod.firmwareModelByChecksum;
+/// Header-based Game Boy family detection for `Model.auto`.
+pub const autoModelForRom = model_mod.autoModelForRom;
+/// Validates a firmware image for a model, returning whether it is a known dump.
+pub const knownFirmware = model_mod.knownFirmware;
 
 /// One displayed frame; pixel storage belongs to the machine.
 pub const Frame = struct {
@@ -171,10 +90,10 @@ pub const Frame = struct {
 
 /// Emulated Game Boy / Game Boy Color: SM83 CPU and GB bus, nominally 70224
 /// dots per frame.
-pub const GameBoy = Machine(@import("cpu/sm83.zig"), @import("gb.zig"), 456 * 154);
+pub const GameBoy = Machine(Sm83, Gb, 456 * 154);
 /// Emulated Game Boy Advance: ARM7TDMI CPU and GBA bus, nominally 280896 dots
 /// per frame.
-pub const Advance = Machine(@import("cpu/arm7tdmi.zig"), @import("gba.zig"), 1232 * 228);
+pub const GameBoyAdvance = Machine(Arm7tdmi, Gba, 1232 * 228);
 
 /// Pairs a CPU with its bus in lockstep; `period` is the nominal dots per frame.
 /// Host-only callback invoked before every machine step. `context` is opaque to
@@ -223,11 +142,11 @@ fn Machine(comptime Cpu: type, comptime Bus: type, comptime period: u32) type {
 /// features and save formats are available.
 pub const Core = union(enum) {
     gb: GameBoy,
-    gba: Advance,
+    gba: GameBoyAdvance,
 
     // Local alias avoids the ambiguity between this nested name and the
     // top-level `core.GbMbc` export inside method signatures.
-    const MbcOverride = @import("gb.zig").GbMbc;
+    const MbcOverride = GbMapper;
     /// Supported Game Boy mapper override values; reachable from the package
     /// root as `Core.GbMbc`.
     pub const GbMbc = MbcOverride;
@@ -236,8 +155,7 @@ pub const Core = union(enum) {
     /// reads the CGB flag at 0x143 (bit 7); `auto` resolves the header via
     /// `autoModelForRom`; short ROMs error when the bus is built.
     const Modes = struct { cgb_hw: bool, cgb_mode: bool, sgb: bool, sgb2: bool = false, hardware: GbHardware = .dmg };
-    fn initGbCpu(hardware: GbHardware, cgb_hw: bool, cgb_mode: bool) @import("cpu/sm83.zig") {
-        const Sm83 = @import("cpu/sm83.zig");
+    fn initGbCpu(hardware: GbHardware, cgb_hw: bool, cgb_mode: bool) Sm83 {
         return switch (hardware) {
             .sgb => Sm83.initSgb(),
             .sgb2 => Sm83.initSgb2(),
@@ -297,8 +215,7 @@ pub const Core = union(enum) {
         const m = modes(model, rom);
         return switch (model) {
             .auto, .gb, .gbc, .gbc_auto, .sgb, .sgb2, .mgb, .agb, .scgb, .dmg0, .cgb0, .cgbe => blk: {
-                const Bus = @import("gb.zig");
-                const bus = try std.heap.page_allocator.create(Bus);
+                const bus = try std.heap.page_allocator.create(Gb);
                 defer std.heap.page_allocator.destroy(bus);
                 try bus.initWithHardwareIntoMbc(rom, m.hardware, m.cgb_mode, mapper, mbc);
                 break :blk .{ .gb = .{ .cpu = initGbCpu(m.hardware, m.cgb_hw, m.cgb_mode), .bus = bus.* } };
@@ -306,7 +223,6 @@ pub const Core = union(enum) {
             .gba => blk: {
                 // Heap temporary: never build the ~710 KiB Gba on the stack of
                 // a caller that only needs the returned Core.
-                const Gba = @import("gba.zig");
                 const bus = try std.heap.page_allocator.create(Gba);
                 defer std.heap.page_allocator.destroy(bus);
                 try bus.initInto(rom);
@@ -393,12 +309,12 @@ pub const Core = union(enum) {
 
     /// Caller owns the returned snapshot. ROM and firmware bytes are excluded.
     pub fn saveState(self: *const Core, allocator: std.mem.Allocator) ![]u8 {
-        return @import("snapshot.zig").encode(allocator, self);
+        return Snapshot.encode(allocator, self);
     }
 
     /// Restore a snapshot for the same model, cartridge and firmware.
     pub fn loadState(self: *Core, allocator: std.mem.Allocator, data: []const u8) !void {
-        try @import("snapshot.zig").decode(allocator, self, data);
+        try Snapshot.decode(allocator, self, data);
     }
 
     /// Program counter of the next instruction or fetch address.
@@ -496,7 +412,7 @@ pub const Core = union(enum) {
     }
 
     /// Save types accepted by `setSaveKind`.
-    pub const SaveKind = @import("gba/save.zig").Kind;
+    pub const SaveKind = SaveKindModule.Kind;
 
     /// Forces the GBA save type before the first step; later calls or GB cores
     /// return `error.InvalidSaveOverride`.
@@ -753,7 +669,6 @@ pub const Core = union(enum) {
     /// window around 0x3A0; MBC7 into the 16-bit 0..0xFFFF window around 0x81D0.
     /// Shares the latch path with `setTilt`.
     pub fn setTiltNormalized(self: *Core, x: f32, y: f32) void {
-        const devices = @import("cartridge/devices.zig");
         switch (self.*) {
             .gb => |*m| {
                 m.bus.mbc7.tilt_x = devices.mbc7TiltFromNormalized(x);
@@ -932,7 +847,7 @@ pub const Core = union(enum) {
     /// Selects the four-tone DMG tint; SGB/CGB use their own palette data. Host
     /// presentation setting, not part of snapshots.
     pub fn setDmgPalette(self: *Core, colors: DmgPalette) !void {
-        try self.setDmgColors(@import("gb/video.zig").expandDmgPalette(colors));
+        try self.setDmgColors(gb_video.expandDmgPalette(colors));
     }
 
     /// Attaches a Battle Chip Gate-compatible accessory to the GBA serial port.
@@ -1184,54 +1099,6 @@ test "auto model detects CGB, SGB and DMG from the cartridge header" {
     try std.testing.expectEqual(Model.gb, autoModelForRom(&rom));
     try initTestCore(core, .auto, &rom);
     try std.testing.expect(!core.gb.bus.video.sgb.enabled);
-}
-
-test "firmwareModel rejects unknown images and knownFirmware(.auto) validates sizes" {
-    const zeros256: [256]u8 = @splat(0);
-    const zeros2304: [2304]u8 = @splat(0);
-    const zeros16384: [16384]u8 = @splat(0);
-    const short: [255]u8 = @splat(0);
-    const long: [2305]u8 = @splat(0);
-    try std.testing.expect(firmwareModel(&.{}) == null);
-    try std.testing.expect(firmwareModel(&zeros256) == null);
-    try std.testing.expect(firmwareModel(&zeros2304) == null);
-    try std.testing.expect(firmwareModel(&zeros16384) == null);
-    // `.auto` accepts any of the three firmware sizes and no others.
-    try std.testing.expect(!try knownFirmware(.auto, &zeros256));
-    try std.testing.expect(!try knownFirmware(.auto, &zeros2304));
-    try std.testing.expect(!try knownFirmware(.auto, &zeros16384));
-    const bad_sizes = [_][]const u8{ &.{}, @as([]const u8, &short), @as([]const u8, &long), zeros16384[0..16383] };
-    for (bad_sizes) |bad| {
-        try std.testing.expectError(error.InvalidBiosSize, knownFirmware(.auto, bad));
-    }
-    // Concrete models keep their original single size and digest checks.
-    try std.testing.expect(!try knownFirmware(.gb, &zeros256));
-    try std.testing.expect(!try knownFirmware(.gbc, &zeros2304));
-    try std.testing.expect(!try knownFirmware(.gba, &zeros16384));
-    try std.testing.expectError(error.InvalidBiosSize, knownFirmware(.gb, &zeros2304));
-    try std.testing.expectError(error.InvalidBiosSize, knownFirmware(.gba, &zeros2304));
-    try std.testing.expectError(error.InvalidBiosSize, knownFirmware(.gbc, &zeros256));
-    // A known digest is required for `.auto`: custom bytes of a valid size stay false.
-    try std.testing.expect(!try knownFirmware(.auto, &zeros256));
-}
-
-test "BIOS CRC32 checksums identify DMG/SGB/CGB/AGB revisions and families" {
-    try std.testing.expectEqual(@as(?Model, .dmg0), firmwareModelForCrc(0xc2f5cc97));
-    try std.testing.expectEqual(@as(?Model, .gb), firmwareModelForCrc(0x59c8598e));
-    try std.testing.expectEqual(@as(?Model, .mgb), firmwareModelForCrc(0xe6920754));
-    try std.testing.expectEqual(@as(?Model, .sgb), firmwareModelForCrc(0xec8a83b9));
-    try std.testing.expectEqual(@as(?Model, .sgb2), firmwareModelForCrc(0x53d0dd63));
-    try std.testing.expectEqual(@as(?Model, .gbc), firmwareModelForCrc(0x41884e46));
-    try std.testing.expectEqual(@as(?Model, .cgb0), firmwareModelForCrc(0xe8ef5318));
-    try std.testing.expectEqual(@as(?Model, .cgbe), firmwareModelForCrc(0xe95dc95d));
-    try std.testing.expectEqual(@as(?Model, .agb), firmwareModelForCrc(0xffd6b0f1));
-    try std.testing.expect(firmwareModelForCrc(0) == null);
-    const zeros256: [256]u8 = @splat(0);
-    try std.testing.expect(firmwareModelByChecksum(&zeros256) == null);
-    try std.testing.expectEqual(@as(u8, 0), firmwareFamily(.mgb));
-    try std.testing.expectEqual(@as(u8, 0), firmwareFamily(.sgb2));
-    try std.testing.expectEqual(@as(u8, 1), firmwareFamily(.cgbe));
-    try std.testing.expectEqual(@as(u8, 1), firmwareFamily(.agb));
 }
 
 test "auto boot resolves custom firmware by its size via the header fallback" {

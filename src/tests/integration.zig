@@ -286,8 +286,8 @@ test "HBlank DMA0 preempts DMA3 while CPU stalls and timers advance" {
     core.* = try .init(.gba, &.{ 1, 2, 3, 4, 5, 6, 7, 8 });
     const b = &core.gba.bus;
     b.write16(0x04000204, 0x4018);
-    b.timing.next = 0x08000000;
-    b.timing.credit = 8;
+    b.timing.next_fetch = 0x08000000;
+    b.timing.prefetch_credit = 8;
     b.write32(0x04000100, 0x00800000);
     b.write16(0x03000000, 0xabcd);
     b.write32(0x040000b0, 0x03000000);
@@ -298,7 +298,7 @@ test "HBlank DMA0 preempts DMA3 while CPU stalls and timers advance" {
     b.write32(0x040000dc, 0xc0000003);
     b.dot = 1001;
     try std.testing.expectEqual(3, try core.step());
-    try expect(b.timing.next == null and b.timing.credit == 0);
+    try expect(b.timing.next_fetch == null and b.timing.prefetch_credit == 0);
     try std.testing.expectEqual(4, try core.step());
     try expect(b.dot == 1008 and b.read16(0x03000020) == 0x0201);
     try std.testing.expectEqual(3, try core.step());

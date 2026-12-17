@@ -5,7 +5,7 @@
 //! update the save device's transfer count.
 const Dma = @This();
 const std = @import("std");
-const reg = @import("register_map.zig");
+const registers = @import("register_map.zig");
 /// Start condition from the channel's control register: immediate write,
 /// VBlank, HBlank, sound FIFO request or DMA3 video capture.
 pub const Trigger = enum(u2) { immediate, vblank, hblank, special };
@@ -77,7 +77,7 @@ pub fn completionTail(src: u32, dst: u32) u8 {
 }
 
 fn base(ch: u2) u32 {
-    return 0x04000000 + reg.dma0 + reg.dma_stride * @as(u32, ch);
+    return 0x04000000 + registers.dma0 + registers.dma_stride * @as(u32, ch);
 }
 
 /// A ROM read whose internal source address is the last unit before a 0x20000
@@ -267,18 +267,18 @@ fn beat(self: *Dma, bus: anytype, ch: u2, sequential: bool, exclusive: bool) u8 
     const seq = sequential and !glitch;
     // When the enabling store overlaps startup, DMA still needs two handoff
     // clocks to take the bus from an active CPU pipeline.
-    const takeover = exclusive and !seq and control & 0x3000 == 0 and bus.timing.pipeline;
+    const takeover = exclusive and !seq and control & 0x3000 == 0 and bus.timing.pipeline_active;
     // A fetch already in progress when DMA takes the bus completes first.
-    if (exclusive and !seq and (!bus.timing.prefetch or bus.timing.credit == 0)) bus.timing.flush();
+    if (exclusive and !seq and (!bus.timing.prefetch_enabled or bus.timing.prefetch_credit == 0)) bus.timing.flush();
     // Both halves share one Game Pak bus burst when both endpoints are ROM.
     const read_cycles = bus.timing.cost(src, width, seq);
     var cycles = read_cycles + bus.timing.cost(dst, width, seq or (cart_src and cart_dst));
     if (takeover) cycles += 2;
     // Stopping Game Pak prefetch for a DMA fetch costs one clock on the first
     // beat, once the prefetch engine runs at the fast setting.
-    if (exclusive and !seq and control & 0x3000 == 0 and bus.timing.prefetch and bus.timing.pipeline) {
-        if (cart_src and bus.timing.seq[(src >> 25) - 4] == 2) cycles +|= 1;
-        if (cart_dst and !cart_src and bus.timing.seq[(dst >> 25) - 4] == 3) cycles +|= 1;
+    if (exclusive and !seq and control & 0x3000 == 0 and bus.timing.prefetch_enabled and bus.timing.pipeline_active) {
+        if (cart_src and bus.timing.seq_wait[(src >> 25) - 4] == 2) cycles +|= 1;
+        if (cart_dst and !cart_src and bus.timing.seq_wait[(dst >> 25) - 4] == 3) cycles +|= 1;
     }
     // Internal source address before this beat decides the next access's
     // sequential penalty when it sits on a 0x20000 boundary.
@@ -311,7 +311,7 @@ fn beat(self: *Dma, bus: anytype, ch: u2, sequential: bool, exclusive: bool) u8 
     cycles +|= completionTail(src, dst);
     // A repeat video-capture transfer ends after its final beat on VCOUNT 161;
     // later lines have no display-start trigger. Don't clear other repeat modes.
-    const video_last_line = ch == 3 and (control >> 12) & 3 == @backingInt(Trigger.special) and bus.io[reg.vcount] == reg.capture_last_line;
+    const video_last_line = ch == 3 and (control >> 12) & 3 == @backingInt(Trigger.special) and bus.io[registers.vcount] == registers.capture_last_line;
     if (control & 0x3000 == 0 or control & 0x200 == 0 or video_last_line) {
         bus.io[(base(ch) & 0x3ff) + 11] &= 0x7f;
     } else if (dst_mode == 3) c.dst = c.reload;

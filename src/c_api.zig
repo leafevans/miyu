@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Versioned C ABI (phase 1 + additive phase 2): opaque handle lifecycle,
-//! ROM/BIOS loading, frame stepping, pixels, keys, PCM audio, saves, battery
-//! images, MIYU v1 snapshots, RTC controls. Keep constants/signatures in sync with
-//! include/miyu.h and bump the ABI version on incompatible changes. Handles are
-//! single-threaded, own ROM/BIOS copies, and lend frame pixels until the next
-//! core mutation.
+//! Versioned C ABI: opaque handle lifecycle, ROM/BIOS loading, frame stepping,
+//! pixels, keys, PCM audio, saves, battery images, MIYU v1 snapshots, RTC and
+//! e-Reader/host-device controls, and logging callbacks. Keep constants and
+//! signatures in sync with include/miyu.h and bump the ABI version on
+//! incompatible changes. Handles are single-threaded, own ROM/BIOS copies, and
+//! lend frame pixels until the next core mutation.
 const std = @import("std");
 const Core = @import("core.zig").Core;
 const Model = @import("core.zig").Model;
