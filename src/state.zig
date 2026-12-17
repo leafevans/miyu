@@ -17,32 +17,10 @@ const AgbPrint = @import("gba/cartridge/agbprint.zig");
 const GbaRtc = @import("gba/rtc.zig");
 
 // Layout: MIYU | version (LE16) | model | ROM/fw digests (0 if absent) |
-// machine fields | BLAKE3 of all prior bytes. v13 hashes live audio slots only
-// (not borrowed images). Bump `version` on any change to field order, width,
-// enum tag or meaning.
-//
-// v37: GB serial bit-level transfer state (bit timer, role, shift count).
-// v36: GBA EXWAITCNT words and the derived EWRAM wait-state setting.
-// v35: pending audio frame edge carried across double-speed half-dot ticks.
-// v34: HuC3 IR output/receiver state.
-// v33: MBC6 flash programming command state and target offset.
-// v32: SGB per-scanline capture buffer and captured-row mask.
-// v31: GB hardware model enum (DMG/MGB/SGB/CGB revisions, AGB, SCGB).
-// v30: GBA SOUNDBIAS internal DAC grid state (phase, held sample, valid).
-// v29: GBA Matrix Memory mapping state and AGB Print buffer/context.
-// v28: GBA Game Boy Player key pattern (inputs_posted, keys_active) and host keys.
-// v27: GB PSG noise coalescing accumulators.
-// v26: GB MBC7 tilt latch and host-reading flag.
-// v25: GB CGB boot KEY0 latch (FF4C).
-// v24: GB cartridge-bus open-bus latch (value, PC, decay window).
-// v23: GBA idle-loop armed/park wake state (configured override stays host-local).
-// v22: GBA GPIO write latch, shared pin state and device edge state.
-// v21: GBA save flash/EEPROM settling countdown + settling sector.
-// v20: GBA vbaBugCompat flag + Save.Kind.auto pending tag.
-// v19: host audio sample rate + its precomputed DMG high-pass charge in audio.
-// v18: optional GBA Game Boy Player SIO state.
-// v17: optional Battle Chip Gate state.
-// v16: SGB2 tag 5 + flag.
+// machine fields | BLAKE3 of all prior bytes. Only live audio slots are hashed,
+// not borrowed images. Bump `version` on any change to field order, width, enum
+// tag or meaning; current version: 37. Per-version history lives in
+// docs/verification.md and CHANGELOG.md.
 const version = 37;
 const header = 71;
 const Digest = [32]u8;
