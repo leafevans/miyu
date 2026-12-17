@@ -81,6 +81,8 @@ fn appendHex32(out: *std.ArrayList(u8), allocator: std.mem.Allocator, value: u32
     }
 }
 
+/// One decoded RSP frame: payload without the `$`/`#xx` wrapper and the number
+/// of input bytes it consumed.
 pub const Decoded = struct { payload: []const u8, consumed: usize };
 
 /// Frame scan result, including checksum validity. `consumed` is the number of
@@ -120,6 +122,8 @@ pub fn decodeFrame(bytes: []const u8) ?Decoded {
     return .{ .payload = scanned.payload, .consumed = scanned.consumed };
 }
 
+/// Wraps `payload` in `$...#xx` with a checksum; returns an owned slice the
+/// caller frees with `allocator`.
 pub fn encodeFrame(allocator: std.mem.Allocator, payload: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
@@ -145,6 +149,7 @@ pub const GdbStub = struct {
     /// Set after QStartNoAckMode was accepted; the transport stops ACK/NAK then.
     no_ack_mode: bool = false,
 
+    /// Creates a stopped stub (in ACK mode) over a borrowed debugger.
     pub fn init(debugger: *Debugger) GdbStub {
         return .{ .debugger = debugger };
     }
@@ -167,8 +172,7 @@ pub const GdbStub = struct {
     fn readRegister(self: *GdbStub, reg: u32) ?u32 {
         if (self.debugger.core.* != .gba) return null;
         const cpu = &self.debugger.core.gba.cpu;
-        if (reg < 15) return cpu.r[reg];
-        if (reg == 15) return cpu.r[15];
+        if (reg <= 15) return cpu.r[reg];
         if (reg == 25) return cpu.cpsr;
         return null;
     }

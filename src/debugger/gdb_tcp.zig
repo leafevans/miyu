@@ -31,6 +31,9 @@
 //! and `interrupt(allocator, *ArrayList(u8))`.
 const std = @import("std");
 
+/// RSP transport: a loopback TCP listener with one client at a time, a
+/// background reader thread and a framed reply buffer. Calls are non-blocking
+/// once a client is attached; see `pump` for the emulation-loop contract.
 pub const Server = struct {
     const io_buffer_size = 32 * 1024;
     const read_chunk_size = 4096;
@@ -53,6 +56,7 @@ pub const Server = struct {
     detach_after_reply: bool = false,
     remote_closed: bool = false,
 
+    /// Outcome of one `pump` call; see each value for what was serviced.
     pub const PumpResult = enum {
         /// No client is connected; nothing was read or stepped.
         idle,
@@ -73,13 +77,14 @@ pub const Server = struct {
         len: usize = 0,
     };
 
-    /// Listens on 127.0.0.1:`port`. `port` 0 picks an ephemeral port (query it
-    /// with `port()`). `reuse_address` lets a quick restart bind the same port.
+    /// Listens on 127.0.0.1:`listen_port`. Port 0 picks an ephemeral port
+    /// (query it with `port()`). Address reuse is enabled so a quick restart
+    /// can bind the same port.
     pub fn init(allocator: std.mem.Allocator, io: std.Io, listen_port: u16) !Server {
         return initOn(allocator, io, "127.0.0.1", listen_port);
     }
 
-    /// Like `init` with an explicit IP literal or `"localhost"` bind host.
+    /// Like `init` with an explicit IP literal or `"localhost"` as the bind host.
     pub fn initOn(allocator: std.mem.Allocator, io: std.Io, host: []const u8, listen_port: u16) !Server {
         const address: std.Io.net.IpAddress = if (std.ascii.eqlIgnoreCase(host, "localhost"))
             .{ .ip4 = std.Io.net.Ip4Address.loopback(listen_port) }

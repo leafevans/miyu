@@ -34,12 +34,16 @@
 //! name slices; `deinit` frees them.
 const std = @import("std");
 
+/// One symbol-table entry: start address, byte size (0 for `.sym` maps) and the
+/// borrowed symbol name.
 pub const Entry = struct { address: u32, size: u32, name: []const u8 };
 
 const elf_magic = "\x7fELF";
 
 const Format = enum { elf32, elf64 };
 
+/// Sorted symbol table plus the owned backing buffers created by `load`,
+/// `loadSym` or `loadAny`; use `deinit` to release them.
 pub const Symbols = struct {
     bytes: []u8,
     entries: []Entry,
@@ -172,6 +176,8 @@ pub const Symbols = struct {
         return loadSym(allocator, data);
     }
 
+    /// Releases the entry array and owned text buffer; the table must not be
+    /// used afterwards.
     pub fn deinit(self: *Symbols, allocator: std.mem.Allocator) void {
         allocator.free(self.entries);
         allocator.free(self.bytes);

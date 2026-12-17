@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Optional CPU data-access hook shared by the timed GBA/GB bus views and the
-//! debugger. Lives outside `debug.zig` so bus modules import it without an
-//! import cycle, and outside the machine structs so snapshots + hot field
-//! offsets stay unchanged.
+//! debugger. It is a standalone leaf module so bus code can import it without
+//! pulling in the debugger, and it lives outside the machine structs so
+//! snapshots and hot field offsets stay unchanged.
 //!
 //! The debugger arms one thread-local slot per step. When no debugger steps,
 //! `active` is 0 and `note` costs one not-taken branch per data access.
@@ -18,6 +18,8 @@ pub const Access = struct {
     value: u32,
 };
 
+/// Callback invoked synchronously for each observed CPU data access; `ctx` is
+/// the pointer passed to `arm`.
 pub const Callback = *const fn (ctx: *anyopaque, access: Access) void;
 
 const Slot = struct {
