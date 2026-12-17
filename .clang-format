@@ -1,6 +1,22 @@
 ---
-# C ABI header, C smoke test and C shims follow LLVM style (2-space indent,
-# 80-column limit, attached braces, right-aligned pointers, sorted includes).
+# Miyu C style follows the rest of the repository: 4-space indentation, a
+# 100-column limit, attached braces, right-aligned pointers, sorted includes,
+# multiline functions and manually wrapped comments.
 BasedOnStyle: LLVM
-IndentWidth: 2
-ColumnLimit: 80
+IndentWidth: 4
+TabWidth: 4
+UseTab: Never
+ColumnLimit: 100
+ContinuationIndentWidth: 4
+BreakBeforeBraces: Attach
+PointerAlignment: Right
+DerivePointerAlignment: false
+AllowShortFunctionsOnASingleLine: None
+AllowShortBlocksOnASingleLine: Never
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+ReflowComments: false
+AlignEscapedNewlines: DontAlign
+SortIncludes: CaseSensitive
+IncludeBlocks: Preserve
+BinPackParameters: false

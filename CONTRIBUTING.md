@@ -31,9 +31,9 @@ See [docs/architecture.md](docs/architecture.md) for the dependency map and feat
 
 ## C style
 
-- C sources and headers use LLVM `clang-format` rules: `.clang-format` pins 2-space indentation, an 80-column limit, attached braces, right-aligned pointers and sorted includes; `.clang-format-ignore` excludes `vendor/` and build/cache output.
+- C sources and headers use LLVM `clang-format` with project overrides in `.clang-format`: 4-space indentation (matching Zig), a 100-column limit, attached braces, right-aligned pointers, sorted includes, multiline function definitions, no reflowed comments, unpadded escaped newlines and non-packed long parameter lists; `.clang-format-ignore` excludes `vendor/` and build/cache output.
 - Run `python tools/format_c.py` to format tracked C/C++/header files (or pass explicit files); `python tools/format_c.py --check` fails with a unified diff when anything is unformatted. It finds `clang-format` on `PATH`, or use `CLANG_FORMAT=/path/to/clang-format`.
-- Keep the public ABI header `include/miyu.h`, `tests/c_abi_smoke.c` and C shims such as `src/script/lua_c.h` formatted. CI runs the check on Ubuntu with `clang-format==18.1.8`; `.editorconfig` mirrors the 2-space C/C++ indentation for editors.
+- Keep the public ABI header `include/miyu.h`, `tests/c_abi_smoke.c` and C shims such as `src/script/lua_c.h` formatted. CI runs the check on Ubuntu with `clang-format==18.1.8`; `.editorconfig` mirrors the 4-space C/C++ indentation for editors.
 
 ## Zig style
 
