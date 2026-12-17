@@ -423,6 +423,12 @@ pub fn View(comptime Bus: type) type {
             };
         }
 
+        /// Current prefetch-stage value on the bus. The ARM7TDMI CP14 debug
+        /// comms channel returns this from MRC with no other side effects.
+        pub fn openBusValue(self: *Self) u32 {
+            return self.openBus();
+        }
+
         // DMA and the renderer still need the internal write-only register values.
         fn ioHalf(self: *Self, address: u32) u16 {
             const offset = address & 0x00fffffe;

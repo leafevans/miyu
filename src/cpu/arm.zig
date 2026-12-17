@@ -413,6 +413,24 @@ fn arm(s: *Cpu, bus: anytype, o: u32, pc: u32) !u8 {
         },
         else => {
             if (group == 7 and pre) return s.swi(bus, @truncate(o >> 16));
+            // MRC/MCR to CP14 (the debug comms channel). GBAHawk models MRC as
+            // a load of the value currently on the bus (the prefetch word at
+            // instruction address + 8) and MCR as a write-only no-op.
+            if (group == 7 and !pre and o & 0x10 != 0 and (o >> 8 & 15) == 14) {
+                if (bit(o, 20)) {
+                    const value: u32 = if (@hasDecl(@TypeOf(bus.*), "openBusValue")) bus.openBusValue() else 0;
+                    if (d == 15) {
+                        s.flag(N, value & N != 0);
+                        s.flag(Z, value & Z != 0);
+                        s.flag(C, value & C != 0);
+                        s.flag(V, value & V != 0);
+                        return 3;
+                    }
+                    s.r[d] = value;
+                    return 3;
+                }
+                return 2;
+            }
             return s.undef();
         },
     }
@@ -691,6 +709,10 @@ pub inline fn stepMode(s: *Cpu, bus: anytype, comptime is_thumb: bool) !u8 {
 
 const TestBus = struct {
     data: [256]u8 = @splat(0),
+    prefetch_value: u32 = 0,
+    pub fn openBusValue(b: *TestBus) u32 {
+        return b.prefetch_value;
+    }
     fn read8(b: *TestBus, a: u32) u8 {
         return b.data[a & 255];
     }
@@ -1094,6 +1116,37 @@ test "Thumb 0x4780 branches like BX and ARM BX ignores bits 5 and 6" {
     try std.testing.expectEqual(@as(u8, 3), try a.step(&abus));
     try std.testing.expectEqual(@as(u32, 0x08000040), a.r[15]);
     try std.testing.expect(a.cpsr & T == 0);
+}
+
+test "CP14 MRC reads the prefetched bus word and MCR is a no-op" {
+    // MRC p14, 0, r0, c0, c0, 0 returns the word the pipeline has prefetched.
+    var s: Cpu = .{ .cpsr = 0x1f };
+    var bus: TestBus = .{ .prefetch_value = 0xe20330ff };
+    bus.write32(0, 0xee100e10);
+    try std.testing.expectEqual(@as(u8, 3), try s.step(&bus));
+    try std.testing.expectEqual(@as(u32, 0xe20330ff), s.r[0]);
+    // With Rd = PC the four condition flags come from the loaded value.
+    var f: Cpu = .{ .cpsr = 0x1f };
+    var fbus: TestBus = .{ .prefetch_value = 0xe20330ff };
+    fbus.write32(0, 0xee11fe10);
+    _ = try f.step(&fbus);
+    try std.testing.expectEqual(@as(u32, 0x08000004), f.r[15]);
+    try std.testing.expect(f.cpsr & (N | Z | C | V) == (N | Z | C));
+    // MCR p14, 0, r1, c1, c0, 0 updates nothing visible and continues.
+    var m: Cpu = .{ .cpsr = 0x1f };
+    var mbus: TestBus = .{};
+    m.r[1] = 0x12345678;
+    mbus.write32(0, 0xee011e10);
+    try std.testing.expectEqual(@as(u8, 2), try m.step(&mbus));
+    try std.testing.expectEqual(@as(u32, 0x12345678), m.r[1]);
+    try std.testing.expectEqual(@as(u32, 0x08000004), m.r[15]);
+    // Other coprocessor numbers still take the undefined-instruction trap.
+    var u: Cpu = .{ .cpsr = 0x1f };
+    var ubus: TestBus = .{};
+    ubus.write32(0, 0xee100010);
+    _ = try u.step(&ubus);
+    try std.testing.expectEqual(@as(u32, 0x1b), u.cpsr & 0x1f);
+    try std.testing.expectEqual(@as(u32, 0x08000004), u.r[14]);
 }
 
 test "user-mode SPSR access and restore are permissive, bad modes use the user bank" {
