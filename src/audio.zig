@@ -516,14 +516,22 @@ fn triggerWave(self: *Self) void {
         voice.length = 256;
         if (ctrl & 0x40 != 0 and self.frame & 1 == 0) voice.length -= 1;
     }
-    // DMG quirk: retriggering while a fetch window is open copies the byte
-    // being fetched over the start of wave RAM (four bytes when past sample 7).
-    if (self.style() == .dmg and was_playing and voice.active and self.readable) {
-        const window = voice.phase;
-        if (window < 8) {
-            self.wave[0] = self.wave[window >> 1];
+    // DMG quirk: retriggering on a fetch boundary copies a source byte over
+    // the start of wave RAM. The source is the byte after the current sample
+    // index (not the current byte); from the second block onward the affected
+    // four-byte block itself is first rewritten with a bitwise-majority glitch
+    // of its first, last and wave[0] bytes before being copied to the start.
+    const until_fetch: i32 = @bitCast(self.next_update -% self.now);
+    if (self.style() == .dmg and was_playing and voice.active and until_fetch > 0 and until_fetch <= 4) {
+        const offset: u32 = ((@as(u32, voice.phase) + 1) >> 1) & 0xf;
+        if (offset < 4) {
+            self.wave[0] = self.wave[offset];
         } else {
-            const base = (window >> 1) & ~@as(u8, 3);
+            const base: usize = offset & ~@as(u32, 3);
+            const a = self.wave[0];
+            const b = self.wave[base];
+            const c = self.wave[offset];
+            self.wave[base] = (a & b) | (a & c) | (b & c);
             self.wave[0..4].* = self.wave[base..][0..4].*;
         }
     }
@@ -1131,6 +1139,37 @@ test "active wave RAM follows the fetch address and DMG access window" {
         try expectEqual(@as(u8, if (cgb) 0x78 else 0x56), apu.read(0xff31));
         try expectEqual(0, apu.read(0xff3f));
     }
+}
+
+test "DMG wave retrigger glitch uses the post-fetch byte and majority source block" {
+    var apu: Self = .{ .external_frame = true };
+    for (0..16) |i| apu.wave[i] = @intCast(0x10 + i);
+    apu.regs[10] = 0x80;
+    apu.regs[12] = 0x20;
+    apu.voices[2].active = true;
+    // Sample index 1 selects offset ((1 + 1) >> 1) == 1; the channel is one
+    // APU tick before its next fetch, the window where NR34 retrigger corrupts.
+    apu.voices[2].phase = 1;
+    apu.now = 1000;
+    apu.next_update = 1002;
+    apu.write(0xff1e, 0x80);
+    try expectEqual(@as(u8, 0x11), apu.wave[0]);
+
+    var second: Self = .{ .external_frame = true };
+    for (0..16) |i| second.wave[i] = @intCast(0x10 + i);
+    second.regs[10] = 0x80;
+    second.regs[12] = 0x20;
+    second.voices[2].active = true;
+    // Index 7 selects offset 4: the block at wave[4..8] is rewritten with the
+    // bitwise-majority of wave[0], wave[4] and wave[4], then copied to wave[0..4].
+    second.voices[2].phase = 7;
+    second.now = 1000;
+    second.next_update = 1002;
+    second.write(0xff1e, 0x80);
+    try expectEqual(@as(u8, 0x14), second.wave[0]);
+    try expectEqual(@as(u8, 0x15), second.wave[1]);
+    try expectEqual(@as(u8, 0x16), second.wave[2]);
+    try expectEqual(@as(u8, 0x17), second.wave[3]);
 }
 
 test "stereo high-pass removes DC independently" {

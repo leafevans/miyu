@@ -2,20 +2,22 @@
 
 [Miyu](../README.md) · [Verification and formats](verification.md) · [Architecture](architecture.md)
 
-**Focus:** the GBA hardware-test accuracy pass over the local external ROM corpus is current work; the desktop app (M4) follows. The GBA suites are diagnostic, not a full-pass target. **Baseline also lacks / not compared** marks items that are not capability gaps.
+**Focus:** Accuracy work is paused as of 2026-12-17 with the GBA and GB baselines below recorded; the desktop app (M4) is next. The external suites are diagnostic, not a full-pass target. **Baseline also lacks / not compared** marks items that are not capability gaps.
 
 ## Milestones
 
 | # | Milestone | Scope | State |
 | --- | --- | --- | --- |
-| M1 | Accuracy polish | GBA hardware-test pass; full SPC700/DSP S-APU; optional hook/surface work | In progress |
+| M1 | Accuracy polish | GBA/GB hardware-test passes; full SPC700/DSP S-APU; optional hook/surface work | Paused (2026-12-17) |
 | M4 | Desktop app | Native app on the C ABI; not compared | Planned |
 | M5 | Developer workflow | Interactive CLI debugger, richer conditions | In progress |
 | M6 | Ecosystem | Lua, cheats/search, formats, Python bindings, GameCube JoyBus | Backlog |
 
-## M1 — accuracy queue (current work)
+## M1 — accuracy queue (paused 2026-12-17)
 
-### GBA external hardware-test pass (in progress; local corpus, not committed)
+Accuracy work is paused here by request. The recorded baselines and remaining queues below are the handoff point for a future round; no further accuracy work is scheduled before M4.
+
+### GBA external hardware-test pass (paused 2026-12-17; local corpus, not committed)
 
 Local corpus in ignored `.cache/gba-tests/` (official BIOS, 600 frames, four emulators): mode-4 text collections `jsmolka` (13), `alyosha` (136), `png183` (60); hardware probes `nba-hw` (25), `hades` (10); AGBEEG Aging `v0.0.2` (1); GBA RTC `r2` (2). `mgba-suite` r94 stays the separate scored baseline. Exact versions, harnesses, per-ROM JSON and screenshots are in the local report `.cache/gba-tests/REPORT.md` and `.cache/gba-tests/result-*.json`.
 
@@ -33,6 +35,10 @@ Local corpus in ignored `.cache/gba-tests/` (official BIOS, 600 frames, four emu
 3. AGBEEG Aging `v0.0.2`: CPU row passes; remaining CARTRIDGE (TOGGLE PREFETCHER) and DMA (CPU RUNS IDLES DURING DMA) are prefetch-buffer/overlap scheduler work, not save/cartridge quirks.
 4. Undefined/predictable ARM quirks left blank, not hard gates: `arm_branches/*` and png183 `arm/branches.gba` (undocumented BX bits/LDM variants); the LDM^/STM^ user-bank read glitch is now modelled and all LDM/* ROMs pass. `psr/psr.gba` reaches failure 227 (interrupt-disable timing) after System SPSR/mode-bit fixes; `psr2` remains blank.
 5. Harness follow-ups before trusting marginal deltas: the `nba_bench` path is SRAM-only and has no RTC; save tests need mapper/save-kind validation (png183 `save/flash64|128` now report real Failed 002 instead of runner errors); cheat tests were not injected and `unsafe`/undefined-encoding tests are not targets; do not tune to failures the libretro reference itself exhibits (e.g. `thumb/thumb.gba`, `dma/force-nseq-access`, `timer/reload` are already Miyu passes where that reference fails).
+
+### GB external hardware-test baseline (paused 2026-12-17)
+
+Local corpus in ignored `.cache/cinema/gb/` (3600 frames, per-ROM `config.ini` model routing): blargg 41/41 (cpu_instrs 11, dmg_sound 12, cgb_sound 12, instr_timing 1, interrupt_time 1, mem_timing 3, halt_bug 1), mooneye-gb 99 pass (acceptance 66, emulator-only 28, misc 5; 12 unsupported are SGB, boot-ROM model-revision/manual fixtures without a suite protocol), SameSuite non-APU 6/6 (dma 4, interrupt 1, ppu 1), SameSuite APU 7/70 pass (61 fail, 2 unused model variants), plus the two acid2 image regressions (`zig build regress`, RGB-exact). Overall suite status after the last pass: **153 pass, 61 fail, 22 unsupported** of 236; every remaining fail is in `samesuite/apu` advanced cycle-alignment cases (channel 1/2/4 trigger delay/duty/align/sweep, wave channel fetch/glitch timing, NRx2 zombie volume and DIV-trigger volume). `blargg/dmg_sound/10-wave trigger while on` was the last non-SameSuite failure and now passes after aligning the DMG wave-RAM retrigger glitch with the reference's pre-fetch window, post-fetch source offset and majority-block corruption. The SameSuite APU tests are the next frontier if accuracy is resumed; no GBA/GB accuracy work is active now.
 
 ### Other remaining work
 1. Full SPC700/DSP-level S-APU execution — current PCM is an envelope + wavetable synth. **Baseline also lacks an SGB sound CPU (not compared).**
