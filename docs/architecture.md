@@ -14,6 +14,7 @@ Miyu is split into a hardware layer, host-facing features and thin command-line 
 | `src/debugger/`, `src/media/`, `src/script/` | Debugger, ELF symbols, GDB RSP and loopback server; WAV/AVI recorders and optional external-encoder MP4/WebM capture; optional Lua 5.4 host, memory domains, preludes, image userdata and C shim. |
 | `src/features/` | Stateful host features on `Core`: config, sessions/slots/rewind, cheats and cheat files, cipher tables, input, link/multiplayer, search. |
 | `src/format/`, `src/state.zig` | Patches, save exchange, GBX v1.0 footer, zero-dependency PNG codec; versioned snapshot wire format; RTC battery trailer layouts in `gba/rtc.zig`/`gb/rtc.zig`. |
+| `src/paths.zig` | Portable/user config, data and cache directory resolver (`MIYU_HOME`, `MIYU_*_DIR`, platform defaults); no core dependency. |
 | `src/log.zig` | Categorized, level-filtered host logger with optional callback sink; used by the CLI and available to embedders, no core dependency. |
 | `src/cli/` | Headless argument parsing, cheat preparation, persistence helpers, benchmark/regression/suite runners. |
 | `src/tests/` | Cross-module regression tests that use the public package entry (integration, GBA probes, devices, video, replay). |

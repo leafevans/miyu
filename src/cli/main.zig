@@ -57,7 +57,6 @@ pub fn main(init: std.process.Init) !void {
     const card_out = opts.card_out;
     const card_scale: u32 = opts.card_scale orelse 1;
     const card_margin: u32 = opts.card_margin orelse 0;
-    const frameskip = opts.frameskip;
     const imported = opts.imported;
     const exported = opts.exported;
     const mapper = opts.mapper;
@@ -77,7 +76,7 @@ pub fn main(init: std.process.Init) !void {
     var cheats_path = opts.cheats_path;
     var symbols_path = opts.symbols_path;
     const gdb_port = opts.gdb_port;
-    const config_path = opts.config_path;
+    var config_path = opts.config_path;
     const replay = input != null;
     const cwd = std.Io.Dir.cwd();
     // ROM-adjacent sidecars: explicit flags always win. Find the first existing
@@ -97,9 +96,21 @@ pub fn main(init: std.process.Init) !void {
     };
     const rom_image = if (gbx_meta) |meta| meta.romBytes(source) else source;
     var rom: []const u8 = if (patch_path) |path| try miyu.Patch.apply(arena, rom_image, try cwd.readFileAlloc(init.io, path, arena, .limited(64 * 1024 * 1024))) else rom_image;
+    // Without --config, look for miyu.ini in the portable/user config directory;
+    // a missing default file is ignored, while an explicit path remains an error.
+    if (config_path == null) {
+        var dirs = try miyu.Paths.resolve(arena, init.environ_map);
+        defer dirs.deinit();
+        const candidate = try std.fs.path.join(arena, &.{ dirs.config_dir, miyu.Paths.config_file_name });
+        if (cwd.statFile(init.io, candidate, .{})) |_| {
+            config_path = candidate;
+            cli_log.debug(.config, "auto config: {s}", .{candidate});
+        } else |_| {}
+    }
     // Parse the override INI once before construction: a GB section can pick
     // the model and `mbc` override; applyGba/applyGb run right after init,
-    // before save/RTC load and `--save-kind`.
+    // before save/RTC load and `--save-kind`. Global [miyu] log_level/frameskip
+    // defaults apply only when no explicit CLI flag was given.
     var config_opt: ?miyu.Config = null;
     defer if (config_opt) |*config| config.deinit();
     if (config_path) |path| {
@@ -108,6 +119,9 @@ pub fn main(init: std.process.Init) !void {
             cli_log.err(.config, "Config error: {s}", .{@errorName(err)});
             return err;
         };
+        if (opts.log_level == null and !opts.debug) {
+            if (config_opt.?.log_level) |level| cli_log.setLevel(level);
+        }
     }
     // Load firmware before model selection so known BIOS resolves `auto`; the
     // 16385-byte cap preserves the existing size validation.
@@ -298,6 +312,7 @@ pub fn main(init: std.process.Init) !void {
         }
         break :blk miyu.MovieRecorder.default_encoder;
     };
+    const frameskip: u32 = opts.frameskip orelse if (config_opt) |cfg| cfg.frameskip orelse 0 else 0;
     cli_log.debug(.cli, "run: model={s} rom_bytes={d} frames={d} frameskip={d}", .{ @tagName(model), rom.len, count, frameskip });
     if (frameskip > 0) {
         cli_log.debug(.cli, "frameskip: advancing {d} warmup frames before input, capture and script callbacks", .{frameskip});

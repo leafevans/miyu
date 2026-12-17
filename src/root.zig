@@ -116,6 +116,8 @@ pub const Logger = @import("log.zig").Logger;
 pub const LogLevel = @import("log.zig").Level;
 /// Log category used for filtering and callback records.
 pub const LogCategory = @import("log.zig").Category;
+/// Portable config/data/cache directory resolver (`MIYU_HOME`, `MIYU_*_DIR`).
+pub const Paths = @import("paths.zig").Paths;
 
 test {
     _ = Multiplayer;
@@ -146,6 +148,7 @@ test {
     _ = Logger;
     _ = LogLevel;
     _ = LogCategory;
+    _ = Paths;
     _ = @import("tests/devices.zig");
     _ = @import("tests/integration.zig");
     _ = @import("tests/gba_checks.zig");

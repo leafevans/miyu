@@ -70,6 +70,7 @@ const DmgColors = @import("../core.zig").DmgColors;
 const overrides = @import("../gba/overrides.zig");
 const EReader = @import("../gba/ereader.zig").EReader;
 const default_dmg_colors = @import("../gb/video.zig").default_dmg_colors;
+const LogLevel = @import("../log.zig").Level;
 
 /// Selected GBA cartridge hardware, using same bit meanings as
 /// `gba/overrides.zig`: `rtc`, `rumble`, `solar` (light sensor), `gyro`,
@@ -107,6 +108,10 @@ pub const Config = struct {
     allocator: std.mem.Allocator,
     overrides: []Override,
     gb_overrides: []GbOverride,
+    /// Global `[miyu]`/top-level log level, or null when the INI does not set one.
+    log_level: ?LogLevel = null,
+    /// Global `[miyu]`/top-level warmup frames, or null when the INI does not set one.
+    frameskip: ?u32 = null,
 
     /// Result of `applyGba`: the configuration selected for the cartridge.
     /// All fields are defaults when no override matched.
@@ -157,6 +162,11 @@ pub const Config = struct {
         var current_gb: ?usize = null;
         // CRC32 of the current `[gb.override.XXXXXXXX]` section, if any.
         var current_gb_crc: ?u32 = null;
+        // True at top level and inside `[miyu]`; global logger/frameskip keys are
+        // recognized only there.
+        var current_global = true;
+        var global_log_level: ?LogLevel = null;
+        var global_frameskip: ?u32 = null;
         var lines = std.mem.splitScalar(u8, body, '\n');
         while (lines.next()) |raw| {
             const line = std.mem.trim(u8, raw, " \t\r");
@@ -169,6 +179,7 @@ pub const Config = struct {
                 current_code = null;
                 current_gb = null;
                 current_gb_crc = null;
+                current_global = false;
                 const prefix = "override.";
                 const gb_prefix = "gb.override.";
                 if (name.len == prefix.len + 4 and std.ascii.eqlIgnoreCase(name[0..prefix.len], prefix)) {
@@ -194,6 +205,8 @@ pub const Config = struct {
                             break;
                         }
                     }
+                } else if (std.ascii.eqlIgnoreCase(name, "miyu")) {
+                    current_global = true;
                 }
                 continue;
             }
@@ -231,6 +244,12 @@ pub const Config = struct {
                     setDmgSlot(&entry.colors, index, color);
                     entry.has_palette = true;
                 }
+            } else if (current_global) {
+                if (std.ascii.eqlIgnoreCase(key, "log_level")) {
+                    global_log_level = LogLevel.parse(value) orelse return error.InvalidConfigValue;
+                } else if (std.ascii.eqlIgnoreCase(key, "frameskip")) {
+                    global_frameskip = try parseU32(value);
+                }
             }
             // Any other key in an override section, and every key in an unknown
             // section, is tolerated and ignored.
@@ -238,7 +257,7 @@ pub const Config = struct {
         const gba_overrides = try list.toOwnedSlice(allocator);
         errdefer allocator.free(gba_overrides);
         const gb_overrides = try gb_list.toOwnedSlice(allocator);
-        return .{ .allocator = allocator, .overrides = gba_overrides, .gb_overrides = gb_overrides };
+        return .{ .allocator = allocator, .overrides = gba_overrides, .gb_overrides = gb_overrides, .log_level = global_log_level, .frameskip = global_frameskip };
     }
 
     /// Releases both owned override tables. Safe to call more than once.
@@ -1734,4 +1753,50 @@ test "parsed config does not borrow GB override source text" {
     try testing.expectEqual(@as(?GbMbc, .mbc5), result.mbc);
     try testing.expectEqual(@as(u16, 0x001F), core.gb.bus.video.dmg_palette[0]);
     try testing.expectEqual(@as(u16, 0x001F), core.gb.bus.video.dmg_palette[8]);
+}
+
+test "global INI settings parse log_level and frameskip without disturbing overrides" {
+    const a = testing.allocator;
+    var rom: [0x150]u8 = @splat(0);
+    @memcpy(rom[0x134..0x13f], "MIYU GLOBAL");
+    @memcpy(rom[0x13f..0x143], "MIYU");
+    const header = gbHeader(&rom, false);
+    var buffer: [1024]u8 = undefined;
+    const text = try std.fmt.bufPrint(
+        &buffer,
+        "log_level = warn\n" ++
+            "[miyu]\n" ++
+            "LOG_LEVEL = Debug\n" ++
+            "frameskip = 0x10\n" ++
+            "unknown = ignored\n" ++
+            "{s}\n" ++
+            "model = gbc\n" ++
+            "[miyu]\n" ++
+            "frameskip = 3\n" ++
+            "[other]\n" ++
+            "log_level = trace\n" ++
+            "frameskip = 99\n",
+        .{header},
+    );
+    var config = try Config.parse(a, text);
+    defer config.deinit();
+    try testing.expectEqual(@as(?LogLevel, .debug), config.log_level);
+    try testing.expectEqual(@as(?u32, 3), config.frameskip);
+    try testing.expectEqual(@as(?Model, Model.gbc), config.gbModelOverride(&rom));
+    try testing.expectEqual(@as(?u32, 3), config.frameskip);
+
+    // Invalid global values fail loudly with InvalidConfigValue.
+    for ([_][]const u8{
+        "log_level = loud\n",
+        "frameskip = -1\n",
+        "frameskip = nope\n",
+        "[miyu]\nlog_level = info # comment\n",
+        "[miyu]\nframeskip = 4294967296\n",
+    }) |bad| {
+        try testing.expectError(error.InvalidConfigValue, Config.parse(a, bad));
+    }
+    // A setting inside an override section stays scoped there and is not global.
+    var cfg2 = try Config.parse(a, "[override.BPRE]\nlog_level = trace\nframeskip = 7\n");
+    defer cfg2.deinit();
+    try testing.expect(cfg2.log_level == null and cfg2.frameskip == null);
 }

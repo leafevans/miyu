@@ -46,7 +46,7 @@ pub const Options = struct {
     version: bool = false,
     debug: bool = false,
     log_level: ?miyu.LogLevel = null,
-    frameskip: u32 = 0,
+    frameskip: ?u32 = null,
 
     pub const usage = "miyu [--bios FILE] [--patch FILE] [--card FILE] [--card-out FILE.png] [--card-scale 1..16] [--card-margin N] [--mapper TYPE] [--import-save FILE] [--export-save FILE.sps|FILE.gsv] [--input FRAME:KEYS,...] [--save FILE] [--state-in FILE] [--state-out FILE] [--save-kind TYPE] [--rtc-time UNIX] [--tilt X,Y] [--gyro RATE] [--solar LEVEL] [--palette NAME] [--wav FILE] [--avi FILE] [--mp4 FILE] [--mp4-preset NAME] [--mp4-crf 0..51] [--mp4-audio-bitrate KBPS] [--webm FILE] [--webm-crf 0..63] [--webm-cpu-used 0..5] [--webm-audio-bitrate KBPS] [--script FILE] [--cheats FILE] [--symbols FILE] [--gdb PORT] [--config FILE] [--log-level LEVEL] [--debug] [--frameskip N] [--version] auto|gb|gbc|gbc_auto|sgb|sgb2|gba ROM [frames] [output.ppm|output.png]\n";
 
@@ -257,8 +257,9 @@ test "parse logger, debug, frameskip and version flags" {
     const info = [_][]const u8{ "miyu", "--log-level", "info", "--frameskip", "3", "gba", "rom.gba" };
     const info_opts = try Options.parse(&info);
     try std.testing.expectEqual(miyu.LogLevel.info, info_opts.log_level.?);
-    try expect(3, info_opts.frameskip);
+    try expect(3, info_opts.frameskip.?);
     try std.testing.expect(!info_opts.debug);
+    try std.testing.expect(info_opts.frameskip != null);
     const debug = [_][]const u8{ "miyu", "--debug", "--log-level", "trace", "gba", "rom.gba" };
     try std.testing.expectError(error.ConflictingLogLevels, Options.parse(&debug));
     const dbg = [_][]const u8{ "miyu", "--debug", "gba", "rom.gba" };
