@@ -8,6 +8,7 @@ Run from the repository root. External suites need local ROMs; image comparison 
 
 ```sh
 zig build test-core && zig build test && zig build test -Doptimize=ReleaseFast
+python tools/format_c.py --check
 zig build regress -Doptimize=ReleaseFast -- path/to/cinema/gb/acid
 zig build bench -Doptimize=ReleaseFast
 python tools/test_save.py && python tools/test_battery.py && python tools/test_exchange.py && python tools/test_cli_cheats.py
@@ -18,7 +19,7 @@ python tools/suite.py path/to/cinema/gb/cpu_instrs --output report.json
 python tools/stability.py path/to/cinema && python tools/compatibility.py --frames 3600 game.gba
 ```
 
-**Baseline:** full Debug and ReleaseFast runs pass (`test-core`, main, suite, CLI-option and CLI-cheat artifacts; exact totals come from the latest `zig build test --summary all`, not pinned here). `regress` passes both pinned GB image-regression digests; the GBA suite stays at its known timing-edge baseline; GBA cinema regression passes; `bench` exits 0; the encoder-free tools (save, battery, exchange, CLI cheats, PNG/Lua, CLI flags/config and C ABI shared library) and `zig fmt --check` pass; `tools/test_mp4.py` and `tools/test_webm.py` pass when an external encoder is available and skip otherwise. External GB test sets and 3600-frame stability are not re-run every pass. CI runs the encoder-free tools (including PNG/Lua, CLI flags/config and C ABI ctypes), both test modes (the C smoke is part of `zig build test`) and the benchmark on macOS, Ubuntu and Windows. `tools/test_cli_cheats.py` covers a `--cheats` static GBA patch and a native PC-hit hook (hit/miss). Benchmarks are single-run, shared-host order-of-magnitude anchors; alternate binaries and report medians/ranges for claims.
+**Baseline:** full Debug and ReleaseFast runs pass (`test-core`, main, suite, CLI-option and CLI-cheat artifacts; exact totals come from the latest `zig build test --summary all`, not pinned here). `regress` passes both pinned GB image-regression digests; the GBA suite stays at its known timing-edge baseline; GBA cinema regression passes; `bench` exits 0; the encoder-free tools (save, battery, exchange, CLI cheats, PNG/Lua, CLI flags/config and C ABI shared library), `zig fmt --check` and `python tools/format_c.py --check` (LLVM `clang-format`, CI pins 18.1.8) pass; `tools/test_mp4.py` and `tools/test_webm.py` pass when an external encoder is available and skip otherwise. External GB test sets and 3600-frame stability are not re-run every pass. CI runs the encoder-free tools (including PNG/Lua, CLI flags/config and C ABI ctypes), both test modes (the C smoke is part of `zig build test`) and the benchmark on macOS, Ubuntu and Windows. `tools/test_cli_cheats.py` covers a `--cheats` static GBA patch and a native PC-hit hook (hit/miss). Benchmarks are single-run, shared-host order-of-magnitude anchors; alternate binaries and report medians/ranges for claims.
 
 ## Snapshots
 

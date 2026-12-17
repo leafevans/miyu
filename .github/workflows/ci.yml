@@ -24,6 +24,11 @@ jobs:
         with:
           version: 0.17.1
       - run: python -m compileall -q tools
+      - name: C formatting (clang-format 18.1.8)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          python -m pip install clang-format==18.1.8
+          python tools/format_c.py --check
       - run: zig fmt --check build.zig build.zig.zon src
       - run: zig build
       - run: python tools/test_c_abi.py

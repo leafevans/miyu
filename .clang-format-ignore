@@ -1,0 +1,5 @@
+# Vendored and generated trees are formatted by their own projects.
+vendor/
+zig-out/
+.zig-cache/
+.cache/

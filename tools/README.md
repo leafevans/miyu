@@ -2,7 +2,7 @@
 
 [Miyu](../README.md) · [Verification and formats](../docs/verification.md) · [Roadmap](../docs/roadmap.md)
 
-Python scripts for battery-format checks, CLI cheat checks, optional MP4/WebM checks, ROM-suite runs, deterministic replay, stability and image regression. Nothing here is needed to build or use the emulator. CI runs the syntax check plus the save, battery, exchange, CLI cheat, PNG screenshot/Lua image, CLI flag and C ABI shared-library checks.
+Python scripts for battery-format checks, CLI cheat checks, optional MP4/WebM checks, ROM-suite runs, deterministic replay, stability and image regression. Nothing here is needed to build or use the emulator. CI runs the syntax check, C formatting (`clang-format`), and the save, battery, exchange, CLI cheat, PNG screenshot/Lua image, CLI flag and C ABI shared-library checks.
 
 ## Prerequisites
 
@@ -18,6 +18,7 @@ Run scripts from the repository root as `python tools/<script>.py`. Paths in `to
 
 | Script | Purpose | Notes / example |
 | --- | --- | --- |
+| `format_c.py` | Check or apply `clang-format` to tracked C/C++/header files (`vendor/` and build output excluded); `--check` prints a unified diff and fails when unformatted; optional explicit files. | LLVM `clang-format` on `PATH` or `CLANG_FORMAT`; `.clang-format` (LLVM style, 2 spaces, 80 cols); CI runs `--check` with clang-format 18.1.8 on Ubuntu. |
 | `common.py` | Shared `ROOT`, `BIN`, `MIYU`, `executable(name)` paths and `workspace_tempdir(prefix)`; not runnable. | `workspace_tempdir` keeps synthetic fixtures under `.cache/` and cleans them up, avoiding restricted OS temp dirs. |
 | `test_save.py` | Raw battery saves across one-frame CLI runs: GB/GBC MBC1 SRAM, GBA 32 KiB SRAM, import/persist, ambiguous 64 KiB and inferred-width cases. | Built `miyu`; `--miyu PATH`; synthetic, no ROMs. |
 | `test_battery.py` | GBA Flash 64/128 KiB, EEPROM 512 B/8 KiB and GB MBC3 RTC battery protocols; restart, protection and invalid-size rejection. | Built `miyu`; `--miyu PATH`; synthetic. |

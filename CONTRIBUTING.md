@@ -4,6 +4,7 @@ Use Zig 0.17.1. Run these checks from the repository root:
 
 ```sh
 zig fmt --check build.zig build.zig.zon src
+python tools/format_c.py --check
 zig build
 zig build test-core
 zig build test
@@ -11,7 +12,7 @@ zig build test -Doptimize=ReleaseFast
 zig build bench -Doptimize=ReleaseFast
 ```
 
-CI also runs `python -m compileall -q tools` and the four self-contained tool scripts; optional fixture tools are indexed in [tools/README.md](tools/README.md).
+CI also runs `python -m compileall -q tools`, `python tools/format_c.py --check` (clang-format 18.1.8) and the self-contained tool scripts; optional fixture tools are indexed in [tools/README.md](tools/README.md).
 
 ## Module boundaries
 
@@ -27,6 +28,12 @@ See [docs/architecture.md](docs/architecture.md) for the dependency map and feat
 - `README.md` is the English overview and `README.zh-CN.md` its Chinese mirror; keep them in sync on key facts (options, formats, APIs). `docs/` is English-only.
 - Keep the project Miyu-native: describe hardware, formats and compatibility on Miyu's own terms. Do not reintroduce other emulators' or external test suites' names in docs, scripts, comments or test names (`mgba-suite` is the only exception).
 - Format decisions live in [docs/verification.md](docs/verification.md); priorities in [docs/roadmap.md](docs/roadmap.md); user-visible changes under Unreleased in [CHANGELOG.md](CHANGELOG.md). `docs/` is English-only.
+
+## C style
+
+- C sources and headers use LLVM `clang-format` rules: `.clang-format` pins 2-space indentation, an 80-column limit, attached braces, right-aligned pointers and sorted includes; `.clang-format-ignore` excludes `vendor/` and build/cache output.
+- Run `python tools/format_c.py` to format tracked C/C++/header files (or pass explicit files); `python tools/format_c.py --check` fails with a unified diff when anything is unformatted. It finds `clang-format` on `PATH`, or use `CLANG_FORMAT=/path/to/clang-format`.
+- Keep the public ABI header `include/miyu.h`, `tests/c_abi_smoke.c` and C shims such as `src/script/lua_c.h` formatted. CI runs the check on Ubuntu with `clang-format==18.1.8`; `.editorconfig` mirrors the 2-space C/C++ indentation for editors.
 
 ## Zig style
 

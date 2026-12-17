@@ -1,0 +1,6 @@
+---
+# C ABI header, C smoke test and C shims follow LLVM style (2-space indent,
+# 80-column limit, attached braces, right-aligned pointers, sorted includes).
+BasedOnStyle: LLVM
+IndentWidth: 2
+ColumnLimit: 80
