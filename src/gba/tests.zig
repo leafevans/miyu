@@ -240,7 +240,7 @@ test "timer read latency does not delay overflow or cascade" {
     try expect(8, b.read16(0x04000202));
 }
 
-test "scheduled IRQ wakes HALT but rechecks IF before vectoring" {
+test "scheduled IRQ stays in flight after IF acknowledge and wakes HALT" {
     var b = try init(&.{ 0, 0, 0, 0 });
     var cpu: Cpu = .{};
     b.write16(0x04000200, 8);
@@ -251,9 +251,9 @@ test "scheduled IRQ wakes HALT but rechecks IF before vectoring" {
     b.write16(0x04000202, 8);
     try expect(4, (try b.servicePending(&cpu)).?);
     b.tick(4);
-    try expect(null, try b.servicePending(&cpu));
+    try std.testing.expect((try b.servicePending(&cpu)) != null);
     try expect(false, b.halted);
-    try expect(0x08000000, cpu.r[15]);
+    try expect(0x18, cpu.r[15]);
 }
 
 test "ROM data access keeps the fetch stage two instructions ahead" {
@@ -360,6 +360,8 @@ test "timer reload on a cascade edge is visible only on that beat" {
     b.tick(2);
     b.write16(base, 0x1234);
     b.write16(base + 4, 0x5678);
+    try expect(0, b.read16(0x04000202));
+    b.commitIrqGather();
     try expect(0x18, b.read16(0x04000202));
     try expect(0x1234, b.read16(base));
     try expect(0x5678, b.read16(base + 4));
@@ -395,10 +397,14 @@ test "timer cascade preserves multiple overflows and latches IF" {
     b.tick(11);
     try std.testing.expectEqual(0xffff, b.read16(base + 4));
     try std.testing.expectEqual(0xffff, b.read16(base + 8));
+    try expect(0, b.read16(0x04000202));
+    b.commitIrqGather();
     try std.testing.expectEqual(0x78, b.read16(0x04000202));
     b.write16(0x04000202, 0x78);
     b.write8(base + 6, 0);
     b.tick(6);
+    try expect(0, b.read16(0x04000202));
+    b.commitIrqGather();
     try std.testing.expectEqual(8, b.read16(0x04000202));
 }
 
@@ -1160,7 +1166,7 @@ test "BIOS code triggers Halt and Stop through HALTCNT only when POSTFLG is set"
     }
 }
 
-test "BIOS code may clear POSTFLG through its own store" {
+test "BIOS code sets POSTFLG once; later zero does not clear it" {
     var bios_image: [16]u8 = @splat(0);
     std.mem.writeInt(u32, bios_image[0..4], 0xe5c10000, .little); // strb r0, [r1]
     var b = try init(&.{ 0, 0, 0, 0 });
@@ -1170,7 +1176,7 @@ test "BIOS code may clear POSTFLG through its own store" {
     cpu.r[0] = 0;
     cpu.r[1] = 0x04000300;
     _ = try b.stepCpu(&cpu);
-    try expect(0, b.read8(0x04000300));
+    try expect(1, b.read8(0x04000300));
     try expect(false, b.halted);
 }
 

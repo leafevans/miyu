@@ -48,7 +48,7 @@ test "GBA probe: unmapped ARM data reads sample PC+8 before load rotation" {
     }
 }
 
-test "GBA probe: keypad IRQ waits seven IWRAM instructions and samples IF again" {
+test "GBA probe: keypad IRQ waits seven IWRAM instructions; latched ack does not cancel" {
     const c = try testing.allocator.create(Core);
     defer testing.allocator.destroy(c);
     for ([_]bool{ false, true }) |ack| {
@@ -69,14 +69,9 @@ test "GBA probe: keypad IRQ waits seven IWRAM instructions and samples IF again"
         try eq(7, c.gba.cycles);
         try eq(7, c.gba.cpu.r[0]);
         _ = try c.step();
-        if (ack) {
-            try eq(ram + 32, c.pc());
-            try eq(8, c.gba.cpu.r[0]);
-        } else {
-            try eq(0x18, c.pc());
-            try eq(ram + 32, c.gba.cpu.r[14]);
-            try eq(0x1000, b.read16(0x04000202));
-        }
+        try eq(0x18, c.pc());
+        try eq(ram + 32, c.gba.cpu.r[14]);
+        try eq(@as(u16, if (ack) 0 else 0x1000), b.read16(0x04000202));
     }
 }
 

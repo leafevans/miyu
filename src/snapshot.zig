@@ -381,17 +381,21 @@ fn fields(io: anytype, ptr: anytype) !void {
                 return;
             }
             if (T == GBA) {
-                // Not serialized: rom, firmware, video_cache, transient instruction
-                // pipeline cache, debug-console fields (enable/string/sink/context).
-                // Idle wake state is appended below; its probe/failure caches + counters
-                // stay host-local, as does gbp_detection (config, not guest state).
-                if (s.field_names.len != gba_fields.len + 12) @compileError("Review GBA snapshot fields");
+                // Not serialized: rom, firmware, video_cache, the transient instruction
+                // pipeline cache, or the debug-console fields (enable/string/sink/context).
+                // Idle wake state is appended below; its probe/failure caches and counters stay
+                // host-local, as does gbp_detection (config, not guest state).
+                if (s.field_names.len != gba_fields.len + 16) @compileError("Review GBA snapshot fields");
                 inline for (gba_fields) |name| try fields(io, &@field(ptr.*, name));
                 var wake: GbaIdle.Wake = if (writing) ptr.idle.wakeState() else .{};
                 try fields(io, &wake);
                 if (!writing) {
                     if (!GbaIdle.validWake(wake) or (wake.waiting and !ptr.halted)) return error.InvalidState;
                     ptr.idle.restoreWake(wake);
+                    ptr.irq_gather = 0;
+                    ptr.timer_irq_phase = @splat(0);
+                    ptr.irq_inflight = false;
+                    ptr.irq_inflight_timer = false;
                 }
                 return;
             }

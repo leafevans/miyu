@@ -74,6 +74,16 @@ halted: bool = false,
 stopped: bool = false,
 /// Cycles left before an interrupt already pending in IF is delivered.
 irq_delay: u8 = 7,
+/// Transient IF bits raised by this cycle's peripheral edges; they become
+/// visible in IF after one more cycle, mirroring the interrupt flag pipeline.
+irq_gather: u16 = 0,
+/// Free-running phase at which each timer's pending overflow flag was raised;
+/// a control write at that same phase suppresses the flag.
+timer_irq_phase: [4]u16 = @splat(0),
+/// A request sampled while IE&IF&IME were active stays in the CPU pipeline
+/// even if software later acknowledges IF or masks IE/IME.
+irq_inflight: bool = false,
+irq_inflight_timer: bool = false,
 /// IF flag mask a suspended IntrWait/VBlankIntrWait waits for; null if none.
 wait_mask: ?u16 = null,
 /// CpuSet/CpuFastSet transfer advanced between CPU steps.
@@ -500,7 +510,7 @@ pub fn runUntil(self: *Self, cpu: anytype, cycles: *u64, budget: u64) !void {
         const remaining = budget - (cycles.* -% start);
         const deadline = self.nextEvent(@intCast(@min(remaining, 255)));
         if (self.multicart != null) batch = .{};
-        const single = self.irq_delay != 7 or self.irqPending() or self.wait_mask != null or self.dma.ready != 0 or self.multicart != null;
+        const single = self.irq_delay != 7 or self.irqPending() or self.irq_inflight or self.wait_mask != null or self.dma.ready != 0 or self.multicart != null;
         if (cpu.cpsr & 0x20 != 0) {
             try self.runInstructions(cpu, cycles, &batch, deadline, single, true);
         } else {
@@ -531,9 +541,11 @@ fn runInstructions(self: *Self, cpu: anytype, cycles: *u64, batch: *Timing.Batch
         };
         cycles.* +%= elapsed;
         self.idle.after(pc, cpu.r[15]);
+        const irq_committed = self.irq_gather != 0;
+        self.commitIrqGather();
         const due = elapsed - view.synced;
         const span = @as(u16, batch.pending) + due;
-        if (batch.barrier or single or self.timing.timing_debt != 0 or (cpu.cpsr & 0x20 != 0) != thumb or span >= deadline) {
+        if (batch.barrier or single or (irq_committed and self.irqPending()) or self.timing.timing_debt != 0 or (cpu.cpsr & 0x20 != 0) != thumb or span >= deadline) {
             // No MMIO/IRQ: deadline already covers every peripheral edge, so
             // only an instruction overrun needs another lookup.
             if (!single and !batch.barrier and span >= deadline) {
@@ -571,6 +583,7 @@ pub fn stepCpu(self: *Self, cpu: anytype) !u8 {
     var view: Timing.View(Self) = .{ .bus = self };
     const elapsed = try self.executeCpu(cpu, &view, null);
     if (elapsed > view.synced) self.tick(elapsed - view.synced);
+    self.commitIrqGather();
     return elapsed;
 }
 
@@ -641,7 +654,11 @@ pub fn servicePending(self: *Self, cpu: anytype) !?u8 {
     self.dma.overlap = false;
     self.dma.cpu_started = false;
     if (self.pending) |*transfer_state| {
+        // HLE BIOS services run in BIOS context: POSTFLG stays write-once and
+        // a CpuSet-queued HALTCNT write can halt the CPU.
+        self.cpu_bios_write = true;
         const cycles = transfer_state.advance(self);
+        self.cpu_bios_write = false;
         if (transfer_state.remaining == 0) self.pending = null;
         return cycles;
     }
@@ -655,9 +672,9 @@ pub fn servicePending(self: *Self, cpu: anytype) !?u8 {
             } else self.halted = true;
         }
     }
-    const flags = half(&self.io, registers.ie) & half(&self.io, registers.iflag);
+    const flags = half(&self.io, registers.ie) & (half(&self.io, registers.iflag) | self.irq_gather);
     // Once scheduled, the wake event survives IF acknowledgement.
-    if (self.irq_delay == 7 and flags == 0) {
+    if (self.irq_delay == 7 and flags == 0 and !self.irq_inflight) {
         return if (self.halted) self.nextEvent(255) else null;
     }
     // Timer requests overlap two pipeline clocks; external requests and
@@ -671,22 +688,39 @@ pub fn servicePending(self: *Self, cpu: anytype) !?u8 {
             (if (self.wait_mask == null and flags & 0x80 != 0) hle_halt_sio_wake else 0);
     }
     const timer_irq = flags & 0x78 != 0;
-    if (self.irq_delay > 2 or (self.irq_delay != 0 and !timer_irq)) return null;
+    // A latched request whose masks/flags were cleared may vector as soon as
+    // its pipeline delay is nearly done; a still-asserted external request
+    // waits the full delay before sampling.
+    const latched_timer = self.irq_inflight and self.irq_inflight_timer;
+    if (self.irq_delay > 2 or (self.irq_delay != 0 and !timer_irq and !latched_timer)) return null;
     const waking = self.halted;
     self.halted = false;
     self.idle.wake();
-    if (flags == 0) {
+    if (flags == 0 and !self.irq_inflight) {
         self.irq_delay = 7;
         return if (waking and self.wait_mask != null) 1 else null;
     }
-    if (self.io[registers.ime] == 0 or cpu.cpsr & 0x80 != 0) return if (waking and self.wait_mask != null) 1 else null;
+    if (cpu.cpsr & 0x80 != 0) {
+        if (self.irq_inflight) {
+            self.irq_inflight = false;
+            self.irq_inflight_timer = false;
+            if (flags == 0) self.irq_delay = 7;
+        }
+        return if (waking and self.wait_mask != null) 1 else null;
+    }
+    if (self.io[registers.ime] == 0 and !self.irq_inflight) return if (waking and self.wait_mask != null) 1 else null;
+    self.commitIrqGather();
     try cpu.irq();
     self.fetch_pipe.valid = false;
+    self.irq_delay = 7;
+    self.irq_inflight = false;
+    self.irq_inflight_timer = false;
     return @as(u8, if (!waking and timer_irq) 5 else 3) + self.timing.refill(cpu.r[15], 4, false);
 }
 
 inline fn irqPending(self: *const Self) bool {
-    return half(&self.io, registers.ie) & half(&self.io, registers.iflag) != 0;
+    const flags = half(&self.io, registers.iflag) | self.irq_gather;
+    return half(&self.io, registers.ie) & flags != 0;
 }
 
 const shifts = [_]u5{ 0, 6, 8, 10 };
@@ -860,6 +894,8 @@ fn writeByte(self: *Self, addr: u32, v: u8) void {
                             self.io[i] = v & @as(u8, if (ch == 0) 0xc3 else 0xc7);
                             self.timer_reloaded &= ~mask;
                             if (v & 0x80 == 0) {
+                                const bit = @as(u16, 8) << @as(u4, @intCast(ch));
+                                if (self.irq_gather & bit != 0 and self.timer_irq_phase[ch] == @as(u16, @truncate(self.timer_phase))) self.irq_gather &= ~bit;
                                 self.timers_enabled &= ~mask;
                                 self.timer_offset[ch] = 0;
                             } else if (old & 0x80 == 0) {
@@ -885,18 +921,25 @@ fn writeByte(self: *Self, addr: u32, v: u8) void {
                 0x208 => self.io[i] = v & 1,
                 0x209, 0x20a, 0x20b => {},
                 // POSTFLG and HALTCNT are BIOS-only; HLE SWI uses haltControl.
-                0x300 => if (self.cpu_bios_write) {
+                0x300 => if (self.cpu_bios_write and self.io[i] == 0) {
                     self.io[i] = v;
                 },
                 0x301 => self.haltControl(v, self.cpu_bios_write),
-                registers.iflag, registers.iflag + 1 => self.io[i] &= ~v,
+                registers.iflag, registers.iflag + 1 => {
+                    self.io[i] &= ~v;
+                    const shift: u4 = @intCast((i - registers.iflag) * 8);
+                    self.irq_gather &= ~(@as(u16, v) << shift);
+                },
                 0xbb, 0xc7, 0xd3, 0xdf => {
                     self.io[i] = v;
                     if ((old ^ v) & 0x80 != 0) self.dma.configure(self, @intCast((i - 0xbb) / 12), v & 0x80 != 0);
                 },
                 else => self.io[i] = v,
             }
-            if (i >= registers.ie and i <= registers.iflag + 1 and self.irq_delay == 0 and !self.irqPending()) self.irq_delay = 7;
+            // Any IE/IF/IME write restarts propagation for a request not yet
+            // latched into the CPU pipeline; in-flight requests keep their
+            // deadline so later acknowledgements or mask clears do not cancel.
+            if (((i >= registers.ie and i <= registers.iflag + 1) or i == registers.ime) and !self.irq_inflight) self.irq_delay = 7;
         },
         5 => self.video_cache.paletteWrite(&self.palette, addr & 0x3ff, v),
         6 => self.video_cache.vramWrite(&self.vram, self.videoOffset(addr) orelse return, v),
@@ -1026,9 +1069,27 @@ pub inline fn write32(self: *Self, addr: u32, v: u32) void {
     self.write16(a + 2, @truncate(v >> 16));
 }
 
+inline fn raiseIrq(self: *Self, mask: u16) void {
+    const timer_bits = mask & 0x78;
+    if (timer_bits != 0) self.irq_gather |= timer_bits;
+    const visible = mask & ~@as(u16, 0x78);
+    if (visible != 0) {
+        self.io[registers.iflag] |= @truncate(visible);
+        self.io[registers.iflag + 1] |= @truncate(visible >> 8);
+    }
+}
+
+/// Makes interrupt flags raised during the previous instruction visible.
+pub inline fn commitIrqGather(self: *Self) void {
+    if (self.irq_gather == 0) return;
+    self.io[registers.iflag] |= @truncate(self.irq_gather);
+    self.io[registers.iflag + 1] |= @truncate(self.irq_gather >> 8);
+    self.irq_gather = 0;
+}
+
 fn compareLine(self: *Self) void {
     if (self.io[registers.vcount] == self.io[registers.dispstat + 1]) {
-        if (self.io[registers.dispstat] & 0x24 == 0x20) self.io[registers.iflag] |= 4;
+        if (self.io[registers.dispstat] & 0x24 == 0x20) self.raiseIrq(4);
         self.io[registers.dispstat] |= 4;
     } else self.io[registers.dispstat] &= ~@as(u8, 4);
 }
@@ -1072,7 +1133,10 @@ inline fn tickTimers(self: *Self, cycles: u8) void {
                 if (requests & 2 != 0) self.dma.requestFifo(self, 0x040000a4);
             }
             value = reload + extra % period;
-            if (control & 0x40 != 0) self.io[registers.iflag] |= @as(u8, 8) << @as(u3, @intCast(ch));
+            if (control & 0x40 != 0) {
+                self.timer_irq_phase[ch] = @truncate(end);
+                self.raiseIrq(@as(u16, 8) << @as(u4, @intCast(ch)));
+            }
         }
         self.io[i] = @truncate(value);
         self.io[i + 1] = @truncate(value >> 8);
@@ -1089,11 +1153,24 @@ pub fn tick(self: *Self, cycles: u8) void {
         self.save.tick(cycles);
         return;
     }
+    if (cycles != 0 and self.irq_gather != 0) {
+        self.io[registers.iflag] |= @truncate(self.irq_gather);
+        self.io[registers.iflag + 1] |= @truncate(self.irq_gather >> 8);
+        self.irq_gather = 0;
+    }
     if (self.dma.overlap and self.dma.ready != 0) self.dma.background(self, cycles);
     var left = cycles;
     while (left != 0) {
         const span = self.nextEvent(left);
-        if (self.irq_delay != 7 or self.irqPending()) self.irq_delay -|= span;
+        const pending = self.irqPending();
+        if (self.irq_delay != 7 or pending or self.irq_inflight) {
+            const before = self.irq_delay;
+            self.irq_delay -|= span;
+            if (!self.irq_inflight and before == 7 and pending and self.io[registers.ime] != 0) {
+                self.irq_inflight = true;
+                self.irq_inflight_timer = half(&self.io, registers.ie) & (half(&self.io, registers.iflag) | self.irq_gather) & 0x78 != 0;
+            }
+        }
         if (self.dma.ready != 0 and !self.dma.overlap) self.dma.tick(span);
         self.advance(span);
         left -= span;
@@ -1102,8 +1179,7 @@ pub fn tick(self: *Self, cycles: u8) void {
     // Final beat must finish before its IRQ propagates.
     if (self.dma.completion_irq != 0) {
         @branchHint(.unlikely);
-        self.io[registers.iflag] |= @truncate(self.dma.completion_irq);
-        self.io[registers.iflag + 1] |= @truncate(self.dma.completion_irq >> 8);
+        self.raiseIrq(self.dma.completion_irq);
         self.dma.completion_irq = 0;
     }
 }
@@ -1120,9 +1196,9 @@ inline fn advance(self: *Self, cycles: u8) void {
     }
     if (self.multicart) |*mc| mc.tick(cycles);
     if (self.reader) |*reader| {
-        if (reader.tick(cycles)) self.io[registers.iflag + 1] |= 0x20;
+        if (reader.tick(cycles)) self.raiseIrq(0x2000);
     }
-    if (self.sio.remaining != 0 and self.sio.tick(cycles)) self.io[registers.iflag] |= 0x80;
+    if (self.sio.remaining != 0 and self.sio.tick(cycles)) self.raiseIrq(0x80);
     self.audio.tick(cycles);
     if (self.rtc.enabled) self.rtc.tick(cycles);
     self.save.tick(cycles);
@@ -1132,7 +1208,7 @@ inline fn advance(self: *Self, cycles: u8) void {
     Video.captureAdvance(self);
     if (prev < registers.hblank_start and self.dot >= registers.hblank_start) {
         self.io[registers.dispstat] |= 2;
-        if (self.io[registers.dispstat] & 0x10 != 0) self.io[registers.iflag] |= 2;
+        if (self.io[registers.dispstat] & 0x10 != 0) self.raiseIrq(2);
         if (self.io[registers.vcount] < registers.visible_lines) {
             Video.draw(self, self.io[registers.vcount]);
             self.dma.trigger(self, .hblank);
@@ -1179,7 +1255,7 @@ inline fn advance(self: *Self, cycles: u8) void {
     }
     if (self.io[registers.vcount] == registers.vblank_start) {
         self.io[registers.dispstat] |= 1;
-        if (self.io[registers.dispstat] & 8 != 0) self.io[registers.iflag] |= 1;
+        if (self.io[registers.dispstat] & 8 != 0) self.raiseIrq(1);
         self.dma.trigger(self, .vblank);
     } else if (self.io[registers.vcount] == registers.lines_per_frame - 1) self.io[registers.dispstat] &= 0xfe;
 

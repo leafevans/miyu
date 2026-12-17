@@ -165,6 +165,8 @@ test "snapshot during HALT with timer IRQ delivery pending" {
     var regs: [4]u32 = @splat(0);
     _ = try b.swi(0x02, &regs);
     _ = try core.step();
+    try std.testing.expectEqual(0, b.read16(0x04000202));
+    b.commitIrqGather();
     try std.testing.expect(b.halted and b.read16(0x04000202) == 8);
     const state = try core.saveState(allocator);
     defer allocator.free(state);
