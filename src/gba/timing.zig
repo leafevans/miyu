@@ -85,7 +85,10 @@ pub fn refill(timing: *Timing, pc: u32, width: u32, reuse_ok: bool) u8 {
         }
     }
     if (reuse) {
-        timing.prefetch_credit = 0;
+        // The target and its successor are already buffered; consume them
+        // from the remaining prefetch credit and keep the rest for later
+        // instructions.
+        if (width != 2) timing.prefetch_credit = 0;
         timing.next_fetch = pc;
         const first = timing.fetch(pc, width);
         const second = timing.fetch(pc +% width, width);
