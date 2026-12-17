@@ -56,6 +56,21 @@ pub const Idle = struct {
     /// allow a few retries, then mark the target failed.
     probe_retries: u8 = 0,
     retry_addr: u32 = none,
+    /// Logical CPU cycle supplied by the bus before each `before` call. Used
+    /// only to measure the natural iteration length and phase of a polling
+    /// loop; zero for direct unit-test calls.
+    now: u64 = 0,
+    /// Logical cycle at which the current natural loop iteration began.
+    entry_cycle: u64 = 0,
+    entry_cycle_valid: bool = false,
+    /// Measured natural iteration length in CPU cycles (0 = not measured yet).
+    poll_period: u16 = 0,
+    /// Cycles to wait after the next VCOUNT increment before waking; chosen at
+    /// park time so the resumed iteration samples VCOUNT and any running timer
+    /// at the same phase as an uninterrupted loop.
+    poll_delay: u16 = 0,
+    /// Cycles remaining of a delayed VCOUNT wake (0 = none scheduled).
+    poll_pending: u16 = 0,
 
     const max_probe_steps: u16 = 64;
     /// Auto-probe is optional host optimization. If many backward-branch
@@ -105,6 +120,7 @@ pub const Idle = struct {
         self.probe_dirty = false;
         self.probe_vcount = false;
         self.probe_keypad = false;
+        self.entry_cycle_valid = false;
     }
 
     /// True when `pc` is one of the parked/detected loop entry addresses.
@@ -191,10 +207,18 @@ pub const Idle = struct {
             if (self.halt_pending) {
                 self.halt_pending = false;
                 self.waiting = true;
+                if (self.entry_cycle_valid) {
+                    // Duration of the iteration that just ran: the natural
+                    // period an uninterrupted loop visits this entry with.
+                    self.poll_period = @intCast(@min(self.now -% self.entry_cycle, std.math.maxInt(u16)));
+                    self.entry_cycle_valid = false;
+                }
                 self.halts +%= 1;
                 return .halt;
             }
             self.halt_pending = true;
+            self.entry_cycle = self.now;
+            self.entry_cycle_valid = true;
             return .execute;
         }
         if (self.override_addr != none) return .execute;
@@ -214,6 +238,8 @@ pub const Idle = struct {
                 self.probe_dirty = false;
                 self.probe_vcount = false;
                 self.probe_keypad = false;
+                self.entry_cycle = self.now;
+                self.entry_cycle_valid = true;
                 return .execute;
             }
             if (pc == self.probe_start) {
@@ -228,6 +254,7 @@ pub const Idle = struct {
                     }
                     self.probe_retries = 0;
                     self.retry_addr = none;
+                    self.poll_period = @intCast(@min(self.now -% self.entry_cycle, std.math.maxInt(u16)));
                     self.probeReset();
                     self.halt_pending = false;
                     self.waiting = true;
@@ -265,6 +292,23 @@ pub const Idle = struct {
     /// Leaves the idle wait (called by a wake source or on reset/load).
     pub fn wake(self: *Idle) void {
         self.waiting = false;
+        self.poll_pending = 0;
+        self.poll_delay = 0;
+    }
+
+    /// Schedules the VCOUNT wake for a loop parked at scanline position `dot`
+    /// (`0..line-1`) on a `line`-cycle scanline. An uninterrupted loop samples
+    /// VCOUNT at its natural poll phase after the boundary; waking at the
+    /// boundary itself would run the loop body earlier and shift every
+    /// subsequent VCOUNT/timer observation, so delay the wake to that phase.
+    pub fn park(self: *Idle, dot: u16, line: u16) void {
+        self.poll_pending = 0;
+        self.poll_delay = 0;
+        if (!self.pollsVcount()) return;
+        const period = self.poll_period;
+        if (period == 0) return;
+        const delta: u32 = if (dot == 0) line else line - dot;
+        self.poll_delay = @intCast((period - (delta % period)) % period);
     }
 
     /// True when any parked loop polls VCOUNT and should wake at each new line.
@@ -581,4 +625,49 @@ test "idle wake restore keeps local override and restores detected loops" {
     try std.testing.expectEqual(@as(u32, 0x0800000c), auto.loop_addr);
     try std.testing.expect(auto.waiting and auto.pollsVcount());
     try std.testing.expectEqual(@as(u32, 0), auto.failed_count);
+}
+test "VCOUNT parking resumes at the loop's natural poll phase" {
+    var auto: Idle = .{};
+    var regs: [16]u32 = @splat(0);
+    const loop: u32 = 0x0800000c;
+    // Probe one 12-cycle VCOUNT-polling iteration: the bus stamps each loop
+    // entry with its logical cycle count in `now`.
+    auto.after(loop + 6, loop);
+    auto.now = 100;
+    try std.testing.expectEqual(Action.execute, auto.before(loop, &regs));
+    auto.noteRead(0x04000006);
+    auto.after(loop, loop + 2);
+    auto.after(loop + 2, loop + 4);
+    auto.after(loop + 4, loop);
+    auto.now = 112;
+    try std.testing.expectEqual(Action.halt, auto.before(loop, &regs));
+    try std.testing.expectEqual(@as(u16, 12), auto.poll_period);
+    try std.testing.expect(auto.waiting and auto.pollsVcount());
+
+    // Parked at dot 165 of a 1232-cycle line: the boundary is on dot 0 and the
+    // uninterrupted loop (dots 165 + 12k) would next sample VCOUNT at dot 1.
+    auto.park(165, 1232);
+    try std.testing.expectEqual(@as(u16, 1), auto.poll_delay);
+    // A park exactly on the boundary resumes four cycles after the next one
+    // (1232 mod 12 = 8), and a late-line park needs nine.
+    auto.park(0, 1232);
+    try std.testing.expectEqual(@as(u16, 4), auto.poll_delay);
+    auto.park(1229, 1232);
+    try std.testing.expectEqual(@as(u16, 9), auto.poll_delay);
+
+    // Unknown period or a loop that does not poll VCOUNT keeps the raw wake.
+    auto.poll_period = 0;
+    auto.park(165, 1232);
+    try std.testing.expectEqual(@as(u16, 0), auto.poll_delay);
+    auto.poll_period = 12;
+    auto.poll_vcount = false;
+    auto.park(165, 1232);
+    try std.testing.expectEqual(@as(u16, 0), auto.poll_delay);
+
+    // Waking cancels any scheduled delayed wake so a later park starts clean.
+    auto.poll_vcount = true;
+    auto.park(165, 1232);
+    auto.poll_pending = 3;
+    auto.wake();
+    try std.testing.expect(!auto.waiting and auto.poll_delay == 0 and auto.poll_pending == 0);
 }

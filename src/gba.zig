@@ -511,9 +511,13 @@ fn runInstructions(self: *Self, cpu: anytype, cycles: *u64, batch: *Timing.Batch
     batch.barrier = false;
     var view: Timing.View(Self) = .{ .bus = self, .batch = batch };
     while (true) {
+        // Logical cycle at this instruction boundary; Idle measures the natural
+        // poll period/phase from these stamps to wake VCOUNT parks in phase.
+        self.idle.now = cycles.*;
         if (self.idle.before(cpu.r[15], &cpu.r) == .halt) {
             batch.sync(self);
             self.halted = true;
+            self.idle.park(self.dot, reg.cycles_per_line);
             break;
         }
         view.beginInstruction();
@@ -688,6 +692,8 @@ const hle_halt_sio_wake: u8 = 26;
 inline fn nextEvent(self: *const Self, limit: u8) u8 {
     const edge: u16 = if (self.dot < reg.hblank_start) reg.hblank_start else reg.cycles_per_line;
     var left: u32 = @min(limit, edge - self.dot);
+    // Stop the halted wait at a scheduled idle VCOUNT wake before its boundary.
+    if (self.idle.poll_pending != 0) left = @min(left, self.idle.poll_pending);
     if (self.sio.remaining != 0) left = @min(left, self.sio.remaining);
     if (self.multicart) |mc| {
         if (mc.settle != 0) left = @min(left, mc.settle);
@@ -1089,6 +1095,15 @@ pub fn tick(self: *Self, cycles: u8) void {
 }
 
 inline fn advance(self: *Self, cycles: u8) void {
+    // A parked VCOUNT poll wakes at its natural phase, a few cycles after the
+    // scanline boundary (see Idle.park); complete that delayed wake here.
+    if (self.idle.poll_pending != 0) {
+        self.idle.poll_pending -|= cycles;
+        if (self.idle.poll_pending == 0) {
+            self.halted = false;
+            self.idle.wake();
+        }
+    }
     if (self.multicart) |*mc| mc.tick(cycles);
     if (self.reader) |*reader| {
         if (reader.tick(cycles)) self.io[reg.iflag + 1] |= 0x20;
@@ -1112,8 +1127,13 @@ inline fn advance(self: *Self, cycles: u8) void {
     self.dot -= reg.cycles_per_line;
     self.io[reg.vcount] = (self.io[reg.vcount] + 1) % reg.lines_per_frame;
     if (self.idle.pollsVcount()) {
-        self.halted = false;
-        self.idle.wake();
+        if (self.idle.poll_delay != 0) {
+            self.idle.poll_pending = self.idle.poll_delay;
+            self.idle.poll_delay = 0;
+        } else {
+            self.halted = false;
+            self.idle.wake();
+        }
     }
     self.io[reg.dispstat] &= 0xfd;
     self.compareLine();
@@ -1150,4 +1170,54 @@ inline fn advance(self: *Self, cycles: u8) void {
 
 test {
     _ = @import("gba/tests.zig");
+}
+test "idle VCOUNT parking keeps the natural poll phase and timer sample" {
+    const Cpu = @import("cpu/arm.zig");
+    // Thumb program: wait for VCOUNT == 0x10, start timer 0, wait for the next
+    // scanline, then store the 32-bit TM0CNT read to IWRAM[0].
+    const code = [_]u16{
+        0x4D08, 0x4B09, 0x4C09, 0x4A0A, // ldr r5/r3/r4/r2 from the literal pool
+        0x2110, // movs r1,#0x10
+        0x8828, 0x4288, 0xD1FC, // loop: ldrh r0,[r5]; cmp r0,r1; bne loop
+        0x2000, 0x6018, 0x601C, // timer off; str 0x00800000 -> start timer 0
+        0x7828, 0x4288, 0xD0FC, // loop: ldrb r0,[r5]; cmp r0,r1; beq loop
+        0x6818, 0x6010, // ldr r0,[r3]; str r0,[r2]
+        0xE7FE, 0x0000, // b .
+    };
+    var rom: [0x40]u8 = @splat(0);
+    for (code, 0..) |word16, i| std.mem.writeInt(u16, rom[i * 2 ..][0..2], word16, .little);
+    std.mem.writeInt(u32, rom[0x24..][0..4], 0x04000006, .little);
+    std.mem.writeInt(u32, rom[0x28..][0..4], 0x04000100, .little);
+    std.mem.writeInt(u32, rom[0x2C..][0..4], 0x00800000, .little);
+    std.mem.writeInt(u32, rom[0x30..][0..4], 0x03000000, .little);
+
+    // Natural execution: per-instruction stepping never invokes idle parking.
+    var plain = try init(&rom);
+    var cpu: Cpu = .{};
+    cpu.cpsr |= 0x20;
+    cpu.r[15] = 0x08000000;
+    var steps: usize = 0;
+    while (steps < 4000) : (steps += 1) {
+        _ = try plain.step(&cpu);
+        if (std.mem.readInt(u32, plain.iwram[0..4], .little) != 0) break;
+    }
+    const natural = std.mem.readInt(u32, plain.iwram[0..4], .little);
+    try std.testing.expect(natural != 0);
+
+    // Same program under runUntil: both VCOUNT poll loops are auto-detected
+    // and parked, yet they resume at their natural poll phase so the timer
+    // sample and the cycle at the exit store match uninterrupted execution.
+    var parked = try init(&rom);
+    var idle_cpu: Cpu = .{};
+    idle_cpu.cpsr |= 0x20;
+    idle_cpu.r[15] = 0x08000000;
+    var cycles: u64 = 0;
+    while (cycles < 40000 and std.mem.readInt(u32, parked.iwram[0..4], .little) == 0) {
+        try parked.runUntil(&idle_cpu, &cycles, 1);
+    }
+    try std.testing.expect(parked.idle.halts > 0);
+    try std.testing.expect(parked.idle.poll_vcount);
+    try std.testing.expect(parked.idle.poll_period > 0);
+    try std.testing.expectEqual(natural, std.mem.readInt(u32, parked.iwram[0..4], .little));
+    try std.testing.expectEqual(plain.dot, parked.dot);
 }
