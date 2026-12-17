@@ -66,9 +66,23 @@ GBA-only: `--card`, `--card-out`, `--card-scale`, `--card-margin`, `--import-sav
 
 Sidecars load when the matching flag is absent: same-stem `.ips`/`.ups`/`.bps`, `.sav`/`.srm`, `.cheats`, `.state`, `.sym`/`.elf` (explicit flags win; first existing per category; missing ignored). There is one RTC save layout; the legacy `--save-format` switch is gone.
 
+## C ABI
+
+`zig build` also installs a versioned C ABI (v1, phase 1) for non-Zig hosts: `zig-out/include/miyu.h`, shared library `miyu` (`zig-out/bin/miyu.dll` on Windows; `libmiyu.so`/`libmiyu.dylib` under `zig-out/lib` elsewhere) and static library `miyu_static` (`zig-out/lib/miyu_static.lib` or `libmiyu_static.a`). `miyu_create`/`miyu_destroy` own an opaque handle; `miyu_load_rom` copies the ROM and accepts a model plus an optional GB `miyu_mapper`; `miyu_reset`, `miyu_run_frame`, `miyu_frame_width`/`height`, borrowed `miyu_frame_bgr555`, `miyu_frame_rgb24`, `miyu_set_keys`/`miyu_get_keys`, `miyu_audio_sample_rate`/`miyu_set_audio_sample_rate`/`miyu_drain_audio` (interleaved stereo `int16_t`), `miyu_last_error`, `miyu_status_string` and `miyu_abi_version`/`miyu_version_string` complete phase 1. See `include/miyu.h` for ownership, single-thread-per-handle, buffer-size and error contracts. Still pending in M2: BIOS boot, battery/RTC, snapshots, e-Reader/device APIs and log callbacks; there is no frontend adapter or Python binding yet.
+
+```c
+#include "miyu.h"
+miyu_core *core = miyu_create();
+if (core && miyu_load_rom(core, rom, rom_len, MIYU_MODEL_GB, MIYU_MAPPER_AUTO) == MIYU_OK) {
+    miyu_run_frame(core);
+    /* read miyu_frame_width/height, frame RGB24, keys, audio ... */
+}
+miyu_destroy(core);
+```
+
 ## Embedding
 
-`miyu-core` exposes emulation and snapshots; `miyu` adds sessions, cheats, debugging and link play. Both are Zig modules; [verification](docs/verification.md) covers formats and detailed limits.
+`miyu-core` exposes emulation and snapshots; `miyu` adds sessions, cheats, debugging and link play. Both are Zig modules, plus the phase-1 C ABI above; [verification](docs/verification.md) covers formats and detailed limits.
 
 - **Core.** `Core.init(model, rom)` borrows the ROM; `step()` advances one instruction/wait step, `runFrame()` to the next frame boundary. `Frame.pixels` borrows BGR555 (`rgb24(out)` expands it); frames are 160×144 (GB/GBC), 240×160 (GBA) or 256×224 (SGB, window at 48, 40). `setKeys(mask)` is active-high A/B/Select/Start/Right/Left/Up/Down/R/L. `Core.reset(allocator, now)` keeps ROM, battery/RTC, accessories and host-provided GB device state.
 - **Audio and recording.** `drainAudio(out)` returns stereo `i16` at the configured rate (48 kHz default; `setAudioSampleRate` accepts 8,000–192,000 Hz). GBA PSG/FIFO mixing uses a SOUNDBIAS-dependent DAC grid (32.768–262.144 kHz) resampled to the host rate. `WavRecorder`/`AviRecorder` write WAV and uncompressed 24-bit BGR 60 fps AVI; `MovieRecorder` streams RGB24/PCM to temp raw files and delegates encoding to an external encoder (`ffmpeg` or `MIYU_ENCODER`) without linking a codec into the core: `--mp4` uses H.264/AAC (defaults `veryfast`/CRF `18`/192 kbps), `--webm` uses VP9/Opus (defaults CRF `32`/`cpu-used 2`/128 kbps). CLI `--wav`/`--avi`/`--mp4`/`--webm` drive them; `--mp4` and `--webm` cannot be combined with each other or with `--wav`/`--avi`.
@@ -95,7 +109,7 @@ Sidecars load when the matching flag is absent: same-stem `.ips`/`.ups`/`.bps`, 
 | Search, rewind, slots, input movies | Search/rewind/slots are library-only; `--input` movies; search lacks strings/guess/alignment/blocks; rewind included; 10 in-memory `MSL1` slots. |
 | Logging / config | `Logger` levels/categories/callbacks; CLI `--log-level`, `--debug`, `--frameskip`, `--version`; `Paths` portable/user directories (`MIYU_HOME`, `MIYU_*_DIR`) and auto-discovered `miyu.ini`; `[miyu]` `log_level`/`frameskip`; INI keys above; no arbitrary key remapping. |
 | Link / transport | Local GB/GBC and GBA link, UART/JoyBus hooks, Battle Chip Gate and Game Boy Player; no GameCube JoyBus TCP; bit-level GB serial link with a deterministic clock owner; fixed ports. |
-| Integration API | Zig + CLI only; no C ABI, standard frontend core adapter or Python bindings; no event callbacks/AV stream or memory/register/layer/channel enumeration. |
+| Integration API | Zig + CLI + C ABI v1 phase 1 (opaque handles, ROM/model/mapper, frames, input, PCM, errors; shared/static libs); no standard frontend core adapter or Python bindings; C ABI save/RTC/snapshot/e-Reader/log-callback APIs pending; no event callbacks/AV stream or memory/register/layer/channel enumeration. |
 
 ### Format and interoperability boundaries
 

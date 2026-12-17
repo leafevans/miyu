@@ -26,6 +26,7 @@ jobs:
       - run: python -m compileall -q tools
       - run: zig fmt --check build.zig build.zig.zon src
       - run: zig build
+      - run: python tools/test_c_abi.py
       - run: python tools/test_save.py
       - run: python tools/test_battery.py
       - run: python tools/test_exchange.py

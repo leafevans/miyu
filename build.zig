@@ -78,9 +78,43 @@ pub fn build(b: *std.Build) void {
         b.step(name, description).dependOn(&run.step);
     }
 
+    // Versioned C ABI: build both libraries and install the public header.
+    const c_api_module = b.createModule(.{
+        .root_source_file = b.path("src/c_api.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const c_api_static = b.addLibrary(.{
+        .name = "miyu_static",
+        .root_module = c_api_module,
+        .linkage = .static,
+        .use_llvm = llvm,
+    });
+    const c_api_shared = b.addLibrary(.{
+        .name = "miyu",
+        .root_module = c_api_module,
+        .linkage = .dynamic,
+        .use_llvm = llvm,
+    });
+    b.installArtifact(c_api_static);
+    b.installArtifact(c_api_shared);
+    const header_install = b.addInstallHeaderFile(b.path("include/miyu.h"), "miyu.h");
+    b.getInstallStep().dependOn(&header_install.step);
+
     const all_tests = b.addTest(.{ .root_module = miyu, .use_llvm = llvm });
-    const test_step = b.step("test", "Test the core and CLI helpers");
+    const test_step = b.step("test", "Test the core, CLI helpers and C ABI");
     test_step.dependOn(&b.addRunArtifact(all_tests).step);
+    const c_api_tests = b.addTest(.{ .root_module = c_api_module, .use_llvm = llvm });
+    test_step.dependOn(&b.addRunArtifact(c_api_tests).step);
+    const c_smoke_module = b.createModule(.{ .target = target, .optimize = optimize });
+    c_smoke_module.link_libc = true;
+    c_smoke_module.addCSourceFile(.{ .file = b.path("tests/c_abi_smoke.c"), .flags = &.{ "-std=c99", "-Wall", "-Wextra" } });
+    c_smoke_module.addIncludePath(b.path("include"));
+    c_smoke_module.linkLibrary(c_api_static);
+    const c_smoke = b.addExecutable(.{ .name = "c-abi-smoke", .root_module = c_smoke_module, .use_llvm = llvm });
+    const c_smoke_run = b.addRunArtifact(c_smoke);
+    b.step("c-abi-smoke", "Build and run the C ABI smoke consumer").dependOn(&c_smoke_run.step);
+    test_step.dependOn(&c_smoke_run.step);
     // CLI modules are tested with the same package import the executables use.
     for ([_][]const u8{ "src/cli/suite.zig", "src/cli/options.zig", "src/cli/cheats.zig" }) |source| {
         const tests = b.addTest(.{

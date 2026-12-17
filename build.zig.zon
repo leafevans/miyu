@@ -5,6 +5,8 @@
     .minimum_zig_version = "0.17.1",
     .paths = .{
         "docs",
+        "include",
+        "tests",
         "build.zig",
         "build.zig.zon",
         "src",

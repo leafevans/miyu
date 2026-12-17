@@ -7,8 +7,8 @@
 const core = @import("core.zig");
 const build_options = @import("build_options");
 
-/// Package version reported by CLI `--version`; keep in sync with build.zig.zon.
-pub const version = "0.0.0";
+/// Package version reported by CLI `--version` and the C ABI; keep in sync with build.zig.zon.
+pub const version = @import("version.zig").string;
 
 // Machine API, re-exported so embedders need a single import.
 /// Runtime machine union; build with `Core.init` or `Core.boot`.

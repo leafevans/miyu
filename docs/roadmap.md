@@ -2,16 +2,16 @@
 
 [Miyu](../README.md) · [Verification and formats](verification.md) · [Architecture](architecture.md)
 
-**Focus:** core accuracy polish and probed hardware behaviour; the frontend path (C ABI, frontend adapter, desktop app) is deferred until the core pass closes. The GBA suite is diagnostic, not a full-pass target. **Baseline also lacks / not compared** marks items that are not capability gaps.
+**Focus:** C ABI phase 1 is done; phase 2 embedding APIs (BIOS, saves/RTC, snapshots, devices, log callback) are next, followed by the frontend adapter and desktop app. Core accuracy is in maintenance and the GBA suite is diagnostic, not a full-pass target. **Baseline also lacks / not compared** marks items that are not capability gaps.
 
 ## Milestones
 
 | # | Milestone | Scope | State |
 | --- | --- | --- | --- |
 | M0 | Foundations | Core, saves/RTC, debugger, CLI, audio, tooling | Done |
-| M1 | Accuracy polish | Save/GPIO/open-bus/DMA/PSG/SOUNDBIAS/snapshots through **v37**; HALTCNT/POSTFLG, EXWAITCNT, MBC1/2/5 RAM-enable; hooks/cheats; bit-level GB serial/link and deeper GB timing | Now |
-| M2 | C ABI | Versioned embedding ABI: handles, frames, audio, saves/RTC, snapshots, callbacks | Next (paused) |
-| M3 | Frontend adapter | Standard frontend core over the C ABI; headless/manual validation | Planned |
+| M1 | Accuracy polish | Save/GPIO/open-bus/DMA/PSG/SOUNDBIAS/snapshots through **v37**; HALTCNT/POSTFLG, EXWAITCNT, MBC1/2/5 RAM-enable; hooks/cheats; bit-level GB serial/link and deeper GB timing | Maintenance |
+| M2 | C ABI | Versioned embedding ABI: handles, frames, audio, saves/RTC, snapshots, callbacks | In progress (phase 1) |
+| M3 | Frontend adapter | Standard frontend core over the C ABI; headless/manual validation | Next |
 | M4 | Desktop app | Native app on the C ABI; not compared | Planned |
 | M5 | Developer workflow | Logger/CLI flags done; interactive CLI debugger, richer conditions | In progress |
 | M6 | Ecosystem | Lua, cheats/search, formats, Python bindings, GameCube JoyBus | Backlog |
@@ -29,9 +29,9 @@
 
 ## Frontends and embedding (M2–M4)
 
-Embedding is Zig-only today: no C ABI, frontend adapter, desktop app, Python binding, event callback or AV stream. Except the desktop app (not compared), these are real gaps where the baseline has equivalents.
+Embedding is Zig + C ABI v1 phase 1 (handles, ROM/model/mapper, frames, input, PCM, errors); there is no frontend adapter, desktop app, Python binding, event callback or AV stream yet. Except the desktop app (not compared), these are real gaps where the baseline has equivalents.
 
-- **M2 — C ABI:** versioned header and shared/static library; opaque handles for lifecycle, model/mapper, ROM/BIOS, reset, `runFrame`, frames, PCM, keys, battery/RTC, snapshots, errors and an optional log callback; document ownership, stepping and ABI versioning. Acceptance: C consumer and Python `ctypes` smoke in CI.
+- **M2 — C ABI:** phase 1 is implemented: `include/miyu.h`, `src/c_api.zig`, shared `miyu` + static `miyu_static` libraries/header install, opaque handles for lifecycle, ROM/model/mapper, reset, `runFrame`, frames (BGR555 borrowed + RGB24), PCM, keys, status/error strings and ABI/version queries; ownership/threading/ABI rules documented in the header. Acceptance is met by `tests/c_abi_smoke.c` (built/run in `zig build test`) and `tools/test_c_abi.py` (`ctypes` against the shared library, CI). Phase 2 still to do: BIOS boot, battery/RTC, snapshots, e-Reader/device APIs and optional log callback.
 - **M3 — frontend adapter:** init/deinit, load, run, AV/environment, video/audio/input, memory and serialize callbacks; auto models; BGR555 → XRGB8888/RGB565; pad mapping; variable geometry; 48 kHz stereo; battery/RTC and options. Validate in a mature host and a headless CI host.
 - **M4 — desktop app:** native UI on the C ABI owning video/audio/pacing/input/menus/states/rewind; not compared.
 - **Python bindings / host backlog (real gaps):** thin `ctypes` layer after M2; event callbacks/AV stream; public memory-block, register-metadata, layer and audio-channel enumeration; asynchronous stepping.
