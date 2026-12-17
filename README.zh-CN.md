@@ -82,7 +82,7 @@ miyu_destroy(core);
 
 ## 前端适配层
 
-`zig build` 安装基于 C ABI 的无头 libretro 核心：Windows 为 `zig-out/bin/miyu_libretro.dll`，Linux 为 `zig-out/lib/libmiyu_libretro.so`，macOS 为 `zig-out/lib/libmiyu_libretro.dylib`。覆盖生命周期与 ROM 加载、XRGB8888/RGB565 视频（59.7275 fps）、48 kHz 立体声音频、端口 0 手柄输入与震动、电池/RTC 内存，以及 `MIYU` v1 序列化快照。选项可选择型号（含 SGB 几何）、GBA 存档类型、RTC 宿主时钟/UTC 偏移、像素格式与 SGB 边框。将 `zig-out/share/retroarch/info/miyu_libretro.info` 复制到 RetroArch 的 `info/` 目录（核心放入 `cores/`），文件浏览器的扩展名过滤才能识别 `.gb/.gbc/.gba`；否则请关闭 设置 → 用户界面 → 文件浏览器 → 过滤未知扩展名。安装步骤、键盘按键、ABI 子集、选项表、按键映射、内存语义与限制见 [前端适配层](docs/frontend.md)。`zig build test-libretro` 测试按键映射与像素转换；`tools/test_libretro.py` 是无头 CI 前端。成熟宿主（RetroArch 或其他第三方前端）验证仍待完成。
+`zig build` 安装基于 C ABI 的无头 libretro 核心：Windows 为 `zig-out/bin/miyu_libretro.dll`，Linux 为 `zig-out/lib/libmiyu_libretro.so`，macOS 为 `zig-out/lib/libmiyu_libretro.dylib`。覆盖生命周期与 ROM 加载、XRGB8888/RGB565 视频（59.7275 fps）、48 kHz 立体声音频、端口 0 手柄输入与震动、电池/RTC 内存，以及 `MIYU` v1 序列化快照。选项可选择型号（含 SGB 几何）、GBA 存档类型、RTC 宿主时钟/UTC 偏移、像素格式与 SGB 边框。将 `zig-out/share/retroarch/info/miyu_libretro.info` 复制到 RetroArch 的 `info/` 目录（核心放入 `cores/`），文件浏览器的扩展名过滤才能识别 `.gb/.gbc/.gba`；否则请关闭 设置 → 用户界面 → 文件浏览器 → 过滤未知扩展名。安装步骤、键盘按键、ABI 子集、选项表、按键映射、内存语义与限制见 [前端适配层](docs/frontend.md)。`zig build test-libretro` 测试按键映射与像素转换；`tools/test_libretro.py` 是无头 CI 前端。已在 Windows 的 RetroArch 1.22.2 上用 GBA 内容完成验证（标题/菜单/命名界面、输入与 RTC 存档）；GB/GBC 内容及其他成熟宿主仍仅由无头前端覆盖。
 
 ## 嵌入应用
 
@@ -113,7 +113,7 @@ miyu_destroy(core);
 | 搜索、回退、槽、输入影片 | 搜索/回退/槽仅库内；`--input` 提供影片；搜索缺字符串/guess/对齐/块；含回退；10 个内存 `MSL1` 槽。 |
 | 日志 / 配置 | `Logger` 级别/分类/回调；CLI `--log-level`、`--debug`、`--frameskip`、`--version`；`Paths` 便携/用户目录（`MIYU_HOME`、`MIYU_*_DIR`）与自动发现的 `miyu.ini`；`[miyu]` `log_level`/`frameskip`；INI 键见上；无任意键重映射。 |
 | 联机 / 传输 | 本地 GB/GBC 与 GBA 联机、UART/JoyBus 钩子、Battle Chip Gate 与 Game Boy Player；无 GameCube JoyBus TCP；GB 串行为逐位联机并确定性选举时钟主端；端口固定。 |
-| 集成接口 | Zig + CLI + C ABI v1 完整（第一阶段 + BIOS/电池/快照/RTC/e-Reader/设备/日志回调 API；共享/静态库）+ 无头 libretro 核心适配层（已用无头前端 CI 验证；成熟宿主验证待完成）；无桌面前端或 Python 绑定；无事件回调/AV stream 或内存/寄存器/图层/通道枚举。 |
+| 集成接口 | Zig + CLI + C ABI v1 完整（第一阶段 + BIOS/电池/快照/RTC/e-Reader/设备/日志回调 API；共享/静态库）+ libretro 核心适配层（已用无头前端 CI 验证，并在 Windows 的 RetroArch 1.22.2 上用 GBA 内容验证）；无桌面前端或 Python 绑定；无事件回调/AV stream 或内存/寄存器/图层/通道枚举。 |
 
 ### 格式与互操作边界
 
