@@ -28,7 +28,10 @@ const bldcnt = 0x50;
 pub fn begin(bus: anytype, y: usize) void {
     const step = captureStep(bus) orelse return;
     bus.video_cache.refreshPalette(&bus.palette);
-    bus.video_cache.beginCapture(@intCast(y), step);
+    // Modes 3-4 read VRAM at the third cycle of each four-cycle pixel group,
+    // dots 35 + 4x; a mode 2 affine pixel is fetched every two cycles from dot
+    // 32. Mid-line DMA writes are ordered against those actual bus accesses.
+    bus.video_cache.beginCapture(@intCast(y), step, if (step == 4) 35 else 32);
 }
 
 /// Returns the dot spacing between captured pixels, or null when the line is

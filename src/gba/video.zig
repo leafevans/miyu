@@ -36,12 +36,12 @@ const dispcnt_hi = 0x01;
 const stereocnt = 0x02;
 const bg_control = 0x08;
 
-// Output pixels sample STEREOCNT at dot 32 + 4x, independent of the mode 2
-// fetch step. BGR555 lays green out in bits 5-9, so a swap trades only that
-// field between a pixel and its pair neighbour.
+// Output pixels reach the palette/output stage at dot 47 + 4x, where hardware
+// samples STEREOCNT. BGR555 lays green out in bits 5-9, so a swap trades only
+// that field between a pixel and its pair neighbour.
 const green_bits: u16 = 0x03e0;
 const red_blue_bits: u16 = 0x7c1f;
-const swap_dot_start = 32;
+const swap_dot_start = 47;
 const swap_dot_step = 4;
 // Forced blank drives every pixel white.
 const blank_pixel: u16 = 0x7fff;

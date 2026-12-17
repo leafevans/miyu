@@ -85,11 +85,11 @@ pub fn resetSwap(self: *Self, on: bool) void {
 }
 
 /// Arms per-pixel capture for visible line `y`, whose pixels are fetched
-/// every `step` cycles starting at dot 32.
-pub fn beginCapture(self: *Self, y: u8, step: u8) void {
+/// every `step` cycles starting at `dot`.
+pub fn beginCapture(self: *Self, y: u8, step: u8, dot: u16) void {
     self.capture_line = y;
     self.capture_next = 0;
-    self.capture_dot = 32;
+    self.capture_dot = dot;
     self.capture_step = step;
     self.captured_line = 0xff;
 }
