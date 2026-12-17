@@ -790,14 +790,18 @@ fn signed(v: u32, width: u8) i32 {
 /// in the ROM, and every other GBA address is checked against RAM and video
 /// memory, so GBA writes reach only EWRAM, IWRAM, palette, VRAM and OAM.
 pub fn apply(self: *const Self, core: *Core) void {
-    // Compare the union tag without materializing a by-value Core copy: the
-    // GBA variant is large enough that `core.* == .gb` can exhaust a CLI thread
-    // stack (observed as a crash in test_save on macOS/Windows).
-    const is_gb = switch (core.*) {
-        .gb => true,
-        .gba => false,
-    };
-    if (self.pending != null or self.block != null or self.gb != is_gb) return;
+    if (self.pending != null or self.block != null) return;
+    // Keep the GB and GBA loops in separate non-inline helpers: in Debug builds
+    // the inlined bus accessors for both platforms in one frame can exhaust the
+    // CLI thread stack. Compare the union tag first so no Core value is copied.
+    if (core.* == .gb) {
+        if (self.gb) applyGb(self, &core.gb.bus);
+        return;
+    }
+    if (!self.gb) applyGba(self, &core.gba.bus);
+}
+
+noinline fn applyGb(self: *const Self, bus: anytype) void {
     var pc: usize = 0;
     while (pc < self.len) {
         const code = self.codes[pc];
@@ -805,18 +809,25 @@ pub fn apply(self: *const Self, core: *Core) void {
         if (code.op == .patch or (code.button and !self.button)) continue;
         const addr = code.address;
         const v = code.value;
-        if (self.gb) {
-            if (code.op == .bank) {
-                // CGB bank codes select WRAM bank 1-7 directly; DMG has only bank 0.
-                if (core.gb.bus.video.cgb) core.gb.bus.wram[code.step * 4096 + (addr & 4095)] = @truncate(v);
-            } else core.gb.bus.write(@intCast(addr), @truncate(v));
-            continue;
-        }
+        if (code.op == .bank) {
+            // CGB bank codes select WRAM bank 1-7 directly; DMG has only bank 0.
+            if (bus.video.cgb) bus.wram[code.step * 4096 + (addr & 4095)] = @truncate(v);
+        } else bus.write(@intCast(addr), @truncate(v));
+    }
+}
+
+noinline fn applyGba(self: *const Self, bus: anytype) void {
+    var pc: usize = 0;
+    while (pc < self.len) {
+        const code = self.codes[pc];
+        pc += 1;
+        if (code.op == .patch or (code.button and !self.button)) continue;
+        const addr = code.address;
+        const v = code.value;
         if (code.op == .jump) {
             pc += code.repeat;
             continue;
         }
-        const bus = &core.gba.bus;
         var dest = addr;
         if (code.op == .pointer) {
             dest = std.math.add(u32, bus.read32(addr), code.step) catch continue;
