@@ -602,11 +602,13 @@ pub fn servicePending(self: *Self, cpu: anytype) !?u8 {
         self.stopped = false;
     }
     if (self.dma.ready != 0) {
-        // While DMA uses other buses the CPU keeps running from IWRAM; the
-        // transfer advances from `tick` in wall-clock time.
+        // While DMA uses other buses the CPU runs from IWRAM; Thumb code can also
+        // drain the Game Pak prefetch buffer, but only with credit. Without a credit
+        // bound the CPU can race through cartridge code and reprogram a live DMA
+        // channel. The transfer advances from `tick` in wall-clock time.
         const region = cpu.r[15] >> 24;
         const thumb_prefetch = cpu.cpsr & 0x20 != 0 and self.timing.prefetch and
-            self.timing.seq[0] == 2 and region >= 8 and region <= 13;
+            self.timing.credit != 0 and self.timing.seq[0] == 2 and region >= 8 and region <= 13;
         if (!self.halted and !self.stopped and self.pending == null and self.irq_delay == 7 and
             !self.irqPending() and ((region == 3 and self.dma.cpu_started) or thumb_prefetch))
         {

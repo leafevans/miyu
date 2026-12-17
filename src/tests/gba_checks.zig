@@ -192,6 +192,29 @@ test "GBA probe: prefetched Thumb instructions leave the cartridge bus free" {
     try eq(2, try c.step());
 }
 
+test "GBA probe: Thumb prefetch overlap stops when DMA holds the cartridge bus" {
+    const c = try testing.allocator.create(Core);
+    defer testing.allocator.destroy(c);
+    c.* = try .init(.gba, &.{ 0, 0, 0, 0 });
+    const b = &c.gba.bus;
+    const cpu = &c.gba.cpu;
+    cpu.cpsr |= 0x20; // Thumb
+    cpu.r[15] = 0x08000000;
+    b.write16(0x04000204, 0x4010); // prefetch + WS0 sequential 2
+    b.write32(0x040000d4, 0x08000000); // DMA3 source: ROM
+    b.write32(0x040000d8, ram); // destination: IWRAM
+    b.write32(0x040000dc, 0x80000004);
+    try testing.expect(b.dma.ready != 0);
+    // No prefetched instruction remains: the CPU must stall while DMA owns ROM.
+    b.timing.credit = 0;
+    try testing.expect((try b.servicePending(cpu)) != null);
+    try testing.expect(!b.dma.overlap);
+    // With prefetch credit left, the CPU may execute one buffered instruction.
+    b.timing.credit = 2;
+    try testing.expect((try b.servicePending(cpu)) == null);
+    try testing.expect(b.dma.overlap);
+}
+
 test "GBA probe: STOP freezes timers and LCD until a keypad interrupt" {
     const c = try testing.allocator.create(Core);
     defer testing.allocator.destroy(c);
