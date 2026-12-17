@@ -29,6 +29,12 @@ INVALID_CARD = 20
 INVALID_PNG = 21
 INVALID_REGION = 23
 CARD_QUEUE_FULL = 25
+INVALID_LOG_LEVEL = 26
+LOG_LEVEL_ERROR = 0
+LOG_LEVEL_INFO = 2
+LOG_CATEGORY_CORE = 0
+LOG_CATEGORY_SAVE = 7
+LOG_CATEGORY_SYSTEM = 15
 
 
 def make_rgb_png(width, height):
@@ -223,6 +229,10 @@ def main():
         ctypes.POINTER(ctypes.c_uint16),
     ]
     lib.miyu_set_dmg_palette.restype = ctypes.c_int
+    lib.miyu_set_log_callback.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    lib.miyu_set_log_callback.restype = ctypes.c_int
+    lib.miyu_set_log_level.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.miyu_set_log_level.restype = ctypes.c_int
 
     assert lib.miyu_abi_version() == 1
     assert lib.miyu_version_string()
@@ -427,6 +437,44 @@ def main():
         assert lib.miyu_set_sgb_border(core, 0) == MIYU_OK
         assert lib.miyu_rumble(core) in (0, 1)
         assert lib.miyu_set_dmg_palette(core, colors) == INVALID_MODEL
+
+        # Logging callback: context, level filter, categories and last_error parity.
+        LOG_CALLBACK = ctypes.CFUNCTYPE(
+            None, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_char_p
+        )
+        events = []
+
+        def on_log(context, level, category, message):
+            events.append((context, level, category, message))
+
+        log_cb = LOG_CALLBACK(on_log)
+        context = ctypes.c_void_p(0x2468)
+        assert (
+            lib.miyu_set_log_callback(
+                core, ctypes.cast(log_cb, ctypes.c_void_p), context
+            )
+            == MIYU_OK
+        )
+        assert lib.miyu_set_log_level(core, LOG_LEVEL_INFO) == MIYU_OK
+        assert lib.miyu_load_rom(core, rom, len(rom), 1, 0) == MIYU_OK
+        assert len(events) == 1
+        assert events[0][0] == 0x2468, events
+        assert events[0][1] == LOG_LEVEL_INFO and events[0][2] == LOG_CATEGORY_CORE
+        assert b"loaded" in events[0][3]
+        assert lib.miyu_set_log_level(core, LOG_LEVEL_ERROR) == MIYU_OK
+        assert lib.miyu_load_rom(core, rom, len(rom), 1, 0) == MIYU_OK
+        assert len(events) == 1
+        assert lib.miyu_set_save_kind(core, 99) == INVALID_SAVE_KIND
+        assert len(events) == 2
+        assert events[1][1] == LOG_LEVEL_ERROR and events[1][2] == LOG_CATEGORY_SAVE
+        assert events[1][3].decode() == lib.miyu_last_error(core).decode()
+        assert lib.miyu_set_log_level(core, 99) == INVALID_LOG_LEVEL
+        assert len(events) == 3
+        assert events[2][1] == LOG_LEVEL_ERROR and events[2][2] == LOG_CATEGORY_SYSTEM
+        assert lib.miyu_set_log_callback(core, None, None) == MIYU_OK
+        assert lib.miyu_set_rtc_time(core, 946684800) == RTC_UNAVAILABLE
+        assert len(events) == 3
+        assert b"RTC" in lib.miyu_last_error(core)
     finally:
         lib.miyu_destroy(core)
         lib.miyu_destroy(None)

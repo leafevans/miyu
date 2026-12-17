@@ -21,6 +21,23 @@ static int64_t host_now(void *context) {
     return 946684800;
 }
 
+struct log_collector {
+    int calls;
+    void *context;
+    int last_level;
+    int last_category;
+    char last_message[192];
+};
+
+static void on_log(void *context, int level, int category, const char *message) {
+    struct log_collector *log = (struct log_collector *)context;
+    log->calls++;
+    log->context = context;
+    log->last_level = level;
+    log->last_category = category;
+    snprintf(log->last_message, sizeof log->last_message, "%s", message);
+}
+
 int main(void) {
     uint8_t rom[0x8000];
     memset(rom, 0, sizeof rom);
@@ -208,6 +225,28 @@ int main(void) {
     CHECK(miyu_rumble(core) == 0 || miyu_rumble(core) == 1);
     CHECK(miyu_set_sgb_border(core, 0) == MIYU_OK);
     CHECK(miyu_set_dmg_palette(core, colors) == MIYU_ERROR_INVALID_MODEL);
+
+    /* Log callback: INFO load records, ERROR failures, level filter and context. */
+    struct log_collector log = {0};
+    CHECK(miyu_set_log_callback(core, on_log, &log) == MIYU_OK);
+    CHECK(miyu_set_log_level(core, MIYU_LOG_LEVEL_INFO) == MIYU_OK);
+    CHECK(miyu_load_rom(core, rom, sizeof rom, MIYU_MODEL_GB, MIYU_MAPPER_AUTO) == MIYU_OK);
+    CHECK(log.calls == 1 && log.context == &log);
+    CHECK(log.last_level == MIYU_LOG_LEVEL_INFO && log.last_category == MIYU_LOG_CATEGORY_CORE);
+    CHECK(strstr(log.last_message, "loaded") != NULL);
+    CHECK(miyu_set_log_level(core, MIYU_LOG_LEVEL_ERROR) == MIYU_OK);
+    CHECK(miyu_load_rom(core, rom, sizeof rom, MIYU_MODEL_GB, MIYU_MAPPER_AUTO) == MIYU_OK);
+    CHECK(log.calls == 1);
+    CHECK(miyu_set_save_kind(core, (miyu_save_kind)99) == MIYU_ERROR_INVALID_SAVE_KIND);
+    CHECK(log.calls == 2 && log.last_level == MIYU_LOG_LEVEL_ERROR);
+    CHECK(log.last_category == MIYU_LOG_CATEGORY_SAVE);
+    CHECK(strcmp(log.last_message, miyu_last_error(core)) == 0);
+    CHECK(miyu_set_log_level(core, (miyu_log_level)99) == MIYU_ERROR_INVALID_LOG_LEVEL);
+    CHECK(log.calls == 3 && log.last_category == MIYU_LOG_CATEGORY_SYSTEM);
+    CHECK(miyu_set_log_callback(core, NULL, NULL) == MIYU_OK);
+    CHECK(miyu_set_rtc_time(core, 946684800) == MIYU_ERROR_RTC_UNAVAILABLE);
+    CHECK(log.calls == 3);
+    CHECK(strstr(miyu_last_error(core), "RTC") != NULL);
 
     miyu_destroy(core);
     miyu_destroy(NULL);

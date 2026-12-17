@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 /*
  * Miyu C ABI, version 1 (lifecycle, ROM/BIOS loading, frames, input, audio, saves,
- * snapshots and RTC).
+ * snapshots, RTC, e-Reader/devices and logging).
  *
  * Build with `zig build`: installs include/miyu.h, the shared library `miyu` and the
  * static library `miyu_static` (on Windows `miyu.dll` + `miyu.lib`, `miyu_static.lib`).
@@ -58,7 +58,8 @@ typedef enum miyu_status {
     MIYU_ERROR_UNSUPPORTED_PNG = 22,
     MIYU_ERROR_INVALID_REGION = 23,
     MIYU_ERROR_IMAGE_TOO_SMALL = 24,
-    MIYU_ERROR_CARD_QUEUE_FULL = 25
+    MIYU_ERROR_CARD_QUEUE_FULL = 25,
+    MIYU_ERROR_INVALID_LOG_LEVEL = 26
 } miyu_status;
 
 /* Machine model at load time. Values are ABI-stable. */
@@ -203,12 +204,12 @@ const char *miyu_last_error(const miyu_core *core);
 
 /*
  * Save type and battery/snapshot persistence. GBA save kind must be set before
- * the first step (GB and late calls report SAVE_OVERRIDE). Battery functions take
- * raw bytes at exact miyu_battery_size() lengths; save functions add the standard
- * RTC trailer at miyu_save_size() lengths (`now` = Unix seconds). miyu_save_state
- * writes MIYU snapshot format v1 (independent of MIYU_ABI_VERSION): pass out=NULL
- * (or smaller capacity) to query the required *out_len (returns BUFFER_TOO_SMALL).
- * A failed load leaves state/battery intact.
+ * the first step (GB and late calls report SAVE_OVERRIDE). Battery functions
+ * take raw bytes at exact miyu_battery_size() lengths; save functions add the
+ * standard RTC trailer at miyu_save_size() lengths (`now` = Unix seconds).
+ * miyu_save_state writes MIYU snapshot format v1 (independent of
+ * MIYU_ABI_VERSION): pass out=NULL (or smaller capacity) to query the required
+ * *out_len (returns BUFFER_TOO_SMALL). A failed load leaves state/battery intact.
  */
 miyu_status miyu_set_save_kind(miyu_core *core, miyu_save_kind kind);
 size_t miyu_battery_size(const miyu_core *core);
@@ -250,10 +251,10 @@ miyu_status miyu_queue_ereader_png(miyu_core *core,
                                    const miyu_ereader_scan_options *options);
 
 /*
- * Host device inputs. Tilt/gyro/solar/SGB-border follow Core semantics: hardware
- * without that sensor ignores the call (still MIYU_OK). Rumble returns 1 when
- * the motor is active, else 0 (also 0 when unloaded). DMG palette takes four
- * BGR555 colors and requires a GB-family machine (GBA reports INVALID_MODEL).
+ * Host device inputs. Tilt/gyro/solar/SGB-border follow Core semantics:
+ * hardware without that sensor ignores the call (still MIYU_OK). Rumble
+ * returns 1 when the motor is active, else 0 (0 when unloaded). DMG palette
+ * takes four BGR555 colors and needs a GB-family machine (GBA → INVALID_MODEL).
  */
 miyu_status miyu_set_tilt(miyu_core *core, uint16_t x, uint16_t y);
 miyu_status miyu_set_gyro(miyu_core *core, uint16_t rate);
@@ -261,6 +262,45 @@ miyu_status miyu_set_solar(miyu_core *core, uint8_t light);
 int miyu_rumble(const miyu_core *core);
 miyu_status miyu_set_sgb_border(miyu_core *core, int enabled);
 miyu_status miyu_set_dmg_palette(miyu_core *core, const uint16_t *colors);
+
+/*
+ * Logging. Calls emit records synchronously on the caller thread: ERROR for
+ * failed operations (same text as miyu_last_error) and INFO for successful
+ * ROM/BIOS loads and snapshot restores. Without a callback nothing is printed.
+ * Levels/categories mirror the Zig Logger; default level is INFO. The callback
+ * context is borrowed and the message is valid only during the callback. Don't
+ * destroy or re-enter the same handle from inside the callback.
+ */
+typedef enum miyu_log_level {
+    MIYU_LOG_LEVEL_ERROR = 0,
+    MIYU_LOG_LEVEL_WARN = 1,
+    MIYU_LOG_LEVEL_INFO = 2,
+    MIYU_LOG_LEVEL_DEBUG = 3,
+    MIYU_LOG_LEVEL_TRACE = 4
+} miyu_log_level;
+
+typedef enum miyu_log_category {
+    MIYU_LOG_CATEGORY_CORE = 0,
+    MIYU_LOG_CATEGORY_CLI = 1,
+    MIYU_LOG_CATEGORY_CONFIG = 2,
+    MIYU_LOG_CATEGORY_MEDIA = 3,
+    MIYU_LOG_CATEGORY_INPUT = 4,
+    MIYU_LOG_CATEGORY_VIDEO = 5,
+    MIYU_LOG_CATEGORY_AUDIO = 6,
+    MIYU_LOG_CATEGORY_SAVE = 7,
+    MIYU_LOG_CATEGORY_RTC = 8,
+    MIYU_LOG_CATEGORY_EREADER = 9,
+    MIYU_LOG_CATEGORY_CHEATS = 10,
+    MIYU_LOG_CATEGORY_SCRIPT = 11,
+    MIYU_LOG_CATEGORY_DEBUGGER = 12,
+    MIYU_LOG_CATEGORY_SEARCH = 13,
+    MIYU_LOG_CATEGORY_GDB = 14,
+    MIYU_LOG_CATEGORY_SYSTEM = 15
+} miyu_log_category;
+
+typedef void (*miyu_log_callback_fn)(void *context, int level, int category, const char *message);
+miyu_status miyu_set_log_callback(miyu_core *core, miyu_log_callback_fn callback, void *context);
+miyu_status miyu_set_log_level(miyu_core *core, miyu_log_level level);
 
 #ifdef __cplusplus
 }

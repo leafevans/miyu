@@ -13,6 +13,7 @@ const SaveKind = @import("gba/save.zig").Kind;
 const DmgPalette = @import("gb/video.zig").DmgPalette;
 const EReaderScan = @import("gba/ereader_scan.zig");
 const Png = @import("format/png.zig");
+const Log = @import("log.zig");
 const version = @import("version.zig").string;
 
 const allocator = std.heap.page_allocator;
@@ -46,6 +47,9 @@ const STATUS_UNSUPPORTED_PNG: c_int = 22;
 const STATUS_INVALID_REGION: c_int = 23;
 const STATUS_IMAGE_TOO_SMALL: c_int = 24;
 const STATUS_CARD_QUEUE_FULL: c_int = 25;
+const STATUS_INVALID_LOG_LEVEL: c_int = 26;
+
+const LogCallback = *const fn (context: ?*anyopaque, level: c_int, category: c_int, message: [*:0]const u8) callconv(.c) void;
 
 /// Forwards a C host-clock callback via Core's `HostClock` context pointer.
 /// Stored in Handle (stable address) so copies of HostClock keep a valid context.
@@ -65,6 +69,9 @@ const Handle = struct {
     rom: ?[]u8 = null,
     firmware: ?[]u8 = null,
     rtc_bridge: RtcBridge = .{},
+    log_callback: ?LogCallback = null,
+    log_context: ?*anyopaque = null,
+    log_level: Log.Level = .info,
     last_error: [192]u8 = @splat(0),
     last_error_len: usize = 0,
 
@@ -78,6 +85,7 @@ const Handle = struct {
         @memcpy(self.last_error[0..n], message[0..n]);
         self.last_error[n] = 0;
         self.last_error_len = n;
+        self.logRecord(.err, logCategoryFor(status), self.last_error[0..n]);
         return status;
     }
 
@@ -89,6 +97,25 @@ const Handle = struct {
 
     fn requireCore(self: *Handle) ?*Core {
         return self.core;
+    }
+
+    /// Delivers one C callback record, filtered with Logger level semantics.
+    /// No callback means silent (the C ABI never writes to stderr by default).
+    fn logRecord(self: *Handle, level: Log.Level, category: Log.Category, message: []const u8) void {
+        const callback = self.log_callback orelse return;
+        if (@backingInt(level) > @backingInt(self.log_level)) return;
+        var buffer: [1024]u8 = undefined;
+        const n = @min(message.len, buffer.len - 1);
+        @memcpy(buffer[0..n], message[0..n]);
+        buffer[n] = 0;
+        callback(self.log_context, @backingInt(level), @backingInt(category), @ptrCast(&buffer));
+    }
+
+    fn logFmt(self: *Handle, level: Log.Level, category: Log.Category, comptime format: []const u8, args: anytype) void {
+        if (self.log_callback == null or @backingInt(level) > @backingInt(self.log_level)) return;
+        var buffer: [1024]u8 = undefined;
+        const message = std.fmt.bufPrint(&buffer, format, args) catch "<log message truncated>";
+        self.logRecord(level, category, message);
     }
 };
 
@@ -145,6 +172,27 @@ fn ereaderStatus(err: anyerror) c_int {
         error.CardQueueFull => STATUS_CARD_QUEUE_FULL,
         error.OutOfMemory => STATUS_OUT_OF_MEMORY,
         else => STATUS_EMULATION,
+    };
+}
+
+fn mapLogLevel(value: c_int) ?Log.Level {
+    return switch (value) {
+        0 => .err,
+        1 => .warn,
+        2 => .info,
+        3 => .debug,
+        4 => .trace,
+        else => null,
+    };
+}
+
+fn logCategoryFor(status: c_int) Log.Category {
+    return switch (status) {
+        STATUS_INVALID_SAVE_SIZE, STATUS_INVALID_SAVE_KIND, STATUS_SAVE_OVERRIDE, STATUS_INVALID_SAVE_DATA => .save,
+        STATUS_RTC_UNAVAILABLE, STATUS_INVALID_RTC_TIME, STATUS_INVALID_RTC_OFFSET => .rtc,
+        STATUS_EXPECTED_EREADER, STATUS_INVALID_CARD, STATUS_INVALID_PNG, STATUS_UNSUPPORTED_PNG, STATUS_INVALID_REGION, STATUS_IMAGE_TOO_SMALL, STATUS_CARD_QUEUE_FULL => .ereader,
+        STATUS_INVALID_LOG_LEVEL => .system,
+        else => .core,
     };
 }
 
@@ -229,6 +277,7 @@ export fn miyu_status_string(status: c_int) callconv(.c) [*:0]const u8 {
         STATUS_INVALID_REGION => "invalid scan region",
         STATUS_IMAGE_TOO_SMALL => "image too small",
         STATUS_CARD_QUEUE_FULL => "e-Reader card queue full",
+        STATUS_INVALID_LOG_LEVEL => "invalid log level",
         else => "unknown status",
     };
 }
@@ -275,6 +324,7 @@ export fn miyu_load_rom(core: ?*Handle, rom_ptr: ?[*]const u8, rom_len: usize, m
     };
     replaceCore(h, next, rom, null);
     applyHostClock(h);
+    h.logFmt(.info, .core, "loaded {d}-byte ROM (model {s})", .{ rom_len, @tagName(model) });
     return STATUS_OK;
 }
 
@@ -310,6 +360,7 @@ export fn miyu_boot_rom(core: ?*Handle, rom_ptr: ?[*]const u8, rom_len: usize, f
     };
     replaceCore(h, next, rom, firmware);
     applyHostClock(h);
+    h.logFmt(.info, .core, "booted {d}-byte ROM with {d}-byte firmware (model {s})", .{ rom_len, fw_len, @tagName(model) });
     return STATUS_OK;
 }
 
@@ -500,6 +551,7 @@ export fn miyu_load_state(core: ?*Handle, data: ?[*]const u8, data_len: usize) c
         if (err == error.OutOfMemory) return h.fail(STATUS_OUT_OF_MEMORY, "load state failed: {s}", .{@errorName(err)});
         return h.fail(STATUS_INVALID_STATE, "load state failed: {s}", .{@errorName(err)});
     };
+    h.logFmt(.info, .core, "restored snapshot ({d} bytes)", .{data_len});
     return STATUS_OK;
 }
 
@@ -627,6 +679,22 @@ export fn miyu_set_dmg_palette(core: ?*Handle, colors: ?[*]const u16) callconv(.
     return STATUS_OK;
 }
 
+export fn miyu_set_log_callback(core: ?*Handle, callback: ?LogCallback, context: ?*anyopaque) callconv(.c) c_int {
+    const h = core orelse return STATUS_INVALID_ARGUMENT;
+    h.clearError();
+    h.log_callback = callback;
+    h.log_context = if (callback != null) context else null;
+    return STATUS_OK;
+}
+
+export fn miyu_set_log_level(core: ?*Handle, level_raw: c_int) callconv(.c) c_int {
+    const h = core orelse return STATUS_INVALID_ARGUMENT;
+    h.clearError();
+    const level = mapLogLevel(level_raw) orelse return h.fail(STATUS_INVALID_LOG_LEVEL, "invalid log level id {d}", .{level_raw});
+    h.log_level = level;
+    return STATUS_OK;
+}
+
 export fn miyu_last_error(core: ?*const Handle) callconv(.c) [*:0]const u8 {
     const h = core orelse return "";
     if (h.last_error_len == 0) return "";
@@ -680,6 +748,33 @@ fn testEreaderRom() [0x200]u8 {
     return rom;
 }
 
+const TestLogCollector = struct {
+    const Event = struct {
+        level: c_int = 0,
+        category: c_int = 0,
+        message: [192]u8 = @splat(0),
+        len: usize = 0,
+    };
+    events: [16]Event = @splat(.{}),
+    count: usize = 0,
+
+    fn callback(context: ?*anyopaque, level: c_int, category: c_int, message: [*:0]const u8) callconv(.c) void {
+        const self: *TestLogCollector = @ptrCast(@alignCast(context.?));
+        if (self.count >= self.events.len) return;
+        const payload = std.mem.span(message);
+        const n = @min(payload.len, self.events[self.count].message.len);
+        @memcpy(self.events[self.count].message[0..n], payload[0..n]);
+        self.events[self.count].len = n;
+        self.events[self.count].level = level;
+        self.events[self.count].category = category;
+        self.count += 1;
+    }
+
+    fn text(self: *const TestLogCollector, index: usize) []const u8 {
+        return self.events[index].message[0..self.events[index].len];
+    }
+};
+
 test "C ABI versions and enum mappings are in range" {
     try testing.expectEqual(abi_version, miyu_abi_version());
     try testing.expectEqualStrings(version, std.mem.span(miyu_version_string()));
@@ -701,6 +796,11 @@ test "C ABI versions and enum mappings are in range" {
     try testing.expectEqualStrings("invalid BIOS", std.mem.span(miyu_status_string(STATUS_INVALID_BIOS)));
     try testing.expectEqualStrings("RTC unavailable", std.mem.span(miyu_status_string(STATUS_RTC_UNAVAILABLE)));
     try testing.expectEqualStrings("invalid state", std.mem.span(miyu_status_string(STATUS_INVALID_STATE)));
+    try testing.expectEqualStrings("invalid log level", std.mem.span(miyu_status_string(STATUS_INVALID_LOG_LEVEL)));
+    inline for (0..5) |value| {
+        try testing.expect(mapLogLevel(@intCast(value)) != null);
+    }
+    try testing.expect(mapLogLevel(-1) == null and mapLogLevel(5) == null);
 }
 
 test "C ABI lifecycle, frames, input and audio" {
@@ -970,4 +1070,74 @@ test "C ABI e-Reader queue and host device inputs" {
     try testing.expectEqual(@as(c_int, STATUS_INVALID_MODEL), miyu_set_dmg_palette(h, &colors));
     try testing.expectEqual(@as(c_int, STATUS_INVALID_ARGUMENT), miyu_set_tilt(null, 0, 0));
     try testing.expectEqual(@as(c_int, STATUS_OK), miyu_run_frame(h));
+}
+
+test "C ABI logging callbacks filter levels and map categories" {
+    const h = miyu_create() orelse return error.OutOfMemory;
+    defer miyu_destroy(h);
+    var log: TestLogCollector = .{};
+    try testing.expectEqual(@as(c_int, STATUS_INVALID_ARGUMENT), miyu_set_log_callback(null, &TestLogCollector.callback, &log));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_set_log_callback(h, &TestLogCollector.callback, &log));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_set_log_level(h, 2)); // INFO
+
+    var rom = testBatteryRom();
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_load_rom(h, &rom, rom.len, 1, 0));
+    try testing.expectEqual(@as(usize, 1), log.count);
+    try testing.expectEqual(@as(c_int, 2), log.events[0].level);
+    try testing.expectEqual(@as(c_int, 0), log.events[0].category);
+    try testing.expect(std.mem.indexOf(u8, log.text(0), "loaded") != null);
+
+    // ERROR threshold hides the INFO load record; errors still arrive.
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_set_log_level(h, 0));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_load_rom(h, &rom, rom.len, 1, 0));
+    try testing.expectEqual(@as(usize, 1), log.count);
+    try testing.expectEqual(@as(c_int, STATUS_INVALID_SAVE_KIND), miyu_set_save_kind(h, 99));
+    try testing.expectEqual(@as(usize, 2), log.count);
+    try testing.expectEqual(@as(c_int, 0), log.events[1].level);
+    try testing.expectEqual(@as(c_int, 7), log.events[1].category); // SAVE
+    try testing.expect(std.mem.indexOf(u8, log.text(1), "invalid save kind") != null);
+    try testing.expectEqualStrings(log.text(1), std.mem.span(miyu_last_error(h)));
+
+    // RTC and e-Reader failures use their Logger categories.
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_set_log_level(h, 2));
+    try testing.expectEqual(@as(c_int, STATUS_RTC_UNAVAILABLE), miyu_set_rtc_time(h, 946684800));
+    try testing.expectEqual(@as(usize, 3), log.count);
+    try testing.expectEqual(@as(c_int, 8), log.events[2].category); // RTC
+    var card: [1308]u8 = @splat(0);
+    try testing.expectEqual(@as(c_int, STATUS_EXPECTED_EREADER), miyu_queue_ereader_card(h, &card, card.len));
+    try testing.expectEqual(@as(usize, 4), log.count);
+    try testing.expectEqual(@as(c_int, 9), log.events[3].category); // EREADER
+
+    // Snapshot restore logs INFO; invalid levels log a SYSTEM error and keep the old level.
+    var state_len: usize = 0;
+    try testing.expectEqual(@as(c_int, STATUS_BUFFER_TOO_SMALL), miyu_save_state(h, null, 0, &state_len));
+    const state = try testing.allocator.alloc(u8, state_len);
+    defer testing.allocator.free(state);
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_save_state(h, state.ptr, state.len, &state_len));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_load_state(h, state.ptr, state.len));
+    try testing.expectEqual(@as(usize, 6), log.count);
+    // The NULL-buffer size query is a BUFFER_TOO_SMALL failure and logs an error.
+    try testing.expectEqual(@as(c_int, 0), log.events[4].level);
+    try testing.expectEqual(@as(c_int, 0), log.events[4].category);
+    try testing.expectEqual(@as(c_int, 2), log.events[5].level);
+    try testing.expectEqual(@as(c_int, 0), log.events[5].category);
+    try testing.expect(std.mem.indexOf(u8, log.text(5), "restored snapshot") != null);
+    try testing.expectEqual(@as(c_int, STATUS_INVALID_LOG_LEVEL), miyu_set_log_level(h, 99));
+    try testing.expectEqual(@as(usize, 7), log.count);
+    try testing.expectEqual(@as(c_int, 15), log.events[6].category); // SYSTEM
+    try testing.expectEqual(@as(c_int, STATUS_INVALID_SAVE_KIND), miyu_set_save_kind(h, 99));
+    try testing.expectEqual(@as(usize, 8), log.count);
+
+    // Clearing the callback is silent; errors still populate last_error.
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_set_log_callback(h, null, null));
+    try testing.expectEqual(@as(c_int, STATUS_RTC_UNAVAILABLE), miyu_set_rtc_time(h, 946684800));
+    try testing.expectEqual(@as(usize, 8), log.count);
+    try testing.expect(std.mem.indexOf(u8, std.mem.span(miyu_last_error(h)), "RTC") != null);
+
+    // A swapped callback receives the borrowed context pointer.
+    var second: TestLogCollector = .{};
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_set_log_callback(h, &TestLogCollector.callback, &second));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_load_rom(h, &rom, rom.len, 1, 0));
+    try testing.expectEqual(@as(usize, 1), second.count);
+    try testing.expectEqual(@as(usize, 8), log.count);
 }
