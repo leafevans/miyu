@@ -102,7 +102,7 @@ pub fn symbolAt(self: *const Self, addr: u32) ?[]const u8 {
 /// Copy of either CPU's register file, tagged with the active model.
 pub const Registers = union(enum) {
     gb: @import("../cpu/sm83.zig"),
-    gba: @import("../cpu/arm.zig"),
+    gba: @import("../cpu/arm7tdmi.zig"),
 };
 
 /// Snapshot of the active CPU's registers by value; no reference into the core.

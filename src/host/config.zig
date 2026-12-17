@@ -68,9 +68,9 @@ const gbMbcFromValue = @import("../core.zig").gbMbcFromValue;
 const Model = @import("../core.zig").Model;
 const DmgColors = @import("../core.zig").DmgColors;
 const overrides = @import("../gba/overrides.zig");
-const EReader = @import("../gba/ereader.zig").EReader;
+const EReader = @import("../gba/ereader/device.zig").EReader;
 const default_dmg_colors = @import("../gb/video.zig").default_dmg_colors;
-const LogLevel = @import("../log.zig").Level;
+const LogLevel = @import("log.zig").Level;
 
 /// Selected GBA cartridge hardware, using same bit meanings as
 /// `gba/overrides.zig`: `rtc`, `rumble`, `solar` (light sensor), `gyro`,

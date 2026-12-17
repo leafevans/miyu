@@ -3,7 +3,7 @@
 //! wrap on the mapped window. Uncached RAM/save bytes go direct; IO, palette,
 //! VRAM and OAM go through the bus so renderer caches stay coherent.
 const Core = @import("../core.zig").Core;
-const Debugger = @import("../debugger/debug.zig");
+const Debugger = @import("../debugger/debugger.zig");
 
 pub const Domain = enum(u8) {
     mem,

@@ -11,9 +11,9 @@ const Model = @import("core.zig").Model;
 const MapperKind = @import("cartridge/unlicensed.zig").Kind;
 const SaveKind = @import("gba/save.zig").Kind;
 const DmgPalette = @import("gb/video.zig").DmgPalette;
-const EReaderScan = @import("gba/ereader_scan.zig");
+const EReaderScan = @import("gba/ereader/scan.zig");
 const Png = @import("format/png.zig");
-const Log = @import("log.zig");
+const Log = @import("host/log.zig");
 const version = @import("version.zig").string;
 
 const allocator = std.heap.page_allocator;

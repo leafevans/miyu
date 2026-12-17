@@ -23,7 +23,7 @@ pub const DmgColors = @import("gb/video.zig").DmgColors;
 /// Host luminance frame for the Game Boy Camera (112 rows x 128 samples).
 pub const CameraImage = @import("cartridge/camera.zig").Image;
 /// e-Reader photo scanner: rectified luminance image -> dot strip -> queue.
-pub const EReaderScan = @import("gba/ereader_scan.zig");
+pub const EReaderScan = @import("gba/ereader/scan.zig");
 /// Borrowed luminance image accepted by `Core.queueEreaderScan`.
 pub const EReaderImage = EReaderScan.Image;
 /// Scanner tuning for `Core.queueEreaderScan`.
@@ -174,7 +174,7 @@ pub const Frame = struct {
 pub const GameBoy = Machine(@import("cpu/sm83.zig"), @import("gb.zig"), 456 * 154);
 /// Emulated Game Boy Advance: ARM7TDMI CPU and GBA bus, nominally 280896 dots
 /// per frame.
-pub const Advance = Machine(@import("cpu/arm.zig"), @import("gba.zig"), 1232 * 228);
+pub const Advance = Machine(@import("cpu/arm7tdmi.zig"), @import("gba.zig"), 1232 * 228);
 
 /// Pairs a CPU with its bus in lockstep; `period` is the nominal dots per frame.
 /// Host-only callback invoked before every machine step. `context` is opaque to
@@ -393,12 +393,12 @@ pub const Core = union(enum) {
 
     /// Caller owns the returned snapshot. ROM and firmware bytes are excluded.
     pub fn saveState(self: *const Core, allocator: std.mem.Allocator) ![]u8 {
-        return @import("state.zig").encode(allocator, self);
+        return @import("snapshot.zig").encode(allocator, self);
     }
 
     /// Restore a snapshot for the same model, cartridge and firmware.
     pub fn loadState(self: *Core, allocator: std.mem.Allocator, data: []const u8) !void {
-        try @import("state.zig").decode(allocator, self, data);
+        try @import("snapshot.zig").decode(allocator, self, data);
     }
 
     /// Program counter of the next instruction or fetch address.

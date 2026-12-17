@@ -58,7 +58,7 @@ pub const Multiplayer = @import("features/multiplayer.zig");
 /// SharkPort SPS and GSV battery file import/export.
 pub const SharkPort = @import("format/sharkport.zig");
 /// e-Reader card and dot-code strip emulation.
-pub const EReader = @import("gba/ereader.zig").EReader;
+pub const EReader = @import("gba/ereader/device.zig").EReader;
 /// Rectified luminance-image scanner producing e-Reader dot strips.
 pub const EReaderScan = core.EReaderScan;
 /// Borrowed luminance image for `Core.queueEreaderScan`.
@@ -78,7 +78,7 @@ pub const Patch = @import("format/patch.zig");
 /// GBX v1.0 cartridge metadata footer reader.
 pub const Gbx = @import("format/gbx.zig");
 /// Registers, memory inspection, breakpoints and tracing.
-pub const Debugger = @import("debugger/debug.zig");
+pub const Debugger = @import("debugger/debugger.zig");
 /// Two-machine GB/GBC or GBA link cable.
 pub const Link = @import("features/link.zig");
 /// Side-effect-free value search and candidate refinement for cheat discovery.
@@ -92,7 +92,7 @@ pub const AviRecorder = @import("media/avi.zig").AviRecorder;
 /// Optional movie recorder: streams RGB24/PCM to MP4 (H.264/AAC) or WebM (VP9/Opus) through an external encoder.
 pub const MovieRecorder = @import("media/movie.zig").MovieRecorder;
 /// Transport-agnostic GDB RSP stub and frame codec.
-pub const Gdb = @import("debugger/gdb.zig");
+pub const Gdb = @import("debugger/gdb_stub.zig");
 /// Lua scripting host (or a disabled stub for `-Dlua=false`).
 pub const Script = if (build_options.lua)
     @import("script/host.zig").Script
@@ -103,7 +103,7 @@ pub const Cheats = @import("features/cheats.zig");
 /// `.cheats`, libretro `.cht` and EZ Flash CHT cheat-file parsing.
 pub const CheatFiles = @import("features/cheat_files.zig");
 /// Per-title INI overrides (`[override.XXXX]`): GBA save type and hardware.
-pub const Config = @import("features/config.zig").Config;
+pub const Config = @import("host/config.zig").Config;
 /// Cartridge devices: solar/gyro GPIO, MBC7 motion and the GB Printer.
 pub const Devices = @import("cartridge/devices.zig");
 /// Per-title GBA save and cartridge hardware overrides.
@@ -111,13 +111,13 @@ pub const GbaOverrides = @import("gba/overrides.zig");
 /// Zero-dependency PNG codec for host images (RGBA8 decode, RGB/RGBA encode).
 pub const Png = @import("format/png.zig");
 /// Categorized, level-filtered host logger with callback sink.
-pub const Logger = @import("log.zig").Logger;
+pub const Logger = @import("host/log.zig").Logger;
 /// Log severity accepted by `Logger` and CLI `--log-level`.
-pub const LogLevel = @import("log.zig").Level;
+pub const LogLevel = @import("host/log.zig").Level;
 /// Log category used for filtering and callback records.
-pub const LogCategory = @import("log.zig").Category;
+pub const LogCategory = @import("host/log.zig").Category;
 /// Portable config/data/cache directory resolver (`MIYU_HOME`, `MIYU_*_DIR`).
-pub const Paths = @import("paths.zig").Paths;
+pub const Paths = @import("host/paths.zig").Paths;
 
 test {
     _ = Multiplayer;

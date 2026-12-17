@@ -7,8 +7,8 @@
 //! clean 992x40 bitmap, an integer upscale or a cropped camera frame take the
 //! same path.
 const std = @import("std");
-const dot = @import("dotcode.zig");
-const png = @import("../format/png.zig");
+const dot = @import("dot_code.zig");
+const png = @import("../../format/png.zig");
 
 /// One decoded card strip (40 rows of 992 dots).
 pub const Strip = dot.Strip;

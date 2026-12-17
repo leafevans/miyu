@@ -5,7 +5,7 @@
 //! 320-pixel scanline at a time; the struct owns its queue and scan state, and
 //! every byte it hands out is a copy.
 const std = @import("std");
-const dot = @import("dotcode.zig");
+const dot = @import("dot_code.zig");
 
 // Two-wire serial port for the 0x5a settings bytes: bit 1 is the clock, bit 0
 // the data line and bit 2 the direction. A start condition resets the port,

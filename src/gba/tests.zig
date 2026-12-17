@@ -8,7 +8,7 @@
 const std = @import("std");
 const expect = std.testing.expectEqual;
 const init = @import("../gba.zig").init;
-const Cpu = @import("../cpu/arm.zig");
+const Cpu = @import("../cpu/arm7tdmi.zig");
 const save = @import("save.zig");
 const VFame = @import("cartridge/vfame.zig").VFame;
 

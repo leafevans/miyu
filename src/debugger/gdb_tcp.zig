@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! TCP transport and packet pump for the GDB RSP stub in `gdb.zig`.
+//! TCP transport and packet pump for the GDB RSP stub in `gdb_stub.zig`.
 //!
 //! `Server` listens on loopback by default and accepts one client at a time.
 //! A dedicated reader thread performs blocking socket reads into a bounded
@@ -25,7 +25,7 @@
 //! after a disconnect the listener stays open and `accept()` may be called
 //! again for a new session, or the CLI can leave debug mode.
 //!
-//! This module intentionally does not import `gdb.zig`: `pump` is generic over
+//! This module intentionally does not import `gdb_stub.zig`: `pump` is generic over
 //! the stub and only needs `running`, `no_ack_supported`, `no_ack_mode`,
 //! `handle(allocator, payload, *ArrayList(u8))`, `poll(allocator, *ArrayList(u8), budget)`
 //! and `interrupt(allocator, *ArrayList(u8))`.

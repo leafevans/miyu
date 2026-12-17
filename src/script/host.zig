@@ -3,7 +3,7 @@
 //! `miyu` package module; `miyu-core` stays pure Zig.
 const std = @import("std");
 const Core = @import("../core.zig").Core;
-const Debugger = @import("../debugger/debug.zig");
+const Debugger = @import("../debugger/debugger.zig");
 const script_memory = @import("memory.zig");
 const image_api = @import("image.zig");
 /// Translated from vendor/lua headers by build.zig (`addTranslateC`).

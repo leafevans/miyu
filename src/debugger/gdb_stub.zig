@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Transport-agnostic GDB RSP stub for GBA ARM cores: the host feeds `$...#xx`
 //! payloads to `handle`/`poll` and sends the framed replies over its transport.
-//! `gdb_server.zig` provides the TCP transport and packet pump (`Server`).
+//! `gdb_tcp.zig` provides the TCP transport and packet pump (`Server`).
 const std = @import("std");
-const Debugger = @import("debug.zig");
+const Debugger = @import("debugger.zig");
 
 /// TCP transport and packet pump, re-exported here so `miyu.Gdb.Server` works
-/// without a separate root export. `gdb_server.zig` is generic over the stub.
-pub const Server = @import("gdb_server.zig").Server;
+/// without a separate root export. `gdb_tcp.zig` is generic over the stub.
+pub const Server = @import("gdb_tcp.zig").Server;
 
 const target_xml = "<target version=\"1.0\"><architecture>armv4t</architecture><osabi>none</osabi><feature name=\"org.gnu.gdb.arm.core\"><reg name=\"r0\" bitsize=\"32\" type=\"uint32\"/><reg name=\"r1\" bitsize=\"32\" type=\"uint32\"/><reg name=\"r2\" bitsize=\"32\" type=\"uint32\"/><reg name=\"r3\" bitsize=\"32\" type=\"uint32\"/><reg name=\"r4\" bitsize=\"32\" type=\"uint32\"/><reg name=\"r5\" bitsize=\"32\" type=\"uint32\"/><reg name=\"r6\" bitsize=\"32\" type=\"uint32\"/><reg name=\"r7\" bitsize=\"32\" type=\"uint32\"/><reg name=\"r8\" bitsize=\"32\" type=\"uint32\"/><reg name=\"r9\" bitsize=\"32\" type=\"uint32\"/><reg name=\"r10\" bitsize=\"32\" type=\"uint32\"/><reg name=\"r11\" bitsize=\"32\" type=\"uint32\"/><reg name=\"r12\" bitsize=\"32\" type=\"uint32\"/><reg name=\"sp\" bitsize=\"32\" type=\"data_ptr\"/><reg name=\"lr\" bitsize=\"32\"/><reg name=\"pc\" bitsize=\"32\" type=\"code_ptr\"/><flags id=\"cpsr_flags\" size=\"4\"><field name=\"N\" start=\"31\" end=\"31\"/><field name=\"Z\" start=\"30\" end=\"30\"/><field name=\"C\" start=\"29\" end=\"29\"/><field name=\"V\" start=\"28\" end=\"28\"/><field name=\"I\" start=\"7\" end=\"7\"/><field name=\"F\" start=\"6\" end=\"6\"/><field name=\"T\" start=\"5\" end=\"5\"/><field name=\"M\" start=\"0\" end=\"4\"/></flags><reg name=\"cpsr\" bitsize=\"32\" regnum=\"25\" type=\"cpsr_flags\"/></feature></target>";
 

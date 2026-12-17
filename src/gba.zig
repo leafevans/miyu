@@ -7,7 +7,7 @@ const std = @import("std");
 const bios = @import("gba/bios.zig");
 const overrides = @import("gba/overrides.zig");
 const Timing = @import("gba/timing.zig");
-const EReader = @import("gba/ereader.zig").EReader;
+const EReader = @import("gba/ereader/device.zig").EReader;
 const VFame = @import("gba/cartridge/vfame.zig").VFame;
 const Multicart = @import("gba/cartridge/multicart.zig").Multicart;
 const Matrix = @import("gba/cartridge/matrix.zig");
@@ -1203,7 +1203,7 @@ test {
     _ = @import("gba/tests.zig");
 }
 test "idle VCOUNT parking keeps the natural poll phase and timer sample" {
-    const Cpu = @import("cpu/arm.zig");
+    const Cpu = @import("cpu/arm7tdmi.zig");
     // Thumb program: wait for VCOUNT == 0x10, start timer 0, wait for the next
     // scanline, then store the 32-bit TM0CNT read to IWRAM[0].
     const code = [_]u16{
@@ -1258,7 +1258,7 @@ test "idle VCOUNT parking keeps the natural poll phase and timer sample" {
 // later access observes the DMA result (SWP, which locks the bus, is covered
 // by its own AGBEEG test). Exercise the scheduler's overlap decision directly.
 test "IWRAM LDM/STM observe a pending CPU-started DMA" {
-    const Cpu = @import("cpu/arm.zig");
+    const Cpu = @import("cpu/arm7tdmi.zig");
     const Case = struct { name: []const u8, opcode: u32, reg1: u32, reg2: u32, expect: u32 };
     const cases = [_]Case{
         // ldmia r3, {r0,r1}: second word is the DMA destination word.
