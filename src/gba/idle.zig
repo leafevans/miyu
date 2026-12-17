@@ -73,6 +73,9 @@ pub const Idle = struct {
     poll_pending: u16 = 0,
 
     const max_probe_steps: u16 = 64;
+    /// Only tight, stable polling iterations are parked on a measured phase;
+    /// long or interrupted iterations fall back to normal execution.
+    const max_park_period: u16 = 512;
     /// Auto-probe is optional host optimization. If many backward-branch
     /// candidates fail before the first hit, stop probing until
     /// reset/reconfigure rather than tax code dominated by ordinary loops.
@@ -206,13 +209,15 @@ pub const Idle = struct {
             // execute one iteration after waking, then halt at the next visit.
             if (self.halt_pending) {
                 self.halt_pending = false;
-                self.waiting = true;
                 if (self.entry_cycle_valid) {
                     // Duration of the iteration that just ran: the natural
                     // period an uninterrupted loop visits this entry with.
-                    self.poll_period = @intCast(@min(self.now -% self.entry_cycle, std.math.maxInt(u16)));
+                    const measured = self.now -% self.entry_cycle;
                     self.entry_cycle_valid = false;
+                    if (measured > max_park_period) return .execute;
+                    if (measured != 0) self.poll_period = @intCast(measured);
                 }
+                self.waiting = true;
                 self.halts +%= 1;
                 return .halt;
             }
@@ -254,9 +259,11 @@ pub const Idle = struct {
                     }
                     self.probe_retries = 0;
                     self.retry_addr = none;
-                    self.poll_period = @intCast(@min(self.now -% self.entry_cycle, std.math.maxInt(u16)));
+                    const measured = self.now -% self.entry_cycle;
                     self.probeReset();
                     self.halt_pending = false;
+                    if (measured > max_park_period) return .execute;
+                    if (measured != 0) self.poll_period = @intCast(measured);
                     self.waiting = true;
                     self.halts +%= 1;
                     return .halt;
@@ -626,6 +633,25 @@ test "idle wake restore keeps local override and restores detected loops" {
     try std.testing.expect(auto.waiting and auto.pollsVcount());
     try std.testing.expectEqual(@as(u32, 0), auto.failed_count);
 }
+test "long polling iterations stay unparked" {
+    var idle: Idle = .{};
+    var regs: [16]u32 = @splat(0);
+    const loop: u32 = 0x0800000c;
+    idle.loop_addr = loop;
+    idle.poll_vcount = true;
+    idle.now = 100;
+    try std.testing.expectEqual(Action.execute, idle.before(loop, &regs));
+    idle.now = 100 + @as(u64, Idle.max_park_period) + 1;
+    try std.testing.expectEqual(Action.execute, idle.before(loop, &regs));
+    try std.testing.expect(!idle.waiting);
+    // A tight iteration still parks as usual.
+    idle.now = 1000;
+    try std.testing.expectEqual(Action.execute, idle.before(loop, &regs));
+    idle.now = 1012;
+    try std.testing.expectEqual(Action.halt, idle.before(loop, &regs));
+    try std.testing.expect(idle.waiting and idle.poll_period == 12);
+}
+
 test "VCOUNT parking resumes at the loop's natural poll phase" {
     var auto: Idle = .{};
     var regs: [16]u32 = @splat(0);
