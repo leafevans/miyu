@@ -387,6 +387,11 @@ fn fields(io: anytype, ptr: anytype) !void {
             }
             inline for (s.field_names) |name| {
                 if (@hasField(T, "step_hook") and comptime std.mem.eql(u8, name, "step_hook")) continue;
+                // LDM^/STM^ read glitch lasts one instruction, so it is not guest state.
+                if (@hasField(T, "ldm_glitch") and comptime (std.mem.eql(u8, name, "ldm_glitch") or std.mem.eql(u8, name, "ldm_glitch_read"))) {
+                    if (!writing) @field(ptr.*, name) = false;
+                    continue;
+                }
                 // MBC6 flash is a borrowed, read-only cart image.
                 if (comptime T == GB and std.mem.eql(u8, name, "flash")) continue;
                 if (comptime T == GB and (std.mem.eql(u8, name, "rom") or std.mem.eql(u8, name, "firmware") or std.mem.eql(u8, name, "sgb_phase"))) continue;

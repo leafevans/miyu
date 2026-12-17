@@ -20,6 +20,11 @@ inactive_high: [5]u32 = @splat(0),
 /// next IRQ by the interrupt-enable latency, instead of vectoring before the
 /// instruction after the CPSR write.
 irq_unmasked: bool = false,
+/// LDM^/STM^ glitch pending for the next ARM instruction: banked registers
+/// read back ORed with their user-bank values (hardware quirk). Transient.
+ldm_glitch: bool = false,
+/// Active glitch reads for the instruction currently executing.
+ldm_glitch_read: bool = false,
 
 const N: u32 = 1 << 31;
 const Z: u32 = 1 << 30;
@@ -234,6 +239,18 @@ fn userRegister(s: *Cpu, d: usize) *u32 {
     return &s.r[d];
 }
 
+/// Value read from register `d`. During an LDM^/STM^ glitch instruction, banked
+/// SP/LR (and FIQ r8-r12) read as the banked value bitwise-OR'd with the
+/// user-bank value.
+inline fn glitchReg(s: *const Cpu, d: usize) u32 {
+    const value = s.r[d];
+    if (!s.ldm_glitch_read) return value;
+    if (d >= 8 and d <= 12 and (s.cpsr & 31) == 0x11) return value | s.inactive_high[d - 8];
+    if (d == 13) return value | s.banks[0][0];
+    if (d == 14) return value | s.banks[0][1];
+    return value;
+}
+
 fn block(s: *Cpu, bus: anytype, n: u32, mask: u16, load: bool, up: bool, pre: bool, wb: bool, special: bool) !u8 {
     if (n == 15) return s.undef();
     // Empty lists transfer just PC but address and write back as 16 registers.
@@ -244,7 +261,7 @@ fn block(s: *Cpu, bus: anytype, n: u32, mask: u16, load: bool, up: bool, pre: bo
     const user = special and !restore;
     const count: u8 = @popCount(list);
     const size: u32 = if (mask == 0) 64 else @as(u32, count) * 4;
-    const base = s.r[n];
+    const base = glitchReg(s, n);
     const end = if (up) base +% size else base -% size;
     var a = if (up) base else end;
     if (pre == up) a +%= 4;
@@ -264,6 +281,10 @@ fn block(s: *Cpu, bus: anytype, n: u32, mask: u16, load: bool, up: bool, pre: bo
     const loads_base = load and bit(list, @truncate(n)) and (!user or s.userRegister(n) == &s.r[n]);
     if (wb and !loads_base) s.r[n] = end;
     if (restore) try s.switchStatus(saved);
+    // A user-bank LDM^/STM^ leaves the ORed user/banked read glitch for the
+    // immediately following ARM instruction. Loading PC restores CPSR and skips
+    // the user-bank path, so it does not arm the glitch.
+    if (special and load and !bit(list, 15)) s.ldm_glitch = true;
     if (load and bit(list, 15)) {
         s.r[15] &= if (s.cpsr & T != 0) @as(u32, 0xfffffffe) else @as(u32, 0xfffffffc);
         return count + 4;
@@ -308,6 +329,8 @@ fn spsr(s: *Cpu) !*u32 {
 
 fn exception(s: *Cpu, mode: u32, vector: u32, link: u32) !void {
     const old = s.cpsr;
+    s.ldm_glitch = false;
+    s.ldm_glitch_read = false;
     try s.switchStatus((old & ~@as(u32, 0x3f)) | 0x80 | mode);
     (try s.spsr()).* = old;
     s.r[14] = link;
@@ -342,6 +365,8 @@ pub fn softReset(s: *Cpu, target: u32) void {
     s.cpsr = 0x1f;
     s.r[15] = target;
     s.irq_unmasked = false;
+    s.ldm_glitch = false;
+    s.ldm_glitch_read = false;
 }
 
 fn undef(s: *Cpu) !u8 {
@@ -397,8 +422,8 @@ fn arm(s: *Cpu, bus: anytype, o: u32, pc: u32) !u8 {
             const kind: u2 = @truncate(o >> 5);
             const imm = o >> 7 & 31;
             if (group == 3 and bit(o, 4)) return s.undef();
-            const a = if (n == 15) pc else s.r[n];
-            const offset = if (group == 2) o & 4095 else s.shift(if (m == 15) pc else s.r[m], kind, imm, false, false);
+            const a = if (n == 15) pc else glitchReg(s, n);
+            const offset = if (group == 2) o & 4095 else s.shift(if (m == 15) pc else glitchReg(s, m), kind, imm, false, false);
             const dest = if (up) a +% offset else a -% offset;
             const code: u3 = if (bit(o, 22)) (if (set) 6 else 2) else if (set) 4 else 0;
             // On ARM7TDMI the PC can act as base with writeback: the adjusted
@@ -440,23 +465,29 @@ fn arm(s: *Cpu, bus: anytype, o: u32, pc: u32) !u8 {
             return s.undef();
         },
     }
-    const a = if (n == 15) pc else s.r[n];
-    const b = if (m == 15) pc else s.r[m];
+    const a = if (n == 15) pc else glitchReg(s, n);
+    const b = if (m == 15) pc else glitchReg(s, m);
     const kind: u2 = @truncate(o >> 5);
     const imm = o >> 7 & 31;
     // Group 0 with bits 4 and 7 set holds multiply, swap and halfword transfers.
     if (group == 0 and o & 0x90 == 0x90) {
         // PC operands of multiply instructions read as instruction address + 8.
-        const rhs = if (rs == 15) pc else s.r[rs];
+        const rhs = if (rs == 15) pc else glitchReg(s, rs);
+        const raw_b = if (m == 15) pc else s.r[m];
+        const raw_rhs = if (rs == 15) pc else s.r[rs];
         // MUL/MLA: bit 22 is ignored by the decoder and shares its encoding
         // space with long multiplies (discriminated by bit 23).
         if (o & 0x0f8000f0 == 0x00000090) {
-            const acc: u32 = if (wb) (if (d == 15) pc else s.r[d]) else 0;
-            const cycles = mulCycles(rhs, true, false, wb);
-            const x = b *% rhs +% acc;
+            // Accumulating forms read the multiplier operands raw from the banked
+            // registers; only the accumulate register is glitched.
+            const mul_b = if (wb) raw_b else b;
+            const mul_rhs = if (wb) raw_rhs else rhs;
+            const acc: u32 = if (wb) (if (d == 15) pc else glitchReg(s, d)) else 0;
+            const cycles = mulCycles(mul_rhs, true, false, wb);
+            const x = mul_b *% mul_rhs +% acc;
             if (set) {
                 _ = s.nz(x);
-                const carry = if (mulFull(rhs, true)) multiplyCarrySimple(rhs) else multiplyCarryLo(b, rhs, acc);
+                const carry = if (mulFull(mul_rhs, true)) multiplyCarrySimple(mul_rhs) else multiplyCarryLo(mul_b, mul_rhs, acc);
                 s.flag(C, carry);
             }
             // A multiply destination of PC is ignored; execution continues.
@@ -465,18 +496,20 @@ fn arm(s: *Cpu, bus: anytype, o: u32, pc: u32) !u8 {
         }
         if (o & 0x0f8000f0 == 0x00800090) {
             const signed = bit(o, 22);
-            const accum_lo: u32 = if (wb) (if (d == 15) pc else s.r[d]) else 0;
+            const long_b = if (wb) raw_b else b;
+            const long_rhs = if (wb) raw_rhs else rhs;
+            const accum_lo: u32 = if (wb) (if (d == 15) pc else glitchReg(s, d)) else 0;
             const accum_hi: u32 = if (wb) (if (n == 15) pc else a) else 0;
-            const cycles = mulCycles(rhs, signed, true, wb);
-            var x: u64 = if (signed) @bitCast(@as(i64, @as(i32, @bitCast(b))) * @as(i32, @bitCast(rhs))) else @as(u64, b) * rhs;
+            const cycles = mulCycles(long_rhs, signed, true, wb);
+            var x: u64 = if (signed) @bitCast(@as(i64, @as(i32, @bitCast(long_b))) * @as(i32, @bitCast(long_rhs))) else @as(u64, long_b) * long_rhs;
             if (wb) x +%= (@as(u64, accum_hi) << 32) | accum_lo;
             if (set) {
                 s.flag(N, x >> 63 != 0);
                 s.flag(Z, x == 0);
-                const carry = if (mulFull(rhs, signed))
-                    multiplyCarryHi(b, rhs, accum_hi, signed)
+                const carry = if (mulFull(long_rhs, signed))
+                    multiplyCarryHi(long_b, long_rhs, accum_hi, signed)
                 else
-                    multiplyCarryLo(b, rhs, accum_lo);
+                    multiplyCarryLo(long_b, long_rhs, accum_lo);
                 s.flag(C, carry);
             }
             // Low word is written before the high word, so when RdLo == RdHi
@@ -490,7 +523,8 @@ fn arm(s: *Cpu, bus: anytype, o: u32, pc: u32) !u8 {
             const byte = bit(o, 22);
             // PC as address operand is the usual instruction address + 8;
             // PC as the value operand is instruction address + 12.
-            const value = if (m == 15) s.r[15] +% 8 else b;
+            // SWP's source Rm is not part of the LDM^ read glitch (only its base is).
+            const value = if (m == 15) s.r[15] +% 8 else s.r[m];
             const old = if (byte) @as(u32, bus.read8(a)) else word(bus, a);
             if (byte) bus.write8(a, @truncate(value)) else bus.write32(a, value);
             if (d == 15) s.r[15] = old & 0xfffffffc else s.r[d] = old;
@@ -536,7 +570,7 @@ fn arm(s: *Cpu, bus: anytype, o: u32, pc: u32) !u8 {
     const logic = k < 2 or (k >= 8 and k <= 9) or k >= 12;
     const reg = group == 0 and bit(o, 4);
     // Rs is sampled before the extra register-shift cycle, Rn and Rm after.
-    const amount = if (reg) (if (rs == 15) pc else s.r[rs]) & 255 else imm;
+    const amount = if (reg) (if (rs == 15) pc else glitchReg(s, rs)) & 255 else imm;
     const lhs = if (reg and n == 15) a +% 4 else a;
     const x = if (group == 1) literal else s.shift(if (reg and m == 15) b +% 4 else b, kind, amount, reg, set and logic);
     if (group == 1 and rot != 0 and set and logic) s.flag(C, x & N != 0);
@@ -704,10 +738,16 @@ pub inline fn stepMode(s: *Cpu, bus: anytype, comptime is_thumb: bool) !u8 {
     const pc = s.r[15];
     errdefer s.r[15] = pc;
     if (is_thumb) {
+        s.ldm_glitch = false;
+        s.ldm_glitch_read = false;
         const next = pc +% 2;
         s.r[15] = next;
         return s.thumb(bus, if (@hasDecl(@TypeOf(bus.*), "fetch")) bus.fetch(u16, pc) else bus.read16(pc), next +% 2);
     }
+    s.ldm_glitch_read = s.ldm_glitch;
+    s.ldm_glitch = false;
+    errdefer s.ldm_glitch = false;
+    defer s.ldm_glitch_read = false;
     const next = pc +% 4;
     s.r[15] = next;
     return s.arm(bus, if (@hasDecl(@TypeOf(bus.*), "fetch")) bus.fetch(u32, pc) else bus.read32(pc), next +% 4);
