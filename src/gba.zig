@@ -616,8 +616,21 @@ pub fn servicePending(self: *Self, cpu: anytype) !?u8 {
         const region = cpu.r[15] >> 24;
         const thumb_prefetch = cpu.cpsr & 0x20 != 0 and self.timing.prefetch and
             self.timing.credit != 0 and self.timing.seq[0] == 2 and region >= 8 and region <= 13;
+        // Block transfers (LDM/STM, Thumb LDMIA/STMIA, PUSH/POP) do not lock
+        // the bus. Our IWRAM overlap runs a whole instruction per bus handoff,
+        // so letting a block transfer execute atomically would place the DMA
+        // after all its accesses (SWP is the only instruction that should do
+        // that). Yield a pending CPU-started DMA to the bus before a block
+        // transfer begins so the transfer observes the updated memory.
+        const block_transfer = region == 3 and if (cpu.cpsr & 0x20 != 0) blk: {
+            const op = self.read16(cpu.r[15]);
+            break :blk op & 0xf000 == 0xc000 or op & 0xf600 == 0xb400 or op & 0xf600 == 0xbc00;
+        } else blk: {
+            const op = self.read32(cpu.r[15]);
+            break :blk op & 0x0e000000 == 0x08000000;
+        };
         if (!self.halted and !self.stopped and self.pending == null and self.irq_delay == 7 and
-            !self.irqPending() and ((region == 3 and self.dma.cpu_started) or thumb_prefetch))
+            !self.irqPending() and ((region == 3 and self.dma.cpu_started and !block_transfer) or thumb_prefetch))
         {
             self.dma.overlap = true;
             return null;
@@ -1220,4 +1233,45 @@ test "idle VCOUNT parking keeps the natural poll phase and timer sample" {
     try std.testing.expect(parked.idle.poll_period > 0);
     try std.testing.expectEqual(natural, std.mem.readInt(u32, parked.iwram[0..4], .little));
     try std.testing.expectEqual(plain.dot, parked.dot);
+}
+
+// A CPU-started immediate DMA must be allowed to interleave with LDM/STM from
+// IWRAM. Both instructions release the bus between their accesses, so the
+// later access observes the DMA result (SWP, which locks the bus, is covered
+// by its own AGBEEG test). Exercise the scheduler's overlap decision directly.
+test "IWRAM LDM/STM observe a pending CPU-started DMA" {
+    const Cpu = @import("cpu/arm.zig");
+    const Case = struct { name: []const u8, opcode: u32, reg1: u32, reg2: u32, expect: u32 };
+    const cases = [_]Case{
+        // ldmia r3, {r0,r1}: second word is the DMA destination word.
+        .{ .name = "ldm", .opcode = 0xe8930003, .reg1 = 0xdeed, .reg2 = 0x11111111, .expect = 0xcafebabe },
+        // stmia r3, {r1,r2}: second store lands on the DMA destination word.
+        .{ .name = "stm", .opcode = 0xe8830006, .reg1 = 0xdeadbeef, .reg2 = 0x12345678, .expect = 0x12345678 },
+    };
+    for (cases) |case| {
+        var b = try init(&.{ 0, 0, 0, 0 });
+        var cpu: Cpu = .{};
+        cpu.cpsr = 0x1f;
+        cpu.r[15] = 0x03000000;
+        cpu.r[3] = 0x03000200;
+        cpu.r[1] = case.reg1;
+        cpu.r[2] = case.reg2;
+        b.write32(0x03000000, case.opcode);
+        b.write32(0x03000004, 0xeafffffe); // b .
+        b.write32(0x03000200, 0x11111111);
+        b.write32(0x03000204, 0xdeadbeef);
+        b.write32(0x03000300, 0xcafebabe);
+        b.write32(0x040000d4, 0x03000300);
+        b.write32(0x040000d8, 0x03000204);
+        b.write16(0x040000dc, 1);
+        b.dma.cpu_write = true;
+        b.write16(0x040000de, 0x8400); // enable | 32-bit | immediate
+        b.dma.cpu_write = false;
+        for (0..16) |_| _ = try b.step(&cpu);
+        if (std.mem.eql(u8, case.name, "ldm")) {
+            try std.testing.expectEqual(case.expect, cpu.r[1]);
+        } else {
+            try std.testing.expectEqual(case.expect, b.read32(0x03000204));
+        }
+    }
 }
