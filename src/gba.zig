@@ -817,6 +817,12 @@ fn writeByte(self: *Self, addr: u32, v: u8) void {
             const old = self.io[i];
             switch (i) {
                 // Reserved display bits must not survive a register readback.
+                2 => {
+                    // STEREOCNT low byte: sample green-swap per pixel, so
+                    // record when the bit changes within the visible line.
+                    if (((old ^ v) & 1) != 0) self.video_cache.swapEvent(self.dot, v & 1 != 0);
+                    self.io[i] = v;
+                },
                 0 => {
                     self.io[i] = (v & 0xf7) | (old & 8);
                     self.affine.writeDispcnt(&self.io);
@@ -1137,6 +1143,7 @@ inline fn advance(self: *Self, cycles: u8) void {
     self.tickTimers(cycles);
     const prev = self.dot;
     self.dot += cycles;
+    Video.captureAdvance(self);
     if (prev < reg.hblank_start and self.dot >= reg.hblank_start) {
         self.io[reg.dispstat] |= 2;
         if (self.io[reg.dispstat] & 0x10 != 0) self.io[reg.iflag] |= 2;
@@ -1148,6 +1155,17 @@ inline fn advance(self: *Self, cycles: u8) void {
     if (self.dot < reg.cycles_per_line) return;
     self.dot -= reg.cycles_per_line;
     self.io[reg.vcount] = (self.io[reg.vcount] + 1) % reg.lines_per_frame;
+    self.video_cache.resetCapture();
+    if (self.io[reg.vcount] < reg.visible_lines) {
+        // Affine references and their PB/PD step are latched at dot 0 of the
+        // visible line, so HBlank DMA writes that arrived before the boundary
+        // determine this line's sample origin.
+        self.affine.beginVisible(&self.io, self.io[reg.vcount]);
+        self.video_cache.resetSwap(self.io[2] & 1 != 0);
+        // Simple bitmap/affine lines sample each pixel as its fetch dot
+        // arrives, so mid-line VRAM/Layer writes only reach later pixels.
+        Video.beginCapture(self, self.io[reg.vcount]);
+    }
     if (self.idle.pollsVcount()) {
         if (self.idle.poll_delay != 0) {
             self.idle.poll_pending = self.idle.poll_delay;

@@ -3,11 +3,14 @@
 //! backgrounds, objects, windows and color effects, or reuses a cached line
 //! when nothing it depends on changed.
 //!
-//! The PPU is modelled a scanline at a time: the whole line is rendered at its
-//! HBlank edge from the registers as they stand then. A write during the
-//! visible part of line y (before dot 1008) therefore changes all of that line,
-//! while a write during HBlank only reaches line y+1; hardware instead changes
-//! the remaining pixels of the current line from the written dot onwards.
+//! Most lines are composed at their HBlank edge from the state of that moment;
+//! text, windowed, blended and sprite scenes keep that fast path. Simple bitmap
+//! and affine-tile scenes (modes 2-4 with BG layers only) are instead captured
+//! pixel by pixel when their fetch dot (32 + 4x, or 32 + 2x in mode 2) arrives,
+//! so HBlank DMA and mid-line enable writes only reach the pixels fetched after
+//! them, as on hardware. The affine origin and PB/PD step are latched at dot 0,
+//! and the STEREOCNT green-swap bit is sampled per output pixel, so mid-line
+//! writes to either register only affect the pixels fetched after the change.
 //! Layer enables written mid-frame go through the enable pipeline in `Affine`,
 //! so a layer switched on while the display runs appears one to three lines
 //! later, as on hardware.
@@ -25,8 +28,7 @@ const Plane = struct {
     row: ?*const [240]u16 = null,
 };
 const TextPlane = struct { id: usize, priority: u2 };
-// Background layers enabled per DISPCNT display mode.
-const layer_mask = [8]u8{ 15, 7, 12, 4, 4, 4, 0, 0 };
+const layer_mask = background.layer_mask;
 
 /// Renders visible scanline `y` (0-159) into `bus.pixels` as 240 BGR555 pixels.
 ///
@@ -39,12 +41,138 @@ pub fn draw(bus: anytype, y: usize) void {
     const mode = io[0] & 7;
     bus.affine.beginLine(y);
     const active = bus.affine.drawn(io[1] & layer_mask[mode]);
-    bus.affine.scanline(io, y, active);
-    if (bus.video_cache.reuse(bus, y)) return;
+    // Usually latched at the dot-0 line boundary; the first line after reset
+    // has no boundary event yet, and direct callers (unit tests) draw without
+    // advancing the clock at all.
+    if (bus.affine.latched_line != y) bus.affine.beginVisible(io, y);
+    // A STEREOCNT change inside the line makes the result depend on the dot
+    // it arrived at, so such lines are never served from or written to cache.
+    const swap_active = bus.video_cache.swapActive();
+    // A line whose pixels were captured at their fetch cycles must not be
+    // overwritten from the end-of-line state, nor reused from the cache.
+    const captured = bus.video_cache.captured_line == y;
+    if (!captured and !swap_active and bus.video_cache.reuse(bus, y)) return;
     if (io[0] & 0x80 != 0) return @memset(row, 0x7fff);
-    compose(bus, y, io, mode, active, row);
-    if (io[2] & 1 != 0) greenSwap(row);
+    if (captured) {
+        const flag = @as(u32, 1) << @intCast(y % 32);
+        bus.video_cache.dirty[y / 32] |= flag;
+        bus.video_cache.general[y / 32] |= flag;
+    } else compose(bus, y, io, mode, active, row);
+    if (swap_active) {
+        timedGreenSwap(&bus.video_cache, row);
+        const flag = @as(u32, 1) << @intCast(y % 32);
+        bus.video_cache.dirty[y / 32] |= flag;
+        bus.video_cache.general[y / 32] |= flag;
+    } else if (io[2] & 1 != 0) greenSwap(row);
     bus.affine.endLine();
+}
+
+/// Arms per-pixel capture for visible line `y` when it starts in a simple
+/// bitmap/affine scene: mode 2-4, BG layers only, no window, sprite, mosaic or
+/// color-effect unit. Those lines sample VRAM and DISPCNT at each pixel's
+/// fetch cycle, so HBlank DMA and mid-line enable writes only reach the
+/// pixels fetched after them.
+pub fn beginCapture(bus: anytype, y: usize) void {
+    const step = captureStep(bus) orelse return;
+    bus.video_cache.refreshPalette(&bus.palette);
+    bus.video_cache.beginCapture(@intCast(y), step);
+}
+
+fn captureStep(bus: anytype) ?u8 {
+    const io = &bus.io;
+    if (io[0] & 0x80 != 0) return null;
+    const mode = io[0] & 7;
+    if (mode < 2 or mode > 4) return null;
+    if (io[1] & 0xf0 != 0 or io[0x50] & 0xc0 != 0) return null;
+    if (io[12] & 0x40 != 0) return null;
+    if (mode == 2 and io[14] & 0x40 != 0) return null;
+    return if (mode == 2) 2 else 4;
+}
+
+/// Advances the pixel currently being captured up to the machine's dot. Each
+/// pixel is sampled when its fetch dot (32 + step*x) has been reached, using
+/// the VRAM, layer enables and affine reference valid at that moment. The
+/// line is aborted if the scene stops being a simple mode 2-4 screen; the
+/// normal HBlank compose then draws it instead.
+pub fn captureAdvance(bus: anytype) void {
+    const cache = &bus.video_cache;
+    const y = cache.capture_line;
+    if (y == 0xff) return;
+    const step = captureStep(bus) orelse {
+        cache.capture_line = 0xff;
+        return;
+    };
+    if (step != cache.capture_step) {
+        cache.capture_line = 0xff;
+        return;
+    }
+    const row: *[240]u16 = bus.pixels[@as(usize, y) * 240 ..][0..240];
+    while (cache.capture_next < 240 and cache.capture_dot <= bus.dot) {
+        const x: usize = cache.capture_next;
+        row[x] = capturePixel(bus, @intCast(y), x);
+        cache.capture_next += 1;
+        cache.capture_dot +%= cache.capture_step;
+    }
+    if (cache.capture_next == 240) {
+        cache.capture_line = 0xff;
+        cache.captured_line = y;
+    }
+}
+
+/// Samples one pixel of a simple mode 2-4 line at its fetch cycle.
+fn capturePixel(bus: anytype, y: usize, x: usize) u16 {
+    const io = &bus.io;
+    const backdrop = @as(u16, bus.palette[0]) | (@as(u16, bus.palette[1] & 127) << 8);
+    const mode = io[0] & 7;
+    if (mode == 2) {
+        var best: ?u16 = null;
+        var best_prio: u8 = 4;
+        if (io[1] & 4 != 0) {
+            if (background.sample(bus, 2, 2, x, y)) |color| {
+                best = color;
+                best_prio = io[8] & 3;
+            }
+        }
+        if (io[1] & 8 != 0) {
+            if (background.sample(bus, 2, 3, x, y)) |color| {
+                const prio = io[10] & 3;
+                if (best == null or prio < best_prio) {
+                    best = color;
+                    best_prio = prio;
+                }
+            }
+        }
+        return best orelse backdrop;
+    }
+    // Modes 3 and 4: BG2 direct bitmap with the affine matrix applied.
+    if (io[1] & 4 == 0) return backdrop;
+    const origin = bus.affine.origin[0];
+    const pa: i32 = @as(i16, @bitCast(@as(u16, io[0x20]) | (@as(u16, io[0x21]) << 8)));
+    const pc: i32 = @as(i16, @bitCast(@as(u16, io[0x24]) | (@as(u16, io[0x25]) << 8)));
+    const fx = @as(i32, origin[0]) + @as(i32, @intCast(x)) * pa;
+    const fy = @as(i32, origin[1]) + @as(i32, @intCast(x)) * pc;
+    const u = @as(u32, @bitCast(fx)) >> 8;
+    const v = @as(u32, @bitCast(fy)) >> 8;
+    if (u >= 240 or v >= 160) return backdrop;
+    if (mode == 3) {
+        const offset: usize = @intCast(v * 480 + u * 2);
+        return (@as(u16, bus.vram[offset]) | (@as(u16, bus.vram[offset + 1]) << 8)) & 0x7fff;
+    }
+    const page: usize = if (io[0] & 16 != 0) 0xa000 else 0;
+    const index: usize = bus.vram[page + @as(usize, @intCast(v * 240 + u))];
+    if (index == 0) return backdrop;
+    return @as(u16, bus.palette[index * 2]) | (@as(u16, bus.palette[index * 2 + 1] & 0x7f) << 8);
+}
+/// Applies the green channel swap per output pixel: hardware samples
+/// STEREOCNT at the pixel fetch cycle (dot 32 + 4x), so a mid-line write only
+/// affects the pixels fetched after it. Each swapped pixel takes the green
+/// channel of its pair neighbour from the originally composed row.
+fn timedGreenSwap(cache: anytype, row: *[240]u16) void {
+    const original = row.*;
+    for (row, 0..) |*pixel, x| {
+        if (!cache.swapAt(@intCast(32 + 4 * x))) continue;
+        pixel.* = (original[x] & 0x7c1f) | (original[x ^ 1] & 0x03e0);
+    }
 }
 
 /// Swaps the five-bit green channel between adjacent pixel pairs (0-1, 2-3,
@@ -238,7 +366,7 @@ inline fn planeColor(bus: anytype, mode: u8, plane: Plane, x: usize, y: usize) ?
     return background.sample(bus, mode, plane.id, x, y);
 }
 
-test "HBlank PD and same-value reference writes affect subsequent scanlines" {
+test "HBlank affine step and reference writes apply from the next visible line" {
     const std = @import("std");
     const Gba = @import("../gba.zig");
     const b = try std.testing.allocator.create(Gba);
@@ -247,8 +375,12 @@ test "HBlank PD and same-value reference writes affect subsequent scanlines" {
     b.write16(0x04000000, 0x0403);
     b.write16(0x06000000, 11);
     b.write16(0x060001e0, 22);
-    b.write16(0x060005a0, 33);
-    for ([_]u16{ 11, 22, 33, 11 }, 0..) |color, y| {
+    b.write16(0x060003c0, 33);
+    b.write16(0x060005a0, 44);
+    b.write16(0x06000780, 55);
+    // PD=2.0 written in HBlank 0 doubles the step from line 1 on; BG2Y=0
+    // written in HBlank 2 reloads Y for line 3 before that line's PD step.
+    for ([_]u16{ 11, 33, 55, 33, 55, 0 }, 0..) |color, y| {
         for (0..4) |_| b.tick(252);
         try std.testing.expectEqual(color, b.pixels[y * 240]);
         if (y == 0) b.write16(0x04000026, 512);

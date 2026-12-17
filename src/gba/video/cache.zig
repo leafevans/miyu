@@ -30,6 +30,74 @@ text4: [512]u16 = undefined,
 text8: [512]u16 = undefined,
 /// Set when palette memory changed and `colors` must be reloaded.
 palette_dirty: bool = true,
+/// STEREOCNT green-swap state at dot 0 of the current line and the dots of
+/// its changes during that line. The bit is sampled per output pixel, so a
+/// mid-line write only swaps the pixels already fetched since it changed.
+swap_start: bool = false,
+swap_events: [8]SwapEvent = undefined,
+swap_count: u8 = 0,
+/// On-the-fly pixel capture for simple bitmap/affine lines. Hardware fetches
+/// pixel x at dot 32 + step*x (step 4 for modes 3-4, 2 for mode 2); capturing
+/// at that cycle samples VRAM and the layer enables as they stand then,
+/// which a whole-line HBlank render cannot recover. `capture_line` is the
+/// visible line being sampled (0xff when none), `captured_line` the last line
+/// whose 240 pixels were all sampled.
+capture_line: u8 = 0xff,
+captured_line: u8 = 0xff,
+capture_next: u16 = 0,
+capture_dot: u16 = 32,
+capture_step: u8 = 4,
+
+const SwapEvent = struct { dot: u16, on: bool };
+
+/// Starts a line's green-swap timeline from the bit visible at dot 0.
+pub fn resetSwap(self: *Self, on: bool) void {
+    self.swap_start = on;
+    self.swap_count = 0;
+}
+
+/// Arms per-pixel capture for visible line `y`, whose pixels are fetched
+/// every `step` cycles starting at dot 32.
+pub fn beginCapture(self: *Self, y: u8, step: u8) void {
+    self.capture_line = y;
+    self.capture_next = 0;
+    self.capture_dot = 32;
+    self.capture_step = step;
+    self.captured_line = 0xff;
+}
+
+/// Drops any in-progress capture and the completed-capture marker; used at
+/// each scanline boundary.
+pub fn resetCapture(self: *Self) void {
+    self.capture_line = 0xff;
+    self.captured_line = 0xff;
+}
+
+/// Records a STEREOCNT green-swap transition at `dot` within the current line.
+pub fn swapEvent(self: *Self, dot: u16, on: bool) void {
+    if (self.swap_count == self.swap_events.len) return;
+    self.swap_events[self.swap_count] = .{ .dot = dot, .on = on };
+    self.swap_count += 1;
+}
+
+/// Green-swap bit sampled at `dot` (the pixel fetch cycle).
+pub fn swapAt(self: *const Self, dot: u16) bool {
+    var on = self.swap_start;
+    for (self.swap_events[0..self.swap_count]) |event| {
+        if (event.dot > dot) break;
+        on = event.on;
+    }
+    return on;
+}
+
+/// Reports whether any pixel of this line can be green-swapped. Lines with a
+/// live timeline bypass the scanline cache because their output depends on
+/// the cycle each change arrived, not only on the register value at HBlank.
+pub fn swapActive(self: *const Self) bool {
+    if (self.swap_start) return true;
+    for (self.swap_events[0..self.swap_count]) |event| if (event.on) return true;
+    return false;
+}
 
 /// Records that line `y` is a direct bitmap row reading [start, start + len).
 ///
@@ -40,6 +108,7 @@ pub fn bitmap(self: *Self, y: usize, start: usize, len: usize) void {
     self.general[y / 32] &= ~bit;
     for (start / 1024..(start + len - 1) / 1024 + 1) |page| self.pages[page][y / 32] |= bit;
 }
+
 
 /// Writes one VRAM byte at `offset` and invalidates every line that could read
 /// its 1 KiB page. A same-value write leaves the cache untouched.
@@ -103,16 +172,20 @@ pub fn paletteWrite(self: *Self, palette: *[1024]u8, offset: usize, value: u8) v
 /// counter, so it does not need a separate cache key.
 /// On a miss the current state is stored and the line is marked as depending on
 /// general state.
-pub fn reuse(self: *Self, bus: anytype, y: usize) bool {
-    if (self.palette_dirty) {
-        for (&self.colors, 0..) |*color, i| {
-            const value = std.mem.readInt(u16, bus.palette[2 * i ..][0..2], .little) & 0x7fff;
-            color.* = value;
-            self.text8[i] = if (i == 0) 0 else 0x8000 | value;
-            self.text4[i] = if (i & 15 == 0) 0 else 0x8000 | value;
-        }
-        self.palette_dirty = false;
+/// Reloads the BGR555 palette mirror after palette memory or a state load.
+pub fn refreshPalette(self: *Self, palette: []const u8) void {
+    if (!self.palette_dirty) return;
+    for (&self.colors, 0..) |*color, i| {
+        const value = std.mem.readInt(u16, palette[2 * i ..][0..2], .little) & 0x7fff;
+        color.* = value;
+        self.text8[i] = if (i == 0) 0 else 0x8000 | value;
+        self.text4[i] = if (i & 15 == 0) 0 else 0x8000 | value;
     }
+    self.palette_dirty = false;
+}
+
+pub fn reuse(self: *Self, bus: anytype, y: usize) bool {
+    self.refreshPalette(&bus.palette);
     const bits = &self.dirty[y / 32];
     const flag = @as(u32, 1) << @intCast(y % 32);
     const line = &self.lines[y];

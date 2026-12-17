@@ -22,18 +22,24 @@ fn reference(data: []const u8, i: usize) i28 {
     return @as(i28, @bitCast(@as(u28, @truncate(bits))));
 }
 
+/// Background layers enabled per DISPCNT display mode.
+pub const layer_mask = [8]u8{ 15, 7, 12, 4, 4, 4, 0, 0 };
+
 /// Per-line video state: affine references for BG2 and BG3 in 20.8 fixed point
 /// plus the enable pipeline for all four background layers.
 ///
-/// The internal references are independent of the CPU-visible BGxX/BGxY reload
-/// values: `next` advances by PB/PD after every line while `origin` holds the
-/// reference latched for the line being sampled.
+/// The internal references (`next`) are the CPU-visible BGxX/BGxY values plus
+/// the per-line PB/PD steps. Hardware latches both the per-line step and the
+/// reference for sampling at the start of the visible line: HBlank DMA writes
+/// to BGxX/BGxY and BGxPB/BGxPD that have arrived by dot 0 count for that
+/// line, while later writes only reach the next one. `origin` is the snapshot
+/// taken at line start and stays fixed for the whole line.
 pub const Affine = struct {
     const Point = [2]i28;
     /// Pipeline level that draws a layer. Levels 1-3 are still enabling;
     /// -2 records a mid-frame disable so a quick re-enable is immediate.
     pub const enable_max: i8 = 4;
-    /// Reference the next scanline will latch, indexed BG2 then BG3.
+    /// Internal reference, updated by writes and the per-line PB/PD step.
     next: [2]Point = @splat(@splat(0)),
     /// Reference the current scanline samples, indexed BG2 then BG3.
     origin: [2]Point = @splat(@splat(0)),
@@ -42,6 +48,9 @@ pub const Affine = struct {
     /// Next visible scanline the renderer will draw; zero before line 0 and
     /// during VBlank.
     next_line: u8 = 0,
+    /// Visible line whose `origin` is currently latched, or 0xff before the
+    /// first latch of a freshly initialized bus.
+    latched_line: u8 = 0xff,
 
     /// Reacts to a DISPCNT write like the PPU: a layer switched on while the
     /// display is already running waits one scanline before it is drawn (two in
@@ -95,33 +104,38 @@ pub const Affine = struct {
     /// Reloads the addressed axis from BG2X/BG2Y or BG3X/BG3Y after a write.
     ///
     /// Even a same-value or partial write reloads the addressed axis only; the
-    /// other axis keeps its internal reference.
+    /// other axis keeps its internal reference. Writes during the visible part
+    /// of a line only reach the next line: the current line already sampled
+    /// `origin` at its start.
     pub fn write(self: *Affine, io: []const u8, i: usize) void {
         const n = (i - 0x28) >> 4;
         const axis = (i >> 2) & 1;
         self.next[n][axis] = reference(io, i & ~@as(usize, 3));
-        self.origin[n][axis] = self.next[n][axis];
     }
 
-    /// Advances the BG2 and BG3 references for visible line `y`.
+    /// Latches the BG2 and BG3 references when visible line `y` begins (dot 0).
     ///
-    /// `y == 0` reloads `next` from BGxX/BGxY; `active` is the DISPCNT
-    /// layer-enable mask. References advance only while the display is on and
-    /// the layer is enabled.
-    pub fn scanline(self: *Affine, io: []const u8, y: usize, active: u8) void {
+    /// `y == 0` reloads `next` from BGxX/BGxY; later lines first apply the
+    /// PB/PD step as read at dot 0, so HBlank DMA writes that have arrived by
+    /// then determine both the step and the reference this line samples.
+    pub fn beginVisible(self: *Affine, io: []const u8, y: usize) void {
+        const active = io[1] & layer_mask[io[0] & 7];
         inline for (0..2) |n| {
             const r = 0x20 + 16 * n;
             if (y == 0) self.next[n] = .{ reference(io, r + 8), reference(io, r + 12) };
             if (io[0] & 7 != 0 and io[0] & 0x80 == 0 and active & (4 << n) != 0) {
+                if (y != 0) {
+                    self.next[n][0] +%= @intCast(signed(io, r + 2));
+                    self.next[n][1] +%= @intCast(signed(io, r + 6));
+                }
                 // Mosaic holds the group's first origin while `next` advances
                 // every line.
                 if (io[12 + n * 2] & 0x40 == 0 or y % ((io[0x4c] >> 4) + 1) == 0) {
                     self.origin[n] = self.next[n];
                 }
-                self.next[n][0] +%= @intCast(signed(io, r + 2));
-                self.next[n][1] +%= @intCast(signed(io, r + 6));
             }
         }
+        self.latched_line = @intCast(y);
     }
 };
 
@@ -403,33 +417,40 @@ const expect = std.testing.expectEqual;
 test "PB/PD changes affect future steps, partial writes reload only one axis" {
     var b: Bus = .{};
     b.io[0] = 2;
+    b.io[1] = 12;
     b.io[0x23] = 1;
     b.io[0x27] = 0xff;
     b.io[0x37] = 2;
-    b.affine.scanline(&b.io, 0, 12);
-    b.io[0x23] = 3;
-    b.affine.scanline(&b.io, 1, 12);
+    b.affine.beginVisible(&b.io, 0);
+    try expect([2]i28{ 0, 0 }, b.affine.origin[0]);
+    // Line 1 latches the PB/PD values present at dot 0 and steps by them.
+    b.affine.beginVisible(&b.io, 1);
     try expect([2]i28{ 256, -256 }, b.affine.origin[0]);
+    try expect([2]i28{ 0, 512 }, b.affine.origin[1]);
+    b.io[0x23] = 3;
+    // A partial BG2X write reloads only X; Y keeps accumulating its step.
     b.affine.write(&b.io, 0x2b);
-    b.affine.scanline(&b.io, 2, 12);
-    try expect([2]i28{ 0, -512 }, b.affine.origin[0]);
+    b.affine.beginVisible(&b.io, 2);
+    try expect([2]i28{ 768, -512 }, b.affine.origin[0]);
     try expect([2]i28{ 0, 1024 }, b.affine.origin[1]);
-    b.affine.scanline(&b.io, 0, 12);
+    b.affine.beginVisible(&b.io, 0);
+    try expect([2]i28{ 0, 0 }, b.affine.origin[0]);
     try expect([2]i28{ 0, 0 }, b.affine.origin[1]);
 }
 
 test "mosaic repeats the latched row while internal references keep advancing" {
     var b: Bus = .{};
     b.io[0] = 3;
+    b.io[1] = 4;
     b.io[12] = 0x40;
     b.io[0x4c] = 0x10;
     b.io[0x27] = 1;
-    b.affine.scanline(&b.io, 0, 4);
+    b.affine.beginVisible(&b.io, 0);
     b.io[0x27] = 2;
-    b.affine.scanline(&b.io, 1, 4);
+    b.affine.beginVisible(&b.io, 1);
     try expect(0, b.affine.origin[0][1]);
-    b.affine.scanline(&b.io, 2, 4);
-    try expect(768, b.affine.origin[0][1]);
+    b.affine.beginVisible(&b.io, 2);
+    try expect(1024, b.affine.origin[0][1]);
 }
 
 test "text scroll selects fourth screen block, flips and uses a 4bpp bank" {
@@ -544,7 +565,8 @@ test "BG3 affine negative fractional reference clips or wraps" {
     b.vram[64 + 7] = 2;
     b.palette[4] = 9;
     b.io[0] = 2;
-    b.affine.scanline(&b.io, 0, 8);
+    b.io[1] = 12;
+    b.affine.beginVisible(&b.io, 0);
     try expect(null, sample(&b, 2, 3, 8, 0));
     b.io[15] |= 0x20;
     try expect(9, sample(&b, 2, 3, 8, 0));
