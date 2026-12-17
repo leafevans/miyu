@@ -9,7 +9,7 @@ const Cpu = @This();
 r: [16]u32 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x03007f00, 0, 0x08000000 },
 /// Current program status register: flags, interrupt masks and mode.
 cpsr: u32 = 0x1f,
-/// Saved status register per banked exception mode.
+/// Saved status register (SPSR) per banked exception mode.
 saved: [6]u32 = @splat(0),
 /// Banked SP/LR per mode, indexed by `bank()`: 0 User/System, 1 FIQ, 2 IRQ,
 /// 3 Supervisor, 4 Abort, 5 Undefined.
@@ -17,7 +17,7 @@ banks: [6][2]u32 = .{ .{ 0, 0 }, .{ 0, 0 }, .{ 0x03007fa0, 0 }, .{ 0x03007fe0, 0
 /// r8-r12 of the inactive FIQ bank; swapped with `r[8..13]` on FIQ entry/exit.
 inactive_high: [5]u32 = @splat(0),
 /// Set when an MSR clears the IRQ mask. The GBA bus consumes it to delay the
-/// next IRQ by the interrupt-enable latency instead of vectoring before the
+/// next IRQ by the interrupt-enable latency, instead of vectoring before the
 /// instruction after the CPSR write.
 irq_unmasked: bool = false,
 
@@ -353,12 +353,18 @@ fn status(s: *Cpu, op: u32, value: u32) !void {
     const saved = bit(op, 22);
     var mask: u32 = if (bit(op, 19)) 0xf0000000 else 0;
     if (bit(op, 16) and s.cpsr & 31 != 0x10) mask |= if (saved) @as(u32, 0xff) else 0xdf;
+    // The ARM7TDMI forces the upper mode bit whenever a control byte is
+    // written, even for unarchitected mode numbers (e.g. 0x03 -> 0x13).
+    const written = value | 0x10;
     if (saved) {
+        // User and System modes have no SPSR: writes are ignored, and reads
+        // mirror CPSR (handled by the MRS decoder below).
+        if (!hasSpsr(s.cpsr)) return;
         const psr = try s.spsr();
-        psr.* = (psr.* & ~mask) | (value & mask);
+        psr.* = (psr.* & ~mask) | (written & mask);
     } else {
         const before = s.cpsr;
-        const after = (before & ~mask) | (value & mask);
+        const after = (before & ~mask) | (written & mask);
         try s.switchStatus(after);
         if (before & 0x80 != 0 and after & 0x80 == 0) s.irq_unmasked = true;
     }
@@ -511,7 +517,7 @@ fn arm(s: *Cpu, bus: anytype, o: u32, pc: u32) !u8 {
     const rot: u5 = @truncate(rs * 2);
     const literal = ror(o & 255, rot);
     if (o & 0x0fbf0fff == 0x010f0000 and d != 15) {
-        s.r[d] = if (bit(o, 22)) (try s.spsr()).* else s.cpsr;
+        s.r[d] = if (bit(o, 22) and hasSpsr(s.cpsr)) (try s.spsr()).* else s.cpsr;
         return 1;
     }
     if (o & 0x0fb0fff0 == 0x0120f000 or o & 0x0fb0f000 == 0x0320f000) {
@@ -522,8 +528,8 @@ fn arm(s: *Cpu, bus: anytype, o: u32, pc: u32) !u8 {
     const test_only = k >= 8 and k <= 11;
     if (test_only and !set) return s.undef();
     // Any data-processing op with S=1 and Rd=PC restores CPSR from SPSR in a
-    // privileged mode. For TST/TEQ/CMP/CMN the comparison result is discarded
-    // and execution continues at the next instruction; the restored flags win.
+    // privileged mode. For TST/TEQ/CMP/CMN the comparison result is discarded and
+    // execution continues at the next instruction; the restored flags win.
     const restore = set and d == 15 and hasSpsr(s.cpsr);
     const saved = if (restore) (try s.spsr()).* else 0;
     if (restore) _ = try bank(saved);
@@ -759,8 +765,27 @@ test "FIQ swaps r8-r12; exception modes isolate SP, LR and SPSR" {
     }
     try s.switchStatus(0x10);
     try std.testing.expect(s.r[12] == 12 and s.r[13] == 0x03007f00);
-    // User/System have no architectural SPSR; the permissive read yields saved[0].
+    // User/System have no architectural SPSR; this low-level accessor yields
+    // saved[0], while MRS mirrors CPSR and MSR ignores SPSR writes.
     try std.testing.expectEqual(@as(u32, 0), (try s.spsr()).*);
+}
+
+test "MSR forces the upper mode bit and System SPSR accesses mirror CPSR" {
+    var s: Cpu = .{};
+    var bus: TestBus = .{};
+    s.cpsr = 0x1f;
+    s.r[2] = 0x17;
+    bus.write32(0, 0xE161F002); // msr spsr_c, r2 (System: ignored)
+    _ = try s.step(&bus);
+    try std.testing.expectEqual(@as(u32, 0x1f), s.cpsr & 0xff);
+    try std.testing.expectEqual(@as(u32, 0), s.saved[0]);
+    bus.write32(4, 0xE14F1000); // mrs r1, spsr (System: reads CPSR)
+    _ = try s.step(&bus);
+    try std.testing.expectEqual(@as(u32, 0x1f), s.r[1] & 0xff);
+    s.r[2] = 0x03;
+    bus.write32(8, 0xE121F002); // msr cpsr_c, r2 -> supervisor mode 0x13
+    _ = try s.step(&bus);
+    try std.testing.expectEqual(@as(u32, 0x13), s.cpsr & 0xff);
 }
 
 test "privileged transfers use user registers but retain the FIQ base" {
@@ -1149,13 +1174,13 @@ test "CP14 MRC reads the prefetched bus word and MCR is a no-op" {
     try std.testing.expectEqual(@as(u32, 0x08000004), u.r[14]);
 }
 
-test "user-mode SPSR access and restore are permissive, bad modes use the user bank" {
+test "user-mode SPSR reads mirror CPSR and bad modes use the user bank" {
     var s: Cpu = .{ .cpsr = 0x10 };
     var bus: TestBus = .{};
     s.saved[0] = 0x12345678;
-    bus.write32(0, 0xe14f0000); // mrs r0, spsr
+    bus.write32(0, 0xe14f0000); // mrs r0, spsr in User mode: reads CPSR
     _ = try s.step(&bus);
-    try std.testing.expectEqual(@as(u32, 0x12345678), s.r[0]);
+    try std.testing.expectEqual(@as(u32, 0x10), s.r[0]);
     // movs pc, lr in User mode is a plain PC write, not a CPSR restore.
     s.r[14] = 0x1236;
     bus.write32(4, 0xe1b0f00e);
