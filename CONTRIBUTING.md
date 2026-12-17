@@ -35,6 +35,7 @@ See [docs/architecture.md](docs/architecture.md) for the dependency map and feat
 - Run `python tools/format_c.py` to format tracked C/C++/header files (or pass explicit files); `python tools/format_c.py --check` fails with a unified diff when anything is unformatted. It finds `clang-format` on `PATH`, or use `CLANG_FORMAT=/path/to/clang-format`.
 - Keep the public ABI header `include/miyu.h`, `tests/c_abi_smoke.c` and C shims such as `src/script/lua_c.h` formatted. CI runs the check on Ubuntu with `clang-format==18.1.8`; `.editorconfig` mirrors the 4-space C/C++ indentation for editors.
 - `.clang-format-ignore` only affects directory-recursive clang-format scans; editors (Zed/clangd) and format-on-save format an explicit buffer and may not consult it. `vendor/.clang-format` sets `DisableFormat: true`, so files under `vendor/` are left untouched even from an editor; `tools/format_c.py` additionally filters them out.
+- `src/script/lua_c.h` intentionally re-exports `lauxlib.h`/`lua.h`/`lualib.h` for `build.zig` translate-c; its includes carry `// IWYU pragma: keep` so clangd's unused-include diagnostic does not remove symbols needed by the Lua host.
 - `.clangd` makes clangd/Zed find `miyu.h`: it forces C11 and adds both `-Iinclude` (workspace-root working directory) and `-I../include` (clangd's per-file generic fallback). Restart the language server after changing it.
 
 ## Zig style
