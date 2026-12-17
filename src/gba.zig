@@ -667,6 +667,10 @@ pub fn servicePending(self: *Self, cpu: anytype) !?u8 {
     if (self.irq_delay == 7 and flags == 0) {
         return if (self.halted) self.nextEvent(255) else null;
     }
+    // A VCOUNT-polling loop parked by idle detection is not a guest HALT:
+    // keep its natural poll wake schedule so an arriving IRQ is accepted at
+    // the same instruction boundary as the uninterrupted loop.
+    if (self.idle.waiting and self.idle.poll_vcount) return self.nextEvent(255);
     // Timer requests overlap two pipeline clocks; external requests and
     // HALT keep the full propagation delay.
     if (self.irq_delay != 0 and self.halted) {
@@ -689,7 +693,12 @@ pub fn servicePending(self: *Self, cpu: anytype) !?u8 {
     if (self.io[reg.ime] == 0 or cpu.cpsr & 0x80 != 0) return if (waking and self.wait_mask != null) 1 else null;
     try cpu.irq();
     self.fetch_pipe.valid = false;
-    return @as(u8, if (!waking and timer_irq) 5 else 3) + self.timing.refill(cpu.r[15], 4, false);
+    // Taking an external IRQ from running code costs a full pipeline refill
+    // (12 cycles with prefetch credit available) before the first handler
+    // instruction; a halted wake already paid part of it (8). Timer requests
+    // overlap two pipeline clocks (late 5 / wake 3).
+    const entry: u8 = if (timer_irq) (if (waking) 3 else 5) else if (waking) 8 else 12;
+    return entry + self.timing.refill(cpu.r[15], 4, false);
 }
 
 inline fn irqPending(self: *const Self) bool {
@@ -1183,6 +1192,35 @@ inline fn advance(self: *Self, cycles: u8) void {
 
 test {
     _ = @import("gba/tests.zig");
+}
+test "external IRQ entry pays a full pipeline refill from running code and 8 after HALT" {
+    const Cpu = @import("cpu/arm.zig");
+    // Running code: a keypad request is pending with the propagation delay
+    // already elapsed (IF bit 12 = 0x1000), so the boundary dispatch charges
+    // the 12-cycle external vector entry before the first handler fetch.
+    var b = try init(&.{ 0, 0, 0, 0 });
+    var cpu: Cpu = .{};
+    b.write16(0x04000200, 0x1000);
+    b.write16(0x04000208, 1);
+    b.io[0x202] = 0x10;
+    b.io[0x203] = 0x10;
+    b.irq_delay = 0;
+    try std.testing.expectEqual(@as(?u8, 12), try b.servicePending(&cpu));
+    try std.testing.expectEqual(@as(u32, 0x18), cpu.r[15]);
+    try std.testing.expectEqual(@as(u32, 0x08000004), cpu.r[14]);
+    // HALT: the seven-cycle propagation delay runs first, then the wake pays
+    // the remaining 8-cycle refill; timer requests keep their own constants.
+    var h = try init(&.{ 0, 0, 0, 0 });
+    var hcpu: Cpu = .{};
+    h.write16(0x04000200, 0x1000);
+    h.write16(0x04000208, 1);
+    h.io[0x202] = 0x10;
+    h.io[0x203] = 0x10;
+    h.halted = true;
+    try std.testing.expectEqual(@as(?u8, 7), try h.servicePending(&hcpu));
+    h.tick(7);
+    try std.testing.expectEqual(@as(?u8, 8), try h.servicePending(&hcpu));
+    try std.testing.expectEqual(@as(u32, 0x18), hcpu.r[15]);
 }
 test "idle VCOUNT parking keeps the natural poll phase and timer sample" {
     const Cpu = @import("cpu/arm.zig");
