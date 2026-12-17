@@ -4,9 +4,10 @@
 //! serial transfers shift both SB registers on the clock owner's bit edges; GBA
 //! transfers remain instruction-interleaved.
 const std = @import("std");
-const root = @import("../core.zig");
-const Core = root.Core;
-const Sio = @import("../gba/sio.zig");
+const core_module = @import("../../core.zig");
+const Core = core_module.Core;
+const Frame = core_module.Frame;
+const Sio = @import("../../gba/sio.zig");
 const Self = @This();
 const Multiplayer = @import("multiplayer.zig");
 /// Cable schedule shared with Multiplayer; Core snapshots are saved
@@ -14,8 +15,11 @@ const Multiplayer = @import("multiplayer.zig");
 pub const State = Multiplayer.State;
 
 ports: [2]*Core,
+/// Per-port elapsed clock units (GB dots or GBA T-cycles), indexed by port.
 elapsed: [2]u64 = .{ 0, 0 },
+/// Cycle count both ports have been advanced to by runCycles.
 target: u64 = 0,
+/// Shared GBA multiplayer transfer state used to drive normal-mode pins.
 transfer: Multiplayer.Transfer = .{},
 
 /// Captures the cable schedule only; save each Core separately and restore them
@@ -48,19 +52,19 @@ pub fn init(a: *Core, b: *Core) !Self {
     var self: Self = .{ .ports = .{ a, b } };
     switch (a.*) {
         .gb => {
-            const sa = &a.gb.bus.serial;
-            const sb = &b.gb.bus.serial;
-            sa.peer = &b.gb.bus;
-            sb.peer = &a.gb.bus;
+            const serial_a = &a.gb.bus.serial;
+            const serial_b = &b.gb.bus.serial;
+            serial_a.peer = &b.gb.bus;
+            serial_b.peer = &a.gb.bus;
             // Both ports already armed an internal-clock transfer before the
             // cable was attached: port zero owns the clock; port one joins as
             // the aligned slave.
-            if (sa.role == .master and sb.role == .master) {
-                sb.role = .slave;
-                sb.bits_left = sa.bits_left;
-                sb.outgoing = 0;
-                sb.next_bit = 0;
-                sb.remaining = sa.remaining;
+            if (serial_a.role == .master and serial_b.role == .master) {
+                serial_b.role = .slave;
+                serial_b.bits_left = serial_a.bits_left;
+                serial_b.outgoing = 0;
+                serial_b.next_bit = 0;
+                serial_b.remaining = serial_a.remaining;
             }
         },
         .gba => self.syncPins(),
@@ -93,49 +97,50 @@ pub fn disconnect(self: *Self) void {
     self.* = undefined;
 }
 
-fn now(self: *const Self) u64 {
+/// Clock position of the less advanced port.
+fn oldestElapsed(self: *const Self) u64 {
     return @min(self.elapsed[0], self.elapsed[1]);
 }
 
 /// Step the less advanced machine, breaking ties in port order. GB machine
 /// steps already report LCD dots, including when the CPU is in double speed.
 pub fn step(self: *Self) !void {
-    try self.advance();
-    self.target = self.now();
+    try self.advancePort();
+    self.target = self.oldestElapsed();
 }
 
-fn advance(self: *Self) !void {
-    const i: usize = @intFromBool(self.elapsed[1] < self.elapsed[0]);
-    const a = self.ports[i];
-    const b = self.ports[i ^ 1];
-    switch (a.*) {
+/// Steps the less advanced port, breaking ties in port order.
+fn advancePort(self: *Self) !void {
+    const port_index: usize = @intFromBool(self.elapsed[1] < self.elapsed[0]);
+    const port = self.ports[port_index];
+    const peer = self.ports[port_index ^ 1];
+    switch (port.*) {
         .gb => {
             // Serial ports own the cable peer; the clock owner shifts both SB
             // registers on each bit edge within its own bus tick.
-            const dots = try a.step();
-            self.elapsed[i] += dots;
+            self.elapsed[port_index] += try port.step();
         },
         .gba => {
             self.syncPins();
-            const s = &a.gba.bus.sio;
-            const p = &b.gba.bus.sio;
-            const remaining = s.remaining;
-            const data = s.data;
-            const byte = s.send[0];
-            const cycles = try a.step();
-            self.elapsed[i] += cycles;
-            if (remaining != 0 and remaining <= cycles and s.remaining == 0 and
-                s.control & 0x81 == 1 and p.control & 0x81 == 0x80 and
-                normal(s) and sameMode(s, p))
+            const sio = &port.gba.bus.sio;
+            const peer_sio = &peer.gba.bus.sio;
+            const remaining = sio.remaining;
+            const data = sio.data;
+            const byte = sio.send[0];
+            const cycles = try port.step();
+            self.elapsed[port_index] += cycles;
+            if (remaining != 0 and remaining <= cycles and sio.remaining == 0 and
+                sio.control & 0x81 == 1 and peer_sio.control & 0x81 == 0x80 and
+                normalMode(sio) and sameMode(sio, peer_sio))
             {
-                if (s.config & 0x10 != 0) {
-                    s.data = p.data;
-                    p.data = data;
+                if (sio.config & 0x10 != 0) {
+                    sio.data = peer_sio.data;
+                    peer_sio.data = data;
                 } else {
-                    s.send[0] = p.send[0];
-                    p.send[0] = byte;
+                    sio.send[0] = peer_sio.send[0];
+                    peer_sio.send[0] = byte;
                 }
-                finish(b);
+                finishTransfer(peer);
             }
             self.syncPins();
         },
@@ -146,40 +151,41 @@ fn advance(self: *Self) !void {
 /// drift when a host divides a frame into small execution budgets.
 pub fn runCycles(self: *Self, cycles: u64) !void {
     self.target += cycles;
-    while (self.now() < self.target) try self.advance();
+    while (self.oldestElapsed() < self.target) try self.advancePort();
 }
 
 /// Runs both machines to the next frame boundary and returns their frames in
 /// port order. A frame is 70224 GB dots or 280896 GBA cycles; the pixels are
 /// borrowed until either core steps again.
-pub fn runFrame(self: *Self) ![2]root.Frame {
+pub fn runFrame(self: *Self) ![2]Frame {
     const period: u64 = if (self.ports[0].* == .gb) 70224 else 280896;
     try self.runCycles(period - self.target % period);
     return .{ self.ports[0].frame(), self.ports[1].frame() };
 }
 
-fn normal(s: *const Sio) bool {
-    return s.rcnt & 0x80 == 0 and s.config & 0x20 == 0;
+fn normalMode(sio: *const Sio) bool {
+    return sio.rcnt & 0x80 == 0 and sio.config & 0x20 == 0;
 }
 
-fn sameMode(a: *const Sio, b: *const Sio) bool {
-    return b.rcnt & 0x80 == 0 and (a.config ^ b.config) & 0x30 == 0;
+fn sameMode(a: *const Sio, peer: *const Sio) bool {
+    return peer.rcnt & 0x80 == 0 and (a.config ^ peer.config) & 0x30 == 0;
 }
 
-fn finish(port: *Core) void {
+/// Clears the transfer-busy bit and raises the SIO IRQ when enabled.
+fn finishTransfer(port: *Core) void {
     const bus = &port.gba.bus;
     bus.sio.control &= 0x7f;
     if (bus.sio.config & 0x40 != 0) bus.io[0x202] |= 0x80;
 }
 
 fn syncPins(self: *Self) void {
-    const a = &self.ports[0].gba.bus.sio;
-    const b = &self.ports[1].gba.bus.sio;
+    const first = &self.ports[0].gba.bus.sio;
+    const second = &self.ports[1].gba.bus.sio;
     self.transfer.sync(&self.ports, &self.elapsed);
-    for ([_]*Sio{ a, b }, [_]*Sio{ b, a }) |s, peer| {
-        if (normal(s)) {
-            s.linked = sameMode(s, peer);
-            s.control = (s.control & 0x8b) | ((peer.control & 8) >> 1);
+    for ([_]*Sio{ first, second }, [_]*Sio{ second, first }) |sio, peer| {
+        if (normalMode(sio)) {
+            sio.linked = sameMode(sio, peer);
+            sio.control = (sio.control & 0x8b) | ((peer.control & 8) >> 1);
         }
     }
 }
@@ -473,7 +479,7 @@ test "local cable: GBA multiplayer busy, player IDs, receive slots and IRQ" {
     try link.runCycles(5700);
     const saved = link.saveState();
     try link.loadState(saved);
-    try expect(5755, saved.transfer.end.?);
+    try expect(5755, saved.transfer.deadline.?);
     y.write16(0x0400012a, 0xabcd);
     try expect(0xffff, x.read16(0x04000120));
     try expect(0x80, y.read8(0x04000128) & 0x80);

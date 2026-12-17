@@ -46,6 +46,7 @@ pub fn resolve(self: *const Self, frame: u64, keys: u16) u16 {
 /// directly, without applying bindings twice; only keys are stored, so replay
 /// needs the same starting state. It borrows the allocator and owns the list.
 pub const Movie = struct {
+    /// A resolved mask that became active at `frame` and holds until the next change.
     const Change = struct { frame: u64, keys: u16 };
 
     /// Borrowed for the life of the movie; must outlive it.
@@ -69,20 +70,23 @@ pub const Movie = struct {
     /// Records one frame's mask, replacing the entire future branch when `frame`
     /// is earlier. A repeated mask is a no-op; `error.OutOfMemory` leaves the timeline intact.
     pub fn record(self: *Movie, frame: u64, keys: u16) !void {
-        const end = if (self.last_frame != null and frame <= self.last_frame.?) self.before(frame) else self.changes.items.len;
-        const previous = if (end == 0) 0 else self.changes.items[end - 1].keys;
-        if (keys != previous) try self.changes.ensureTotalCapacity(self.allocator, end + 1);
-        self.changes.shrinkRetainingCapacity(end);
-        if (keys != previous) self.changes.appendAssumeCapacity(.{ .frame = frame, .keys = keys });
+        const kept = if (self.last_frame != null and frame <= self.last_frame.?) self.countBefore(frame) else self.changes.items.len;
+        const previous = if (kept == 0) 0 else self.changes.items[kept - 1].keys;
+        const masks_changed = keys != previous;
+        // Reserve before shrinking or appending so a failed branch keeps the timeline.
+        if (masks_changed) try self.changes.ensureTotalCapacity(self.allocator, kept + 1);
+        self.changes.shrinkRetainingCapacity(kept);
+        if (masks_changed) self.changes.appendAssumeCapacity(.{ .frame = frame, .keys = keys });
         self.last_frame = frame;
     }
 
-    fn before(self: *const Movie, frame: u64) usize {
-        return if (frame == 0) 0 else self.upperBound(frame - 1);
+    /// Number of changes strictly before `frame`.
+    fn countBefore(self: *const Movie, frame: u64) usize {
+        return if (frame == 0) 0 else self.firstChangeAfter(frame - 1);
     }
 
     /// Index of the first change strictly after frame.
-    fn upperBound(self: *const Movie, frame: u64) usize {
+    fn firstChangeAfter(self: *const Movie, frame: u64) usize {
         var lo: usize = 0;
         var hi = self.changes.items.len;
         while (lo < hi) {
@@ -96,8 +100,8 @@ pub const Movie = struct {
     /// frames before the first change and after the recording are all keys up.
     pub fn keysAt(self: *const Movie, frame: u64) u16 {
         if (frame > (self.last_frame orelse return 0)) return 0;
-        const end = self.upperBound(frame);
-        return if (end == 0) 0 else self.changes.items[end - 1].keys;
+        const after = self.firstChangeAfter(frame);
+        return if (after == 0) 0 else self.changes.items[after - 1].keys;
     }
 
     /// Drops every change at or after `frame`. A frame past the recording is a
@@ -105,7 +109,7 @@ pub const Movie = struct {
     pub fn truncateFrom(self: *Movie, frame: u64) void {
         if (frame > (self.last_frame orelse return)) return;
         self.last_frame = if (frame == 0) null else frame - 1;
-        self.changes.shrinkRetainingCapacity(self.before(frame));
+        self.changes.shrinkRetainingCapacity(self.countBefore(frame));
     }
 
     // Movies serialize little-endian as MYM1: magic, u64 change count, then for

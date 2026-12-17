@@ -8,38 +8,39 @@ const std = @import("std");
 pub const Key = [4]u32;
 
 /// Default GBA GameShark key; a DEADFACE master code reseeds the caller's copy.
-pub const gsa: Key = .{ 0x09f4fbbd, 0x9681884a, 0x352027e9, 0xf3dee5a7 };
+pub const gameshark_key: Key = .{ 0x09f4fbbd, 0x9681884a, 0x352027e9, 0xf3dee5a7 };
 
 /// Default GBA Action Replay key; a DEADFACE master code reseeds the caller's copy.
-pub const par: Key = .{ 0x7aa9648f, 0x7fae6994, 0xc0efaad5, 0x42712c57 };
+pub const action_replay_key: Key = .{ 0x7aa9648f, 0x7fae6994, 0xc0efaad5, 0x42712c57 };
 
-/// Decrypts `a`/`b` in place with the 32-round TEA schedule run backwards. Caller
-/// supplies the encrypted address/value words; `k` is unchanged.
-pub fn tea(a: *u32, b: *u32, k: Key) void {
+/// Decrypts the encrypted address/value words `a`/`b` in place with the
+/// 32-round TEA schedule run backwards. `key` is unchanged.
+pub fn decryptTEA(a: *u32, b: *u32, key: Key) void {
     var sum: u32 = 0xc6ef3720;
     for (0..32) |_| {
-        b.* -%= ((a.* << 4) +% k[2]) ^ (a.* +% sum) ^ ((a.* >> 5) +% k[3]);
-        a.* -%= ((b.* << 4) +% k[0]) ^ (b.* +% sum) ^ ((b.* >> 5) +% k[1]);
+        b.* -%= ((a.* << 4) +% key[2]) ^ (a.* +% sum) ^ ((a.* >> 5) +% key[3]);
+        a.* -%= ((b.* << 4) +% key[0]) ^ (b.* +% sum) ^ ((b.* >> 5) +% key[1]);
         sum -%= 0x9e3779b9;
     }
 }
 
 /// Derives a key from a 16-bit master-code seed, using the GameShark table pair
-/// when `is_par` is false and the Action Replay pair otherwise. Each output word
-/// is built from four table bytes selected by the seed.
-pub fn reseed(is_par: bool, seed: u16) Key {
-    const i: usize = if (is_par) 2 else 0;
+/// when `action_replay` is false and the Action Replay pair otherwise. Each
+/// output word is built from four table bytes selected by the seed.
+pub fn reseedKey(action_replay: bool, seed: u16) Key {
+    const table: usize = if (action_replay) 2 else 0;
     var k: Key = @splat(0);
     for (&k, 0..) |*word, y| {
         for (0..4) |x| {
-            const byte = tables[i][(x + (seed >> 8)) & 255] +% tables[i + 1][(y + seed) & 255];
+            const byte = reseed_tables[table][(x + (seed >> 8)) & 255] +% reseed_tables[table + 1][(y + seed) & 255];
             word.* = (word.* << 8) | byte;
         }
     }
     return k;
 }
 
-fn roll(state: *u32) u32 {
+/// Advances the 32-bit LCG three times and returns the 45 high bits it yields.
+fn rollRng(state: *u32) u32 {
     // Three LCG steps per call; each adds 15 high bits, earliest step most significant.
     var result: u32 = 0;
     for (0..3) |_| {
@@ -49,63 +50,69 @@ fn roll(state: *u32) u32 {
     return result;
 }
 
-fn mask(initial: u32, rounds: u32) u48 {
-    var state = initial;
-    for (0..rounds) |_| state = roll(&state);
-    const high: u48 = roll(&state);
-    return high << 16 | (roll(&state) & 0xffff);
+/// Mixes `rounds` 48-bit RNG outputs from `seed` into a CodeBreaker XOR mask.
+fn rngMask(seed: u32, rounds: u32) u48 {
+    var state = seed;
+    for (0..rounds) |_| state = rollRng(&state);
+    const high: u48 = rollRng(&state);
+    return high << 16 | (rollRng(&state) & 0xffff);
 }
 
 /// CodeBreaker cipher state from a type-9 master code: a 48-bit bit permutation
 /// and two XOR masks around a byte-wise diffusion step.
-pub const Breaker = struct {
+pub const CodeBreakerCipher = struct {
     /// 48-bit block permutation, built from 80 PRNG-driven swaps.
-    swaps: [48]u6,
+    bit_swaps: [48]u6,
     /// XOR mask applied before the byte-wise diffusion.
-    before: u48,
+    xor_before: u48,
     /// XOR mask applied after the byte-wise diffusion.
-    after: u48,
+    xor_after: u48,
     /// Low 16 bits of the master address word, mixed into alternate data bytes.
-    master: u16,
+    master_low: u16,
 
     /// Derives the permutation and masks from a type-9 master code's two words.
     /// The low byte of `b` seeds the shuffle; the remaining bits pick the mask
     /// seeds and their round counts.
-    pub fn init(a: u32, b: u32) Breaker {
+    pub fn init(a: u32, b: u32) CodeBreakerCipher {
         var state = (b & 255) ^ 0x1111;
-        var swaps: [48]u6 = undefined;
-        for (&swaps, 0..) |*slot, i| slot.* = @intCast(i);
+        var bit_swaps: [48]u6 = undefined;
+        for (&bit_swaps, 0..) |*slot, i| slot.* = @intCast(i);
         for (0..80) |_| {
-            const x = roll(&state) % 48;
-            const y = roll(&state) % 48;
-            std.mem.swap(u6, &swaps[x], &swaps[y]);
+            const x = rollRng(&state) % 48;
+            const y = rollRng(&state) % 48;
+            std.mem.swap(u6, &bit_swaps[x], &bit_swaps[y]);
         }
-        return .{ .swaps = swaps, .before = mask((b >> 8) ^ 0xf254, b >> 8), .after = mask(0x4efad1c3, (a >> 24) & 15), .master = @truncate(a) };
+        return .{
+            .bit_swaps = bit_swaps,
+            .xor_before = rngMask((b >> 8) ^ 0xf254, b >> 8),
+            .xor_after = rngMask(0x4efad1c3, (a >> 24) & 15),
+            .master_low = @truncate(a),
+        };
     }
 
     /// Decrypts one CodeBreaker address/value pair in place for this seed. Caller
     /// supplies the words (overwritten); `self` is unchanged.
-    pub fn decrypt(self: *const Breaker, a: *u32, b: *u32) void {
+    pub fn decrypt(self: *const CodeBreakerCipher, a: *u32, b: *u32) void {
         // Bit indices start at the low bit of the first wire byte. The block is
         // byte-swapped into a u48 so index 0 addresses that bit directly.
         var bits = @byteSwap(@as(u48, a.*) << 16 | b.*);
         for (0..48) |index| {
             const i: u6 = @intCast(47 - index);
-            const j = self.swaps[i];
+            const j = self.bit_swaps[i];
             const flip = ((bits >> i) ^ (bits >> j)) & 1;
             bits ^= (flip << i) | (flip << j);
         }
-        var data = @byteSwap(bits) ^ self.before;
-        data ^= (data << 8) ^ (@as(u48, self.master >> 8) * 0x010101010101);
-        data ^= (data >> 8) ^ (@as(u48, self.master & 255) * 0x010101010101);
-        data ^= self.after;
+        var data = @byteSwap(bits) ^ self.xor_before;
+        data ^= (data << 8) ^ (@as(u48, self.master_low >> 8) * 0x010101010101);
+        data ^= (data >> 8) ^ (@as(u48, self.master_low & 255) * 0x010101010101);
+        data ^= self.xor_after;
         a.* = @truncate(data >> 16);
         b.* = @truncate(data & 0xffff);
     }
 };
 
 // Two byte tables per device: 0-1 seed the GameShark key, 2-3 the Action Replay key.
-const tables = [4][256]u8{
+const reseed_tables = [4][256]u8{
     .{
         0x31, 0x1c, 0x23, 0xe5, 0x89, 0x8e, 0xa1, 0x37, 0x74, 0x6d, 0x67, 0xfc, 0x1f, 0xc0, 0xb1, 0x94,
         0x3b, 0x05, 0x56, 0x86, 0x00, 0x24, 0xf0, 0x17, 0x72, 0xa2, 0x3d, 0x1b, 0xe3, 0x17, 0xc5, 0x0b,

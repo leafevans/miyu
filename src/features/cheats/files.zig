@@ -11,17 +11,21 @@
 //! with `error.MultipleHooks`.
 const std = @import("std");
 const cheats = @import("cheats.zig");
-const crypto = @import("cheat_crypto.zig");
-const Core = @import("../core.zig").Core;
+const crypto = @import("crypto.zig");
+const Core = @import("../../core.zig").Core;
 
+/// Decoded cheat set type, re-exported for callers that only import files.
 pub const Cheats = cheats;
+/// Cheat line syntax accepted in `.cheats` and libretro files.
 pub const Format = cheats.Format;
 
 /// Maximum named sets accepted from one file (the libretro `.cht` cap).
 pub const max_sets = 1000;
 
+/// File grammar selected by `detectKind`.
 pub const Kind = enum { text, libretro, ezflash };
 
+/// One named, independently toggleable cheat set.
 pub const Set = struct {
     /// Owned when non-empty; unnamed sets use a static empty slice.
     name: []const u8 = "",
@@ -47,10 +51,12 @@ pub const Library = struct {
     kind: Kind = .text,
     sets: []Set = &.{},
 
+    /// Creates an empty library borrowing `allocator`; `deinit` releases it.
     pub fn init(allocator: std.mem.Allocator) Library {
         return .{ .allocator = allocator };
     }
 
+    /// Frees every set name and the set array; the library becomes empty.
     pub fn deinit(self: *Library) void {
         for (self.sets) |*set| self.allocator.free(set.name);
         self.allocator.free(self.sets);
@@ -65,18 +71,20 @@ pub const Library = struct {
         return self.info();
     }
 
+    /// Returns set and operation counts across enabled and disabled sets.
     pub fn info(self: *const Library) Info {
         var out: Info = .{ .kind = self.kind, .sets = self.sets.len };
         for (self.sets) |*set| {
-            out.total_codes += set.cheats.len;
+            out.total_codes += set.cheats.count;
             if (set.enabled) {
                 out.enabled_sets += 1;
-                out.codes += set.cheats.len;
+                out.codes += set.cheats.count;
             }
         }
         return out;
     }
 
+    /// Index of the first set named `name`, or null when absent.
     pub fn find(self: *const Library, name: []const u8) ?usize {
         for (self.sets, 0..) |*set, i| {
             if (std.mem.eql(u8, set.name, name)) return i;
@@ -84,6 +92,7 @@ pub const Library = struct {
         return null;
     }
 
+    /// Toggles one set by index; returns `error.IndexOutOfBounds` past the end.
     pub fn setEnabled(self: *Library, index: usize, enabled: bool) !void {
         if (index >= self.sets.len) return error.IndexOutOfBounds;
         self.sets[index].enabled = enabled;
@@ -101,6 +110,7 @@ pub const Library = struct {
         return matched;
     }
 
+    /// Enables or disables every set at once.
     pub fn enableAll(self: *Library, enabled: bool) void {
         for (self.sets) |*set| set.enabled = enabled;
     }
@@ -138,11 +148,11 @@ pub fn parse(allocator: std.mem.Allocator, text: []const u8) !Library {
     const body = if (std.mem.startsWith(u8, text, "\xef\xbb\xbf")) text[3..] else text;
     lib.kind = detectKind(body);
     var list: std.ArrayList(Set) = .empty;
-    errdefer cleanupSets(allocator, &list);
+    errdefer freeSetList(allocator, &list);
     switch (lib.kind) {
-        .text => try parseText(allocator, &list, body),
-        .libretro => try parseLibretro(allocator, &list, body),
-        .ezflash => try parseEzFlash(allocator, &list, body),
+        .text => try parseTextFile(allocator, &list, body),
+        .libretro => try parseLibretroFile(allocator, &list, body),
+        .ezflash => try parseEzFlashFile(allocator, &list, body),
     }
     lib.sets = try list.toOwnedSlice(allocator);
     return lib;
@@ -163,7 +173,7 @@ pub fn loadIntoAlloc(allocator: std.mem.Allocator, out: *Cheats, text: []const u
     return lib.info();
 }
 
-fn cleanupSets(allocator: std.mem.Allocator, list: *std.ArrayList(Set)) void {
+fn freeSetList(allocator: std.mem.Allocator, list: *std.ArrayList(Set)) void {
     for (list.items) |*set| allocator.free(set.name);
     list.deinit(allocator);
 }
@@ -181,15 +191,16 @@ fn detectKind(text: []const u8) Kind {
     return .text;
 }
 
-fn copyState(dst: *Cheats, src: *const Cheats) void {
-    dst.gb = src.gb;
-    dst.gsa = src.gsa;
-    dst.par = src.par;
-    dst.breaker = src.breaker;
-    dst.auto_format = src.auto_format;
+/// Copies the GB flag, cipher keys, CodeBreaker state and auto-detected format.
+fn copyCipherState(destination: *Cheats, source: *const Cheats) void {
+    destination.gb = source.gb;
+    destination.gameshark_key = source.gameshark_key;
+    destination.action_replay_key = source.action_replay_key;
+    destination.codebreaker_cipher = source.codebreaker_cipher;
+    destination.auto_format = source.auto_format;
 }
 
-fn newSet(
+fn addNamedSet(
     allocator: std.mem.Allocator,
     list: *std.ArrayList(Set),
     name: []const u8,
@@ -199,12 +210,12 @@ fn newSet(
 ) !*Set {
     if (list.items.len >= max_sets) return error.TooManySets;
     var set: Set = .{ .enabled = enabled };
-    if (inherited) |src| copyState(&set.cheats, src);
+    if (inherited) |source| copyCipherState(&set.cheats, source);
     if (explicit) |format| {
         set.cheats.auto_format = format;
         switch (format) {
-            .gameshark, .gameshark_raw => set.cheats.gsa = crypto.gsa,
-            .action_replay, .action_replay_raw => set.cheats.par = crypto.par,
+            .gameshark, .gameshark_raw => set.cheats.gameshark_key = crypto.gameshark_key,
+            .action_replay, .action_replay_raw => set.cheats.action_replay_key = crypto.action_replay_key,
             else => {},
         }
     }
@@ -214,7 +225,9 @@ fn newSet(
     return &list.items[list.items.len - 1];
 }
 
-fn parseHookRange(raw: []const u8) !struct { start: u32, end: ?u32 } {
+const HookSpec = struct { start: u32, end: ?u32 };
+
+fn parseHookRange(raw: []const u8) !HookSpec {
     if (std.mem.indexOfScalar(u8, raw, '-')) |dash| {
         const start = std.fmt.parseInt(u32, std.mem.trim(u8, raw[0..dash], " \t"), 16) catch return error.InvalidConfigValue;
         const end = std.fmt.parseInt(u32, std.mem.trim(u8, raw[dash + 1 ..], " \t"), 16) catch return error.InvalidConfigValue;
@@ -224,62 +237,56 @@ fn parseHookRange(raw: []const u8) !struct { start: u32, end: ?u32 } {
     return .{ .start = std.fmt.parseInt(u32, raw, 16) catch return error.InvalidConfigValue, .end = null };
 }
 
-fn parseText(allocator: std.mem.Allocator, list: *std.ArrayList(Set), text: []const u8) !void {
+fn parseTextFile(allocator: std.mem.Allocator, list: *std.ArrayList(Set), text: []const u8) !void {
     var tokens = std.mem.tokenizeAny(u8, text, "\r\n");
-    var override: ?Format = null;
-    var pending_hook: ?u32 = null;
-    var pending_hook_end: ?u32 = null;
-    var next_disabled = false;
-    var current: ?*Set = null;
+    var format_override: ?Format = null;
+    var pending_hook: ?HookSpec = null;
+    var disable_next_set = false;
+    var current_set: ?*Set = null;
     while (tokens.next()) |raw| {
         const line = std.mem.trim(u8, raw, " \t");
         if (line.len == 0) continue;
         if (line[0] == '#') {
             const name = std.mem.trim(u8, line[1..], " \t");
-            const inherited: ?*const Cheats = if (current) |c| &c.cheats else null;
-            current = try newSet(allocator, list, name, !next_disabled, inherited, override);
-            if (pending_hook) |start| try current.?.cheats.setHookRange(start, pending_hook_end);
+            const inherited: ?*const Cheats = if (current_set) |c| &c.cheats else null;
+            current_set = try addNamedSet(allocator, list, name, !disable_next_set, inherited, format_override);
+            if (pending_hook) |hook| try current_set.?.cheats.setHookRange(hook.start, hook.end);
             pending_hook = null;
-            pending_hook_end = null;
-            next_disabled = false;
+            disable_next_set = false;
             continue;
         }
         if (line[0] == '!') {
             const directive = std.mem.trim(u8, line[1..], " \t");
             if (std.ascii.eqlIgnoreCase(directive, "disabled")) {
-                next_disabled = true;
+                disable_next_set = true;
             } else if (std.mem.startsWith(u8, directive, "hook ")) {
                 const raw_pc = std.mem.trim(u8, directive[5..], " \t");
-                const range = try parseHookRange(raw_pc);
-                if (current) |c| {
-                    try c.cheats.setHookRange(range.start, range.end);
-                } else {
-                    pending_hook = range.start;
-                    pending_hook_end = range.end;
-                }
+                const hook = try parseHookRange(raw_pc);
+                if (current_set) |set| {
+                    try set.cheats.setHookRange(hook.start, hook.end);
+                } else pending_hook = hook;
             } else if (std.ascii.eqlIgnoreCase(directive, "reset")) {
-                override = null;
+                format_override = null;
             } else if (std.ascii.eqlIgnoreCase(directive, "GSAv1")) {
-                override = .gameshark;
+                format_override = .gameshark;
             } else if (std.ascii.eqlIgnoreCase(directive, "GSAv1 raw")) {
-                override = .gameshark_raw;
+                format_override = .gameshark_raw;
             } else if (std.ascii.eqlIgnoreCase(directive, "PARv3")) {
-                override = .action_replay;
+                format_override = .action_replay;
             } else if (std.ascii.eqlIgnoreCase(directive, "PARv3 raw")) {
-                override = .action_replay_raw;
+                format_override = .action_replay_raw;
             } else {
                 return error.UnsupportedDirective;
             }
             continue;
         }
-        if (current == null) {
-            current = try newSet(allocator, list, "", !next_disabled, null, override);
-            next_disabled = false;
-            if (pending_hook) |start| try current.?.cheats.setHookRange(start, pending_hook_end);
+        if (current_set == null) {
+            current_set = try addNamedSet(allocator, list, "", !disable_next_set, null, format_override);
+            disable_next_set = false;
+            if (pending_hook) |hook| try current_set.?.cheats.setHookRange(hook.start, hook.end);
             pending_hook = null;
-            pending_hook_end = null;
         }
-        try current.?.cheats.addAuto(line);
+        try current_set.?.cheats.addAuto(line);
     }
     for (list.items) |*set| {
         if (!set.cheats.complete()) return error.IncompleteCode;
@@ -290,27 +297,27 @@ fn parseText(allocator: std.mem.Allocator, list: *std.ArrayList(Set), text: []co
 /// `cheatN_code` (+-joined) and `cheatN_enable` configure them. Code lines are
 /// added as they appear and cipher state is copied to all later sets. Missing
 /// enables default to true.
-fn parseLibretro(allocator: std.mem.Allocator, list: *std.ArrayList(Set), text: []const u8) !void {
+fn parseLibretroFile(allocator: std.mem.Allocator, list: *std.ArrayList(Set), text: []const u8) !void {
     var tokens = std.mem.tokenizeAny(u8, text, "\r\n");
-    var header = false;
+    var have_header = false;
     while (tokens.next()) |raw| {
         const line = std.mem.trim(u8, raw, " \t");
         if (line.len == 0) continue;
         if (std.mem.startsWith(u8, line, "cheats")) {
             if (line.len > 6 and line[6] != ' ' and line[6] != '\t' and line[6] != '=') return error.MalformedLibretro;
-            if (header) return error.MalformedLibretro;
+            if (have_header) return error.MalformedLibretro;
             const eq = std.mem.indexOfScalar(u8, line, '=') orelse return error.MalformedLibretro;
             if (std.mem.trim(u8, line[6..eq], " \t").len != 0) return error.MalformedLibretro;
             const count_text = std.mem.trim(u8, line[eq + 1 ..], " \t");
             if (count_text.len == 0) return error.MalformedLibretro;
-            const n = std.fmt.parseInt(usize, count_text, 10) catch return error.MalformedLibretro;
-            if (n > max_sets) return error.TooManySets;
-            for (0..n) |_| _ = try newSet(allocator, list, "", true, null, null);
-            header = true;
+            const set_count = std.fmt.parseInt(usize, count_text, 10) catch return error.MalformedLibretro;
+            if (set_count > max_sets) return error.TooManySets;
+            for (0..set_count) |_| _ = try addNamedSet(allocator, list, "", true, null, null);
+            have_header = true;
             continue;
         }
         if (!std.mem.startsWith(u8, line, "cheat") or line.len < 7) return error.MalformedLibretro;
-        if (!header) return error.MissingLibretroHeader;
+        if (!have_header) return error.MissingLibretroHeader;
         const sub = line[5..];
         const open = std.mem.indexOfScalar(u8, sub, '_') orelse return error.MalformedLibretro;
         if (open == 0) return error.MalformedLibretro;
@@ -322,14 +329,14 @@ fn parseLibretro(allocator: std.mem.Allocator, list: *std.ArrayList(Set), text: 
         const value = std.mem.trim(u8, rest[eq + 1 ..], " \t");
         const set = &list.items[index];
         if (std.mem.eql(u8, key, "desc")) {
-            const desc = try decodeQuoted(allocator, value);
+            const description = try decodeQuoted(allocator, value);
             if (set.name.len != 0) allocator.free(set.name);
-            set.name = desc;
+            set.name = description;
         } else if (std.mem.eql(u8, key, "enable")) {
             set.enabled = try parseBool(value);
         } else if (std.mem.eql(u8, key, "hook")) {
-            const range = try parseHookRange(value);
-            try set.cheats.setHookRange(range.start, range.end);
+            const hook = try parseHookRange(value);
+            try set.cheats.setHookRange(hook.start, hook.end);
         } else if (std.mem.eql(u8, key, "code")) {
             const code = try decodeQuoted(allocator, value);
             defer if (code.len != 0) allocator.free(code);
@@ -339,17 +346,20 @@ fn parseLibretro(allocator: std.mem.Allocator, list: *std.ArrayList(Set), text: 
                 if (code_line.len == 0) return error.InvalidCode;
                 try set.cheats.addAuto(code_line);
             }
-            for (list.items[index + 1 ..]) |*later| copyState(&later.cheats, &set.cheats);
+            for (list.items[index + 1 ..]) |*later| copyCipherState(&later.cheats, &set.cheats);
         } else {
             return error.UnsupportedLibretroKey;
         }
     }
-    if (!header) return error.MissingLibretroHeader;
+    if (!have_header) return error.MissingLibretroHeader;
     for (list.items) |*set| {
         if (!set.cheats.complete()) return error.IncompleteCode;
     }
 }
 
+/// Decodes a libretro value: either a single- or double-quoted string with
+/// backslash escapes or an unquoted token. Returns an owned slice (or a static
+/// empty slice for an empty quoted string).
 fn decodeQuoted(allocator: std.mem.Allocator, raw: []const u8) ![]const u8 {
     const s = std.mem.trim(u8, raw, " \t");
     if (s.len == 0) return error.MalformedLibretro;
@@ -397,7 +407,9 @@ fn parseBool(raw: []const u8) !bool {
     return error.MalformedLibretro;
 }
 
-const gbk_table = @embedFile("gbk_table.bin");
+// Two little-endian code points per GBK/CP936 double-byte code, indexed by lead
+// byte 0x81..0xFE and trail byte 0x40..0xFE (0x7F excluded).
+const gbk_codepage = @embedFile("gbk_table.bin");
 
 /// Converts an EZ Flash CHT name from GBK/CP936 to UTF-8. Invalid or
 /// truncated double-byte sequences become U+FFFD. ASCII passes unchanged.
@@ -406,28 +418,28 @@ fn gbkToUtf8(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
     errdefer out.deinit(allocator);
     var i: usize = 0;
     while (i < input.len) {
-        const c = input[i];
-        if (c < 0x80) {
-            try out.append(allocator, c);
+        const lead = input[i];
+        if (lead < 0x80) {
+            try out.append(allocator, lead);
             i += 1;
             continue;
         }
-        var cp: u16 = 0;
-        if (c >= 0x81 and c <= 0xfe and i + 1 < input.len) {
+        var code_point: u16 = 0;
+        if (lead >= 0x81 and lead <= 0xfe and i + 1 < input.len) {
             const trail = input[i + 1];
             if (trail >= 0x40 and trail <= 0xfe and trail != 0x7f) {
                 const col: usize = trail - (if (trail < 0x7f) @as(u8, 0x40) else 0x41);
-                const idx = ((@as(usize, c - 0x81) * 190) + col) * 2;
-                cp = std.mem.readInt(u16, gbk_table[idx..][0..2], .little);
-                if (cp != 0) {
+                const idx = ((@as(usize, lead - 0x81) * 190) + col) * 2;
+                code_point = std.mem.readInt(u16, gbk_codepage[idx..][0..2], .little);
+                if (code_point != 0) {
                     i += 2;
-                    if (cp < 0x800) {
-                        try out.append(allocator, 0xc0 | @as(u8, @intCast(cp >> 6)));
-                        try out.append(allocator, 0x80 | @as(u8, @intCast(cp & 0x3f)));
+                    if (code_point < 0x800) {
+                        try out.append(allocator, 0xc0 | @as(u8, @intCast(code_point >> 6)));
+                        try out.append(allocator, 0x80 | @as(u8, @intCast(code_point & 0x3f)));
                     } else {
-                        try out.append(allocator, 0xe0 | @as(u8, @intCast(cp >> 12)));
-                        try out.append(allocator, 0x80 | @as(u8, @intCast((cp >> 6) & 0x3f)));
-                        try out.append(allocator, 0x80 | @as(u8, @intCast(cp & 0x3f)));
+                        try out.append(allocator, 0xe0 | @as(u8, @intCast(code_point >> 12)));
+                        try out.append(allocator, 0x80 | @as(u8, @intCast((code_point >> 6) & 0x3f)));
+                        try out.append(allocator, 0x80 | @as(u8, @intCast(code_point & 0x3f)));
                     }
                     continue;
                 }
@@ -442,7 +454,7 @@ fn gbkToUtf8(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
 /// EZ Flash CHT: `[name]` sections, then `ON=addr,byte,...;...` or `OFF=...`.
 /// Addresses < 0x40000 map to EWRAM, others to IWRAM. `ON` starts enabled;
 /// other prefixes become `section: prefix`, starting disabled. `[GameInfo]` ends the list.
-fn parseEzFlash(allocator: std.mem.Allocator, list: *std.ArrayList(Set), text: []const u8) !void {
+fn parseEzFlashFile(allocator: std.mem.Allocator, list: *std.ArrayList(Set), text: []const u8) !void {
     var tokens = std.mem.tokenizeAny(u8, text, "\r\n");
     var section_buf: std.ArrayList(u8) = .empty;
     defer section_buf.deinit(allocator);
@@ -464,49 +476,47 @@ fn parseEzFlash(allocator: std.mem.Allocator, list: *std.ArrayList(Set), text: [
         const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
         const prefix = std.mem.trim(u8, line[0..eq], " \t");
         const is_on = std.mem.eql(u8, prefix, "ON");
-        var temp_name: ?[]u8 = null;
+        var owned_name: ?[]u8 = null;
         const set_name: []const u8 = if (is_on)
             section
         else if (section.len == 0)
             prefix
         else blk: {
-            temp_name = try std.fmt.allocPrint(allocator, "{s}: {s}", .{ section, prefix });
-            break :blk temp_name.?;
+            owned_name = try std.fmt.allocPrint(allocator, "{s}: {s}", .{ section, prefix });
+            break :blk owned_name.?;
         };
-        defer if (temp_name) |n| allocator.free(n);
+        defer if (owned_name) |name| allocator.free(name);
         const inherited: ?*const Cheats = if (list.items.len != 0) &list.items[list.items.len - 1].cheats else null;
-        const set = try newSet(allocator, list, set_name, is_on, inherited, null);
-        var gameptr: u32 = 0;
-        var hexval: u32 = 0;
+        const set = try addNamedSet(allocator, list, set_name, is_on, inherited, null);
+        var write_address: ?u32 = null;
+        var accumulator: u32 = 0;
         for (line[eq + 1 ..]) |c| {
             switch (c) {
                 ',' => {
-                    if (gameptr == 0) {
-                        gameptr = mapEzAddress(hexval);
-                    } else {
-                        if (hexval > 0xff) return error.InvalidValue;
-                        try addEzCode(set, gameptr, @intCast(hexval));
-                        gameptr += 1;
-                    }
-                    hexval = 0;
+                    if (write_address) |address| {
+                        if (accumulator > 0xff) return error.InvalidValue;
+                        try addEzFlashCode(set, address, @intCast(accumulator));
+                        write_address = address + 1;
+                    } else write_address = mapEzFlashAddress(accumulator);
+                    accumulator = 0;
                 },
                 ';' => {
-                    if (gameptr != 0) {
-                        if (hexval > 0xff) return error.InvalidValue;
-                        try addEzCode(set, gameptr, @intCast(hexval));
-                        gameptr = 0;
+                    if (write_address) |address| {
+                        if (accumulator > 0xff) return error.InvalidValue;
+                        try addEzFlashCode(set, address, @intCast(accumulator));
+                        write_address = null;
                     }
-                    hexval = 0;
+                    accumulator = 0;
                 },
-                '0'...'9' => hexval = (hexval << 4) | (c - '0'),
-                'a'...'f' => hexval = (hexval << 4) | (c - 'a' + 10),
-                'A'...'F' => hexval = (hexval << 4) | (c - 'A' + 10),
+                '0'...'9' => accumulator = (accumulator << 4) | (c - '0'),
+                'a'...'f' => accumulator = (accumulator << 4) | (c - 'a' + 10),
+                'A'...'F' => accumulator = (accumulator << 4) | (c - 'A' + 10),
                 else => return error.InvalidCode,
             }
         }
-        if (gameptr != 0) {
-            if (hexval > 0xff) return error.InvalidValue;
-            try addEzCode(set, gameptr, @intCast(hexval));
+        if (write_address) |address| {
+            if (accumulator > 0xff) return error.InvalidValue;
+            try addEzFlashCode(set, address, @intCast(accumulator));
         }
     }
     for (list.items) |*set| {
@@ -514,12 +524,15 @@ fn parseEzFlash(allocator: std.mem.Allocator, list: *std.ArrayList(Set), text: [
     }
 }
 
-fn mapEzAddress(hexval: u32) u32 {
-    if (hexval < 0x40000) return hexval + 0x02000000;
-    return hexval + 0x03000000 - 0x40000;
+/// Maps an EZ Flash CHT address to GBA memory: below 0x40000 is EWRAM, the rest
+/// starts at IWRAM (0x03000000).
+fn mapEzFlashAddress(address: u32) u32 {
+    if (address < 0x40000) return address + 0x02000000;
+    return address + 0x03000000 - 0x40000;
 }
 
-fn addEzCode(set: *Set, address: u32, value: u8) !void {
+/// Appends one EZ Flash byte as a VBA `AAAAAAAA:VV` line to `set`.
+fn addEzFlashCode(set: *Set, address: u32, value: u8) !void {
     const digits = "0123456789ABCDEF";
     var buf: [11]u8 = undefined;
     for (0..8) |i| {
@@ -563,7 +576,7 @@ test "text .cheats sets, directives, disabled, VBA and raw" {
     try std.testing.expectEqualStrings("Infinite money", lib.sets[0].name);
     try std.testing.expectEqualStrings("Off", lib.sets[1].name);
     try std.testing.expect(!lib.sets[1].enabled);
-    try std.testing.expectEqual(@as(usize, 1), lib.sets[1].cheats.len);
+    try std.testing.expectEqual(@as(usize, 1), lib.sets[1].cheats.count);
     try std.testing.expectEqual(Format.gameshark_raw, lib.sets[0].cheats.auto_format.?);
     try std.testing.expectEqual(Format.action_replay_raw, lib.sets[2].cheats.auto_format.?);
     try std.testing.expectEqual(Format.gameshark_raw, lib.sets[3].cheats.auto_format.?);
@@ -571,7 +584,7 @@ test "text .cheats sets, directives, disabled, VBA and raw" {
     try std.testing.expectEqual(Format.gameshark_raw, lib.sets[4].cheats.auto_format.?);
     var merged: Cheats = .{};
     try lib.toCheats(&merged);
-    try std.testing.expectEqual(@as(usize, 7), merged.len);
+    try std.testing.expectEqual(@as(usize, 7), merged.count);
     var core = try Core.init(.gba, "test");
     merged.apply(&core);
     const bus = &core.gba.bus;
@@ -631,19 +644,19 @@ test "GB cheat files auto-detect Game Genie, GameShark, CodeBreaker and VBA line
     try std.testing.expectEqual(@as(usize, 2), lib.sets.len);
     try std.testing.expect(!lib.sets[0].enabled and lib.sets[0].cheats.gb);
     try std.testing.expect(lib.sets[1].enabled and lib.sets[1].cheats.gb);
-    try std.testing.expectEqual(@as(usize, 3), lib.sets[1].cheats.len);
+    try std.testing.expectEqual(@as(usize, 3), lib.sets[1].cheats.count);
     var rom: [0x8000]u8 = @splat(0);
     rom[0x0123] = 0xaa;
     lib.patchRom(&rom);
     try std.testing.expectEqual(@as(u8, 0xaa), rom[0x0123]); // disabled Genie set skipped
     var merged: Cheats = .{};
     try lib.toCheats(&merged);
-    try std.testing.expect(merged.gb and merged.len == 3);
+    try std.testing.expect(merged.gb and merged.count == 3);
     var libretro = try parse(a, "cheats = 2\ncheat0_desc = \"Shield\"\ncheat0_code = \"015A34C1\"\ncheat0_enable = true\ncheat1_desc = \"Genie\"\ncheat1_code = \"aa0-01b-000\"\ncheat1_enable = false\n");
     defer libretro.deinit();
     try std.testing.expectEqual(Kind.libretro, libretro.kind);
-    try std.testing.expect(libretro.sets[0].cheats.gb and libretro.sets[0].cheats.len == 1);
-    try std.testing.expect(libretro.sets[1].cheats.gb and libretro.sets[1].cheats.codes[0].op == .patch);
+    try std.testing.expect(libretro.sets[0].cheats.gb and libretro.sets[0].cheats.count == 1);
+    try std.testing.expect(libretro.sets[1].cheats.gb and libretro.sets[1].cheats.operations[0].kind == .patch);
 }
 
 test "GBA autodetection: encrypted GSA/PAR, raw, VBA and CodeBreaker" {
@@ -714,7 +727,7 @@ test "libretro .cht parses sets, joins plus codes and skips disabled" {
     try std.testing.expectEqual(Format.action_replay_raw, lib.sets[2].cheats.auto_format.?);
     var merged: Cheats = .{};
     try lib.toCheats(&merged);
-    try std.testing.expectEqual(@as(usize, 3), merged.len);
+    try std.testing.expectEqual(@as(usize, 3), merged.count);
     var core = try Core.init(.gba, "test");
     lib.apply(&core);
     const bus = &core.gba.bus;
@@ -767,7 +780,7 @@ test "EZ Flash CHT GBK section names convert to UTF-8 with replacement on invali
     try std.testing.expectEqual(Kind.ezflash, lib.kind);
     try std.testing.expectEqualStrings("\xe9\x87\x91\xe9\x92\xb1", lib.sets[0].name);
     try std.testing.expectEqualStrings("Bad\xef\xbf\xbd", lib.sets[1].name);
-    try std.testing.expect(lib.sets[0].cheats.len == 1 and lib.sets[1].cheats.len == 1);
+    try std.testing.expect(lib.sets[0].cheats.count == 1 and lib.sets[1].cheats.count == 1);
 }
 
 test "EZ Flash CHT sections, address mapping and GameInfo stop" {
@@ -842,13 +855,13 @@ test "loadInto merges enabled sets and keeps old Cheats on failure" {
     var set: Cheats = .{};
     try set.load(.vba, "02000010:1234");
     try std.testing.expectError(error.InvalidCode, loadIntoAlloc(std.testing.allocator, &set, "# bad\nnonsense\n"));
-    try std.testing.expectEqual(@as(usize, 1), set.len);
+    try std.testing.expectEqual(@as(usize, 1), set.count);
     const info = try loadIntoAlloc(std.testing.allocator, &set, text);
     try std.testing.expectEqual(Kind.text, info.kind);
     try std.testing.expectEqual(@as(usize, 2), info.sets);
     try std.testing.expectEqual(@as(usize, 1), info.enabled_sets);
     try std.testing.expectEqual(@as(usize, 1), info.codes);
-    try std.testing.expectEqual(@as(usize, 1), set.len);
+    try std.testing.expectEqual(@as(usize, 1), set.count);
     var core = try Core.init(.gba, "test");
     set.apply(&core);
     try std.testing.expectEqual(@as(u32, 0x12345678), core.gba.bus.read32(0x02000000));
@@ -857,11 +870,11 @@ test "loadInto merges enabled sets and keeps old Cheats on failure" {
     var plain: Cheats = .{};
     const plain_info = try loadInto(&plain, text);
     try std.testing.expectEqual(@as(usize, 1), plain_info.codes);
-    try std.testing.expectEqual(@as(usize, 1), plain.len);
+    try std.testing.expectEqual(@as(usize, 1), plain.count);
     // A plain VBA code file without # still loads into one Cheats.
     const vba_info = try loadInto(&plain, "02000000:CAFE\n");
     try std.testing.expectEqual(@as(usize, 1), vba_info.sets);
-    try std.testing.expectEqual(@as(usize, 1), plain.len);
+    try std.testing.expectEqual(@as(usize, 1), plain.count);
 }
 
 test "GBA VBA format: load, widths, IO, ROM patches and invalid 3-byte values" {
@@ -893,7 +906,7 @@ test "native PC-hit codes merge across sets and hook-only sets are retained" {
     var merged: Cheats = .{};
     try solo.toCheats(&merged);
     try std.testing.expectEqual(@as(?u32, 0x08000300), merged.hook_pc);
-    try std.testing.expectEqual(@as(usize, 1), merged.len);
+    try std.testing.expectEqual(@as(usize, 1), merged.count);
     try std.testing.expectEqual(@as(usize, 0), merged.extra_hook_len);
 
     // Distinct hooks from two sets become a primary hook plus an extra range.
@@ -908,7 +921,7 @@ test "native PC-hit codes merge across sets and hook-only sets are retained" {
     try std.testing.expectEqual(@as(usize, 1), both.extra_hook_len);
     try std.testing.expectEqual(@as(u32, 0x08000200), both.extra_hooks[0].start);
     try std.testing.expectEqual(@as(u32, 0x08000200), both.extra_hooks[0].end);
-    try std.testing.expectEqual(@as(usize, 2), both.len);
+    try std.testing.expectEqual(@as(usize, 2), both.count);
 
     // A host hook range plus a native hook in one set: a disjoint hook is a
     // clear conflict, while a native hook inside the range is accepted.

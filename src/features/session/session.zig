@@ -3,17 +3,22 @@
 //! movie input, cheats and presentation speed. The core must outlive the session
 //! and is never owned; speed changes pacing only, never hardware clocks.
 const std = @import("std");
-const Core = @import("../core.zig").Core;
+const Core = @import("../../core.zig").Core;
 const Input = @import("input.zig");
 const Rewind = @import("rewind.zig");
 const Slots = @import("slots.zig");
-const Cheats = @import("cheats.zig");
+const Cheats = @import("../cheats/cheats.zig");
 const Self = @This();
+
+/// How key input reaches the core for each frame.
+pub const Mode = enum { live, record, playback };
+/// Emulated frames per host refresh, from a quarter to quadruple speed.
+pub const Speed = enum { quarter, half, normal, double, quadruple };
 
 /// Borrowed machine; the session never frees it.
 core: *Core,
 /// Rewind history; null when the rewind budget is zero.
-history: ?Rewind,
+rewind: ?Rewind,
 /// In-memory save slots; slot zero holds the autosave.
 slots: Slots,
 /// Recorded input, used when mode is record or playback.
@@ -29,21 +34,26 @@ frame: u64 = 0,
 /// Minimum frames between autosaves; zero disables autosaving.
 autosave_interval: u64 = 0,
 /// Whether input is live, being recorded or replayed.
-mode: enum { live, record, playback } = .live,
+mode: Mode = .live,
 /// Emulated frames per host refresh, from a quarter to quadruple.
-speed: enum { quarter, half, normal, double, quadruple } = .normal,
+speed: Speed = .normal,
 /// Accumulated quarter-frame remainder used by speed scaling.
 phase: u8 = 0,
 
 /// Borrows one initialized core, which must outlive the session. A zero rewind
 /// budget in bytes disables rewind.
 pub fn init(allocator: std.mem.Allocator, core: *Core, budget: usize) !Self {
-    return .{ .core = core, .history = if (budget == 0) null else try .init(allocator, budget), .slots = .init(allocator), .movie = .init(allocator) };
+    return .{
+        .core = core,
+        .rewind = if (budget == 0) null else try .init(allocator, budget),
+        .slots = .init(allocator),
+        .movie = .init(allocator),
+    };
 }
 
 /// Releases rewind, slot and movie storage. The borrowed core is left untouched.
 pub fn deinit(self: *Self) void {
-    if (self.history) |*h| h.deinit();
+    if (self.rewind) |*rw| rw.deinit();
     self.slots.deinit();
     self.movie.deinit();
 }
@@ -52,7 +62,7 @@ pub fn deinit(self: *Self) void {
 /// and pushing rewind first. Applies cheats and checks the autosave interval.
 pub fn step(self: *Self, keys: u16) !void {
     const resolved = if (self.mode == .playback) self.movie.keysAt(self.frame) else self.input.resolve(self.frame, keys);
-    if (self.history) |*h| try h.push(self.core);
+    if (self.rewind) |*rw| try rw.push(self.core);
     if (self.mode == .record) try self.movie.record(self.frame, resolved);
     self.core.setKeys(resolved);
     self.cheats.apply(self.core);
@@ -72,13 +82,15 @@ pub fn refresh(self: *Self, keys: u16) !u8 {
         .double => 8,
         .quadruple => 16,
     };
-    const n = self.phase / 4;
+    const frames = self.phase / 4;
     self.phase %= 4;
-    for (0..n) |_| try self.step(keys);
-    return n;
+    for (0..frames) |_| try self.step(keys);
+    return frames;
 }
 
-fn seek(self: *Self, frame: u64) void {
+/// Moves the frame cursor without touching emulated state; recording drops every
+/// change at or after the new frame so a later rewind branches cleanly.
+fn seekTo(self: *Self, frame: u64) void {
     self.phase = 0;
     self.frame = frame;
     if (self.mode == .record) self.movie.truncateFrom(frame);
@@ -87,8 +99,8 @@ fn seek(self: *Self, frame: u64) void {
 /// Rewinds one frame. Returns `error.RewindDisabled` when no history exists and
 /// `error.RewindEmpty` when the history has no checkpoint.
 pub fn back(self: *Self) !void {
-    if (self.history) |*h| try h.pop(self.core) else return error.RewindDisabled;
-    self.seek(self.frame - 1);
+    if (self.rewind) |*rw| try rw.pop(self.core) else return error.RewindDisabled;
+    self.seekTo(self.frame - 1);
 }
 
 /// Saves the current core state to a slot and records its frame number.
@@ -102,8 +114,8 @@ pub fn save(self: *Self, slot: usize) !void {
 /// Slots.load.
 pub fn restore(self: *Self, slot: usize) !void {
     const frame = try self.slots.load(self.core, slot);
-    if (self.history) |*h| h.clear();
-    self.seek(frame);
+    if (self.rewind) |*rw| rw.clear();
+    self.seekTo(frame);
 }
 
 test "session speed, rewind branch and automatic slot" {

@@ -3,8 +3,9 @@
 //! zero supplies the clock, and every port borrows its core until disconnect.
 //! Received slots are published only after all machines pass the deadline.
 const std = @import("std");
-const root = @import("../core.zig");
-const Core = root.Core;
+const core_module = @import("../../core.zig");
+const Core = core_module.Core;
+const Frame = core_module.Frame;
 const Self = @This();
 
 ports: [4]*Core,
@@ -29,20 +30,20 @@ pub const State = struct {
     /// doesn't match.
     pub fn validate(self: State, count: usize, gba: bool) !void {
         if (self.count != count or self.gba != gba) return error.InvalidLinkState;
-        const now = std.mem.min(u64, self.elapsed[0..count]);
+        const oldest = std.mem.min(u64, self.elapsed[0..count]);
         for (self.elapsed[0..count]) |time| {
-            if (time - now > 255) return error.InvalidLinkState;
+            if (time - oldest > 255) return error.InvalidLinkState;
         }
-        if (self.target > now or now - self.target > 255) return error.InvalidLinkState;
-        if (self.transfer.end) |end| {
-            if (!gba or end <= now or end - now > 125829 + 255) return error.InvalidLinkState;
+        if (self.target > oldest or oldest - self.target > 255) return error.InvalidLinkState;
+        if (self.transfer.deadline) |deadline| {
+            if (!gba or deadline <= oldest or deadline - oldest > 125829 + 255) return error.InvalidLinkState;
         }
     }
 };
 
 // Transfer periods in GBA T-cycles, indexed by SIOCNT baud rate and player
 // count minus two.
-const periods = [4][3]u32{
+const transfer_periods = [4][3]u32{
     .{ 63427, 94884, 125829 },
     .{ 16241, 24104, 31457 },
     .{ 10998, 16241, 20972 },
@@ -51,8 +52,8 @@ const periods = [4][3]u32{
 
 /// Completed transfer slots and the deadline that gates their publication.
 pub const Transfer = struct {
-    /// Elapsed cycles at which the in-flight transfer completes.
-    end: ?u64 = null,
+    /// Elapsed cycles at which the in-flight transfer completes; null when idle.
+    deadline: ?u64 = null,
     /// Two bytes per port in player order; unused slots stay 0xFF.
     data: [8]u8 = @splat(0xff),
 
@@ -66,9 +67,9 @@ pub const Transfer = struct {
         } else true;
 
         if (!ready or host.control & 0x80 == 0) {
-            self.end = null;
-        } else if (self.end == null) {
-            self.end = elapsed[0] + periods[host.control & 3][ports.len - 2];
+            self.deadline = null;
+        } else if (self.deadline == null) {
+            self.deadline = elapsed[0] + transfer_periods[host.control & 3][ports.len - 2];
             self.data = @splat(0xff);
             for (ports, 0..) |port, i| {
                 const s = &port.gba.bus.sio;
@@ -78,8 +79,8 @@ pub const Transfer = struct {
         }
 
         // Publish only after every machine crosses the deadline.
-        const done = if (self.end) |end| std.mem.min(u64, elapsed) >= end else false;
-        if (done) self.end = null;
+        const publish = if (self.deadline) |deadline| std.mem.min(u64, elapsed) >= deadline else false;
+        if (publish) self.deadline = null;
         for (ports, 0..) |port, i| {
             const bus = &port.gba.bus;
             const s = &bus.sio;
@@ -88,8 +89,8 @@ pub const Transfer = struct {
             const role: u8 = if (i == 0) 0 else @intCast(i * 16 + 4);
             s.control = (s.control & 3) | role;
             if (ready) s.control |= 8;
-            if (self.end != null) s.control |= 0x80;
-            if (done) {
+            if (self.deadline != null) s.control |= 0x80;
+            if (publish) {
                 s.multi = self.data;
                 if (s.config & 0x40 != 0) bus.io[0x202] |= 0x80;
             }
@@ -108,7 +109,7 @@ pub fn init(ports: []const *Core) !Self {
         for (ports[0..i]) |prior| if (prior == port) return error.InvalidLinkPorts;
         self.ports[i] = port;
     }
-    self.sync();
+    self.syncPins();
     return self;
 }
 
@@ -136,45 +137,46 @@ pub fn loadState(self: *Self, state: State) !void {
     self.state = state;
 }
 
-fn sync(self: *Self) void {
+fn syncPins(self: *Self) void {
     const n = self.state.count;
     self.state.transfer.sync(self.ports[0..n], self.state.elapsed[0..n]);
 }
 
-fn next(self: *const Self) usize {
+/// Index of the least advanced port, breaking ties in player order.
+fn leastAdvancedPort(self: *const Self) usize {
     return std.mem.indexOfMin(u64, self.state.elapsed[0..self.state.count]);
 }
 
-fn advance(self: *Self, i: usize) !void {
-    self.state.elapsed[i] += try self.ports[i].step();
-    self.sync();
+fn advancePort(self: *Self, port_index: usize) !void {
+    self.state.elapsed[port_index] += try self.ports[port_index].step();
+    self.syncPins();
 }
 
 /// Runs the least advanced port by one step, breaking ties in port order, then
 /// sets the target to the new minimum.
 pub fn step(self: *Self) !void {
-    self.sync();
-    try self.advance(self.next());
-    self.state.target = self.state.elapsed[self.next()];
+    self.syncPins();
+    try self.advancePort(self.leastAdvancedPort());
+    self.state.target = self.state.elapsed[self.leastAdvancedPort()];
 }
 
 /// Advances ports in least-elapsed order until the least advanced one reaches
 /// target cycles. Cycle counts are GBA T-cycles returned by Core.step.
 pub fn runCycles(self: *Self, cycles: u64) !void {
-    self.sync();
+    self.syncPins();
     self.state.target += cycles;
     while (true) {
-        const i = self.next();
-        if (self.state.elapsed[i] >= self.state.target) return;
-        try self.advance(i);
+        const port_index = self.leastAdvancedPort();
+        if (self.state.elapsed[port_index] >= self.state.target) return;
+        try self.advancePort(port_index);
     }
 }
 
 /// Runs to the next frame boundary and returns one frame per connected port.
 /// Unused entries are null; pixels are borrowed until the port steps again.
-pub fn runFrame(self: *Self) ![4]?root.Frame {
+pub fn runFrame(self: *Self) ![4]?Frame {
     try self.runCycles(280896 - self.state.target % 280896);
-    var frames: [4]?root.Frame = @splat(null);
+    var frames: [4]?Frame = @splat(null);
     for (self.ports[0..self.state.count], 0..) |port, i| frames[i] = port.frame();
     return frames;
 }
@@ -203,11 +205,11 @@ test "local cable: GBA multiplayer role, timing, missing slots and IRQ" {
         defer link.disconnect();
         ports[1].gba.bus.write8(0x04000128, 0x83);
         try link.step();
-        try testing.expectEqual(null, link.state.transfer.end);
+        try testing.expectEqual(null, link.state.transfer.deadline);
         const start = link.state.elapsed[0];
         ports[0].gba.bus.write8(0x04000128, 0x83);
         try link.runCycles(duration - 100);
-        try testing.expectEqual(start + duration, link.state.transfer.end.?);
+        try testing.expectEqual(start + duration, link.state.transfer.deadline.?);
         for (ports[0..n], 0..) |p, i| {
             const role: u8 = if (i == 0) 0 else @intCast(i * 16 + 4);
             try testing.expectEqual(0x8b | role, p.gba.bus.read8(0x04000128));

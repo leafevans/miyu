@@ -3,8 +3,8 @@
 //! quarter-scale preview. Slot zero is reserved for autosaves; the host persists
 //! exportData bytes, which carry a BLAKE3 checksum but not the slot number.
 const std = @import("std");
-const Core = @import("../core.zig").Core;
-const Frame = @import("../core.zig").Frame;
+const Core = @import("../../core.zig").Core;
+const Frame = @import("../../core.zig").Frame;
 const Self = @This();
 
 /// Number of slots, including the autosave slot.
@@ -12,14 +12,20 @@ pub const count = 10;
 /// Slot index reserved for automatic saves.
 pub const auto_slot = 0;
 
-const Entry = struct {
+const magic = "MSL1";
+const header_len = 12;
+const checksum_len = 32;
+const preview_scale = 4;
+
+/// One saved snapshot with the frame it was taken at and a downscaled preview.
+const SlotEntry = struct {
     state: []u8,
     frame: u64,
     preview: Frame,
 };
 
 allocator: std.mem.Allocator,
-entries: [count]?Entry = @splat(null),
+entries: [count]?SlotEntry = @splat(null),
 
 /// Creates an empty store. No memory is allocated until a slot is saved.
 pub fn init(allocator: std.mem.Allocator) Self {
@@ -42,7 +48,7 @@ pub fn clear(self: *Self, slot: usize) !void {
     }
 }
 
-fn get(self: *const Self, slot: usize) !Entry {
+fn entryAt(self: *const Self, slot: usize) !SlotEntry {
     if (slot >= count) return error.InvalidSlot;
     return self.entries[slot] orelse error.EmptySlot;
 }
@@ -51,27 +57,30 @@ fn get(self: *const Self, slot: usize) !Entry {
 /// replaced/cleared or the store is destroyed. Fails with `error.EmptySlot`
 /// or `error.InvalidSlot`.
 pub fn thumbnail(self: *const Self, slot: usize) !Frame {
-    return (try self.get(slot)).preview;
+    return (try self.entryAt(slot)).preview;
 }
 
 /// Returns the emulated frame at which a slot was saved. Returns `error.EmptySlot`
 /// or `error.InvalidSlot` when unavailable.
 pub fn frameNumber(self: *const Self, slot: usize) !u64 {
-    return (try self.get(slot)).frame;
+    return (try self.entryAt(slot)).frame;
 }
 
-fn replace(self: *Self, slot: usize, state: []u8, frame: u64, source: Frame) !void {
-    const w = source.width / 4;
-    const h = source.height / 4;
-    const pixels = try self.allocator.alloc(u16, w * h);
-    for (0..h) |y| {
-        for (0..w) |x| pixels[y * w + x] = source.pixels[4 * y * source.width + 4 * x];
+/// Takes ownership of `state` and stores it with a quarter-scale preview of
+/// `source`; the previous contents of `slot` are released only after the
+/// preview allocation succeeds.
+fn store(self: *Self, slot: usize, state: []u8, frame: u64, source: Frame) !void {
+    const width = source.width / preview_scale;
+    const height = source.height / preview_scale;
+    const pixels = try self.allocator.alloc(u16, width * height);
+    for (0..height) |y| {
+        for (0..width) |x| pixels[y * width + x] = source.pixels[preview_scale * y * source.width + preview_scale * x];
     }
     self.clear(slot) catch unreachable;
     self.entries[slot] = .{
         .state = state,
         .frame = frame,
-        .preview = .{ .width = w, .height = h, .pixels = pixels },
+        .preview = .{ .width = width, .height = height, .pixels = pixels },
     };
 }
 
@@ -82,7 +91,7 @@ pub fn save(self: *Self, core: *const Core, slot: usize, frame: u64) !void {
     if (slot >= count) return error.InvalidSlot;
     const state = try core.saveState(self.allocator);
     errdefer self.allocator.free(state);
-    try self.replace(slot, state, frame, core.frame());
+    try self.store(slot, state, frame, core.frame());
 }
 
 /// Saves to the autosave slot when at least interval frames have passed since
@@ -99,16 +108,16 @@ pub fn autosave(self: *Self, core: *const Core, frame: u64, interval: u64) !bool
 /// Restores a slot into the borrowed core and returns its frame number.
 /// Returns `error.EmptySlot` or `error.InvalidSlot` when unavailable.
 pub fn load(self: *const Self, core: *Core, slot: usize) !u64 {
-    const entry = try self.get(slot);
+    const entry = try self.entryAt(slot);
     try core.loadState(self.allocator, entry.state);
     return entry.frame;
 }
 
-// Layout: "MSL1", the frame as a little-endian u64, a Core snapshot, then the
-// BLAKE3 digest of all preceding bytes. The preview is rebuilt from the
+// Layout: magic, the frame as a little-endian u64, a Core snapshot, then the
+// BLAKE3 checksum of all preceding bytes. The preview is rebuilt from the
 // validated snapshot instead of being stored twice.
-fn digest(data: []const u8) [32]u8 {
-    var hash: [32]u8 = undefined;
+fn checksum(data: []const u8) [checksum_len]u8 {
+    var hash: [checksum_len]u8 = undefined;
     std.crypto.hash.Blake3.hash(data, &hash, .{});
     return hash;
 }
@@ -117,13 +126,13 @@ fn digest(data: []const u8) [32]u8 {
 /// bytes; the slot number is not part of the file. Returns `error.EmptySlot` or
 /// `error.InvalidSlot` when unavailable.
 pub fn exportData(self: *const Self, allocator: std.mem.Allocator, slot: usize) ![]u8 {
-    const entry = try self.get(slot);
-    const end = 12 + entry.state.len;
-    const out = try allocator.alloc(u8, end + 32);
-    out[0..4].* = "MSL1".*;
+    const entry = try self.entryAt(slot);
+    const end = header_len + entry.state.len;
+    const out = try allocator.alloc(u8, end + checksum_len);
+    out[0..4].* = magic.*;
     std.mem.writeInt(u64, out[4..12], entry.frame, .little);
-    @memcpy(out[12..end], entry.state);
-    out[end..][0..32].* = digest(out[0..end]);
+    @memcpy(out[header_len..end], entry.state);
+    out[end..][0..checksum_len].* = checksum(out[0..end]);
     return out;
 }
 
@@ -134,16 +143,16 @@ pub fn exportData(self: *const Self, allocator: std.mem.Allocator, slot: usize) 
 /// cartridge).
 pub fn importData(self: *Self, core: *const Core, slot: usize, data: []const u8) !void {
     if (slot >= count) return error.InvalidSlot;
-    if (data.len <= 44 or !std.mem.eql(u8, data[0..4], "MSL1")) return error.InvalidSlotData;
-    const end = data.len - 32;
-    if (!std.mem.eql(u8, data[end..], &digest(data[0..end]))) return error.InvalidSlotData;
+    if (data.len <= header_len + checksum_len or !std.mem.eql(u8, data[0..4], magic)) return error.InvalidSlotData;
+    const end = data.len - checksum_len;
+    if (!std.mem.eql(u8, data[end..], &checksum(data[0..end]))) return error.InvalidSlotData;
     const temp = try self.allocator.create(Core);
     defer self.allocator.destroy(temp);
     temp.* = core.*;
-    try temp.loadState(self.allocator, data[12..end]);
-    const state = try self.allocator.dupe(u8, data[12..end]);
+    try temp.loadState(self.allocator, data[header_len..end]);
+    const state = try self.allocator.dupe(u8, data[header_len..end]);
     errdefer self.allocator.free(state);
-    try self.replace(slot, state, std.mem.readInt(u64, data[4..12], .little), temp.frame());
+    try self.store(slot, state, std.mem.readInt(u64, data[4..12], .little), temp.frame());
 }
 
 test "manual saves survive automatic replacement and rewind" {

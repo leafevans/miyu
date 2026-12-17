@@ -54,7 +54,7 @@ pub const gbMbcFromValue = core.gbMbcFromValue;
 
 // Optional features built on the machine API. Each borrows a `Core`.
 /// Two to four locally linked GBA systems sharing one cable clock.
-pub const Multiplayer = @import("features/multiplayer.zig");
+pub const Multiplayer = @import("features/link/multiplayer.zig");
 /// SharkPort SPS and GSV battery file import/export.
 pub const SharkPort = @import("format/sharkport.zig");
 /// e-Reader card and dot-code strip emulation.
@@ -66,13 +66,13 @@ pub const EReaderImage = core.EReaderImage;
 /// Scanner options for `Core.queueEreaderScan`.
 pub const EReaderScanOptions = core.EReaderScanOptions;
 /// One machine plus rewind, slots, movies, cheats and speed control.
-pub const Session = @import("features/session.zig");
+pub const Session = @import("features/session/session.zig");
 /// Bounded snapshot history for frame-accurate rewind.
-pub const Rewind = @import("features/rewind.zig");
+pub const Rewind = @import("features/session/rewind.zig");
 /// Controller bindings and input movie recording.
-pub const Input = @import("features/input.zig");
+pub const Input = @import("features/session/input.zig");
 /// Ten in-memory save slots with frame previews.
-pub const Slots = @import("features/slots.zig");
+pub const Slots = @import("features/session/slots.zig");
 /// IPS, UPS and BPS ROM patches applied before construction.
 pub const Patch = @import("format/patch.zig");
 /// GBX v1.0 cartridge metadata footer reader.
@@ -80,7 +80,7 @@ pub const Gbx = @import("format/gbx.zig");
 /// Registers, memory inspection, breakpoints and tracing.
 pub const Debugger = @import("debugger/debugger.zig");
 /// Two-machine GB/GBC or GBA link cable.
-pub const Link = @import("features/link.zig");
+pub const Link = @import("features/link/link.zig");
 /// Side-effect-free value search and candidate refinement for cheat discovery.
 pub const Search = @import("features/search.zig");
 /// ELF32/ELF64 and `.sym` text symbol readers for debugger trace names.
@@ -99,9 +99,9 @@ pub const Script = if (build_options.lua)
 else
     @import("script/disabled.zig").Script;
 /// Cheat code parsing and per-frame application.
-pub const Cheats = @import("features/cheats.zig");
+pub const Cheats = @import("features/cheats/cheats.zig");
 /// `.cheats`, libretro `.cht` and EZ Flash CHT cheat-file parsing.
-pub const CheatFiles = @import("features/cheat_files.zig");
+pub const CheatFiles = @import("features/cheats/files.zig");
 /// Per-title INI overrides (`[override.XXXX]`): GBA save type and hardware.
 pub const Config = @import("host/config.zig").Config;
 /// Cartridge devices: solar/gyro GPIO, MBC7 motion and the GB Printer.

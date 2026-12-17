@@ -1,123 +1,126 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Byte-budgeted rewind history of Core snapshots. Only the newest snapshot is
-//! stored whole; earlier checkpoints are reverse patches, so a failed restore
+//! stored whole; earlier checkpoints are reverse deltas, so a failed restore
 //! leaves both the core and the history untouched. Buffers belong to the
 //! history's allocator.
 const std = @import("std");
-const Core = @import("../core.zig").Core;
+const Core = @import("../../core.zig").Core;
 const Self = @This();
+
+const diff_block_size = 32;
 
 allocator: std.mem.Allocator,
 budget: usize,
-latest: []u8 = &.{},
+newest: []u8 = &.{},
 patches: std.DoublyLinkedList = .{},
-patch_bytes: usize = 0,
+/// Bytes charged to retained deltas, including their list nodes.
+delta_bytes: usize = 0,
 
-/// The budget in bytes covers retained snapshots, reverse patches and list
+/// The budget in bytes covers retained snapshots, reverse deltas and list
 /// nodes. Temporary serialization and restore buffers are separate.
 pub fn init(allocator: std.mem.Allocator, budget: usize) !Self {
     return .{ .allocator = allocator, .budget = budget };
 }
 
-/// Frees every retained snapshot and patch.
+/// Frees every retained snapshot and delta.
 pub fn deinit(self: *Self) void {
     self.clear();
     self.* = undefined;
 }
 
-/// Drops all retained snapshots and patches, leaving the budget unchanged.
+/// Drops all retained snapshots and deltas, leaving the budget unchanged.
 /// Later pops return `error.RewindEmpty` until push is called again.
 pub fn clear(self: *Self) void {
-    while (self.patches.popFirst()) |node| self.release(node);
-    self.allocator.free(self.latest);
-    self.latest = &.{};
+    while (self.patches.popFirst()) |node| self.freeDelta(node);
+    self.allocator.free(self.newest);
+    self.newest = &.{};
 }
 
-fn release(self: *Self, node: *std.DoublyLinkedList.Node) void {
-    const patch: *Patch = @fieldParentPtr("node", node);
-    self.patch_bytes -= @sizeOf(Patch) + patch.data.len;
-    self.allocator.free(patch.data);
-    self.allocator.destroy(patch);
+fn freeDelta(self: *Self, node: *std.DoublyLinkedList.Node) void {
+    const delta: *Delta = @fieldParentPtr("node", node);
+    self.delta_bytes -= @sizeOf(Delta) + delta.bytes.len;
+    self.allocator.free(delta.bytes);
+    self.allocator.destroy(delta);
 }
 
 /// Captures the current state before running a frame. The caller must clear the
 /// history when changing cartridges. Returns `error.RewindBudgetTooSmall` when a
-/// snapshot or patch cannot fit the budget.
+/// snapshot or delta cannot fit the budget.
 pub fn push(self: *Self, core: *const Core) !void {
-    const next = try core.saveState(self.allocator);
-    errdefer self.allocator.free(next);
-    if (next.len > self.budget) return error.RewindBudgetTooSmall;
+    const snapshot = try core.saveState(self.allocator);
+    errdefer self.allocator.free(snapshot);
+    if (snapshot.len > self.budget) return error.RewindBudgetTooSmall;
 
-    const room = self.budget - next.len;
-    if (self.latest.len != 0 and room >= @sizeOf(Patch)) {
-        const bytes = try diff(self.allocator, self.latest, next);
+    const room = self.budget - snapshot.len;
+    if (self.newest.len != 0 and room >= @sizeOf(Delta)) {
+        const bytes = try diffSnapshots(self.allocator, self.newest, snapshot);
         errdefer self.allocator.free(bytes);
-        if (bytes.len <= room - @sizeOf(Patch)) {
-            const patch = try self.allocator.create(Patch);
-            patch.* = .{ .old_len = self.latest.len, .data = bytes };
-            const cost = @sizeOf(Patch) + bytes.len;
-            while (self.patch_bytes > room - cost) self.release(self.patches.popFirst().?);
-            self.patches.append(&patch.node);
-            self.patch_bytes += cost;
-            self.allocator.free(self.latest);
-            self.latest = next;
+        if (bytes.len <= room - @sizeOf(Delta)) {
+            const delta = try self.allocator.create(Delta);
+            delta.* = .{ .previous_len = self.newest.len, .bytes = bytes };
+            const cost = @sizeOf(Delta) + bytes.len;
+            while (self.delta_bytes > room - cost) self.freeDelta(self.patches.popFirst().?);
+            self.patches.append(&delta.node);
+            self.delta_bytes += cost;
+            self.allocator.free(self.newest);
+            self.newest = snapshot;
             return;
         }
         self.allocator.free(bytes);
     }
-    // Without the newest snapshot no earlier patch can be applied, so drop the
+    // Without the newest snapshot no earlier delta can be applied, so drop the
     // chain and keep this snapshot as the new base.
     self.clear();
-    self.latest = next;
+    self.newest = snapshot;
 }
 
 /// Restores the previous checkpoint, then frees the consumed snapshot. A failed
 /// core.loadState leaves the history unchanged. Returns `error.RewindEmpty` when
 /// no checkpoint is retained.
 pub fn pop(self: *Self, core: *Core) !void {
-    if (self.latest.len == 0) return error.RewindEmpty;
-    const previous: []u8 = if (self.patches.last) |node| blk: {
-        const patch: *Patch = @fieldParentPtr("node", node);
-        break :blk try patch.restore(self.allocator, self.latest);
+    if (self.newest.len == 0) return error.RewindEmpty;
+    const restored: []u8 = if (self.patches.last) |node| blk: {
+        const delta: *Delta = @fieldParentPtr("node", node);
+        break :blk try delta.reconstruct(self.allocator, self.newest);
     } else &.{};
-    errdefer self.allocator.free(previous);
-    try core.loadState(self.allocator, self.latest);
-    if (self.patches.popLast()) |node| self.release(node);
-    self.allocator.free(self.latest);
-    self.latest = previous;
+    errdefer self.allocator.free(restored);
+    try core.loadState(self.allocator, self.newest);
+    if (self.patches.popLast()) |node| self.freeDelta(node);
+    self.allocator.free(self.newest);
+    self.newest = restored;
 }
 
 // Each run holds a u32 offset, a u32 size and the old bytes of changed 32-byte
 // blocks. A shorter new snapshot records the missing tail as changed, so
-// reversing a patch cannot increase total retained bytes.
-const block = 32;
-const Patch = struct {
+// reversing a delta cannot increase total retained bytes.
+const Delta = struct {
     node: std.DoublyLinkedList.Node = .{},
-    old_len: usize,
-    data: []u8,
+    previous_len: usize,
+    bytes: []u8,
 
-    fn restore(self: *const Patch, allocator: std.mem.Allocator, current: []const u8) ![]u8 {
-        const old = try allocator.alloc(u8, self.old_len);
-        const common = @min(old.len, current.len);
-        @memcpy(old[0..common], current[0..common]);
-        var rest = self.data;
+    /// Rebuilds the previous snapshot from `current` and this delta's old bytes.
+    fn reconstruct(self: *const Delta, allocator: std.mem.Allocator, current: []const u8) ![]u8 {
+        const previous = try allocator.alloc(u8, self.previous_len);
+        const common = @min(previous.len, current.len);
+        @memcpy(previous[0..common], current[0..common]);
+        var rest = self.bytes;
         while (rest.len != 0) {
             const offset = std.mem.readInt(u32, rest[0..4], .little);
             const size = std.mem.readInt(u32, rest[4..8], .little);
-            @memcpy(old[offset..][0..size], rest[8..][0..size]);
+            @memcpy(previous[offset..][0..size], rest[8..][0..size]);
             rest = rest[8 + size ..];
         }
-        return old;
+        return previous;
     }
 };
 
-fn diff(allocator: std.mem.Allocator, old: []const u8, current: []const u8) ![]u8 {
+fn diffSnapshots(allocator: std.mem.Allocator, old: []const u8, current: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     var start: ?usize = null;
     var i: usize = 0;
     while (i < old.len) {
-        const end = @min(i + block, old.len);
+        const end = @min(i + diff_block_size, old.len);
         const changed = end > current.len or !std.mem.eql(u8, old[i..end], current[i..end]);
         if (changed and start == null) start = i;
         if (start != null and (!changed or end == old.len)) {
@@ -175,14 +178,14 @@ test "byte budget evicts oldest and clear permits reuse" {
     try core.initInto(.gba, &rom, null);
     const snapshot = try core.saveState(a);
     defer a.free(snapshot);
-    var history = try init(a, snapshot.len + @sizeOf(Patch));
+    var history = try init(a, snapshot.len + @sizeOf(Delta));
     defer history.deinit();
     try history.push(core);
     core.gba.cycles = 7;
     try history.push(core);
     try history.push(core);
     try history.push(core);
-    try std.testing.expectEqual(@sizeOf(Patch), history.patch_bytes);
+    try std.testing.expectEqual(@sizeOf(Delta), history.delta_bytes);
     for (0..2) |_| {
         core.gba.cycles = 8;
         try history.pop(core);

@@ -72,7 +72,8 @@ pub fn read(core: *Core, addr: u32, width: Width) ?u32 {
     return value;
 }
 
-fn mask(width: Width) u32 {
+/// Mask of the bits a value of `width` occupies.
+fn valueMask(width: Width) u32 {
     return switch (width) {
         .byte => 0xff,
         .halfword => 0xffff,
@@ -80,7 +81,7 @@ fn mask(width: Width) u32 {
     };
 }
 
-fn matches(condition: Condition, actual: u32, expected: u32) bool {
+fn conditionMatches(condition: Condition, actual: u32, expected: u32) bool {
     return switch (condition) {
         .equal => actual == expected,
         .not_equal => actual != expected,
@@ -95,14 +96,16 @@ fn matches(condition: Condition, actual: u32, expected: u32) bool {
 /// to `out` (kept across calls) until `limit` hits. Returns the total count.
 pub fn find(allocator: std.mem.Allocator, core: *Core, start: u32, end: u32, width: Width, condition: Condition, value: u32, limit: usize, out: *std.ArrayList(Hit)) !usize {
     if (end < start or out.items.len >= limit) return out.items.len;
-    const expected = value & mask(width);
+    const expected = value & valueMask(width);
     const bytes: u32 = @backingInt(width);
     var addr: u32 = start;
     while (addr < end and out.items.len < limit) {
         if (@as(u64, addr) + bytes > end) break;
-        if (read(core, addr, width)) |actual| if (matches(condition, actual, expected)) {
-            try out.append(allocator, .{ .address = addr, .value = actual });
-        };
+        if (read(core, addr, width)) |actual| {
+            if (conditionMatches(condition, actual, expected)) {
+                try out.append(allocator, .{ .address = addr, .value = actual });
+            }
+        }
         addr += 1;
     }
     return out.items.len;
@@ -114,7 +117,7 @@ pub fn findInRam(allocator: std.mem.Allocator, core: *Core, width: Width, condit
     return out.items.len;
 }
 
-fn changed(change: Change, before: u32, after: u32) bool {
+fn changeMatches(change: Change, before: u32, after: u32) bool {
     return switch (change) {
         .changed => after != before,
         .unchanged => after == before,
@@ -132,7 +135,7 @@ pub fn refine(allocator: std.mem.Allocator, core: *Core, previous: []const Hit, 
     for (previous) |hit| {
         if (out.items.len >= limit) break;
         const now = read(core, hit.address, width) orelse continue;
-        if (changed(change, hit.value & mask(width), now)) try out.append(allocator, .{ .address = hit.address, .value = now });
+        if (changeMatches(change, hit.value & valueMask(width), now)) try out.append(allocator, .{ .address = hit.address, .value = now });
     }
     return out.items.len;
 }
