@@ -6,6 +6,7 @@
 //! and released by Lua `__gc`.
 const std = @import("std");
 const png = @import("../format/png.zig");
+const ctx = @import("api/ctx.zig");
 const lua = @import("lua_c");
 
 const c_alloc = std.heap.c_allocator;
@@ -17,15 +18,6 @@ const ImageData = struct {
     height: u32,
     pixels: []u8,
 };
-
-fn callbackCore(vm: *lua.lua_State) *Core {
-    _ = lua.lua_getfield(vm, lua.LUA_REGISTRYINDEX, "miyu.core");
-    const pointer = lua.lua_touserdata(vm, -1).?;
-    lua.lua_settop(vm, -2);
-    return @ptrCast(@alignCast(pointer));
-}
-
-const Core = @import("../core.zig").Core;
 
 fn raise(vm: *lua.lua_State, message: []const u8) c_int {
     _ = lua.lua_pushlstring(vm, message.ptr, message.len);
@@ -115,7 +107,7 @@ fn luaFromPng(vm_state: ?*lua.lua_State) callconv(.c) c_int {
 
 pub fn luaScreenshot(vm_state: ?*lua.lua_State) callconv(.c) c_int {
     const vm = vm_state.?;
-    const frame = callbackCore(vm).frame();
+    const frame = ctx.coreFrom(vm).frame();
     const count: usize = @as(usize, frame.width) * frame.height;
     const pixels = c_alloc.alloc(u8, count * 4) catch return raise(vm, "out of memory");
     for (frame.pixels, 0..) |pixel, i| {
