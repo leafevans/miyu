@@ -75,20 +75,27 @@ pub fn refill(timing: *Timing, pc: u32, width: u32, reuse_ok: bool) u8 {
     // the existing sequential stream, instead of restarting with a non-sequential
     // Game Pak access.
     var reuse = false;
+    // Only a target at the buffer head may keep the remaining prefetch credit;
+    // targets further inside the window restart the credit stream after their
+    // two fetches.
+    var keep_credit = false;
     if (reuse_ok and timing.prefetch_enabled and timing.prefetch_credit != 0) {
         if (timing.next_fetch) |next| {
             const region = next >> 25;
             if (region == pc >> 25 and region >= 4 and region <= 6 and next >= pc) {
                 const span: u32 = @as(u32, timing.prefetch_credit / timing.seq_wait[region - 4]) * 2;
-                if (next - pc <= span) reuse = true;
+                if (next - pc <= span) {
+                    reuse = true;
+                    keep_credit = width == 2 and next == pc;
+                }
             }
         }
     }
     if (reuse) {
         // The target and its successor are already buffered; consume them
-        // from the remaining prefetch credit and keep the rest for later
-        // instructions.
-        if (width != 2) timing.prefetch_credit = 0;
+        // from the remaining prefetch credit. A Thumb target exactly at the
+        // buffer head leaves the rest for following instructions.
+        if (!keep_credit) timing.prefetch_credit = 0;
         timing.next_fetch = pc;
         const first = timing.fetch(pc, width);
         const second = timing.fetch(pc +% width, width);
