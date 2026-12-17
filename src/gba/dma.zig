@@ -32,6 +32,14 @@ pub const Channel = struct {
     /// decrementing source next to the boundary therefore pays first-access
     /// waits on every beat.
     glitch: bool = false,
+    /// Shared Game Pak address latch. A ROM source or destination advances
+    /// this pointer with each ROM access; the CPU-visible source/destination
+    /// registers advance independently, so a RAM access in between leaves the
+    /// ROM pointer where the previous ROM access left it.
+    rom_addr: u32 = 0,
+    /// Set once either endpoint has touched Game Pak ROM; from then on an
+    /// endpoint entering ROM shares the existing latch instead of claiming it.
+    rom_used: bool = false,
 };
 
 channels: [4]Channel = @splat(.{}),
@@ -41,8 +49,8 @@ ready: u4 = 0,
 owner: ?u2 = null,
 /// IF bits of channels that finished in the current span, applied by `tick`.
 completion_irq: u16 = 0,
-/// True while the CPU runs from IWRAM and DMA advances in parallel; beats
-/// consume wall-clock time without adding to the CPU cycle count.
+/// Legacy concurrent-CPU flag kept for snapshot v1 wire compatibility; the DMA
+/// master now stalls the CPU, so this stays false.
 overlap: bool = false,
 /// Wall cycles carried below the cost of the next concurrent beat.
 carry: u8 = 0,
@@ -161,6 +169,15 @@ fn request(self: *Dma, bus: anytype, ch: u2, event: Trigger) void {
         c.left = 4;
         c.control = (control & ~@as(u16, 0x60)) | 0x440;
     }
+    c.rom_used = false;
+    if (c.dst >= 0x08000000 and c.dst < 0x0e000000) {
+        c.rom_addr = c.dst;
+        c.rom_used = true;
+    }
+    if (c.src >= 0x08000000 and c.src < 0x0e000000) {
+        c.rom_addr = c.src;
+        c.rom_used = true;
+    }
     c.delay = 3;
     self.takeover_pc = bus.cpu_fallthrough;
     self.takeover_valid = true;
@@ -176,16 +193,52 @@ pub fn tick(self: *Dma, cycles: u8) void {
     }
 }
 
+/// Prefetch-stage value on the bus when no device drives a data read. Mirrors
+/// the CPU open-bus reconstruction: two halfwords ahead in Thumb (duplicated
+/// for non-IWRAM regions), the instruction two slots ahead in ARM.
+fn openBus(bus: anytype) u32 {
+    const next = bus.cpu_fallthrough;
+    if (next >> 24 == 4 or next >= 0x0d000000) return 0;
+    if (!bus.cpu_thumb) return bus.read32(next +% 4);
+    const ahead: u32 = bus.read16(next +% 2);
+    return switch (next >> 24) {
+        0, 7 => (ahead << 16) | bus.read16(next),
+        3 => if (next & 2 == 0) (ahead << 16) | bus.read16(next) else ahead | (@as(u32, bus.read16(next)) << 16),
+        else => ahead * 0x10001,
+    };
+}
+
+/// Reads one DMA source unit. Unmapped or write-only IO lanes return the
+/// CPU's prefetched open-bus value, which the DMA latches like any other
+/// register read; no other source bypasses the bus.
+fn readDma(bus: anytype, addr: u32, width: u32) u32 {
+    const open = addr >= 0x04000800 and addr < 0x05000000 or blk: {
+        if (addr < 0x04000000 or addr >= 0x04000800) break :blk false;
+        const off = addr & 0x3ff;
+        break :blk switch (off) {
+            0x00, 0x02, 0x04, 0x06, 0x48, 0x4a, 0x50, 0x52, 0x08...0x0e => false,
+            else => off < 0x60,
+        };
+    };
+    if (open) {
+        const value = openBus(bus);
+        return if (width == 4) value else @as(u32, @truncate(value)) * 0x10001;
+    }
+    return if (width == 4) bus.read32(addr) else @as(u32, bus.read16(addr)) * 0x10001;
+}
+
 fn beatCost(self: *const Dma, bus: anytype, ch: u2, sequential: bool) u8 {
     const c = &self.channels[ch];
     const control = c.control;
     const width: u32 = if (control & 0x400 != 0) 4 else 2;
     const src = c.src & ~(width - 1);
     const dst = c.dst & ~(width - 1);
-    const cart_src = src >= 0x08000000;
-    const cart_dst = dst >= 0x08000000;
+    const cart_src = src >= 0x08000000 and src < 0x0e000000;
+    const cart_dst = dst >= 0x08000000 and dst < 0x0e000000;
     const seq = sequential and !c.glitch;
-    return bus.timing.cost(src, width, seq) + bus.timing.cost(dst, width, seq or (cart_src and cart_dst));
+    const read_addr = if (cart_src) c.rom_addr else src;
+    const write_addr = if (cart_dst) c.rom_addr else dst;
+    return bus.timing.cost(read_addr, width, seq) + bus.timing.cost(write_addr, width, seq or (cart_src and cart_dst));
 }
 
 /// Advances an overlapping DMA by `cycles` wall clocks while the CPU keeps
@@ -259,6 +312,8 @@ fn beat(self: *Dma, bus: anytype, ch: u2, sequential: bool, exclusive: bool) u8 
     const dst = c.dst & ~(width - 1);
     const cart_src = src >= 0x08000000;
     const cart_dst = dst >= 0x08000000;
+    const src_rom = cart_src and src < 0x0e000000;
+    const dst_rom = cart_dst and dst < 0x0e000000;
     // A boundary-adjacent ROM read forces the following access to pay
     // first-access waits; with a fixed/decrementing internal address that is
     // every beat.
@@ -271,8 +326,10 @@ fn beat(self: *Dma, bus: anytype, ch: u2, sequential: bool, exclusive: bool) u8 
     // A fetch already in progress when DMA takes the bus completes first.
     if (exclusive and !seq and (!bus.timing.prefetch_enabled or bus.timing.prefetch_credit == 0)) bus.timing.flush();
     // Both halves share one Game Pak bus burst when both endpoints are ROM.
-    const read_cycles = bus.timing.cost(src, width, seq);
-    var cycles = read_cycles + bus.timing.cost(dst, width, seq or (cart_src and cart_dst));
+    const read_addr = if (src_rom) c.rom_addr else src;
+    const write_addr = if (dst_rom) c.rom_addr else dst;
+    const read_cycles = bus.timing.cost(read_addr, width, seq);
+    var cycles = read_cycles + bus.timing.cost(write_addr, width, seq or (cart_src and cart_dst));
     if (takeover) cycles += 2;
     // Stopping Game Pak prefetch for a DMA fetch costs one clock on the first
     // beat, once the prefetch engine runs at the fast setting.
@@ -285,20 +342,35 @@ fn beat(self: *Dma, bus: anytype, ch: u2, sequential: bool, exclusive: bool) u8 
     c.glitch = boundaryGlitch(c.intern, width);
     c.intern +%= steps[src_mode];
     c.src +%= if (src >= 0x08000000 and src < 0x0e000000) width else steps[src_mode];
-    c.dst +%= steps[dst_mode];
-    c.left -= 1;
     // DMA can't read BIOS. An inaccessible source leaves this channel's data
     // latch intact.
     if (src >= 0x02000000) {
-        c.latch = if (width == 4) bus.read32(src) else @as(u32, bus.read16(src)) * 0x10001;
+        c.latch = readDma(bus, read_addr, width);
     }
+    if (src_rom) c.rom_addr +%= width;
+    // A source entering ROM from RAM claims the shared latch only if no
+    // endpoint has used it yet; otherwise the burst continues where it was.
+    if (c.src >= 0x08000000 and c.src < 0x0e000000) {
+        if (!c.rom_used) c.rom_addr = c.src;
+        c.rom_used = true;
+    }
+    c.left -= 1;
+    // The write address is resolved after the read phase: a source that just
+    // entered ROM may have moved the shared latch under a ROM destination.
+    const write_now = if (dst_rom) c.rom_addr else dst;
     if (width == 4) {
-        bus.write32(dst, c.latch);
+        bus.write32(write_now, c.latch);
         self.bus_value = c.latch;
     } else {
         const shift: u5 = if (dst & 2 == 0) 0 else 16;
-        bus.write16(dst, @truncate(c.latch >> shift));
+        bus.write16(write_now, @truncate(c.latch >> shift));
         self.bus_value = (c.latch & 0xffff) | (c.latch << 16);
+    }
+    if (dst_rom) c.rom_addr +%= width;
+    c.dst +%= steps[dst_mode];
+    if (c.dst >= 0x08000000 and c.dst < 0x0e000000) {
+        if (!c.rom_used) c.rom_addr = c.dst;
+        c.rom_used = true;
     }
     if (c.left != 0 or self.ready & bit(ch) == 0) return cycles;
 

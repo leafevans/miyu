@@ -328,16 +328,26 @@ fn fields(io: anytype, ptr: anytype) !void {
                 return;
             }
             if (T == GbaDma.Channel) {
-                // `intern` and `glitch` are transient ROM-boundary tracking
-                // rebuilt from `src` on restore; the snapshot wire keeps the
-                // original channel layout unchanged.
+                // `intern`, `glitch` and the shared ROM address latch are
+                // transient tracking rebuilt from `src`/`dst` on restore; the
+                // snapshot wire keeps the original channel layout unchanged.
                 inline for (s.field_names) |name| {
-                    if (comptime (std.mem.eql(u8, name, "intern") or std.mem.eql(u8, name, "glitch"))) continue;
+                    if (comptime (std.mem.eql(u8, name, "intern") or std.mem.eql(u8, name, "glitch") or
+                        std.mem.eql(u8, name, "rom_addr") or std.mem.eql(u8, name, "rom_used"))) continue;
                     try fields(io, &@field(ptr.*, name));
                 }
                 if (!writing) {
                     ptr.intern = ptr.src;
                     ptr.glitch = false;
+                    ptr.rom_used = false;
+                    if (ptr.dst >= 0x08000000 and ptr.dst < 0x0e000000) {
+                        ptr.rom_addr = ptr.dst;
+                        ptr.rom_used = true;
+                    }
+                    if (ptr.src >= 0x08000000 and ptr.src < 0x0e000000) {
+                        ptr.rom_addr = ptr.src;
+                        ptr.rom_used = true;
+                    }
                 }
                 return;
             }
@@ -375,7 +385,7 @@ fn fields(io: anytype, ptr: anytype) !void {
                 // pipeline cache, debug-console fields (enable/string/sink/context).
                 // Idle wake state is appended below; its probe/failure caches + counters
                 // stay host-local, as does gbp_detection (config, not guest state).
-                if (s.field_names.len != gba_fields.len + 11) @compileError("Review GBA snapshot fields");
+                if (s.field_names.len != gba_fields.len + 12) @compileError("Review GBA snapshot fields");
                 inline for (gba_fields) |name| try fields(io, &@field(ptr.*, name));
                 var wake: GbaIdle.Wake = if (writing) ptr.idle.wakeState() else .{};
                 try fields(io, &wake);

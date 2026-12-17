@@ -295,6 +295,7 @@ pub fn View(comptime Bus: type) type {
             self.fallthrough = addr +% width;
             self.bus.cpu_fallthrough = self.fallthrough;
             self.thumb = width == 2;
+            if (comptime @hasField(@TypeOf(self.bus.*), "cpu_thumb")) self.bus.cpu_thumb = width == 2;
             const ahead = addr +% (2 * width);
             if (timing.pipeline_active and timing.next_fetch != null and timing.next_fetch != ahead) timing.flush();
             self.extra = timing.fetch(if (timing.pipeline_active) ahead else addr, width) - 1;

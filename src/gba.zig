@@ -62,6 +62,9 @@ dot: u16 = 0,
 /// scheduled during it keeps data on the bus for the next sequential instruction
 /// (see `Timing.View.openBus`).
 cpu_fallthrough: u32 = 0,
+/// Transient: width of the instruction being fetched (true for Thumb), used to
+/// reconstruct the prefetched open-bus value for DMA reads.
+cpu_thumb: bool = false,
 /// Transient instruction pipeline cache (not serialized; see Timing.FetchPipe).
 fetch_pipe: Timing.FetchPipe = .{},
 /// Transient: set by `Timing.View` around CPU stores when the storing
@@ -609,31 +612,22 @@ pub fn servicePending(self: *Self, cpu: anytype) !?u8 {
         self.stopped = false;
     }
     if (self.dma.ready != 0) {
-        // While DMA uses other buses the CPU runs from IWRAM; Thumb code can also
-        // drain the Game Pak prefetch buffer, but only with credit. Without a credit
-        // bound the CPU can race through cartridge code and reprogram a live DMA
-        // channel. The transfer advances from `tick` in wall-clock time.
+        // A DMA master stalls the CPU, including code running from IWRAM, until
+        // its final beat and completion tail finish; startup delay, beats and
+        // the tail are charged as wait cycles. The only exception is Thumb code
+        // with prefetch credit: an instruction already buffered in the prefetch
+        // queue may finish while DMA owns the cartridge bus. Without credit the
+        // CPU waits for the transfer.
         const region = cpu.r[15] >> 24;
         const thumb_prefetch = cpu.cpsr & 0x20 != 0 and self.timing.prefetch_enabled and
             self.timing.prefetch_credit != 0 and self.timing.seq_wait[0] == 2 and region >= 8 and region <= 13;
-        // Block transfers (LDM/STM, Thumb LDMIA/STMIA, PUSH/POP) don't lock the bus.
-        // Our IWRAM overlap runs a whole instruction per bus handoff, so executing a
-        // block transfer atomically would place the DMA after all its accesses (SWP is
-        // the only instruction that should). Yield a pending CPU-started DMA to the bus
-        // before a block transfer begins so the transfer sees updated memory.
-        const block_transfer = region == 3 and if (cpu.cpsr & 0x20 != 0) blk: {
-            const op = self.read16(cpu.r[15]);
-            break :blk op & 0xf000 == 0xc000 or op & 0xf600 == 0xb400 or op & 0xf600 == 0xbc00;
-        } else blk: {
-            const op = self.read32(cpu.r[15]);
-            break :blk op & 0x0e000000 == 0x08000000;
-        };
         if (!self.halted and !self.stopped and self.pending == null and self.irq_delay == 7 and
-            !self.irqPending() and ((region == 3 and self.dma.cpu_started and !block_transfer) or thumb_prefetch))
+            !self.irqPending() and thumb_prefetch)
         {
             self.dma.overlap = true;
             return null;
         }
+        self.dma.overlap = false;
         const cycles = self.dma.step(self);
         // DMA completion is an external memory update. Idle-parked polling loops (not
         // guest HALT) must re-run to observe the new flag bytes, even with no interrupt
