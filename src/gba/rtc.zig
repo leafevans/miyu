@@ -137,62 +137,144 @@ fn writeReg(self: *Self, addr: u32, v: u16, compat: bool) void {
 fn refresh(self: *Self, addr: u32, gpio: ?*Gpio, compat: bool) void {
     const reg = addr & ~@as(u32, 0x06000000) & ~@as(u32, 1);
     if (!(reg == data_reg or (reg == dir_reg and !compat))) return;
-    if (self.enabled) self.readPins(compat);
+    if (self.enabled) self.readPins(compat, reg == data_reg);
     if (gpio) |g| g.readPins(&self.pin_state, self.direction);
 }
 
 /// Applies the RTC transfer state machine to the shared pins and writes the
 /// RTC's SIO output back into them, following the cartridge pin semantics.
-fn readPins(self: *Self, compat: bool) void {
+/// Only DATA writes generate clock edges; direction writes merely refresh the
+/// device-driven pin levels for readback.
+fn readPins(self: *Self, compat: bool, is_data: bool) void {
     if (self.pin_state & 4 == 0) {
-        // CS low: abort the transfer and hold SIO high when it is an input.
+        // CS low: abort the transfer. A status byte that already saw its
+        // eighth clock is committed first.
+        if (self.phase == .input and self.length == 1 and self.index == 1) {
+            self.status = self.buffer[1];
+        }
         self.phase = .command;
         self.bit = 0;
         self.index = 0;
         self.length = 0;
+        self.buffer[0] = 0;
         self.sio = 2;
         self.sck_edge = true;
         self.outputPins(2, compat);
         return;
     }
-    if (self.phase == .done) {
-        self.sck_edge = self.pin_state & 1 != 0;
+    if (!is_data) {
+        if (self.phase == .output) self.outputPins(self.sio, false) else self.outputPins(2, compat);
         return;
     }
     const high = self.pin_state & 1 != 0;
-    if (self.phase == .output) {
-        if (self.sck_edge and !high) {
-            const byte = &self.buffer[self.index];
-            self.sio = @as(u8, (byte.* >> self.bit) & 1) << 1;
-            self.bit +%= 1;
-            if (self.bit == 0) {
-                self.index += 1;
-                if (self.index == self.length) self.index = 0;
-            }
-        }
-        // The RTC drives SIO on input pin 1 for the whole read phase.
-        self.outputPins(self.sio, false);
-    } else {
-        self.outputPins(2, compat);
-        if (!self.sck_edge and high) {
-            const byte = &self.buffer[self.index];
-            if (self.bit == 0) byte.* = 0;
-            byte.* |= @as(u8, @intCast((self.pin_state >> 1) & 1)) << self.bit;
-            self.bit +%= 1;
-            if (self.bit == 0) {
-                if (self.phase == .command) {
-                    self.begin(byte.*);
-                } else {
-                    self.index += 1;
-                    if (self.index == self.length) {
-                        self.index = 0;
-                        if (self.phase == .input) self.commit();
+    const rising = !self.sck_edge and high;
+    const falling = self.sck_edge and !high;
+    switch (self.phase) {
+        .done => self.outputPins(2, compat),
+        .output => {
+            if (falling) {
+                // Pulling SIO low while the RTC clocks out the status byte
+                // corrupts the previously shifted bit of the latched reply,
+                // not the status register itself.
+                if (self.length == 1 and self.direction & 2 != 0) {
+                    const cur: u8 = (self.pin_state >> 1) & 1;
+                    const old: u8 = self.buffer[1] & 1;
+                    if ((cur == 0 or old == 0) and self.bit > 0) {
+                        self.buffer[0] &= ~(@as(u8, 1) << (self.bit - 1));
                     }
                 }
+                self.sio = @as(u8, (self.buffer[self.index] >> self.bit) & 1) << 1;
             }
-        }
+            if (rising) {
+                if (self.bit == 7) {
+                    self.bit = 0;
+                    self.index += 1;
+                    if (self.index == self.length) self.index = 0;
+                } else {
+                    self.bit += 1;
+                }
+            }
+            if (self.length == 1 and self.direction & 2 != 0) {
+                self.buffer[1] = (self.pin_state >> 1) & 1;
+            }
+            // The RTC drives SIO on input pin 1 for the whole read phase.
+            self.outputPins(self.sio, false);
+        },
+        .command, .input => {
+            self.outputPins(2, compat);
+            if (!high) {
+                // While SCK is low the SIO level is sampled into the shift
+                // register. The rising edge only advances the counter, so the
+                // value present before the edge is the one latched.
+                self.sampleBit();
+            }
+            if (rising) self.clockByte();
+        },
     }
     self.sck_edge = high;
+}
+
+/// Byte of the shift register currently receiving input bits.
+fn shiftTarget(self: *Self) *u8 {
+    if (self.phase == .command or self.length == 1) return &self.buffer[0];
+    return &self.buffer[self.index];
+}
+
+/// Samples the SIO bit from the last DATA write into the current shift
+/// register bit. Re-writing a bit position before SCK rises replaces it.
+fn sampleBit(self: *Self) void {
+    // The chip reads the actual SIO pin level, so a CPU-written SIO bit is
+    // masked while the pin is an input (the RTC itself holds it high).
+    const sampled: u8 = (self.pin_state >> 1) & 1;
+    const target = self.shiftTarget();
+    if (self.bit == 0) {
+        target.* = sampled;
+    } else {
+        target.* = (target.* & ~(@as(u8, 1) << self.bit)) | (sampled << self.bit);
+    }
+}
+
+/// Rising SCK edge: advance the command/shift state machine.
+fn clockByte(self: *Self) void {
+    if (self.phase == .command) {
+        if (self.bit == 7) {
+            const raw = self.buffer[0];
+            self.buffer[0] = 0;
+            self.bit = 0;
+            self.begin(raw);
+        } else {
+            self.bit += 1;
+        }
+        return;
+    }
+    if (self.length == 1) {
+        // Status/control write: the ninth clock commits the previous byte,
+        // discarding its first bit; later bits keep shifting the same byte.
+        if (self.index == 1) {
+            self.buffer[1] = (self.buffer[1] >> 1) | ((self.buffer[0] & 1) << 7);
+            self.status = self.buffer[1];
+            self.index = 0;
+        }
+        if (self.bit == 7) {
+            self.buffer[1] = self.buffer[0];
+            self.index = 1;
+            self.bit = 0;
+            self.buffer[0] = 0;
+        } else {
+            self.bit += 1;
+        }
+        return;
+    }
+    if (self.bit == 7) {
+        self.bit = 0;
+        self.index += 1;
+        if (self.index == self.length) {
+            self.index = 0;
+            self.commit();
+        }
+    } else {
+        self.bit += 1;
+    }
 }
 
 /// Puts device-driven `pins` on input bits, keeping CPU-driven bits.
@@ -209,30 +291,64 @@ fn outputPins(self: *Self, pins: u8, compat: bool) void {
 }
 
 fn begin(self: *Self, raw: u8) void {
-    // Drivers may clock command byte LSB first (0x62 arrives as 0x46);
-    // low nibble of 6 identifies reversed form.
-    const cmd = if (raw & 15 == 6) @bitReverse(raw) else raw;
-    self.phase = .done;
-    self.length = switch (cmd) {
-        0x60 => {
-            // 0x60 resets status register to zero.
-            self.status = 0;
-            return;
-        },
-        0x62, 0x63 => 1,
-        0x64, 0x65 => 7,
-        0x66, 0x67 => 3,
-        else => return, // No cartridge IRQ line.
-    };
-    // Date/time read commands latch the calendar atomically. In host mode the
-    // shared RTC calibrates its calendar from the host clock at this point.
-    if (cmd == 0x64 or cmd == 0x65 or cmd == 0x66 or cmd == 0x67) self.syncHost();
-    self.phase = if (cmd & 1 != 0) .output else .input;
-    if (self.phase != .output) return;
-    if (self.length == 1) {
-        self.buffer[0] = self.status;
+    // Commands are clocked MSB first on the wire, so the shift register holds
+    // the bit-reversed logical byte (0x63 arrives as 0xC6 with the 0x6 magic
+    // in the low nibble). Legacy callers may also pass the logical byte.
+    const wire = raw & 15 == 6;
+    if (!wire and (raw < 0x60 or raw > 0x67)) {
+        // Bad magic: discard the byte and keep listening for a new command.
+        self.phase = .command;
+        self.bit = 0;
+        self.index = 0;
+        self.length = 0;
         return;
     }
+    const cmd: u8 = if (wire) @bitReverse(raw) else raw;
+    const n: u8 = (cmd >> 1) & 7;
+    const reading = cmd & 1 != 0;
+    self.bit = 0;
+    self.index = 0;
+    switch (n) {
+        0 => {
+            // 0x60 resets the status register to zero.
+            self.status = 0;
+            self.length = 0;
+            self.phase = .done;
+        },
+        1 => {
+            self.length = 1;
+            if (reading) {
+                self.phase = .output;
+                self.buffer[0] = self.status;
+                self.buffer[1] = (self.pin_state >> 1) & 1;
+                self.sio = 2;
+            } else {
+                self.phase = .input;
+                self.buffer[0] = 0;
+                self.buffer[1] = 0;
+            }
+        },
+        2, 3 => {
+            self.length = if (n == 2) 7 else 3;
+            self.beginTime(reading);
+        },
+        else => {
+            self.length = 0;
+            self.phase = .done; // No cartridge IRQ line for alarm/IRQ/test cmds.
+        },
+    }
+}
+
+fn beginTime(self: *Self, reading: bool) void {
+    // Date/time commands latch the calendar atomically. In host mode the
+    // shared RTC calibrates its calendar from the host clock at this point.
+    self.syncHost();
+    if (!reading) {
+        self.phase = .input;
+        @memset(self.buffer[0..self.length], 0);
+        return;
+    }
+    self.phase = .output;
     // Latch entire response so rollover cannot tear a read.
     for (self.clock[7 - self.length ..], 0..) |n, i| self.buffer[i] = bcd(n);
     if (self.status & 0x40 == 0) {
@@ -240,6 +356,7 @@ fn begin(self: *Self, raw: u8) void {
         const hour = self.clock[4];
         self.buffer[self.length - 3] = bcd(hour % 12) | (if (hour >= 12) @as(u8, 0x80) else 0);
     }
+    self.sio = 2;
 }
 
 fn bcd(n: u8) u8 {
@@ -468,13 +585,17 @@ fn send(rtc: *Self, byte: u8) void {
 }
 
 // Starts a transfer: unlocks readback, drives every pin and raises CS while SCK
-// idles high, then clocks the command byte.
+// idles high, then clocks the logical command byte MSB first as the ROM does.
 fn start(rtc: *Self, cmd: u8) void {
     rtc.write(ctrl_reg, 1);
     rtc.write(dir_reg, 7);
     rtc.write(data_reg, 1);
     rtc.write(data_reg, 5);
-    send(rtc, cmd);
+    for (0..8) |i| {
+        const pins = 4 | (((cmd >> @intCast(7 - i)) & 1) << 1);
+        rtc.write(data_reg, pins);
+        rtc.write(data_reg, pins | 1);
+    }
 }
 
 // Clocks one byte in from the data pin LSB first, sampling after each SCK pulse.
@@ -525,7 +646,7 @@ test "serial datetime read stays latched over leap day rollover" {
     const date = [_]u8{ 0x24, 2, 0x28, 3, 0x23, 0x59, 0x59 };
     start(&rtc, 0x64);
     for (date) |v| send(&rtc, v);
-    start(&rtc, 0xa6);
+    start(&rtc, 0x65);
     rtc.fraction = hz - 2;
     rtc.tick(3);
     for (date) |v| try std.testing.expectEqual(v, receive(&rtc));
@@ -535,7 +656,7 @@ test "serial datetime read stays latched over leap day rollover" {
 
 test "status reset, PM, invalid BCD and aborted writes" {
     var rtc = init("SIIRTC_V");
-    start(&rtc, 0x06);
+    start(&rtc, 0x60);
     start(&rtc, 0x63);
     try std.testing.expectEqual(0, receive(&rtc));
     start(&rtc, 0x66);
@@ -660,4 +781,191 @@ test "host RTC local offset and setUnix pinning" {
     for ([_]u8{ 0x08, 0x13, 0x20 }) |v| try std.testing.expectEqual(v, receive(&rtc));
     try rtc.setUtcOffsetMinutes(0);
     try std.testing.expectEqual([7]u8{ 23, 11, 15, 3, 0, 13, 20 }, rtc.clock);
+}
+
+// Drives a logical command MSB first with SIO stable across each SCK pulse.
+fn sendLogical(rtc: *Self, cmd: u8) void {
+    for (0..8) |i| {
+        const pins = 4 | (((cmd >> @intCast(7 - i)) & 1) << 1);
+        rtc.write(data_reg, pins);
+        rtc.write(data_reg, pins | 1);
+    }
+}
+
+// Writes the control/status register with the ordinary write command, then
+// lowers CS like the ROM's SetRtcStatus helper.
+fn setStatus(rtc: *Self, value: u8) void {
+    start(rtc, 0x62);
+    send(rtc, value);
+    rtc.write(data_reg, 1);
+    rtc.write(data_reg, 1);
+}
+
+fn getStatus(rtc: *Self) u8 {
+    start(rtc, 0x63);
+    return receive(rtc);
+}
+
+// Status-read corruption probe: start a status read, then toggle SCK 16 times
+// while driving SIO per mode (0: 0 then 1 at bitpos; 1: 1 then 0; 2: 0 then 0;
+// 3: all ones; 4: all zeros). Reads the latched reply by hand afterwards.
+fn statusReadProbe(rtc: *Self, mode: u8, bitpos: usize, status: u8) u8 {
+    setStatus(rtc, status);
+    rtc.write(data_reg, 4);
+    rtc.write(data_reg, 0);
+    sendLogical(rtc, 0x63);
+    for (0..16) |i| {
+        var high_pins: u8 = 7; // SIO=1 SCK=1 CS=1
+        var low_pins: u8 = 6; // SIO=1 SCK=0 CS=1
+        if (mode == 4) {
+            high_pins = 5; // SIO=0 SCK=1 CS=1
+            low_pins = 4; // SIO=0 SCK=0 CS=1
+        } else if (mode < 3 and i == bitpos) {
+            switch (mode) {
+                0 => {
+                    high_pins = 5;
+                    low_pins = 6;
+                },
+                1 => {
+                    high_pins = 7;
+                    low_pins = 4;
+                },
+                else => {
+                    high_pins = 5;
+                    low_pins = 4;
+                },
+            }
+        }
+        rtc.write(data_reg, high_pins);
+        rtc.write(data_reg, low_pins);
+    }
+    rtc.write(dir_reg, 5);
+    var value: u8 = 0;
+    for (0..8) |_| {
+        rtc.write(data_reg, 5);
+        rtc.write(data_reg, 4);
+        const pins: u8 = @intCast(rtc.read(data_reg).?);
+        value = (value >> 1) | (((pins >> 1) & 1) << 7);
+    }
+    return value;
+}
+
+test "RTC CS low aborts an in-progress command" {
+    var rtc = init("SIIRTC_V");
+    setStatus(&rtc, 0x6A);
+    rtc.write(data_reg, 4); // CS high with SCK low
+    rtc.write(data_reg, 5); // clock one command bit
+    rtc.write(data_reg, 0); // dropping CS aborts the partial command
+    try std.testing.expectEqual(@as(u8, 0x6A), getStatus(&rtc));
+}
+
+test "RTC SIO old data is used on the command rising edge" {
+    var rtc = init("SIIRTC_V");
+    setStatus(&rtc, 0x6A);
+    rtc.write(data_reg, 4); // CS high, SCK low, SIO 0
+    rtc.write(data_reg, 7); // SCK rises with SIO 1: bit 0 keeps the old 0
+    const cmd: u8 = 0x63;
+    for (1..8) |i| {
+        const bit: u8 = (cmd >> @intCast(7 - i)) & 1;
+        rtc.write(data_reg, 4 | (bit << 1));
+        rtc.write(data_reg, 4 | 1 | ((bit ^ 1) << 1));
+    }
+    try std.testing.expectEqual(@as(u8, 0x6A), receive(&rtc));
+}
+
+test "RTC samples SIO before the rising SCK edge" {
+    var rtc = init("SIIRTC_V");
+    setStatus(&rtc, 0x6A);
+    rtc.write(data_reg, 4); // CS high, SCK low, SIO 0: bit 0 = 0
+    rtc.write(data_reg, 5); // rising: bit 0 accepted, advance to bit 1
+    rtc.write(data_reg, 4); // SCK low, SIO 0
+    rtc.write(data_reg, 4); // still low, SIO 0
+    rtc.write(data_reg, 6); // SIO changes to 1 while SCK stays low
+    rtc.write(data_reg, 5); // rising: bit 1 = 1
+    const cmd: u8 = 0x63;
+    for (2..8) |i| {
+        const bit: u8 = (cmd >> @intCast(7 - i)) & 1;
+        rtc.write(data_reg, 4 | (bit << 1));
+        rtc.write(data_reg, 4 | 1 | ((bit ^ 1) << 1));
+    }
+    try std.testing.expectEqual(@as(u8, 0x6A), receive(&rtc));
+}
+
+test "RTC CS low implies high SCK so raising CS clocks no bit" {
+    var rtc = init("SIIRTC_V");
+    setStatus(&rtc, 0x6A);
+    rtc.write(data_reg, 4); // raise CS with SCK low
+    rtc.write(data_reg, 0); // drop CS: internally SCK is high
+    rtc.write(data_reg, 5); // raise CS with SCK high: must not clock a bit
+    sendLogical(&rtc, 0x63);
+    try std.testing.expectEqual(@as(u8, 0x6A), receive(&rtc));
+}
+
+test "RTC status partial writes commit on the ninth bit and every eight after" {
+    var rtc = init("SIIRTC_V");
+    for (8..32) |bits| {
+        setStatus(&rtc, 0);
+        rtc.write(data_reg, 4);
+        rtc.write(data_reg, 0);
+        sendLogical(&rtc, 0x62);
+        const zero_bytes = bits / 8;
+        var remaining = bits;
+        if (zero_bytes > 1) {
+            for (0..zero_bytes - 1) |_| send(&rtc, 0);
+            remaining -= (zero_bytes - 1) * 8;
+        }
+        if (remaining == 8) {
+            send(&rtc, 0x6A);
+        } else {
+            send(&rtc, 0xD4); // 0x6A << 1
+            for (0..remaining - 8) |_| {
+                rtc.write(data_reg, 4);
+                rtc.write(data_reg, 5);
+            }
+        }
+        rtc.write(data_reg, 0); // lowering CS commits a pending byte
+        try std.testing.expectEqual(@as(u8, 0x6A), getStatus(&rtc));
+    }
+}
+
+test "RTC status read corruption affects only the latched reply" {
+    var rtc = init("SIIRTC_V");
+    const expected = [_]u8{ 0x6A, 0x6A, 0x68, 0x6A, 0x62, 0x6A, 0x4A, 0x2A, 0x6A, 0x6A, 0x68, 0x6A, 0x62, 0x6A, 0x4A, 0x2A };
+    // SIO held high while toggling SCK never corrupts the reply.
+    try std.testing.expectEqual(@as(u8, 0x6A), statusReadProbe(&rtc, 3, 99, 0x6A));
+    for (0..16) |pos| {
+        for (0..3) |mode| {
+            try std.testing.expectEqual(expected[pos], statusReadProbe(&rtc, @intCast(mode), pos, 0x6A));
+        }
+    }
+    // Driving SIO low corrupts only the shift latch; the register survives.
+    _ = statusReadProbe(&rtc, 4, 99, 0x6A);
+    try std.testing.expectEqual(@as(u8, 0x6A), getStatus(&rtc));
+}
+
+test "RTC invalid command magic keeps listening for another command" {
+    var rtc = init("SIIRTC_V");
+    for (0..16) |bits| {
+        setStatus(&rtc, 0x6A);
+        rtc.write(data_reg, 4);
+        rtc.write(data_reg, 0);
+        for (0..bits) |_| {
+            rtc.write(data_reg, 6);
+            rtc.write(data_reg, 7);
+        }
+        sendLogical(&rtc, 0x63);
+        rtc.write(dir_reg, 5);
+        var value: u8 = 0;
+        for (0..8) |_| {
+            rtc.write(data_reg, 5);
+            rtc.write(data_reg, 4);
+            const pins: u8 = @intCast(rtc.read(data_reg).?);
+            value = (value >> 1) | (((pins >> 1) & 1) << 7);
+        }
+        if (bits == 0 or bits == 8) {
+            try std.testing.expectEqual(@as(u8, 0x6A), value);
+        } else {
+            try std.testing.expect(value != 0x6A);
+        }
+    }
 }
