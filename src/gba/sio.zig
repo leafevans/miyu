@@ -16,6 +16,10 @@ const multi_cycles = [4]u16{ 63427, 16241, 10998, 5755 };
 const multi_dummy_cycles = [4]u16{ 31976, 8378, 5750, 3140 };
 /// Upper bound for an active transfer countdown (slowest no-device multi delay).
 pub const max_remaining: u16 = 31976;
+/// Extra CPU cycles a normal internal-clock transfer spends outside its bit
+/// cells: the start edge arms after the store beat and completion is flagged
+/// after the last cell, so 8-bit/256 kHz occupies 516 cycles rather than 512.
+const normal_start_clocks: u16 = 4;
 
 /// True while a local multiplayer cable owns this port; multi-mode reads and
 /// writes then go through the cable scheduler.
@@ -137,6 +141,23 @@ fn gateActive(self: *const Self) bool {
 
 fn gbpActive(self: *const Self) bool {
     return self.gbp != null and !self.linked and self.mode() == .normal32;
+}
+
+fn normalBits(self: *const Self) u16 {
+    return if (self.mode() == .normal8) 8 else 32;
+}
+
+fn normalPeriod(self: *const Self) u16 {
+    return if (self.control & 3 == 3) 8 else 64;
+}
+
+/// True while a normal internal-clock transfer with no cable/accessory owns its
+/// own bit clock. Linked, Game Boy Player and external-clock transfers keep
+/// their existing shared/scheduled completion behaviour.
+fn shiftsNormal(self: *const Self) bool {
+    if (self.linked or self.gateActive() or self.gbpActive()) return false;
+    if (self.rcnt & 0x80 != 0 or self.control & 0x81 != 0x81) return false;
+    return self.mode() == .normal8 or self.mode() == .normal32;
 }
 
 fn updateGate(self: *Self) void {
@@ -276,11 +297,13 @@ fn updateClock(self: *Self) void {
             // A linked normal transfer is owned by the cable scheduler and
             // still only counts with the internal clock selected.
             if (self.linked and self.control & 1 == 0) return;
-            const bits: u16 = if (self.mode() == .normal8) 8 else 32;
+            const bits = self.normalBits();
             // The 2 MHz speed bit only applies with the internal clock; an
             // external clock always uses the 256 kHz dummy rate.
-            const clocks_per_bit: u16 = if (self.control & 3 == 3) 8 else 64;
-            self.remaining = bits * clocks_per_bit;
+            self.remaining = bits * self.normalPeriod();
+            // The start-bit loader and completion flag sit outside the bit
+            // cells of a self-clocked, uncabled transfer.
+            if (!self.linked and !self.gbpActive() and self.control & 1 != 0) self.remaining += normal_start_clocks;
         },
         .multi => {
             // Gate and linked multi transfers are scheduled by their owners.
@@ -292,12 +315,46 @@ fn updateClock(self: *Self) void {
     }
 }
 
+/// Shifts one serial cell: the outgoing word's MSB is clocked out and the
+/// undriven SI pull-up shifts into the low bit. Eight-bit transfers use
+/// SIODATA8's low byte and keep the upper byte; 32-bit transfers rotate the
+/// full SIODATA32 word.
+fn shiftNormalBit(self: *Self) void {
+    const incoming: u8 = 1;
+    if (self.mode() == .normal32) {
+        const word = std.mem.readInt(u32, &self.data, .little);
+        std.mem.writeInt(u32, &self.data, (word << 1) | incoming, .little);
+    } else {
+        self.send[0] = @truncate((@as(u16, self.send[0]) << 1) | incoming);
+    }
+}
+
+/// Applies every bit cell edge crossed while `remaining` fell from `before`.
+/// Edges sit one clock before each cell end: start offset + bit * period - 1,
+/// so the final bit lands one cycle before the completion flag clears START.
+fn shiftNormalBits(self: *Self, before: u16) void {
+    const bits: u32 = self.normalBits();
+    const period: u32 = self.normalPeriod();
+    const total: u32 = bits * period + normal_start_clocks;
+    if (before > total) return;
+    const elapsed_before = total - before;
+    const elapsed_after = total - self.remaining;
+    var bit: u32 = 1;
+    while (bit <= bits) : (bit += 1) {
+        const at = normal_start_clocks + bit * period - 1;
+        if (at > elapsed_after) break;
+        if (at > elapsed_before) self.shiftNormalBit();
+    }
+}
+
 /// Advances the serial clock by `cycles`; returns whether the completion IRQ
 /// should fire. Unconnected transfers finish once with zero data.
 pub fn tick(self: *Self, cycles: u8) bool {
     if (self.remaining == 0) return false;
     const elapsed = self.remaining;
+    const normal_shift = self.shiftsNormal();
     self.remaining -|= cycles;
+    if (normal_shift) self.shiftNormalBits(elapsed);
     if (self.remaining != 0) return false;
     if (self.uartActive()) {
         if (self.output.len == 4) _ = self.output.pop();
@@ -334,11 +391,15 @@ pub fn tick(self: *Self, cycles: u8) bool {
     }
 
     self.control &= ~@as(u8, 0x80);
-    // An unconnected partner shifts in zeroes, at either width.
-    if (self.mode() == .normal32) {
-        self.data = @splat(0);
-    } else {
-        self.send[0] = 0;
+    // A self-clocked normal transfer has already shifted the undriven SI
+    // pull-up through every cell; scheduled/linked paths retain their dummy
+    // zero partner.
+    if (!normal_shift) {
+        if (self.mode() == .normal32) {
+            self.data = @splat(0);
+        } else {
+            self.send[0] = 0;
+        }
     }
     return self.config & 0x40 != 0;
 }
@@ -365,7 +426,7 @@ test "serial register masks and disconnected pins" {
 }
 
 test "normal transfers finish exactly once at both widths and rates" {
-    for ([_]u8{ 0, 0, 0x10, 0x10 }, [_]u8{ 1, 3, 1, 3 }, [_]u16{ 512, 64, 2048, 256 }) |width, clock, cycles| {
+    for ([_]u8{ 0, 0, 0x10, 0x10 }, [_]u8{ 1, 3, 1, 3 }, [_]u16{ 516, 68, 2052, 260 }) |width, clock, cycles| {
         var sio: Self = .{};
         sio.write(0x135, 0);
         sio.write(0x128, clock | 0x80);
@@ -374,9 +435,31 @@ test "normal transfers finish exactly once at both widths and rates" {
         try std.testing.expect(sio.read(0x128) & 0x80 != 0);
         try std.testing.expect(sio.tick(1));
         try std.testing.expect(sio.read(0x128) & 0x80 == 0);
-        try std.testing.expectEqual(0x00, sio.read(if (width == 0) 0x12a else 0x123));
+        // The undriven SI line floats high, so a self-clocked transfer shifts in ones.
+        try std.testing.expectEqual(0xFF, sio.read(if (width == 0) 0x12a else 0x123));
         try std.testing.expect(!sio.tick(255));
     }
+}
+
+test "normal internal transfers shift one data bit per cell and hold received data" {
+    var sio: Self = .{};
+    sio.write(0x135, 0);
+    sio.write(0x12a, 0x55);
+    sio.write(0x12b, 0x0a);
+    sio.write(0x129, 0x40);
+    sio.write(0x128, 0x81);
+    try std.testing.expectEqual(@as(u16, 516), sio.remaining);
+    // First cell ends one clock after 67 cycles: 0x55 shifts to 0xAB.
+    try std.testing.expect(!sio.tick(66));
+    try std.testing.expectEqual(@as(u8, 0x55), sio.read(0x12a));
+    try std.testing.expect(!sio.tick(1));
+    try std.testing.expectEqual(@as(u8, 0xab), sio.read(0x12a));
+    try std.testing.expect(sio.read(0x128) & 0x80 != 0);
+    while (sio.remaining != 1) try std.testing.expect(!sio.tick(1));
+    try std.testing.expect(sio.tick(1));
+    try std.testing.expectEqual(@as(u8, 0xff), sio.read(0x12a));
+    try std.testing.expectEqual(@as(u8, 0x0a), sio.read(0x12b));
+    try std.testing.expect(sio.read(0x128) & 0x80 == 0);
 }
 
 test "external clock transfers finish, clearing start cancels and IRQ is optional" {
@@ -390,17 +473,18 @@ test "external clock transfers finish, clearing start cancels and IRQ is optiona
     try std.testing.expect(sio.read(0x128) & 0x80 == 0);
     try std.testing.expectEqual(0, sio.read(0x12a));
     sio.write(0x128, 0x83);
-    try std.testing.expectEqual(@as(u16, 64), sio.remaining);
+    try std.testing.expectEqual(@as(u16, 68), sio.remaining);
     try std.testing.expect(!sio.tick(32));
     sio.write(0x128, 3);
     try std.testing.expect(!sio.tick(64));
     try std.testing.expectEqual(@as(u16, 0), sio.remaining);
-    try std.testing.expectEqual(0, sio.read(0x12a));
+    // Three 2 MHz bit cells elapsed before START was cleared: the low bits hold the shifted pull-up.
+    try std.testing.expectEqual(0x07, sio.read(0x12a));
     sio.write(0x129, 0);
     sio.write(0x128, 0x83);
-    try std.testing.expect(!sio.tick(100));
+    try std.testing.expect(!sio.tick(68));
     try std.testing.expect(sio.read(0x128) & 0x80 == 0);
-    try std.testing.expectEqual(0, sio.read(0x12a));
+    try std.testing.expectEqual(0xff, sio.read(0x12a));
 }
 
 test "unconnected multi transfers finish with zero words after the dummy delay" {
