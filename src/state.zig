@@ -16,6 +16,8 @@ const GbRtc = @import("gb/rtc.zig").Rtc;
 const AgbPrint = @import("gba/cartridge/agbprint.zig");
 const GbaRtc = @import("gba/rtc.zig");
 const GbaDma = @import("gba/dma.zig");
+const GbaVideo = @import("gba/video.zig");
+const gba_reg = @import("gba/register_map.zig");
 
 // Layout: MIYU | version (LE16) | model | ROM/fw digests (0 if absent) |
 // machine fields | BLAKE3 over all prior bytes. Only live audio slots are
@@ -160,6 +162,7 @@ pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void
             if (reader.rest.len != 0) return error.InvalidState;
             b.video_cache = .{};
             b.fetch_pipe = .{};
+            b.affine.latched_line = if (b.io[gba_reg.vcount] < gba_reg.visible_lines) b.io[gba_reg.vcount] else 0xff;
         },
     }
     @memcpy(std.mem.asBytes(core), std.mem.asBytes(next));
@@ -311,6 +314,17 @@ fn fields(io: anytype, ptr: anytype) !void {
                     if (comptime (std.mem.eql(u8, name, "inferred") or std.mem.eql(u8, name, "ambiguous"))) continue;
                     try fields(io, &@field(ptr.*, name));
                 }
+                return;
+            }
+            if (T == GbaVideo.Affine) {
+                // `latched_line` is a transient latch marker rebuilt from the bus
+                // VCOUNT on restore; excluding it keeps the snapshot v1 wire
+                // layout unchanged.
+                inline for (s.field_names) |name| {
+                    if (comptime std.mem.eql(u8, name, "latched_line")) continue;
+                    try fields(io, &@field(ptr.*, name));
+                }
+                if (!writing) ptr.latched_line = 0xff;
                 return;
             }
             if (T == GbaDma.Channel) {
