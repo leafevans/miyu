@@ -82,7 +82,7 @@ miyu_destroy(core);
 
 ## 前端适配层
 
-`zig build` 安装基于 C ABI 的无头 libretro 核心：Windows 为 `zig-out/bin/miyu_libretro.dll`，Linux 为 `zig-out/lib/libmiyu_libretro.so`，macOS 为 `zig-out/lib/libmiyu_libretro.dylib`。覆盖生命周期与 ROM 加载、XRGB8888/RGB565 视频（59.7275 fps）、48 kHz 立体声音频、端口 0 手柄输入与震动、电池/RTC 内存，以及 `MIYU` v1 序列化快照。选项可选择型号（含 SGB 几何）、GBA 存档类型、RTC 宿主时钟/UTC 偏移、像素格式与 SGB 边框。ABI 子集、选项表、按键映射、内存语义与限制见 [前端适配层](docs/frontend.md)。`zig build test-libretro` 测试按键映射与像素转换；`tools/test_libretro.py` 是无头 CI 前端。成熟宿主（RetroArch 或其他第三方前端）验证仍待完成。
+`zig build` 安装基于 C ABI 的无头 libretro 核心：Windows 为 `zig-out/bin/miyu_libretro.dll`，Linux 为 `zig-out/lib/libmiyu_libretro.so`，macOS 为 `zig-out/lib/libmiyu_libretro.dylib`。覆盖生命周期与 ROM 加载、XRGB8888/RGB565 视频（59.7275 fps）、48 kHz 立体声音频、端口 0 手柄输入与震动、电池/RTC 内存，以及 `MIYU` v1 序列化快照。选项可选择型号（含 SGB 几何）、GBA 存档类型、RTC 宿主时钟/UTC 偏移、像素格式与 SGB 边框。将 `zig-out/share/retroarch/info/miyu_libretro.info` 复制到 RetroArch 的 `info/` 目录（核心放入 `cores/`），文件浏览器的扩展名过滤才能识别 `.gb/.gbc/.gba`；否则请关闭 设置 → 用户界面 → 文件浏览器 → 过滤未知扩展名。安装步骤、键盘按键、ABI 子集、选项表、按键映射、内存语义与限制见 [前端适配层](docs/frontend.md)。`zig build test-libretro` 测试按键映射与像素转换；`tools/test_libretro.py` 是无头 CI 前端。成熟宿主（RetroArch 或其他第三方前端）验证仍待完成。
 
 ## 嵌入应用
 

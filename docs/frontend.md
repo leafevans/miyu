@@ -6,7 +6,17 @@
 - Linux: `zig-out/lib/libmiyu_libretro.so`
 - macOS: `zig-out/lib/libmiyu_libretro.dylib`
 
-Point a libretro frontend's core loader at that file. It supports one game instance at a time and does not bundle a frontend. The core uses HLE startup (no BIOS file lookup); gameplay, saves and RTC work through the callbacks below.
+`zig build` also installs `zig-out/share/retroarch/info/miyu_libretro.info` (supported extensions `gb|gbc|gba`). Point a libretro frontend's core loader at the core file. It supports one game instance at a time and does not bundle a frontend. The core uses HLE startup (no BIOS file lookup); gameplay, saves and RTC work through the callbacks below.
+
+## Installing in RetroArch
+
+1. Copy the core (or load it by file) from `zig-out/bin/miyu_libretro.dll` (Windows) or `zig-out/lib/libmiyu_libretro.so` / `libmiyu_libretro.dylib` into the RetroArch `cores/` directory and restart.
+2. Copy `zig-out/share/retroarch/info/miyu_libretro.info` into the RetroArch `info/` directory (next to `cores/`), then restart RetroArch so it rescans core info.
+3. Load the Miyu core and then content. On Windows the RetroArch 1.22 default keyboard bindings are arrows for the D-pad, `X` = A, `Z` = B, `Q` = L, `W` = R, `Enter` = Start, right `Shift` = Select; `F1` opens the menu, `F2` saves a state, `F4` loads a state, `P` pauses and `H` resets.
+
+RetroArch enables **Filter Unknown Extensions** by default (`menu_navigation_browser_filter_supported_extensions_enable = true`). Without the matching `.info` metadata, its Load Content browser can hide `.gb`/`.gbc`/`.gba` files so only directories are shown even though the core itself loads and runs. Installing `miyu_libretro.info` as above fixes the filter; alternatively disable **Settings → User Interface → File Browser → Filter Unknown Extensions** or drag ROMs onto the RetroArch window.
+
+Note: RetroArch stores our RTC memory buffer as a `.rtc` file (the full MIYU save image for RTC carts); the raw battery is exposed as SAVE_RAM and may be written as `.srm` when the frontend saves SRAM.
 
 ## Exported ABI
 

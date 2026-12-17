@@ -1,0 +1,27 @@
+# Software Information
+display_name = "Miyu"
+authors = "Miyu contributors"
+supported_extensions = "gb|gbc|gba"
+corename = "Miyu"
+license = "MPL-2.0"
+permissions = ""
+categories = "Emulator"
+
+# Hardware Information
+manufacturer = "Nintendo"
+systemname = "Game Boy / Game Boy Color / Game Boy Advance"
+
+# Libretro Features
+supports_no_game = "false"
+savestate = "true"
+savestate_features = "deterministic"
+cheats = "false"
+input_descriptors = "true"
+memory_descriptors = "true"
+libretro_saves = "true"
+core_options = "true"
+load_subsystem = "false"
+hw_render = "false"
+needs_fullpath = "false"
+disk_control = "false"
+is_experimental = "false"

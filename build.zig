@@ -121,6 +121,11 @@ pub fn build(b: *std.Build) void {
         .use_llvm = llvm,
     });
     b.installArtifact(libretro_shared);
+    const libretro_info_install = b.addInstallFile(
+        b.path("src/frontend/miyu_libretro.info"),
+        "share/retroarch/info/miyu_libretro.info",
+    );
+    b.getInstallStep().dependOn(&libretro_info_install.step);
     const libretro_util_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/frontend/libretro_util.zig"),
