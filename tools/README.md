@@ -25,6 +25,7 @@ Run scripts from the repository root as `python tools/<script>.py`. Paths in `to
 | `test_exchange.py` | Round-trips six GBA save kinds through SPS, GSV and the `.xps` alias (encoded as SPS); checks the raw save is untouched. | Built `miyu`; no arguments; synthetic. |
 | `test_cli_cheats.py` | Process-level GBA cheat cases: a static `--cheats` ROM patch changes the backdrop; a native PC-hit code applies at the hooked PC only. | Built `miyu`; `--miyu PATH`; synthetic; workspace-local temp dir. |
 | `test_c_abi.py` | Loads the installed shared `miyu` library with `ctypes` and exercises ABI/version, handle lifecycle, GB ROM load, frame size/RGB24-vs-BGR555, keys, sample rate, reset, last-error, failed-reload preservation, target battery/save images, snapshot round trip, BIOS boot, GBA/MBC3 RTC controls, e-Reader card/PNG queue, host device inputs and logging callbacks. | Built `miyu` + C ABI libraries (`zig build`); standard library only; finds `zig-out/**/miyu.dll`/`libmiyu.so`/`libmiyu.dylib` or `--library PATH`; CI. |
+| `test_libretro.py` | Loads the installed libretro core with `ctypes` and a minimal headless fake frontend: lifecycle/system info/AV info, legacy core options, GB and GBA loading (path/logo auto model), XRGB8888 and RGB565 output, audio batch/sample callbacks, pad polling, SAVE_RAM/RTC memory, MIYU v1 serialize/unserialize, SGB geometry and error messages. | Built `miyu_libretro` (`zig build`); standard library only; finds `zig-out/**/miyu_libretro.*` or `--library PATH`; CI. |
 | `test_cli_flags.py` | Process-level CLI flags: standalone `--version`; `--log-level`/`--debug` filtering and errors; `--frameskip` warmup via Lua `on_frame`/`frameCounter` deltas, debug log and invalid value; `MIYU_CONFIG_DIR`/`MIYU_HOME` `miyu.ini` auto-discovery with `[miyu]` defaults and CLI override precedence; `--state-out`/`--state-in` snapshot format v1 round trip and older-version rejection. | Built `miyu`; `--miyu PATH`; synthetic; standard library only; CI. |
 | `test_png.py` | Process-level PNG checks: `.png` CLI screenshots match PPM losslessly for GBA/GB; e-Reader `--card-out` raw→PNG→scan round trip plus `--card-scale`/`--card-margin`; Lua `image` constructors, pixel edits, copy/crop, raw/PNG round trips, `savePng`, `emu:screenshot()` and error paths; verifies PNGs with stdlib zlib. | Built `miyu`; `--miyu PATH`; synthetic; standard library only; CI. |
 | `test_mp4.py` | Process-level optional MP4 check: H.264 video, AAC stereo audio at 48 kHz, tuning flags, red-frame round trip, GB/GBC/SGB frame sizes, missing-encoder error and temp cleanup. | Built `miyu`; an ffmpeg-compatible encoder (`--encoder PATH`, `MIYU_ENCODER`, or PATH); skips when absent; not part of CI. |
@@ -46,6 +47,7 @@ python tools/test_cli_cheats.py
 python tools/test_png.py
 python tools/test_cli_flags.py
 python tools/test_c_abi.py
+python tools/test_libretro.py
 python tools/test_mp4.py  # optional: needs an external encoder
 python tools/test_webm.py  # optional: needs an external encoder
 python tools/cinema.py path/to/cinema/gba --bgr555

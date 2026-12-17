@@ -101,6 +101,36 @@ pub fn build(b: *std.Build) void {
     const header_install = b.addInstallHeaderFile(b.path("include/miyu.h"), "miyu.h");
     b.getInstallStep().dependOn(&header_install.step);
 
+    // libretro frontend adapter over the C ABI (core shared library).
+    const libretro_c_api = b.createModule(.{
+        .root_source_file = b.path("src/c_api.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const libretro_module = b.createModule(.{
+        .root_source_file = b.path("src/frontend/libretro.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "miyu_c_api", .module = libretro_c_api }},
+    });
+    libretro_module.link_libc = true;
+    const libretro_shared = b.addLibrary(.{
+        .name = "miyu_libretro",
+        .root_module = libretro_module,
+        .linkage = .dynamic,
+        .use_llvm = llvm,
+    });
+    b.installArtifact(libretro_shared);
+    const libretro_util_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/frontend/libretro_util.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+        .use_llvm = llvm,
+    });
+    b.step("test-libretro", "Test libretro pad mapping and pixel conversion helpers").dependOn(&b.addRunArtifact(libretro_util_tests).step);
+
     const all_tests = b.addTest(.{ .root_module = miyu, .use_llvm = llvm });
     const test_step = b.step("test", "Test the core, CLI helpers and C ABI");
     test_step.dependOn(&b.addRunArtifact(all_tests).step);

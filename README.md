@@ -2,7 +2,7 @@
 
 English · [简体中文](README.zh-CN.md)
 
-A headless Game Boy, Game Boy Color and Game Boy Advance emulator written in Zig 0.17.1, with a Zig library, a CLI and no frontend. No ROMs or firmware are bundled.
+A headless Game Boy, Game Boy Color and Game Boy Advance emulator written in Zig 0.17.1, with a Zig library, a CLI and a headless libretro core adapter (no bundled desktop frontend). No ROMs or firmware are bundled.
 
 ## Quick start
 
@@ -68,7 +68,7 @@ Sidecars load when the matching flag is absent: same-stem `.ips`/`.ups`/`.bps`, 
 
 ## C ABI
 
-`zig build` also installs a versioned C ABI (v1; phase 1 plus additive phase-2 APIs) for non-Zig hosts: `zig-out/include/miyu.h`, shared library `miyu` (`zig-out/bin/miyu.dll` on Windows; `libmiyu.so`/`libmiyu.dylib` under `zig-out/lib` elsewhere) and static library `miyu_static` (`zig-out/lib/miyu_static.lib` or `libmiyu_static.a`). `miyu_create`/`miyu_destroy` own an opaque handle; `miyu_load_rom` copies the ROM and accepts a model plus an optional GB `miyu_mapper`; `miyu_reset`, `miyu_run_frame`, `miyu_frame_width`/`height`, borrowed `miyu_frame_bgr555`, `miyu_frame_rgb24`, `miyu_set_keys`/`miyu_get_keys`, `miyu_audio_sample_rate`/`miyu_set_audio_sample_rate`/`miyu_drain_audio` (interleaved stereo `int16_t`), `miyu_last_error`, `miyu_status_string` and `miyu_abi_version`/`miyu_version_string` complete phase 1. Additive phase-2 persistence/clock APIs: `miyu_boot_rom` (copies a model BIOS and boots from it), `miyu_set_save_kind` (GBA, before the first step), `miyu_battery_size`/`miyu_save_size`, `miyu_read_battery`/`miyu_write_battery`, `miyu_write_save`/`miyu_load_save` (standard RTC trailers), `miyu_save_state`/`miyu_load_state` (`MIYU` snapshot format v1, independent of the ABI version; pass `out=NULL` or a small buffer to query the required size and receive `BUFFER_TOO_SMALL`), and RTC `miyu_set_rtc_time`/`miyu_set_rtc_utc_offset_minutes`/`miyu_set_rtc_host_clock` (host callback covers GBA and MBC3 RTC). Host/e-Reader APIs: `miyu_queue_ereader_card`, `miyu_queue_ereader_png` (optional `miyu_ereader_scan_options` for a rectified region/threshold/ink), `miyu_set_tilt`, `miyu_set_gyro`, `miyu_set_solar`, `miyu_rumble`, `miyu_set_sgb_border` and `miyu_set_dmg_palette`. Logging: `miyu_set_log_callback` and `miyu_set_log_level` (`miyu_log_level`/`miyu_log_category` mirror the Zig Logger; ERROR failures match `miyu_last_error`, INFO records cover ROM/BIOS loads and snapshot restores; silent without a callback; callbacks run synchronously on the caller thread). See `include/miyu.h` for ownership, single-thread-per-handle, exact-buffer-size and error contracts. M2 C ABI is complete; there is no frontend adapter or Python binding yet.
+`zig build` also installs a versioned C ABI (v1; phase 1 plus additive phase-2 APIs) for non-Zig hosts: `zig-out/include/miyu.h`, shared library `miyu` (`zig-out/bin/miyu.dll` on Windows; `libmiyu.so`/`libmiyu.dylib` under `zig-out/lib` elsewhere) and static library `miyu_static` (`zig-out/lib/miyu_static.lib` or `libmiyu_static.a`). `miyu_create`/`miyu_destroy` own an opaque handle; `miyu_load_rom` copies the ROM and accepts a model plus an optional GB `miyu_mapper`; `miyu_reset`, `miyu_run_frame`, `miyu_frame_width`/`height`, borrowed `miyu_frame_bgr555`, `miyu_frame_rgb24`, `miyu_set_keys`/`miyu_get_keys`, `miyu_audio_sample_rate`/`miyu_set_audio_sample_rate`/`miyu_drain_audio` (interleaved stereo `int16_t`), `miyu_last_error`, `miyu_status_string` and `miyu_abi_version`/`miyu_version_string` complete phase 1. Additive phase-2 persistence/clock APIs: `miyu_boot_rom` (copies a model BIOS and boots from it), `miyu_set_save_kind` (GBA, before the first step), `miyu_battery_size`/`miyu_save_size`, `miyu_read_battery`/`miyu_write_battery`, `miyu_write_save`/`miyu_load_save` (standard RTC trailers), `miyu_save_state`/`miyu_load_state` (`MIYU` snapshot format v1, independent of the ABI version; pass `out=NULL` or a small buffer to query the required size and receive `BUFFER_TOO_SMALL`), and RTC `miyu_set_rtc_time`/`miyu_set_rtc_utc_offset_minutes`/`miyu_set_rtc_host_clock` (host callback covers GBA and MBC3 RTC). Host/e-Reader APIs: `miyu_queue_ereader_card`, `miyu_queue_ereader_png` (optional `miyu_ereader_scan_options` for a rectified region/threshold/ink), `miyu_set_tilt`, `miyu_set_gyro`, `miyu_set_solar`, `miyu_rumble`, `miyu_set_sgb_border` and `miyu_set_dmg_palette`. Logging: `miyu_set_log_callback` and `miyu_set_log_level` (`miyu_log_level`/`miyu_log_category` mirror the Zig Logger; ERROR failures match `miyu_last_error`, INFO records cover ROM/BIOS loads and snapshot restores; silent without a callback; callbacks run synchronously on the caller thread). See `include/miyu.h` for ownership, single-thread-per-handle, exact-buffer-size and error contracts. M2 C ABI is complete. `zig build` also installs a headless libretro core adapter (`miyu_libretro`; see [Frontend adapter](docs/frontend.md)); no desktop frontend or Python binding yet.
 
 ```c
 #include "miyu.h"
@@ -79,6 +79,10 @@ if (core && miyu_load_rom(core, rom, rom_len, MIYU_MODEL_GB, MIYU_MAPPER_AUTO) =
 }
 miyu_destroy(core);
 ```
+
+## Frontend adapter
+
+`zig build` installs a headless libretro core over the C ABI: `zig-out/bin/miyu_libretro.dll` on Windows, `zig-out/lib/libmiyu_libretro.so` on Linux and `zig-out/lib/libmiyu_libretro.dylib` on macOS. It covers lifecycle and ROM loading, XRGB8888/RGB565 video at 59.7275 fps, 48 kHz stereo audio, port-0 joypad input with rumble, battery/RTC memory and `MIYU` v1 serialize snapshots. Options select model (including SGB geometry), GBA save kind, RTC host clock/UTC offset, pixel format and SGB border. See [Frontend adapter](docs/frontend.md) for the ABI subset, option table, input mapping, memory semantics and limitations. `zig build test-libretro` tests pad mapping and pixel conversion; `tools/test_libretro.py` is the headless CI frontend. Mature-host validation (RetroArch or another third-party frontend) remains to be done.
 
 ## Embedding
 
@@ -109,7 +113,7 @@ miyu_destroy(core);
 | Search, rewind, slots, input movies | Search/rewind/slots are library-only; `--input` movies; search lacks strings/guess/alignment/blocks; rewind included; 10 in-memory `MSL1` slots. |
 | Logging / config | `Logger` levels/categories/callbacks; CLI `--log-level`, `--debug`, `--frameskip`, `--version`; `Paths` portable/user directories (`MIYU_HOME`, `MIYU_*_DIR`) and auto-discovered `miyu.ini`; `[miyu]` `log_level`/`frameskip`; INI keys above; no arbitrary key remapping. |
 | Link / transport | Local GB/GBC and GBA link, UART/JoyBus hooks, Battle Chip Gate and Game Boy Player; no GameCube JoyBus TCP; bit-level GB serial link with a deterministic clock owner; fixed ports. |
-| Integration API | Zig + CLI + C ABI v1 complete (phase 1 plus BIOS/battery/snapshot/RTC/e-Reader/device/log-callback APIs; shared/static libs); no standard frontend core adapter or Python bindings; no event callbacks/AV stream or memory/register/layer/channel enumeration. |
+| Integration API | Zig + CLI + C ABI v1 complete (phase 1 plus BIOS/battery/snapshot/RTC/e-Reader/device/log-callback APIs; shared/static libs) + headless libretro core adapter (headless-frontend CI validation; mature-host validation pending); no desktop frontend or Python bindings; no event callbacks/AV stream or memory/register/layer/channel enumeration. |
 
 ### Format and interoperability boundaries
 

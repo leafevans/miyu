@@ -2,7 +2,7 @@
 
 [English](README.md) · 简体中文
 
-用 Zig 0.17.1 编写的无界面 GB、GBC 与 GBA 模拟器，提供 Zig 库与 CLI，无前端；不分发 ROM 或固件。
+用 Zig 0.17.1 编写的无界面 GB、GBC 与 GBA 模拟器，提供 Zig 库、CLI 与无头 libretro 核心适配层（不内置桌面前端）；不分发 ROM 或固件。
 
 ## 快速开始
 
@@ -68,7 +68,7 @@ CLI 共 **38 个选项**：
 
 ## C ABI
 
-`zig build` 同时安装版本化 C ABI（v1；第一阶段 + 增量第二阶段 API），供非 Zig 宿主使用：`zig-out/include/miyu.h`、共享库 `miyu`（Windows 为 `zig-out/bin/miyu.dll`；其他平台为 `zig-out/lib/libmiyu.so`/`libmiyu.dylib`）与静态库 `miyu_static`（`zig-out/lib/miyu_static.lib` 或 `libmiyu_static.a`）。`miyu_create`/`miyu_destroy` 管理不透明句柄；`miyu_load_rom` 复制 ROM 并接受型号与可选 GB `miyu_mapper`；`miyu_reset`、`miyu_run_frame`、`miyu_frame_width`/`height`、借用指针 `miyu_frame_bgr555`、`miyu_frame_rgb24`、`miyu_set_keys`/`miyu_get_keys`、`miyu_audio_sample_rate`/`miyu_set_audio_sample_rate`/`miyu_drain_audio`（交错的立体声 `int16_t`）、`miyu_last_error`、`miyu_status_string` 与 `miyu_abi_version`/`miyu_version_string` 构成第一阶段。增量第二阶段持久化/时钟 API：`miyu_boot_rom`（复制并引导型号 BIOS）、`miyu_set_save_kind`（GBA，首步前）、`miyu_battery_size`/`miyu_save_size`、`miyu_read_battery`/`miyu_write_battery`、`miyu_write_save`/`miyu_load_save`（标准 RTC 尾数据）、`miyu_save_state`/`miyu_load_state`（`MIYU` 快照格式 v1，与 ABI 版本独立；传 `out=NULL` 或较小缓冲区可查询所需大小并得到 `BUFFER_TOO_SMALL`），以及 RTC `miyu_set_rtc_time`/`miyu_set_rtc_utc_offset_minutes`/`miyu_set_rtc_host_clock`（宿主回调覆盖 GBA 与 MBC3 RTC）。宿主设备/e-Reader API：`miyu_queue_ereader_card`、`miyu_queue_ereader_png`（可选 `miyu_ereader_scan_options` 指定已校正区域/阈值/墨点比例）、`miyu_set_tilt`、`miyu_set_gyro`、`miyu_set_solar`、`miyu_rumble`、`miyu_set_sgb_border` 与 `miyu_set_dmg_palette`。日志：`miyu_set_log_callback` 与 `miyu_set_log_level`（`miyu_log_level`/`miyu_log_category` 对应 Zig Logger；ERROR 失败消息与 `miyu_last_error` 一致，INFO 覆盖 ROM/BIOS 加载与快照恢复；无回调时静默；回调在调用线程同步执行）。所有权、单线程使用、精确缓冲区大小与错误契约见 `include/miyu.h`。M2 C ABI 已完成；尚无前端适配层或 Python 绑定。
+`zig build` 同时安装版本化 C ABI（v1；第一阶段 + 增量第二阶段 API），供非 Zig 宿主使用：`zig-out/include/miyu.h`、共享库 `miyu`（Windows 为 `zig-out/bin/miyu.dll`；其他平台为 `zig-out/lib/libmiyu.so`/`libmiyu.dylib`）与静态库 `miyu_static`（`zig-out/lib/miyu_static.lib` 或 `libmiyu_static.a`）。`miyu_create`/`miyu_destroy` 管理不透明句柄；`miyu_load_rom` 复制 ROM 并接受型号与可选 GB `miyu_mapper`；`miyu_reset`、`miyu_run_frame`、`miyu_frame_width`/`height`、借用指针 `miyu_frame_bgr555`、`miyu_frame_rgb24`、`miyu_set_keys`/`miyu_get_keys`、`miyu_audio_sample_rate`/`miyu_set_audio_sample_rate`/`miyu_drain_audio`（交错的立体声 `int16_t`）、`miyu_last_error`、`miyu_status_string` 与 `miyu_abi_version`/`miyu_version_string` 构成第一阶段。增量第二阶段持久化/时钟 API：`miyu_boot_rom`（复制并引导型号 BIOS）、`miyu_set_save_kind`（GBA，首步前）、`miyu_battery_size`/`miyu_save_size`、`miyu_read_battery`/`miyu_write_battery`、`miyu_write_save`/`miyu_load_save`（标准 RTC 尾数据）、`miyu_save_state`/`miyu_load_state`（`MIYU` 快照格式 v1，与 ABI 版本独立；传 `out=NULL` 或较小缓冲区可查询所需大小并得到 `BUFFER_TOO_SMALL`），以及 RTC `miyu_set_rtc_time`/`miyu_set_rtc_utc_offset_minutes`/`miyu_set_rtc_host_clock`（宿主回调覆盖 GBA 与 MBC3 RTC）。宿主设备/e-Reader API：`miyu_queue_ereader_card`、`miyu_queue_ereader_png`（可选 `miyu_ereader_scan_options` 指定已校正区域/阈值/墨点比例）、`miyu_set_tilt`、`miyu_set_gyro`、`miyu_set_solar`、`miyu_rumble`、`miyu_set_sgb_border` 与 `miyu_set_dmg_palette`。日志：`miyu_set_log_callback` 与 `miyu_set_log_level`（`miyu_log_level`/`miyu_log_category` 对应 Zig Logger；ERROR 失败消息与 `miyu_last_error` 一致，INFO 覆盖 ROM/BIOS 加载与快照恢复；无回调时静默；回调在调用线程同步执行）。所有权、单线程使用、精确缓冲区大小与错误契约见 `include/miyu.h`。M2 C ABI 已完成。`zig build` 同时安装无头 libretro 核心适配层（`miyu_libretro`，见 [前端适配层](docs/frontend.md)）；尚无桌面前端或 Python 绑定。
 
 ```c
 #include "miyu.h"
@@ -79,6 +79,10 @@ if (core && miyu_load_rom(core, rom, rom_len, MIYU_MODEL_GB, MIYU_MAPPER_AUTO) =
 }
 miyu_destroy(core);
 ```
+
+## 前端适配层
+
+`zig build` 安装基于 C ABI 的无头 libretro 核心：Windows 为 `zig-out/bin/miyu_libretro.dll`，Linux 为 `zig-out/lib/libmiyu_libretro.so`，macOS 为 `zig-out/lib/libmiyu_libretro.dylib`。覆盖生命周期与 ROM 加载、XRGB8888/RGB565 视频（59.7275 fps）、48 kHz 立体声音频、端口 0 手柄输入与震动、电池/RTC 内存，以及 `MIYU` v1 序列化快照。选项可选择型号（含 SGB 几何）、GBA 存档类型、RTC 宿主时钟/UTC 偏移、像素格式与 SGB 边框。ABI 子集、选项表、按键映射、内存语义与限制见 [前端适配层](docs/frontend.md)。`zig build test-libretro` 测试按键映射与像素转换；`tools/test_libretro.py` 是无头 CI 前端。成熟宿主（RetroArch 或其他第三方前端）验证仍待完成。
 
 ## 嵌入应用
 
@@ -109,7 +113,7 @@ miyu_destroy(core);
 | 搜索、回退、槽、输入影片 | 搜索/回退/槽仅库内；`--input` 提供影片；搜索缺字符串/guess/对齐/块；含回退；10 个内存 `MSL1` 槽。 |
 | 日志 / 配置 | `Logger` 级别/分类/回调；CLI `--log-level`、`--debug`、`--frameskip`、`--version`；`Paths` 便携/用户目录（`MIYU_HOME`、`MIYU_*_DIR`）与自动发现的 `miyu.ini`；`[miyu]` `log_level`/`frameskip`；INI 键见上；无任意键重映射。 |
 | 联机 / 传输 | 本地 GB/GBC 与 GBA 联机、UART/JoyBus 钩子、Battle Chip Gate 与 Game Boy Player；无 GameCube JoyBus TCP；GB 串行为逐位联机并确定性选举时钟主端；端口固定。 |
-| 集成接口 | Zig + CLI + C ABI v1 完整（第一阶段 + BIOS/电池/快照/RTC/e-Reader/设备/日志回调 API；共享/静态库）；无标准前端核心适配层或 Python 绑定；无事件回调/AV stream 或内存/寄存器/图层/通道枚举。 |
+| 集成接口 | Zig + CLI + C ABI v1 完整（第一阶段 + BIOS/电池/快照/RTC/e-Reader/设备/日志回调 API；共享/静态库）+ 无头 libretro 核心适配层（已用无头前端 CI 验证；成熟宿主验证待完成）；无桌面前端或 Python 绑定；无事件回调/AV stream 或内存/寄存器/图层/通道枚举。 |
 
 ### 格式与互操作边界
 

@@ -17,6 +17,7 @@ Miyu is split into a hardware layer, host-facing features and thin command-line 
 | `src/paths.zig` | Portable/user config, data and cache directory resolver (`MIYU_HOME`, `MIYU_*_DIR`, platform defaults); no core dependency. |
 | `src/log.zig` | Categorized, level-filtered host logger with optional callback sink; used by the CLI and available to embedders, no core dependency. |
 | `include/miyu.h`, `src/c_api.zig`, `tests/` | Versioned C ABI v1 (handles, ROM/BIOS, frames, keys, PCM, errors, save kinds/battery images, snapshots, RTC, e-Reader queue, host device inputs and log callbacks); installed shared `miyu` and static `miyu_static` libraries; C smoke consumer. |
+| `src/frontend/` | Headless libretro core adapter over the C ABI: lifecycle/load/run, AV/environment/input callbacks, battery/RTC memory, serialize snapshots and core options; pure pad-map/pixel-conversion helpers. |
 | `src/cli/` | Headless argument parsing, cheat preparation, persistence helpers, benchmark/regression/suite runners. |
 | `src/tests/` | Cross-module regression tests that use the public package entry (integration, GBA probes, devices, video, replay). |
 | `vendor/lua/` | Unmodified Lua 5.4.8 sources, linked only by `miyu`, never by `miyu-core`. |

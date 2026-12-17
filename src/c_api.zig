@@ -64,7 +64,7 @@ fn rtcHostTrampoline(context: ?*anyopaque) i64 {
     return callback(bridge.context);
 }
 
-const Handle = struct {
+pub const Handle = struct {
     core: ?*Core = null,
     rom: ?[]u8 = null,
     firmware: ?[]u8 = null,
@@ -241,15 +241,15 @@ fn loadStatus(err: anyerror) c_int {
     };
 }
 
-export fn miyu_abi_version() callconv(.c) u32 {
+pub export fn miyu_abi_version() callconv(.c) u32 {
     return abi_version;
 }
 
-export fn miyu_version_string() callconv(.c) [*:0]const u8 {
+pub export fn miyu_version_string() callconv(.c) [*:0]const u8 {
     return version;
 }
 
-export fn miyu_status_string(status: c_int) callconv(.c) [*:0]const u8 {
+pub export fn miyu_status_string(status: c_int) callconv(.c) [*:0]const u8 {
     return switch (status) {
         STATUS_OK => "ok",
         STATUS_INVALID_ARGUMENT => "invalid argument",
@@ -282,13 +282,13 @@ export fn miyu_status_string(status: c_int) callconv(.c) [*:0]const u8 {
     };
 }
 
-export fn miyu_create() callconv(.c) ?*Handle {
+pub export fn miyu_create() callconv(.c) ?*Handle {
     const h = allocator.create(Handle) catch return null;
     h.* = .{};
     return h;
 }
 
-export fn miyu_destroy(core: ?*Handle) callconv(.c) void {
+pub export fn miyu_destroy(core: ?*Handle) callconv(.c) void {
     const h = core orelse return;
     if (h.core) |c| {
         allocator.destroy(c);
@@ -305,7 +305,7 @@ export fn miyu_destroy(core: ?*Handle) callconv(.c) void {
     allocator.destroy(h);
 }
 
-export fn miyu_load_rom(core: ?*Handle, rom_ptr: ?[*]const u8, rom_len: usize, model_raw: c_int, mapper_raw: c_int) callconv(.c) c_int {
+pub export fn miyu_load_rom(core: ?*Handle, rom_ptr: ?[*]const u8, rom_len: usize, model_raw: c_int, mapper_raw: c_int) callconv(.c) c_int {
     const h = core orelse return STATUS_INVALID_ARGUMENT;
     h.clearError();
     const ptr = rom_ptr orelse return h.fail(STATUS_INVALID_ARGUMENT, "ROM pointer is null", .{});
@@ -328,7 +328,7 @@ export fn miyu_load_rom(core: ?*Handle, rom_ptr: ?[*]const u8, rom_len: usize, m
     return STATUS_OK;
 }
 
-export fn miyu_boot_rom(core: ?*Handle, rom_ptr: ?[*]const u8, rom_len: usize, fw_ptr: ?[*]const u8, fw_len: usize, model_raw: c_int, mapper_raw: c_int) callconv(.c) c_int {
+pub export fn miyu_boot_rom(core: ?*Handle, rom_ptr: ?[*]const u8, rom_len: usize, fw_ptr: ?[*]const u8, fw_len: usize, model_raw: c_int, mapper_raw: c_int) callconv(.c) c_int {
     const h = core orelse return STATUS_INVALID_ARGUMENT;
     h.clearError();
     const rp = rom_ptr orelse return h.fail(STATUS_INVALID_ARGUMENT, "ROM pointer is null", .{});
@@ -364,7 +364,7 @@ export fn miyu_boot_rom(core: ?*Handle, rom_ptr: ?[*]const u8, rom_len: usize, f
     return STATUS_OK;
 }
 
-export fn miyu_reset(core: ?*Handle, unix_seconds: i64) callconv(.c) c_int {
+pub export fn miyu_reset(core: ?*Handle, unix_seconds: i64) callconv(.c) c_int {
     const h = core orelse return STATUS_INVALID_ARGUMENT;
     h.clearError();
     const c = h.requireCore() orelse return h.fail(STATUS_NOT_LOADED, "no ROM loaded", .{});
@@ -372,7 +372,7 @@ export fn miyu_reset(core: ?*Handle, unix_seconds: i64) callconv(.c) c_int {
     return STATUS_OK;
 }
 
-export fn miyu_run_frame(core: ?*Handle) callconv(.c) c_int {
+pub export fn miyu_run_frame(core: ?*Handle) callconv(.c) c_int {
     const h = core orelse return STATUS_INVALID_ARGUMENT;
     h.clearError();
     const c = h.requireCore() orelse return h.fail(STATUS_NOT_LOADED, "no ROM loaded", .{});
@@ -380,25 +380,25 @@ export fn miyu_run_frame(core: ?*Handle) callconv(.c) c_int {
     return STATUS_OK;
 }
 
-export fn miyu_frame_width(core: ?*const Handle) callconv(.c) u32 {
+pub export fn miyu_frame_width(core: ?*const Handle) callconv(.c) u32 {
     const h = core orelse return 0;
     const c = h.core orelse return 0;
     return c.frame().width;
 }
 
-export fn miyu_frame_height(core: ?*const Handle) callconv(.c) u32 {
+pub export fn miyu_frame_height(core: ?*const Handle) callconv(.c) u32 {
     const h = core orelse return 0;
     const c = h.core orelse return 0;
     return c.frame().height;
 }
 
-export fn miyu_frame_bgr555(core: ?*const Handle) callconv(.c) ?[*]const u16 {
+pub export fn miyu_frame_bgr555(core: ?*const Handle) callconv(.c) ?[*]const u16 {
     const h = core orelse return null;
     const c = h.core orelse return null;
     return c.frame().pixels.ptr;
 }
 
-export fn miyu_frame_rgb24(core: ?*Handle, out: ?[*]u8, out_len: usize) callconv(.c) c_int {
+pub export fn miyu_frame_rgb24(core: ?*Handle, out: ?[*]u8, out_len: usize) callconv(.c) c_int {
     const h = core orelse return STATUS_INVALID_ARGUMENT;
     h.clearError();
     const c = h.requireCore() orelse return h.fail(STATUS_NOT_LOADED, "no ROM loaded", .{});
@@ -410,7 +410,7 @@ export fn miyu_frame_rgb24(core: ?*Handle, out: ?[*]u8, out_len: usize) callconv
     return STATUS_OK;
 }
 
-export fn miyu_set_keys(core: ?*Handle, keys: u16) callconv(.c) c_int {
+pub export fn miyu_set_keys(core: ?*Handle, keys: u16) callconv(.c) c_int {
     const h = core orelse return STATUS_INVALID_ARGUMENT;
     h.clearError();
     const c = h.requireCore() orelse return h.fail(STATUS_NOT_LOADED, "no ROM loaded", .{});
@@ -418,19 +418,19 @@ export fn miyu_set_keys(core: ?*Handle, keys: u16) callconv(.c) c_int {
     return STATUS_OK;
 }
 
-export fn miyu_get_keys(core: ?*const Handle) callconv(.c) u16 {
+pub export fn miyu_get_keys(core: ?*const Handle) callconv(.c) u16 {
     const h = core orelse return 0;
     const c = h.core orelse return 0;
     return c.keys();
 }
 
-export fn miyu_audio_sample_rate(core: ?*const Handle) callconv(.c) u32 {
+pub export fn miyu_audio_sample_rate(core: ?*const Handle) callconv(.c) u32 {
     const h = core orelse return 0;
     const c = h.core orelse return 0;
     return c.audioSampleRate();
 }
 
-export fn miyu_set_audio_sample_rate(core: ?*Handle, rate: u32) callconv(.c) c_int {
+pub export fn miyu_set_audio_sample_rate(core: ?*Handle, rate: u32) callconv(.c) c_int {
     const h = core orelse return STATUS_INVALID_ARGUMENT;
     h.clearError();
     const c = h.requireCore() orelse return h.fail(STATUS_NOT_LOADED, "no ROM loaded", .{});
@@ -440,7 +440,7 @@ export fn miyu_set_audio_sample_rate(core: ?*Handle, rate: u32) callconv(.c) c_i
     return STATUS_OK;
 }
 
-export fn miyu_drain_audio(core: ?*Handle, out: ?[*]i16, frames: usize) callconv(.c) usize {
+pub export fn miyu_drain_audio(core: ?*Handle, out: ?[*]i16, frames: usize) callconv(.c) usize {
     const h = core orelse return 0;
     if (frames == 0) return 0;
     const c = h.requireCore() orelse return 0;
@@ -452,7 +452,7 @@ export fn miyu_drain_audio(core: ?*Handle, out: ?[*]i16, frames: usize) callconv
     return c.drainAudio(slice);
 }
 
-export fn miyu_set_save_kind(core: ?*Handle, kind_raw: c_int) callconv(.c) c_int {
+pub export fn miyu_set_save_kind(core: ?*Handle, kind_raw: c_int) callconv(.c) c_int {
     const h = core orelse return STATUS_INVALID_ARGUMENT;
     h.clearError();
     const kind = mapSaveKind(kind_raw) orelse return h.fail(STATUS_INVALID_SAVE_KIND, "invalid save kind id {d}", .{kind_raw});
@@ -463,19 +463,19 @@ export fn miyu_set_save_kind(core: ?*Handle, kind_raw: c_int) callconv(.c) c_int
     return STATUS_OK;
 }
 
-export fn miyu_battery_size(core: ?*const Handle) callconv(.c) usize {
+pub export fn miyu_battery_size(core: ?*const Handle) callconv(.c) usize {
     const h = core orelse return 0;
     const c = h.core orelse return 0;
     return c.batterySize();
 }
 
-export fn miyu_save_size(core: ?*const Handle) callconv(.c) usize {
+pub export fn miyu_save_size(core: ?*const Handle) callconv(.c) usize {
     const h = core orelse return 0;
     const c = h.core orelse return 0;
     return c.saveSize();
 }
 
-export fn miyu_read_battery(core: ?*Handle, out: ?[*]u8, out_len: usize) callconv(.c) c_int {
+pub export fn miyu_read_battery(core: ?*Handle, out: ?[*]u8, out_len: usize) callconv(.c) c_int {
     const h = core orelse return STATUS_INVALID_ARGUMENT;
     h.clearError();
     const c = h.requireCore() orelse return h.fail(STATUS_NOT_LOADED, "no ROM loaded", .{});
@@ -486,7 +486,7 @@ export fn miyu_read_battery(core: ?*Handle, out: ?[*]u8, out_len: usize) callcon
     return STATUS_OK;
 }
 
-export fn miyu_write_battery(core: ?*Handle, data: ?[*]const u8, data_len: usize) callconv(.c) c_int {
+pub export fn miyu_write_battery(core: ?*Handle, data: ?[*]const u8, data_len: usize) callconv(.c) c_int {
     const h = core orelse return STATUS_INVALID_ARGUMENT;
     h.clearError();
     const c = h.requireCore() orelse return h.fail(STATUS_NOT_LOADED, "no ROM loaded", .{});
@@ -497,7 +497,7 @@ export fn miyu_write_battery(core: ?*Handle, data: ?[*]const u8, data_len: usize
     return STATUS_OK;
 }
 
-export fn miyu_write_save(core: ?*Handle, out: ?[*]u8, out_len: usize, unix_seconds: i64) callconv(.c) c_int {
+pub export fn miyu_write_save(core: ?*Handle, out: ?[*]u8, out_len: usize, unix_seconds: i64) callconv(.c) c_int {
     const h = core orelse return STATUS_INVALID_ARGUMENT;
     h.clearError();
     const c = h.requireCore() orelse return h.fail(STATUS_NOT_LOADED, "no ROM loaded", .{});
@@ -511,7 +511,7 @@ export fn miyu_write_save(core: ?*Handle, out: ?[*]u8, out_len: usize, unix_seco
     return STATUS_OK;
 }
 
-export fn miyu_load_save(core: ?*Handle, data: ?[*]const u8, data_len: usize, unix_seconds: i64) callconv(.c) c_int {
+pub export fn miyu_load_save(core: ?*Handle, data: ?[*]const u8, data_len: usize, unix_seconds: i64) callconv(.c) c_int {
     const h = core orelse return STATUS_INVALID_ARGUMENT;
     h.clearError();
     const c = h.requireCore() orelse return h.fail(STATUS_NOT_LOADED, "no ROM loaded", .{});
@@ -525,7 +525,7 @@ export fn miyu_load_save(core: ?*Handle, data: ?[*]const u8, data_len: usize, un
     return STATUS_OK;
 }
 
-export fn miyu_save_state(core: ?*Handle, out: ?[*]u8, out_capacity: usize, out_len: ?*usize) callconv(.c) c_int {
+pub export fn miyu_save_state(core: ?*Handle, out: ?[*]u8, out_capacity: usize, out_len: ?*usize) callconv(.c) c_int {
     const h = core orelse return STATUS_INVALID_ARGUMENT;
     h.clearError();
     const len_ptr = out_len orelse return h.fail(STATUS_INVALID_ARGUMENT, "out_len is null", .{});
@@ -541,7 +541,7 @@ export fn miyu_save_state(core: ?*Handle, out: ?[*]u8, out_capacity: usize, out_
     return STATUS_OK;
 }
 
-export fn miyu_load_state(core: ?*Handle, data: ?[*]const u8, data_len: usize) callconv(.c) c_int {
+pub export fn miyu_load_state(core: ?*Handle, data: ?[*]const u8, data_len: usize) callconv(.c) c_int {
     const h = core orelse return STATUS_INVALID_ARGUMENT;
     h.clearError();
     const c = h.requireCore() orelse return h.fail(STATUS_NOT_LOADED, "no ROM loaded", .{});
@@ -555,7 +555,7 @@ export fn miyu_load_state(core: ?*Handle, data: ?[*]const u8, data_len: usize) c
     return STATUS_OK;
 }
 
-export fn miyu_set_rtc_time(core: ?*Handle, unix_seconds: i64) callconv(.c) c_int {
+pub export fn miyu_set_rtc_time(core: ?*Handle, unix_seconds: i64) callconv(.c) c_int {
     const h = core orelse return STATUS_INVALID_ARGUMENT;
     h.clearError();
     const c = h.requireCore() orelse return h.fail(STATUS_NOT_LOADED, "no ROM loaded", .{});
@@ -563,7 +563,7 @@ export fn miyu_set_rtc_time(core: ?*Handle, unix_seconds: i64) callconv(.c) c_in
     return STATUS_OK;
 }
 
-export fn miyu_set_rtc_utc_offset_minutes(core: ?*Handle, minutes: i32) callconv(.c) c_int {
+pub export fn miyu_set_rtc_utc_offset_minutes(core: ?*Handle, minutes: i32) callconv(.c) c_int {
     const h = core orelse return STATUS_INVALID_ARGUMENT;
     h.clearError();
     const c = h.requireCore() orelse return h.fail(STATUS_NOT_LOADED, "no ROM loaded", .{});
@@ -571,7 +571,7 @@ export fn miyu_set_rtc_utc_offset_minutes(core: ?*Handle, minutes: i32) callconv
     return STATUS_OK;
 }
 
-export fn miyu_set_rtc_host_clock(core: ?*Handle, clock: ?*const fn (?*anyopaque) callconv(.c) i64, context: ?*anyopaque) callconv(.c) c_int {
+pub export fn miyu_set_rtc_host_clock(core: ?*Handle, clock: ?*const fn (?*anyopaque) callconv(.c) i64, context: ?*anyopaque) callconv(.c) c_int {
     const h = core orelse return STATUS_INVALID_ARGUMENT;
     h.clearError();
     const c = h.requireCore() orelse return h.fail(STATUS_NOT_LOADED, "no ROM loaded", .{});
@@ -590,7 +590,7 @@ export fn miyu_set_rtc_host_clock(core: ?*Handle, clock: ?*const fn (?*anyopaque
     return STATUS_OK;
 }
 
-export fn miyu_queue_ereader_card(core: ?*Handle, data: ?[*]const u8, data_len: usize) callconv(.c) c_int {
+pub export fn miyu_queue_ereader_card(core: ?*Handle, data: ?[*]const u8, data_len: usize) callconv(.c) c_int {
     const h = core orelse return STATUS_INVALID_ARGUMENT;
     h.clearError();
     const c = h.requireCore() orelse return h.fail(STATUS_NOT_LOADED, "no ROM loaded", .{});
@@ -608,7 +608,7 @@ const EReaderScanOptionsC = extern struct {
     ink_percent: u32 = 0,
 };
 
-export fn miyu_queue_ereader_png(core: ?*Handle, png: ?[*]const u8, png_len: usize, options: ?*const EReaderScanOptionsC) callconv(.c) c_int {
+pub export fn miyu_queue_ereader_png(core: ?*Handle, png: ?[*]const u8, png_len: usize, options: ?*const EReaderScanOptionsC) callconv(.c) c_int {
     const h = core orelse return STATUS_INVALID_ARGUMENT;
     h.clearError();
     const c = h.requireCore() orelse return h.fail(STATUS_NOT_LOADED, "no ROM loaded", .{});
@@ -628,7 +628,7 @@ export fn miyu_queue_ereader_png(core: ?*Handle, png: ?[*]const u8, png_len: usi
     return STATUS_OK;
 }
 
-export fn miyu_set_tilt(core: ?*Handle, x: u16, y: u16) callconv(.c) c_int {
+pub export fn miyu_set_tilt(core: ?*Handle, x: u16, y: u16) callconv(.c) c_int {
     const h = core orelse return STATUS_INVALID_ARGUMENT;
     h.clearError();
     const c = h.requireCore() orelse return h.fail(STATUS_NOT_LOADED, "no ROM loaded", .{});
@@ -636,7 +636,7 @@ export fn miyu_set_tilt(core: ?*Handle, x: u16, y: u16) callconv(.c) c_int {
     return STATUS_OK;
 }
 
-export fn miyu_set_gyro(core: ?*Handle, rate: u16) callconv(.c) c_int {
+pub export fn miyu_set_gyro(core: ?*Handle, rate: u16) callconv(.c) c_int {
     const h = core orelse return STATUS_INVALID_ARGUMENT;
     h.clearError();
     const c = h.requireCore() orelse return h.fail(STATUS_NOT_LOADED, "no ROM loaded", .{});
@@ -644,7 +644,7 @@ export fn miyu_set_gyro(core: ?*Handle, rate: u16) callconv(.c) c_int {
     return STATUS_OK;
 }
 
-export fn miyu_set_solar(core: ?*Handle, light: u8) callconv(.c) c_int {
+pub export fn miyu_set_solar(core: ?*Handle, light: u8) callconv(.c) c_int {
     const h = core orelse return STATUS_INVALID_ARGUMENT;
     h.clearError();
     const c = h.requireCore() orelse return h.fail(STATUS_NOT_LOADED, "no ROM loaded", .{});
@@ -652,13 +652,13 @@ export fn miyu_set_solar(core: ?*Handle, light: u8) callconv(.c) c_int {
     return STATUS_OK;
 }
 
-export fn miyu_rumble(core: ?*const Handle) callconv(.c) c_int {
+pub export fn miyu_rumble(core: ?*const Handle) callconv(.c) c_int {
     const h = core orelse return 0;
     const c = h.core orelse return 0;
     return if (c.rumble()) 1 else 0;
 }
 
-export fn miyu_set_sgb_border(core: ?*Handle, enabled: c_int) callconv(.c) c_int {
+pub export fn miyu_set_sgb_border(core: ?*Handle, enabled: c_int) callconv(.c) c_int {
     const h = core orelse return STATUS_INVALID_ARGUMENT;
     h.clearError();
     const c = h.requireCore() orelse return h.fail(STATUS_NOT_LOADED, "no ROM loaded", .{});
@@ -666,7 +666,7 @@ export fn miyu_set_sgb_border(core: ?*Handle, enabled: c_int) callconv(.c) c_int
     return STATUS_OK;
 }
 
-export fn miyu_set_dmg_palette(core: ?*Handle, colors: ?[*]const u16) callconv(.c) c_int {
+pub export fn miyu_set_dmg_palette(core: ?*Handle, colors: ?[*]const u16) callconv(.c) c_int {
     const h = core orelse return STATUS_INVALID_ARGUMENT;
     h.clearError();
     const c = h.requireCore() orelse return h.fail(STATUS_NOT_LOADED, "no ROM loaded", .{});
@@ -679,7 +679,7 @@ export fn miyu_set_dmg_palette(core: ?*Handle, colors: ?[*]const u16) callconv(.
     return STATUS_OK;
 }
 
-export fn miyu_set_log_callback(core: ?*Handle, callback: ?LogCallback, context: ?*anyopaque) callconv(.c) c_int {
+pub export fn miyu_set_log_callback(core: ?*Handle, callback: ?LogCallback, context: ?*anyopaque) callconv(.c) c_int {
     const h = core orelse return STATUS_INVALID_ARGUMENT;
     h.clearError();
     h.log_callback = callback;
@@ -687,7 +687,7 @@ export fn miyu_set_log_callback(core: ?*Handle, callback: ?LogCallback, context:
     return STATUS_OK;
 }
 
-export fn miyu_set_log_level(core: ?*Handle, level_raw: c_int) callconv(.c) c_int {
+pub export fn miyu_set_log_level(core: ?*Handle, level_raw: c_int) callconv(.c) c_int {
     const h = core orelse return STATUS_INVALID_ARGUMENT;
     h.clearError();
     const level = mapLogLevel(level_raw) orelse return h.fail(STATUS_INVALID_LOG_LEVEL, "invalid log level id {d}", .{level_raw});
@@ -695,7 +695,7 @@ export fn miyu_set_log_level(core: ?*Handle, level_raw: c_int) callconv(.c) c_in
     return STATUS_OK;
 }
 
-export fn miyu_last_error(core: ?*const Handle) callconv(.c) [*:0]const u8 {
+pub export fn miyu_last_error(core: ?*const Handle) callconv(.c) [*:0]const u8 {
     const h = core orelse return "";
     if (h.last_error_len == 0) return "";
     return @ptrCast(&h.last_error);
