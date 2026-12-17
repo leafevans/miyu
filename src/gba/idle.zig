@@ -37,14 +37,12 @@ pub const Idle = struct {
     probe_regs: [16]u32 = @splat(0),
     /// Last failed probe target (diag/tests-visible) plus a small direct-mapped
     /// cache, so hot ordinary loops aren't re-probed when another loop runs
-    /// between iterations. O(1) lookup keeps the backward-branch fast path cheap
-    /// for probe-heavy code (e.g. test harness).
+    /// between iterations. O(1) lookup keeps the backward-branch fast path cheap.
     failed_addr: u32 = none,
     failed_slots: [32]u32 = @splat(none),
     failed_count: u32 = 0,
-    /// Volatile IO regs read by the current probe / armed loops. VCOUNT poll
-    /// wakes per scanline; KEYINPUT poll wakes on host key change. All other IO
-    /// reads still veto detection.
+    /// Volatile IO read by the current probe / armed loops. VCOUNT wakes per
+    /// scanline; KEYINPUT wakes on host key change. Other IO reads still veto.
     probe_vcount: bool = false,
     probe_keypad: bool = false,
     poll_vcount: bool = false,
@@ -56,29 +54,29 @@ pub const Idle = struct {
     /// allow a few retries, then mark the target failed.
     probe_retries: u8 = 0,
     retry_addr: u32 = none,
-    /// Logical CPU cycle supplied by the bus before each `before` call. Used
-    /// only to measure the natural iteration length and phase of a polling
-    /// loop; zero for direct unit-test calls.
+    /// Logical CPU cycle from the bus before each `before` call. Used only to
+    /// measure a polling loop's natural iteration length and phase; 0 for direct
+    /// unit-test calls.
     now: u64 = 0,
-    /// Logical cycle at which the current natural loop iteration began.
+    /// Logical cycle at which the current natural iteration began.
     entry_cycle: u64 = 0,
     entry_cycle_valid: bool = false,
     /// Measured natural iteration length in CPU cycles (0 = not measured yet).
     poll_period: u16 = 0,
     /// Cycles to wait after the next VCOUNT increment before waking; chosen at
-    /// park time so the resumed iteration samples VCOUNT and any running timer
-    /// at the same phase as an uninterrupted loop.
+    /// park time so the resumed iteration samples VCOUNT and any timer at the
+    /// same phase as an uninterrupted loop.
     poll_delay: u16 = 0,
     /// Cycles remaining of a delayed VCOUNT wake (0 = none scheduled).
     poll_pending: u16 = 0,
 
     const max_probe_steps: u16 = 64;
-    /// Only tight, stable polling iterations are parked on a measured phase;
-    /// long or interrupted iterations fall back to normal execution.
+    /// Only tight, stable polling loops park on a measured phase; long or
+    /// interrupted ones fall back to normal execution.
     const max_park_period: u16 = 512;
-    /// Auto-probe is optional host optimization. If many backward-branch
-    /// candidates fail before the first hit, stop probing until
-    /// reset/reconfigure rather than tax code dominated by ordinary loops.
+    /// Auto-probe is an optional host optimization. If too many backward-branch
+    /// candidates fail before the first hit, stop probing until reset/reconfigure
+    /// rather than tax code dominated by ordinary loops.
     pub const max_failed_without_hit: u32 = 16;
 
     /// Installs a configured loop address, or clears it (`null`) to re-enable
@@ -182,9 +180,9 @@ pub const Idle = struct {
         if (!self.probe_active or !self.probe_started) return;
         const region = addr >> 24;
         if (region == 2 or region == 3 or (region >= 8 and region <= 13)) return;
-        // A polling loop may wait on the scanline counter or keypad. Both have
-        // explicit wake sources; skipping their body is safe only while no other
-        // volatile IO or write is in the loop.
+        // A polling loop may wait on VCOUNT or the keypad. Both have explicit
+        // wake sources; skipping the loop body is safe only if no other volatile
+        // IO or write is inside it.
         if (addr == 0x04000006 or addr == 0x04000007) {
             self.probe_vcount = true;
             return;
@@ -200,6 +198,21 @@ pub const Idle = struct {
     /// (SWI/HLE service); any of them vetoes the candidate loop.
     pub fn noteWrite(self: *Idle) void {
         if (self.probe_active and self.probe_started) self.probe_dirty = true;
+    }
+
+    /// Cheap inline gate for the common non-polling instruction. The full
+    /// state machine only runs when a loop is armed or a probe is active.
+    pub inline fn beforeFast(self: *Idle, pc: u32, regs: *const [16]u32, now: u64) Action {
+        if (self.probe_active) {
+            self.now = now;
+            return self.before(pc, regs);
+        }
+        if (self.loop_addr == none) return .execute;
+        if (pc == self.loop_addr or self.extra_count != 0) {
+            self.now = now;
+            return self.before(pc, regs);
+        }
+        return .execute;
     }
 
     /// Decides whether to execute the instruction at `pc` or halt instead.
@@ -331,6 +344,12 @@ pub const Idle = struct {
     /// Called after the instruction at `pc` moves CPU to `next_pc`. A backward
     /// branch opens a probe at its target; an unexpected branch within a probe
     /// aborts it.
+    /// Skips the probe bookkeeping on ordinary forward execution.
+    pub inline fn afterFast(self: *Idle, pc: u32, next_pc: u32) void {
+        if (!self.probe_active and self.override_addr == none and next_pc > pc) return;
+        self.after(pc, next_pc);
+    }
+
     pub fn after(self: *Idle, pc: u32, next_pc: u32) void {
         if (self.probe_active) {
             if (!self.probe_started) return;

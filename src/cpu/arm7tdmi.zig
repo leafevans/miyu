@@ -406,7 +406,8 @@ fn swi(s: *Cpu, bus: anytype, id: u8) !u8 {
 }
 
 fn arm(s: *Cpu, bus: anytype, o: u32, pc: u32) !u8 {
-    if (!s.cond(@truncate(o >> 28))) return 1;
+    const condition = o >> 28;
+    if (condition != 0xe and !s.cond(@truncate(condition))) return 1;
     const n = o >> 16 & 15;
     const d = o >> 12 & 15;
     const m = o & 15;
@@ -547,18 +548,47 @@ fn arm(s: *Cpu, bus: anytype, o: u32, pc: u32) !u8 {
         return cycles;
     }
     // Bits 5 and 6 of the BX encoding are ignored by the ARM7TDMI decoder.
-    if (o & 0x0fffff90 == 0x012fff10) return s.bx(b);
-    const rot: u5 = @truncate(rs * 2);
-    const literal = ror(o & 255, rot);
-    if (o & 0x0fbf0fff == 0x010f0000 and d != 15) {
+    if (group == 0 and o & 0x0fffff90 == 0x012fff10) return s.bx(b);
+    const literal = if (group == 1) ror(o & 255, @truncate(rs * 2)) else 0;
+    if (group == 0 and o & 0x0fbf0fff == 0x010f0000 and d != 15) {
         s.r[d] = if (bit(o, 22) and hasSpsr(s.cpsr)) (try s.spsr()).* else s.cpsr;
         return 1;
     }
-    if (o & 0x0fb0fff0 == 0x0120f000 or o & 0x0fb0f000 == 0x0320f000) {
+    if ((group == 0 and o & 0x0fb0fff0 == 0x0120f000) or (group == 1 and o & 0x0fb0f000 == 0x0320f000)) {
         try s.status(o, if (group == 1) literal else b);
         return 1;
     }
     const k: u4 = @truncate(o >> 21);
+    // Most compiled ARM code uses S=0 data processing: skip the restore/flag
+    // bookkeeping and apply the result directly.
+    if (!set) {
+        if (k >= 8 and k <= 11) return s.undef();
+        const reg = group == 0 and bit(o, 4);
+        const amount = if (reg) (if (rs == 15) pc else glitchReg(s, rs)) & 255 else imm;
+        const lhs = if (reg and n == 15) a +% 4 else a;
+        const x = if (group == 1) literal else s.shift(if (reg and m == 15) b +% 4 else b, kind, amount, reg, false);
+        const carry = @as(u32, @intFromBool(s.cpsr & C != 0));
+        const result = switch (k) {
+            0, 8 => lhs & x,
+            1, 9 => lhs ^ x,
+            2, 10 => lhs -% x,
+            3 => x -% lhs,
+            4, 11 => lhs +% x,
+            5 => lhs +% x +% carry,
+            6 => lhs +% ~x +% carry,
+            7 => x +% ~lhs +% carry,
+            12 => lhs | x,
+            13 => x,
+            14 => lhs & ~x,
+            15 => ~x,
+        };
+        if (d == 15) {
+            s.r[15] = result & (if (s.cpsr & T != 0) @as(u32, 0xfffffffe) else 0xfffffffc);
+            return if (reg) 4 else 3;
+        }
+        s.r[d] = result;
+        return if (reg) 2 else 1;
+    }
     const test_only = k >= 8 and k <= 11;
     if (test_only and !set) return s.undef();
     // Any data-processing op with S=1 and Rd=PC restores CPSR from SPSR in a
@@ -573,7 +603,7 @@ fn arm(s: *Cpu, bus: anytype, o: u32, pc: u32) !u8 {
     const amount = if (reg) (if (rs == 15) pc else glitchReg(s, rs)) & 255 else imm;
     const lhs = if (reg and n == 15) a +% 4 else a;
     const x = if (group == 1) literal else s.shift(if (reg and m == 15) b +% 4 else b, kind, amount, reg, set and logic);
-    if (group == 1 and rot != 0 and set and logic) s.flag(C, x & N != 0);
+    if (group == 1 and rs != 0 and set and logic) s.flag(C, x & N != 0);
     const c = s.cpsr & C != 0;
     const result = switch (k) {
         0, 8 => lhs & x,

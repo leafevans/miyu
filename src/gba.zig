@@ -497,6 +497,14 @@ pub fn swiWithCpu(self: *Self, cpu: anytype, id: u8) !u32 {
     return 3;
 }
 
+/// Inline gate for the common "nothing scheduled" state; mirrors the early
+/// null returns at the top of `servicePending`.
+inline fn needsService(self: *const Self, cpu: anytype) bool {
+    return self.timing.timing_debt != 0 or cpu.irq_unmasked or self.stopped or
+        self.dma.ready != 0 or self.pending != null or self.wait_mask != null or
+        self.irq_delay != 7 or self.irq_inflight or self.halted or self.irqPending();
+}
+
 /// Run `cpu` for up to `budget` cycles, advancing `cycles` by charged time
 /// and servicing pending waits between instructions. Always stops at an
 /// instruction boundary, so the last instruction may overshoot `budget`.
@@ -504,10 +512,12 @@ pub fn runUntil(self: *Self, cpu: anytype, cycles: *u64, budget: u64) !void {
     var batch: Timing.Batch = .{};
     const start = cycles.*;
     while (cycles.* -% start < budget) {
-        if (try self.servicePending(cpu)) |elapsed| {
-            self.tick(elapsed);
-            cycles.* +%= elapsed;
-            continue;
+        if (self.needsService(cpu)) {
+            if (try self.servicePending(cpu)) |elapsed| {
+                self.tick(elapsed);
+                cycles.* +%= elapsed;
+                continue;
+            }
         }
         const remaining = budget - (cycles.* -% start);
         const deadline = self.nextEvent(@intCast(@min(remaining, 255)));
@@ -528,8 +538,7 @@ fn runInstructions(self: *Self, cpu: anytype, cycles: *u64, batch: *Timing.Batch
     while (true) {
         // Logical cycle at this instruction boundary; Idle measures the natural
         // poll period/phase from these stamps to wake VCOUNT parks in phase.
-        self.idle.now = cycles.*;
-        if (self.idle.before(cpu.r[15], &cpu.r) == .halt) {
+        if (self.idle.beforeFast(cpu.r[15], &cpu.r, cycles.*) == .halt) {
             batch.sync(self);
             self.halted = true;
             self.idle.park(self.dot, registers.cycles_per_line);
@@ -542,7 +551,7 @@ fn runInstructions(self: *Self, cpu: anytype, cycles: *u64, batch: *Timing.Batch
             return err;
         };
         cycles.* +%= elapsed;
-        self.idle.after(pc, cpu.r[15]);
+        self.idle.afterFast(pc, cpu.r[15]);
         const irq_committed = self.irq_gather != 0;
         self.commitIrqGather();
         const due = elapsed - view.synced;

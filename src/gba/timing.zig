@@ -252,8 +252,8 @@ pub fn View(comptime Bus: type) type {
         branch: bool = false,
 
         /// Reset per-instruction state. The next fetch overwrites
-        /// `fallthrough`, `thumb`, `extra`; `next_data` is meaningful only
-        /// once `data_count` records an earlier access.
+        /// `fallthrough`, `thumb`, `extra`; `next_data` is valid only after
+        /// `data_count` records an earlier access.
         pub inline fn beginInstruction(self: *Self) void {
             self.swi_return = false;
             self.data_count = 0;
@@ -269,9 +269,9 @@ pub fn View(comptime Bus: type) type {
             if (comptime @hasField(@TypeOf(self.bus.*), "idle")) self.bus.idle.noteWrite();
         }
 
-        /// Fetches an instruction of type `T` from `addr` and charges its bus cost.
-        /// A `Batch` mapping serves most fetches; IO returns the internal
-        /// register value even for write-only lanes because DMA needs it.
+        /// Fetches `T` from `addr` and charges bus cost. A `Batch` mapping
+        /// serves most fetches; IO returns the register value (even for
+        /// write-only lanes) because DMA needs it.
         pub inline fn fetch(self: *Self, comptime T: type, addr: u32) T {
             self.beginFetch(addr, @sizeOf(T));
             const value: T = if (self.has_fetched)
@@ -305,7 +305,14 @@ pub fn View(comptime Bus: type) type {
             if (comptime @hasField(@TypeOf(self.bus.*), "cpu_thumb")) self.bus.cpu_thumb = width == 2;
             const ahead = addr +% (2 * width);
             if (timing.pipeline_active and timing.next_fetch != null and timing.next_fetch != ahead) timing.flush();
-            self.extra = timing.fetch(if (timing.pipeline_active) ahead else addr, width) - 1;
+            const fetch_pc = if (timing.pipeline_active) ahead else addr;
+            if (timing.prefetch_credit == 0 and fetch_pc >> 24 == 3) {
+                // IWRAM fetches always cost one clock and cannot accrue Game Pak credit.
+                timing.next_fetch = fetch_pc +% width;
+                self.extra = 0;
+            } else {
+                self.extra = timing.fetch(fetch_pc, width) - 1;
+            }
             if (comptime @hasField(@TypeOf(self.bus.*), "fetch_pipe")) self.beginPipe(addr, width) else self.has_fetched = false;
         }
 
@@ -321,10 +328,10 @@ pub fn View(comptime Bus: type) type {
             return self.ramLoad(u32, addr) orelse self.bus.read32(addr);
         }
 
-        /// Latches the instruction at `addr` plus the two upcoming fetches
-        /// before the decoder performs any data access. Only writable user
-        /// memory (EWRAM, IWRAM, palette, VRAM, OAM) needs the shadow copy:
-        /// ROM cannot change and BIOS/IO fetches keep their open-bus path.
+        /// Latches the instruction at `addr` and the next two fetches before
+        /// the decoder touches data. Only writable user memory (EWRAM, IWRAM,
+        /// palette, VRAM, OAM) needs the shadow copy — ROM can't change, and
+        /// BIOS/IO keep their open-bus path.
         inline fn beginPipe(self: *Self, addr: u32, width: u32) void {
             const pipe = &self.bus.fetch_pipe;
             self.has_fetched = false;
@@ -395,9 +402,8 @@ pub fn View(comptime Bus: type) type {
             } else timing.interruptFetch();
         }
 
-        /// Executes one instruction with the specialized `mode` decoder if non-null,
-        /// returning charged cycles capped at 255 and refilling the pipeline after a
-        /// branch or ISA change.
+        /// Executes one instruction via the specialized `mode` decoder if non-null,
+        /// returning cycles capped at 255 and refilling the pipe after a branch or ISA change.
         pub inline fn executeMode(self: *Self, cpu: anytype, comptime mode: ?bool) !u8 {
             const timing = &self.bus.timing;
             errdefer timing.flush();
@@ -410,40 +416,40 @@ pub fn View(comptime Bus: type) type {
                 self.extra += timing.refill(cpu.r[15], if (thumb) 2 else 4, !same_isa_fallthrough);
                 self.invalidatePipe();
             } else if (!self.swi_return) {
-                // Internal cycles (multiply, register shift, load completion)
-                // break the sequential fetch unless the prefetcher owns the bus.
+                // Internal cycles (multiply, shift, load completion) break the
+                // sequential fetch unless the prefetcher owns the bus.
                 const internal = base -| (self.data_count + 1);
                 if (internal != 0) {
                     if (timing.prefetch_enabled) timing.idle(internal) else timing.interruptFetch();
                 }
             } else {
-                // An HLE BIOS call returns through a refill and must refetch
-                // the resumption instruction instead of reusing old prefetches.
+                // An HLE BIOS call returns via refill and must refetch the
+                // resumption instruction, not reuse old prefetches.
                 self.invalidatePipe();
             }
-            // Slow block transfers and BIOS calls can exceed the step budget.
+            // Slow block transfers and BIOS calls can blow the step budget.
             const total = self.extra + base;
             timing.timing_debt = total -| 255;
             return @intCast(@min(total, 255));
         }
 
-        /// Returns true when firmware is installed; the ARM core then vectors
-        /// into the real BIOS instead of calling the HLE `swi` path.
+        /// True when firmware is installed; the ARM core then vectors into the
+        /// real BIOS instead of the HLE `swi` path.
         pub fn nativeBios(self: *Self) bool {
             return self.bus.firmware != null;
         }
 
-        /// Charges and performs an HLE software interrupt: BIOS service-byte read,
-        /// the `bios.service` body and the return-address refill. `regs` is r0-r3
-        /// in/out. Returns the capped cycle count.
+        /// Performs an HLE software interrupt and charges for it: BIOS
+        /// service-byte read, the `bios.service` body, and the return-address
+        /// refill. `regs` is r0-r3 in/out. Returns the capped cycle count.
         pub fn swi(self: *Self, id: u8, regs: *[4]u32) !u8 {
             self.noteIdleWrite();
             if (self.batch) |batch| batch.sync(self.bus);
             const timing = &self.bus.timing;
             const resume_pc = self.fallthrough;
             const width: u32 = if (self.thumb) 2 else 4;
-            // BIOS reads the service byte at LR-2, then restores PC; HLE
-            // includes base clocks only, not bus waits.
+            // BIOS reads the service byte at LR-2, then restores PC. HLE counts
+            // base clocks only, no bus waits.
             self.extra += timing.cost(resume_pc -% 2, 1, false) - 1;
             const total = try self.bus.swi(id, regs);
             self.extra += @import("bios.zig").dispatchCycles(id);
@@ -453,9 +459,8 @@ pub fn View(comptime Bus: type) type {
             return @intCast(@min(total, 255));
         }
 
-        /// CPU-aware HLE SWI entry. SoftReset changes CPU banks and jumps to a
-        /// ROM/EWRAM entry point instead of returning, so no ordinary return
-        /// refill is charged.
+        /// CPU-aware HLE SWI entry. SoftReset switches CPU banks and jumps to a
+        /// ROM/EWRAM entry point instead of returning, so no return refill is charged.
         pub fn swiWithCpu(self: *Self, cpu: anytype, id: u8) !u8 {
             self.noteIdleWrite();
             if (id != 0x00) return self.swi(id, cpu.r[0..4]);
@@ -466,7 +471,7 @@ pub fn View(comptime Bus: type) type {
             return @intCast(@min(total, 255));
         }
 
-        // Reconstruct the fetch-stage value only for an undriven data read.
+        // Reconstruct the fetch-stage value for an undriven data read only.
         fn openBus(self: *Self) u32 {
             // A transfer scheduled during the previous instruction leaves its
             // data on the bus for the immediately following one.
@@ -649,9 +654,9 @@ pub fn View(comptime Bus: type) type {
             hook.note(self.bus, addr, 4, true, value);
         }
 
-        /// Tag CPU stores with the writing instruction's region. BIOS-only
-        /// regs (POSTFLG/HALTCNT) use this instead of the post-store fetch,
-        /// so an instruction at ROM's end can'timing borrow BIOS region from a
+        /// Tag CPU stores with the writing instruction's region. BIOS-only regs
+        /// (POSTFLG/HALTCNT) use this instead of the post-store fetch, so an
+        /// instruction at ROM's end can't borrow the BIOS region from a
         /// following SWI/vector.
         inline fn beginBiosWrite(self: *Self) void {
             if (comptime @hasField(@TypeOf(self.bus.*), "cpu_bios_write")) {

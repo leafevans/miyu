@@ -58,7 +58,7 @@ const Fifo = struct {
 const Psg = @import("../audio.zig");
 
 /// GB PSG state, silent until SOUNDCNT_X enables it.
-psg: Psg = .{ .powered = false, .regs = @splat(0), .gba_style = true },
+psg: Psg = .{ .powered = false, .regs = @splat(0), .gba_style = true, .psg_shift = 4 },
 /// One 8-word (32B) FIFO per Direct Sound channel.
 fifo: [2]Fifo = @splat(.{}),
 /// SOUNDCNT_X master enable (bit 7).
@@ -148,6 +148,8 @@ pub fn write(self: *Self, offset: u16, v: u8) void {
     switch (offset) {
         0x82 => {
             self.volume = v & 0x0f;
+            // Cache the PSG right shift here instead of recomputing it on every tick.
+            self.psg.psg_shift = 4 - @as(u3, @intCast(self.volume & 3));
             self.dac.dac_valid = false;
         },
         0x83 => {
@@ -170,6 +172,7 @@ pub fn write(self: *Self, offset: u16, v: u8) void {
             self.psg.write(0xff26, v & 0x80);
             if (!self.enabled) {
                 self.volume = 0;
+                self.psg.psg_shift = 4;
                 self.dac.select(&self.psg, 0);
                 self.dac.volume = 0;
             }
@@ -251,31 +254,26 @@ inline fn mix(self: *const Self) [2]i32 {
     return stereo;
 }
 
-/// Advances the audio clock by `cycles` GBA CPU cycles, emitting one stereo
-/// frame at the configured rate per sample boundary. Four CPU cycles = one PSG
-/// dot; the sub-4 remainder carries in `phase`.
+/// Advances the audio clock by `cycles` CPU cycles, emitting one stereo frame
+/// per sample boundary. 4 CPU cycles = 1 PSG dot; the sub-4 remainder carries in `phase`.
 pub inline fn tick(self: *Self, cycles: u8) void {
     const total = @as(u16, cycles) + self.phase;
     self.phase = @truncate(total);
     if (total < 4) return;
     const dots = total >> 2;
-    // With SOUNDCNT_X clear the PSG is powered down and mix() returns zeros:
-    // advance time and queue silent frames, skipping voices, mixer and
-    // SOUNDBIAS. `enabled` mirrors psg.powered (both start false, written
-    // together on every SOUNDCNT_X write).
+    // SOUNDCNT_X clear powers down the PSG and mix() returns zeros: advance
+    // time and queue silence, skipping voices/mixer/SOUNDBIAS. `enabled`
+    // mirrors psg.powered (both start false, written together on SOUNDCNT_X writes).
     if (!self.enabled and !self.psg.powered) {
         if (!self.psg.advanceSilentIfIdle(dots)) self.psg.tickSilentGba(dots);
         self.dac.advanceSilent(dots);
         return;
     }
-    // PSG output is shifted right by 4 - SOUNDCNT_H volume bits 0-1.
-    self.psg.psg_shift = 4 - @as(u3, @intCast(self.volume & 3));
-    // Most bus ticks cross no sample, DAC grid point or frame edge; accumulate
-    // them inline and only enter the mixer when a real boundary is due.
+    // Most bus ticks cross no sample / DAC grid / frame edge; accumulate
+    // inline and enter the mixer only when a real boundary is due.
     if (self.psg.advanceGbaIfIdle(@as(u32, dots) * 2, &self.dac)) return;
-    // FIFO bytes only change on timer overflows between ticks, so the mixed
-    // Direct Sound value is needed only when a DAC grid point or the initial
-    // sample is reached during this tick.
+    // FIFO bytes change only on timer overflows between ticks, so the mixed
+    // Direct Sound value is needed only at a DAC grid point or the initial sample.
     var pcm: [2]i32 = .{ 0, 0 };
     if (!self.dac.dac_valid or
         @as(u32, self.dac.dac_phase) + (@as(u32, dots) << 1) >= self.dac.sampleInterval())
