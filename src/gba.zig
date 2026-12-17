@@ -689,7 +689,7 @@ pub fn servicePending(self: *Self, cpu: anytype) !?u8 {
     if (self.io[reg.ime] == 0 or cpu.cpsr & 0x80 != 0) return if (waking and self.wait_mask != null) 1 else null;
     try cpu.irq();
     self.fetch_pipe.valid = false;
-    return @as(u8, if (!waking and timer_irq) 5 else 3) + self.timing.refill(cpu.r[15], 4);
+    return @as(u8, if (!waking and timer_irq) 5 else 3) + self.timing.refill(cpu.r[15], 4, false);
 }
 
 inline fn irqPending(self: *const Self) bool {

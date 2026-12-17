@@ -67,12 +67,48 @@ pub fn flush(t: *Timing) void {
 /// Restarts the fetch pipeline at `pc` and returns the cycles for its first
 /// two fetches beyond the two single-cycle slots the core already counts.
 /// `width` is 2 for Thumb or 4 for ARM; later fetches run two slots ahead.
-pub fn refill(t: *Timing, pc: u32, width: u32) u8 {
+/// `reuse_ok` allows a target already covered by the prefetched stream to
+/// continue sequentially; a branch to the very next instruction does not.
+pub fn refill(t: *Timing, pc: u32, width: u32, reuse_ok: bool) u8 {
+    // A branch target that still lives in the prefetched stream (between the
+    // current fetch head and the next address the prefetcher would read) is
+    // served along the existing sequential stream instead of restarting with a
+    // non-sequential Game Pak access.
+    var reuse = false;
+    if (reuse_ok and t.prefetch and t.credit != 0) {
+        if (t.next) |next| {
+            const region = next >> 25;
+            if (region == pc >> 25 and region >= 4 and region <= 6 and next >= pc) {
+                const span: u32 = @as(u32, t.credit / t.seq[region - 4]) * 2;
+                if (next - pc <= span) reuse = true;
+            }
+        }
+    }
+    if (reuse) {
+        t.credit = 0;
+        t.next = pc;
+        const first = t.fetch(pc, width);
+        const second = t.fetch(pc +% width, width);
+        t.pipeline = true;
+        return first + second - 2;
+    }
+    // A branch into the in-flight prefetch window (just past the next fetch
+    // head) refetches non-sequentially; the abandoned prefetch on the bus adds
+    // four clocks.
+    var ahead_penalty: u8 = 0;
+    if (reuse_ok) {
+        if (t.next) |next| {
+            const region = next >> 25;
+            if (region == pc >> 25 and region >= 4 and region <= 6 and pc & 0x1ffff != 0 and pc > next and pc - next == 4) {
+                ahead_penalty = 4;
+            }
+        }
+    }
     t.flush();
     const first = t.fetch(pc, width);
     const second = t.fetch(pc +% width, width);
     t.pipeline = true;
-    return first + second - 2;
+    return first + second - 2 + ahead_penalty;
 }
 
 /// CPU cycles for a `width`-byte access at `addr`: Game Pak banks use first or
@@ -176,6 +212,15 @@ pub const Batch = struct {
     }
 };
 
+/// Unconditional branches and BX/BL invalidate the pipeline even when the
+/// target equals the fallthrough instruction. Conditional forms are left to
+/// the fallthrough comparison because a not-taken branch keeps the pipeline.
+fn isBranch(value: u32, thumb: bool) bool {
+    if (thumb) return (value & 0xf800) == 0xe000 or (value & 0xff87) == 0x4700;
+    return ((value >> 25) & 7) == 5 and (value >> 28) == 0xe or
+        (value & 0x0ffffff0) == 0x012fff10 and (value >> 28) == 0xe;
+}
+
 /// Timed bus view for the CPU only: charges wait states and pipeline
 /// refills, serves IO and open-bus reads, carries cycles above 255 as
 /// timing debt. Bus internals, DMA and debugger reads use `*bus` untimed.
@@ -194,6 +239,7 @@ pub fn View(comptime Bus: type) type {
         /// Current instruction fetched from the pipeline cache this step.
         fetched: u32 = 0,
         has_fetched: bool = false,
+        branch: bool = false,
 
         /// Reset per-instruction state. The next fetch overwrites
         /// `fallthrough`, `thumb`, `extra`; `next_data` is meaningful only
@@ -202,6 +248,7 @@ pub fn View(comptime Bus: type) type {
             self.swi_return = false;
             self.data_count = 0;
             self.synced = 0;
+            self.branch = false;
         }
 
         inline fn noteIdleRead(self: *Self, addr: u32) void {
@@ -217,20 +264,22 @@ pub fn View(comptime Bus: type) type {
         /// register value even for write-only lanes because DMA needs it.
         pub inline fn fetch(self: *Self, comptime T: type, addr: u32) T {
             self.beginFetch(addr, @sizeOf(T));
-            if (self.has_fetched) {
-                if (T == u16) return @truncate(self.fetched);
-                return self.fetched;
-            }
-            if (self.batch) |batch| {
-                if (batch.load(self.bus, T, addr)) |value| return value;
-                if (addr >> 24 == 4) batch.sync(self.bus);
-            }
-            const io = addr >> 24 == 4;
-            if (io) {
-                if (T == u16) return self.ioHalf(addr);
-                return self.ioHalf(addr) | (@as(u32, self.ioHalf(addr + 2)) << 16);
-            }
-            return if (T == u16) self.bus.read16(addr) else self.bus.read32(addr);
+            const value: T = if (self.has_fetched)
+                (if (T == u16) @truncate(self.fetched) else self.fetched)
+            else blk: {
+                if (self.batch) |batch| {
+                    if (batch.load(self.bus, T, addr)) |v| break :blk v;
+                    if (addr >> 24 == 4) batch.sync(self.bus);
+                }
+                const io = addr >> 24 == 4;
+                if (io) {
+                    if (T == u16) break :blk self.ioHalf(addr);
+                    break :blk self.ioHalf(addr) | (@as(u32, self.ioHalf(addr + 2)) << 16);
+                }
+                break :blk if (T == u16) self.bus.read16(addr) else self.bus.read32(addr);
+            };
+            self.branch = isBranch(@intCast(value), T == u16);
+            return value;
         }
 
         inline fn beginFetch(self: *Self, addr: u32, width: u32) void {
@@ -343,8 +392,10 @@ pub fn View(comptime Bus: type) type {
             errdefer self.invalidatePipe();
             const base = if (mode) |thumb_mode| try cpu.stepMode(self, thumb_mode) else try cpu.step(self);
             const thumb = cpu.cpsr & 0x20 != 0;
-            if (self.fallthrough != cpu.r[15] or self.thumb != thumb) {
-                self.extra += t.refill(cpu.r[15], if (thumb) 2 else 4);
+            const isa_change = self.thumb != thumb;
+            if (self.branch or self.fallthrough != cpu.r[15] or isa_change) {
+                const same_isa_fallthrough = self.branch and !isa_change and self.fallthrough == cpu.r[15];
+                self.extra += t.refill(cpu.r[15], if (thumb) 2 else 4, !same_isa_fallthrough);
                 self.invalidatePipe();
             } else if (!self.swi_return) {
                 // Internal cycles (multiply, register shift, load completion)
@@ -384,7 +435,7 @@ pub fn View(comptime Bus: type) type {
             self.extra += t.cost(resume_pc -% 2, 1, false) - 1;
             const total = try self.bus.swi(id, regs);
             self.extra += @import("bios.zig").dispatchCycles(id);
-            self.extra += t.refill(resume_pc, width);
+            self.extra += t.refill(resume_pc, width, false);
             self.swi_return = true;
             self.extra += total -| 255;
             return @intCast(@min(total, 255));
@@ -609,7 +660,7 @@ test "internal cycles break ROM continuity only without prefetch" {
         var bus: TestBus = .{};
         bus.timing.configure(control);
         var cpu: Cpu = .{};
-        _ = bus.timing.refill(cpu.r[15], 4);
+        _ = bus.timing.refill(cpu.r[15], 4, false);
         var view: View(TestBus) = .{ .bus = &bus };
         try std.testing.expectEqual(8, try view.executeMode(&cpu, null));
         const expected: u8 = if (control == 0) 8 else 4;
@@ -636,7 +687,7 @@ test "data access breaks sequential fetch without rewinding the pipeline" {
     for ([_]u32{ 2, 4 }) |width| {
         var t: Timing = .{};
         const start = 0x08020000 - 4 * width;
-        _ = t.refill(start, width);
+        _ = t.refill(start, width, false);
         t.interruptFetch();
         try std.testing.expect(t.pipeline and t.next == null);
         const first = t.cost(0x08020000, width, false);
@@ -679,4 +730,59 @@ test "prefetch credit is bounded and flushed on discontinuities" {
     t.idle(9);
     t.configure(0);
     try std.testing.expectEqual(5, t.fetch(0x08001002, 2));
+}
+
+test "branch into the prefetched stream continues sequentially" {
+    var t: Timing = .{};
+    t.configure(0x4014);
+    t.pipeline = true;
+    t.next = 0x08000174;
+    t.credit = 12;
+    // 0x08000170 lies two words behind the prefetch head, inside the buffered window.
+    try std.testing.expectEqual(@as(u8, 6), t.refill(0x08000170, 4, true));
+    try std.testing.expectEqual(@as(u32, 0x08000178), t.next.?);
+    try std.testing.expectEqual(@as(u8, 0), t.credit);
+    // Without buffered coverage the same branch restarts non-sequentially: 6 + 4 - 2 = 8.
+    t.pipeline = true;
+    t.next = 0x08000180;
+    t.credit = 0;
+    try std.testing.expectEqual(@as(u8, 8), t.refill(0x08000190, 4, true));
+}
+
+test "branch into the in-flight prefetch window pays the abandoned fetch" {
+    var t: Timing = .{};
+    t.configure(0x4014);
+    t.pipeline = true;
+    t.next = 0x080001a0;
+    t.credit = 0;
+    // Thumb target two halfwords past the fetch head: 4 + 2 - 2 + 4.
+    try std.testing.expectEqual(@as(u8, 8), t.refill(0x080001a4, 2, true));
+    // Across the 128 KiB boundary the prefetcher stops instead: no penalty.
+    t.pipeline = true;
+    t.next = 0x0801fffe;
+    t.credit = 8;
+    try std.testing.expectEqual(@as(u8, 4), t.refill(0x08020000, 2, true));
+}
+
+test "branch to the next instruction refetches non-sequentially" {
+    var t: Timing = .{};
+    t.configure(0x4014);
+    t.pipeline = true;
+    t.next = 0x0800015a;
+    t.credit = 12;
+    // The prefetched stream covers 0x08000154, but an unconditional branch to
+    // the fallthrough instruction still restarts the fetch: 4 + 2 - 2 = 4.
+    try std.testing.expectEqual(@as(u8, 4), t.refill(0x08000154, 2, false));
+}
+
+test "unconditional branch encodings invalidate the pipeline at fallthrough" {
+    const eq = std.testing.expectEqual;
+    try eq(true, isBranch(0xe7ff, true)); // Thumb b
+    try eq(true, isBranch(0x4778, true)); // Thumb bx r15
+    try eq(false, isBranch(0x1c00, true)); // Thumb mov r0,r0
+    try eq(false, isBranch(0xd120, true)); // Thumb bne
+    try eq(true, isBranch(0xea000001, false)); // ARM b
+    try eq(true, isBranch(0xe12fff12, false)); // ARM bx r2
+    try eq(false, isBranch(0x1a000001, false)); // ARM bne
+    try eq(false, isBranch(0xe1a00000, false)); // ARM mov r0,r0
 }

@@ -260,7 +260,7 @@ test "ROM data access keeps the fetch stage two instructions ahead" {
     var b = try init(&.{ 0, 0, 0x91, 0xe5, 0, 0, 0xa0, 0xe1 });
     var cpu: Cpu = .{};
     cpu.r[1] = 0x08000000;
-    _ = b.timing.refill(cpu.r[15], 4);
+    _ = b.timing.refill(cpu.r[15], 4, false);
     _ = try b.stepCpu(&cpu);
     try expect(true, b.timing.pipeline);
     try expect(null, b.timing.next);
