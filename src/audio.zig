@@ -67,10 +67,11 @@ pub const Gba = struct {
 
     /// Advances the DAC grid phase while the mixer is powered down without
     /// walking each internal sample. The next active tick resynchronizes.
-    pub fn advanceSilent(self: *Gba, cycles: u16) void {
+    pub inline fn advanceSilent(self: *Gba, cycles: u16) void {
+        // The interval is 256 >> resolution, always a power of two.
         const interval: u32 = self.sampleInterval();
         const units: u32 = @as(u32, cycles) * 2;
-        self.dac_phase = @intCast((@as(u32, self.dac_phase) + units) % interval);
+        self.dac_phase = @intCast((@as(u32, self.dac_phase) + units) & (interval - 1));
         self.dac_left = 0;
         self.dac_right = 0;
         self.dac_valid = false;
@@ -79,7 +80,7 @@ pub const Gba = struct {
     /// Normalizes the grid phase after a SOUNDBIAS resolution change.
     pub fn resolutionChanged(self: *Gba) void {
         const interval: u32 = self.sampleInterval();
-        if (self.dac_phase >= interval) self.dac_phase = @intCast(self.dac_phase % interval);
+        self.dac_phase = @intCast(@as(u32, self.dac_phase) & (interval - 1));
         self.dac_valid = false;
     }
 
@@ -690,6 +691,13 @@ inline fn squareWrapDue(voice: Voice, now: u32) bool {
     return @as(i32, @bitCast(now -% voice.last_update)) > 0x40000000;
 }
 
+/// Half-dots until the next host sample, or `remaining` when none falls in
+/// that span (avoids a division on spans that cross only other boundaries).
+inline fn halfDotsToSample(self: *const Self, remaining: u32) u32 {
+    if (@as(u64, self.sample_phase) + @as(u64, remaining) * self.sample_rate < clock_units) return remaining;
+    return (clock_units - self.sample_phase + self.sample_rate - 1) / self.sample_rate;
+}
+
 /// Advances audio state by `units` half-dots. In automatic mode (GBA and
 /// standalone tests) the frame sequencer is clocked every 8192 dots here.
 fn tickUnits(self: *Self, units: u32, left: i32, right: i32, gba: ?*Gba) void {
@@ -712,7 +720,7 @@ fn tickUnits(self: *Self, units: u32, left: i32, right: i32, gba: ?*Gba) void {
     }
     var remaining = units;
     while (remaining != 0) {
-        const to_sample = (clock_units - self.sample_phase + self.sample_rate - 1) / self.sample_rate;
+        const to_sample = self.halfDotsToSample(remaining);
         var step = @min(remaining, to_sample);
         if (!self.external_frame) step = @min(step, frame_units - self.frame_cycles);
         if (step == 0) {
@@ -876,6 +884,28 @@ pub fn tick(self: *Self, cycles: u16, left: i32, right: i32) void {
     self.tickUnits(@as(u32, cycles) * 2, left, right, null);
 }
 
+/// Accumulates `units` half-dots when the span crosses no host sample, DAC
+/// grid point or frame-sequencer edge; returns false when the mixer loop must
+/// run. The GBA wrapper calls this directly so small ticks skip the full
+/// mixer call; `tickGba` repeats it for other callers.
+pub inline fn advanceGbaIfIdle(self: *Self, units: u32, gba: *Gba) bool {
+    if (!gba.dac_valid or
+        @as(u64, self.sample_phase) + @as(u64, units) * self.sample_rate >= clock_units or
+        @as(u32, gba.dac_phase) + units >= gba.sampleInterval() or
+        self.frame_cycles + units >= frame_units) return false;
+    self.now +%= units;
+    self.sample_phase += @intCast(units * self.sample_rate);
+    gba.dac_phase += @intCast(units);
+    self.frame_cycles += units;
+    return true;
+}
+
+/// Settles channel 3 up to the current time so a pending GBA wave-bank swap
+/// is visible before a CPU register, wave-RAM or trigger access.
+pub fn settleWave(self: *Self, gba: *Gba) void {
+    if (self.powered) self.runWave(self.now, gba);
+}
+
 /// GBA mixer clocked on the SOUNDBIAS-dependent internal DAC grid. `cycles`
 /// are PSG dots (half-dots are `cycles * 2`). Internal samples are produced
 /// every `256 >> resolution` half-dots; host samples at the configured output
@@ -885,6 +915,9 @@ pub fn tick(self: *Self, cycles: u16, left: i32, right: i32) void {
 pub fn tickGba(self: *Self, cycles: u16, left: i32, right: i32, gba: *Gba) void {
     const units: u32 = @as(u32, cycles) * 2;
     if (units == 0) return;
+    // Most GBA bus ticks are small enough that no boundary falls inside them.
+    if (self.advanceGbaIfIdle(units, gba)) return;
+    const interval: u32 = gba.sampleInterval();
     if (!gba.dac_valid) {
         if (self.powered) {
             self.run(0x1F, gba);
@@ -899,9 +932,8 @@ pub fn tickGba(self: *Self, cycles: u16, left: i32, right: i32, gba: *Gba) void 
     }
     var remaining = units;
     while (remaining != 0) {
-        const interval: u32 = gba.sampleInterval();
         if (@as(u32, gba.dac_phase) >= interval) gba.dac_phase = 0;
-        const to_host: u32 = (clock_units - self.sample_phase + self.sample_rate - 1) / self.sample_rate;
+        const to_host: u32 = self.halfDotsToSample(remaining);
         const to_dac: u32 = interval - @as(u32, gba.dac_phase);
         const to_frame: u32 = frame_units - self.frame_cycles;
         const step: u32 = @min(remaining, @min(to_host, @min(to_dac, to_frame)));
@@ -932,27 +964,31 @@ pub fn tickGba(self: *Self, cycles: u16, left: i32, right: i32, gba: *Gba) void 
             self.pushSample(gba.dac_left, gba.dac_right);
         }
     }
-    // Settle voices at the end of every tick even without a host sample, so
-    // visible state such as the requested wave-bank swap stays timely.
-    if (self.powered and !self.voicesIdle(self.now)) self.run(0x1F, gba);
+}
+
+/// Accumulates a powered-down GBA span that crosses no host sample or frame
+/// edge; returns false when the silent loop must queue zero frames. The GBA
+/// wrapper uses this to keep silent ticks inline; `tickSilentGba` repeats it
+/// for other callers.
+pub inline fn advanceSilentIfIdle(self: *Self, cycles: u16) bool {
+    const units: u32 = @as(u32, cycles) * 2;
+    const advance: u64 = @as(u64, units) * self.sample_rate;
+    if (@as(u64, self.sample_phase) + advance >= clock_units or
+        self.frame_cycles + units >= frame_units) return false;
+    self.now +%= units;
+    self.sample_phase += @intCast(advance);
+    self.frame_cycles += units;
+    return true;
 }
 
 /// Ticks a powered-down GBA PSG in silence: every mixed sample is zero, so this
 /// mirrors `tickUnits`'s auto-clock bookkeeping (time, sample phase, frame
 /// counter) and queues zero frames, skipping voices, mixer and SOUNDBIAS.
 pub fn tickSilentGba(self: *Self, cycles: u16) void {
+    if (self.advanceSilentIfIdle(cycles)) return;
     var remaining: u32 = @as(u32, cycles) * 2;
-    const advance: u64 = @as(u64, remaining) * self.sample_rate;
-    if (@as(u64, self.sample_phase) + advance < clock_units and
-        self.frame_cycles + remaining < frame_units)
-    {
-        self.now +%= remaining;
-        self.sample_phase += @intCast(advance);
-        self.frame_cycles += remaining;
-        return;
-    }
     while (remaining != 0) {
-        const to_sample = (clock_units - self.sample_phase + self.sample_rate - 1) / self.sample_rate;
+        const to_sample = self.halfDotsToSample(remaining);
         const to_frame = frame_units - self.frame_cycles;
         const step = @min(remaining, @min(to_sample, to_frame));
         self.now +%= step;

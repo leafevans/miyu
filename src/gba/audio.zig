@@ -97,7 +97,11 @@ pub fn read(self: *Self, offset: u16) u8 {
         0x62, 0x68 => 0xc0,
         0x63, 0x69, 0x79, 0x7c, 0x81 => 0xff,
         0x65, 0x6d, 0x75, 0x7d => 0x40,
-        0x70 => return self.dac.control,
+        0x70 => {
+            // Settle channel 3 so a pending wave-bank swap is visible.
+            self.psg.settleWave(&self.dac);
+            return self.dac.control;
+        },
         0x73 => return self.dac.volume,
         0x80 => return self.psg.regs[20],
         0x82 => return self.volume,
@@ -105,7 +109,10 @@ pub fn read(self: *Self, offset: u16) u8 {
         0x84 => return self.psg.read(0xff26) & 0x8f,
         0x88 => return @truncate(self.dac.bias),
         0x89 => return @truncate(self.dac.bias >> 8),
-        0x90...0x9f => return self.dac.cpu_wave[offset - 0x90],
+        0x90...0x9f => {
+            self.psg.settleWave(&self.dac);
+            return self.dac.cpu_wave[offset - 0x90];
+        },
         else => return 0,
     };
     return self.psg.read(address(offset)) & mask;
@@ -158,6 +165,7 @@ pub fn write(self: *Self, offset: u16, v: u8) void {
             self.dac.dac_valid = false;
         },
         0x84 => {
+            self.psg.settleWave(&self.dac);
             self.enabled = v & 0x80 != 0;
             self.psg.write(0xff26, v & 0x80);
             if (!self.enabled) {
@@ -179,6 +187,7 @@ pub fn write(self: *Self, offset: u16, v: u8) void {
             if (self.dac.resolution() != old_res) self.dac.resolutionChanged() else self.dac.dac_valid = false;
         },
         0x90...0x9f => {
+            self.psg.settleWave(&self.dac);
             self.dac.cpu_wave[offset - 0x90] = v;
             self.dac.dac_valid = false;
         },
@@ -190,6 +199,7 @@ pub fn write(self: *Self, offset: u16, v: u8) void {
             if (!self.enabled) return;
             const addr = address(offset);
             if (addr == 0) return;
+            self.psg.settleWave(&self.dac);
             if (offset == 0x70) {
                 // The CPU sees the bank opposite the one played by channel 3.
                 self.dac.select(&self.psg, v);
@@ -254,13 +264,24 @@ pub inline fn tick(self: *Self, cycles: u8) void {
     // SOUNDBIAS. `enabled` mirrors psg.powered (both start false, written
     // together on every SOUNDCNT_X write).
     if (!self.enabled and !self.psg.powered) {
-        self.psg.tickSilentGba(dots);
+        if (!self.psg.advanceSilentIfIdle(dots)) self.psg.tickSilentGba(dots);
         self.dac.advanceSilent(dots);
         return;
     }
-    const pcm = self.mix();
     // PSG output is shifted right by 4 - SOUNDCNT_H volume bits 0-1.
     self.psg.psg_shift = 4 - @as(u3, @intCast(self.volume & 3));
+    // Most bus ticks cross no sample, DAC grid point or frame edge; accumulate
+    // them inline and only enter the mixer when a real boundary is due.
+    if (self.psg.advanceGbaIfIdle(@as(u32, dots) * 2, &self.dac)) return;
+    // FIFO bytes only change on timer overflows between ticks, so the mixed
+    // Direct Sound value is needed only when a DAC grid point or the initial
+    // sample is reached during this tick.
+    var pcm: [2]i32 = .{ 0, 0 };
+    if (!self.dac.dac_valid or
+        @as(u32, self.dac.dac_phase) + (@as(u32, dots) << 1) >= self.dac.sampleInterval())
+    {
+        pcm = self.mix();
+    }
     self.psg.tickGba(dots, pcm[0], pcm[1], &self.dac);
 }
 
