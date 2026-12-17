@@ -834,11 +834,14 @@ inline fn mixValue(self: *Self, left: i32, right: i32, gba: ?*const Gba) [2]i16 
         // before the SOUNDBIAS DAC.
         var sl: i32 = 0;
         var sr: i32 = 0;
-        inline for (&self.voices, 0..) |*voice, i| {
-            if (voice.active) {
-                const amplitude = self.level(i, gba);
-                if (self.regs[21] & (0x10 << i) != 0) sl += amplitude;
-                if (self.regs[21] & (1 << i) != 0) sr += amplitude;
+        const routing = self.regs[21];
+        if (routing & 0xff != 0) {
+            inline for (&self.voices, 0..) |*voice, i| {
+                if (voice.active) {
+                    const amplitude = self.level(i, gba);
+                    if (routing & (0x10 << i) != 0) sl += amplitude;
+                    if (routing & (1 << i) != 0) sr += amplitude;
+                }
             }
         }
         const shift: u5 = @intCast(self.psg_shift);
@@ -897,12 +900,13 @@ pub fn tick(self: *Self, cycles: u16, left: i32, right: i32) void {
 /// run. The GBA wrapper calls this directly so small ticks skip the full
 /// mixer call; `tickGba` repeats it for other callers.
 pub inline fn advanceGbaIfIdle(self: *Self, units: u32, gba: *Gba) bool {
-    if (!gba.dac_valid or
-        @as(u64, self.sample_phase) + @as(u64, units) * self.sample_rate >= clock_units or
+    const advance = @as(u64, units) * self.sample_rate;
+    const next_phase = @as(u64, self.sample_phase) + advance;
+    if (!gba.dac_valid or next_phase >= clock_units or
         @as(u32, gba.dac_phase) + units >= gba.sampleInterval() or
         self.frame_cycles + units >= frame_units) return false;
     self.now +%= units;
-    self.sample_phase += @intCast(units * self.sample_rate);
+    self.sample_phase = @intCast(next_phase);
     gba.dac_phase += @intCast(units);
     self.frame_cycles += units;
     return true;
@@ -915,11 +919,11 @@ pub fn settleWave(self: *Self, gba: *Gba) void {
 }
 
 /// GBA mixer clocked on the SOUNDBIAS-dependent internal DAC grid. `cycles`
-/// are PSG dots (half-dots are `cycles * 2`). Internal samples are produced
-/// every `256 >> resolution` half-dots; host samples at the configured output
-/// rate repeat the latest internal value (zero-order resampling). FIFO PCM,
-/// PSG levels and bias/clamp all evaluate at each internal grid point, so
-/// transitions line up with the hardware DAC rate rather than the host rate.
+/// are PSG dots (half-dots = `cycles * 2`). Internal samples are produced every
+/// `256 >> resolution` half-dots; host samples at the output rate repeat the
+/// latest internal value (zero-order resampling). FIFO PCM, PSG levels and
+/// bias/clamp all evaluate at each internal grid point, so transitions line up
+/// with the hardware DAC rate, not the host rate.
 pub fn tickGba(self: *Self, cycles: u16, left: i32, right: i32, gba: *Gba) void {
     const units: u32 = @as(u32, cycles) * 2;
     if (units == 0) return;
@@ -928,7 +932,7 @@ pub fn tickGba(self: *Self, cycles: u16, left: i32, right: i32, gba: *Gba) void 
     const interval: u32 = gba.sampleInterval();
     if (!gba.dac_valid) {
         if (self.powered) {
-            self.run(0x1F, gba);
+            if (!self.voicesIdle(self.now)) self.run(0x1F, gba);
             const first = self.mixValue(left, right, gba);
             gba.dac_left = first[0];
             gba.dac_right = first[1];
@@ -958,7 +962,7 @@ pub fn tickGba(self: *Self, cycles: u16, left: i32, right: i32, gba: *Gba) void 
         if (@as(u32, gba.dac_phase) >= interval) {
             gba.dac_phase = 0;
             if (self.powered) {
-                self.run(0x1F, gba);
+                if (!self.voicesIdle(self.now)) self.run(0x1F, gba);
                 const out = self.mixValue(left, right, gba);
                 gba.dac_left = out[0];
                 gba.dac_right = out[1];

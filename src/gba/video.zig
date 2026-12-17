@@ -262,7 +262,29 @@ fn composeText(
         if (control & 0x40 != 0) return false; // mosaic: sample per pixel
         insertLayer(&layers, &count, .{ .id = @intCast(id), .priority = @truncate(control) });
     }
+    if (count == 0) {
+        for (row, 0..) |*pixel, x| pixel.* = if (sprites[x]) |s| s.color else backdrop;
+        return true;
+    }
     var text: [240]u16 = @splat(0);
+    if (count == 1) {
+        // Common mode-0 case: one BG layer + sprites. The single layer uses the
+        // non-overlay rasterizer with a constant priority, so no per-pixel
+        // priority array is needed.
+        const layer = layers[0];
+        _ = background.textRow(bus, mode, layer.id, y, &text);
+        const priority: u3 = layer.priority;
+        for (row, 0..) |*pixel, x| {
+            const bg_color = text[x];
+            const is_opaque = bg_color & cache.opaque_tag != 0;
+            var color = if (is_opaque) bg_color & cache.color_mask else backdrop;
+            if (sprites[x]) |s| {
+                if (!is_opaque or @as(u3, s.priority) <= priority) color = s.color;
+            }
+            pixel.* = color;
+        }
+        return true;
+    }
     var priorities: [240]u8 = undefined;
     for (layers[0..count]) |layer| _ = background.overlayTextRow(bus, mode, layer.id, y, &text, &priorities, layer.priority);
     for (row, 0..) |*pixel, x| {

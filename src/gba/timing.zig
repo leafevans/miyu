@@ -361,7 +361,6 @@ pub fn View(comptime Bus: type) type {
 
         inline fn access(self: *Self, addr: u32, width: u32, reading: bool) void {
             const timing = &self.bus.timing;
-            const sequential = self.data_count != 0 and self.next_data == addr;
             self.data_count += 1;
             const region = addr >> 24;
             if (region == 2 or region == 3 or (region >= 5 and region <= 7)) {
@@ -378,6 +377,7 @@ pub fn View(comptime Bus: type) type {
             if (region == 4 or region == 8 or region == 13) {
                 if (self.batch) |batch| batch.sync(self.bus);
             }
+            const sequential = self.data_count != 1 and self.next_data == addr;
             const cycles = timing.cost(addr, width, sequential);
             self.next_data = addr +% width;
             self.extra += cycles - 1;
@@ -410,21 +410,21 @@ pub fn View(comptime Bus: type) type {
             errdefer self.invalidatePipe();
             const base = if (mode) |thumb_mode| try cpu.stepMode(self, thumb_mode) else try cpu.step(self);
             const thumb = cpu.cpsr & 0x20 != 0;
-            const isa_change = self.thumb != thumb;
-            if (self.branch or self.fallthrough != cpu.r[15] or isa_change) {
-                const same_isa_fallthrough = self.branch and !isa_change and self.fallthrough == cpu.r[15];
-                self.extra += timing.refill(cpu.r[15], if (thumb) 2 else 4, !same_isa_fallthrough);
-                self.invalidatePipe();
-            } else if (!self.swi_return) {
-                // Internal cycles (multiply, shift, load completion) break the
-                // sequential fetch unless the prefetcher owns the bus.
-                const internal = base -| (self.data_count + 1);
-                if (internal != 0) {
-                    if (timing.prefetch_enabled) timing.idle(internal) else timing.interruptFetch();
+            if (!self.branch and self.fallthrough == cpu.r[15] and self.thumb == thumb) {
+                if (self.swi_return) {
+                    // HLE BIOS call returns via refill; must refetch, not reuse prefetches.
+                    self.invalidatePipe();
+                } else {
+                    // Internal cycles (multiply, shift, load) break sequential
+                    // fetch unless the prefetcher owns the bus.
+                    const internal = base -| (self.data_count + 1);
+                    if (internal != 0) {
+                        if (timing.prefetch_enabled) timing.idle(internal) else timing.interruptFetch();
+                    }
                 }
             } else {
-                // An HLE BIOS call returns via refill and must refetch the
-                // resumption instruction, not reuse old prefetches.
+                const same_isa_fallthrough = self.branch and self.thumb == thumb and self.fallthrough == cpu.r[15];
+                self.extra += timing.refill(cpu.r[15], if (thumb) 2 else 4, !same_isa_fallthrough);
                 self.invalidatePipe();
             }
             // Slow block transfers and BIOS calls can blow the step budget.
