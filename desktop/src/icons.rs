@@ -13,6 +13,7 @@ use gpui::{Hsla, Svg, px, rgb, svg};
 pub const LOGO: &str = "icons/sparkle.svg";
 pub const PLAY: &str = "icons/play.svg";
 pub const PAUSE: &str = "icons/pause.svg";
+pub const FAST_FORWARD: &str = "icons/fast-forward.svg";
 pub const PLUS: &str = "icons/plus.svg";
 pub const GAMEPAD: &str = "icons/gamepad-2.svg";
 pub const HOME: &str = "icons/house.svg";

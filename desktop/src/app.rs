@@ -22,10 +22,11 @@ use crate::theme::Theme;
 
 pub const SIDEBAR_WIDTH: f32 = 232.0;
 pub const TITLEBAR_HEIGHT: f32 = 38.0;
-pub const PLAYER_PANEL_WIDTH: f32 = 272.0;
+pub const PLAYER_PANEL_WIDTH: f32 = 312.0;
 pub const PLAYER_GAP: f32 = 20.0;
 pub const PLAYER_STAGE_PAD: f32 = 16.0;
-pub const PLAYER_HEADER_HEIGHT: f32 = 56.0;
+/// Two-row player header: title/actions on top, fast-forward toolbar below.
+pub const PLAYER_HEADER_HEIGHT: f32 = 96.0;
 pub const PLAYER_HEADER_GAP: f32 = 16.0;
 pub const MAIN_PAD_X: f32 = 28.0;
 pub const MAIN_PAD_TOP: f32 = 20.0;
@@ -33,6 +34,90 @@ pub const MAIN_PAD_BOTTOM: f32 = 22.0;
 
 /// One Game Boy Advance frame: 16.78 MHz / 280,896 dots (59.7275 Hz).
 pub const FRAME_DURATION: f32 = 1.0 / 59.7275;
+/// Dark/light palette crossfade duration. Short enough to feel immediate,
+/// long enough to read as a transition rather than a flash.
+const THEME_TRANSITION: Duration = Duration::from_millis(320);
+
+/// Fast-forward multipliers offered by the player's speed selector.
+pub const FAST_FORWARD_SPEEDS: [u32; 4] = [2, 3, 4, 6];
+/// Most frames simulated in one display tick at normal speed.
+const NORMAL_MAX_STEPS: u32 = 4;
+/// Most frames simulated in one display tick while fast-forwarding.
+const FAST_FORWARD_MAX_STEPS: u32 = 12;
+/// Largest fast-forward multiplier accepted from the UI or a settings file.
+const MAX_FAST_FORWARD_SPEED: u32 = 8;
+
+/// Effective fast-forward is driven by two independent sources: the latched
+/// toolbar toggle (click once to turn on, click again to turn off) and the
+/// hold-Tab shortcut. Keeping them separate means releasing Tab only ends the
+/// hold and never cancels a latched toggle, while pausing, resetting or leaving
+/// Play clears both.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FastForwardState {
+    latched: bool,
+    tab_held: bool,
+}
+
+impl FastForwardState {
+    /// Effective fast-forward: either the toggle is latched or Tab is held.
+    pub fn is_active(self) -> bool {
+        self.latched || self.tab_held
+    }
+
+    /// Whether the clickable toggle is latched on.
+    pub fn is_latched(self) -> bool {
+        self.latched
+    }
+
+    /// Whether Tab is currently held down.
+    pub fn is_tab_held(self) -> bool {
+        self.tab_held
+    }
+
+    /// Click the toggle. Returns `true` when the effective state changed, which
+    /// tells the caller to restart the frame clock.
+    pub fn toggle_latched(&mut self) -> bool {
+        let before = self.is_active();
+        self.latched = !self.latched;
+        before != self.is_active()
+    }
+
+    /// Record Tab hold state. Returns `true` when the effective state changed;
+    /// auto-repeat keydowns and keyups for a latched toggle return `false`.
+    pub fn set_tab_held(&mut self, held: bool) -> bool {
+        let before = self.is_active();
+        self.tab_held = held;
+        before != self.is_active()
+    }
+
+    /// Stop fast-forwarding from every source. Returns `true` when it was
+    /// active before.
+    pub fn clear(&mut self) -> bool {
+        let was_active = self.is_active();
+        self.latched = false;
+        self.tab_held = false;
+        was_active
+    }
+}
+
+/// Emulation multiplier applied for the current fast-forward state.
+pub fn effective_speed(fast_forward: bool, configured: u32) -> u32 {
+    if fast_forward {
+        configured.clamp(2, MAX_FAST_FORWARD_SPEED)
+    } else {
+        1
+    }
+}
+
+/// Frame work budget for one display tick. Fast-forward may catch up more
+/// frames per tick so its multiplier is reached on a 60 Hz display.
+pub fn max_frames_per_tick(fast_forward: bool) -> u32 {
+    if fast_forward {
+        FAST_FORWARD_MAX_STEPS
+    } else {
+        NORMAL_MAX_STEPS
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
@@ -175,14 +260,19 @@ pub struct AppView {
     pub(crate) settings: Settings,
     /// Resolved UI language for the current frame (derived from `settings.language`).
     pub(crate) lang: Lang,
+    /// Target palette; `theme()` returns this once any crossfade has settled.
     pub(crate) theme: Theme,
+    /// Palette the current crossfade started from, and when it began.
+    theme_from: Theme,
+    theme_started: Instant,
+    theme_animating: bool,
     pub(crate) page: Page,
     pub(crate) overlay: Option<Overlay>,
     pub(crate) session: Option<Session>,
     pub(crate) frame_image: Option<Arc<RenderImage>>,
     pub(crate) frame_display_size: (f32, f32),
     pub(crate) playing: bool,
-    pub(crate) fast_forward: bool,
+    pub(crate) fast_forward: FastForwardState,
     pub(crate) keys_mask: u16,
     pub(crate) audio: AudioOutput,
     pub(crate) library: Vec<GameInfo>,
@@ -279,13 +369,16 @@ impl AppView {
             settings,
             lang,
             theme,
+            theme_from: theme,
+            theme_started: Instant::now(),
+            theme_animating: false,
             page,
             overlay: None,
             session: None,
             frame_image: None,
             frame_display_size: (0.0, 0.0),
             playing: false,
-            fast_forward: false,
+            fast_forward: FastForwardState::default(),
             keys_mask: 0,
             audio,
             library,
@@ -332,7 +425,21 @@ impl AppView {
     }
 
     pub fn theme(&self) -> Theme {
-        self.theme
+        if !self.theme_animating {
+            return self.theme;
+        }
+        let elapsed = self.theme_started.elapsed().as_secs_f32();
+        let progress = elapsed / THEME_TRANSITION.as_secs_f32();
+        if progress >= 1.0 {
+            return self.theme;
+        }
+        // All views read their tokens through `theme()`, so this one blend gives
+        // the whole shell (sidebar, titlebar, cards and text) a real crossfade
+        // without each view owning transition state. Smoothstep avoids a sharp
+        // launch or stop at the two ends of the fade.
+        let t = progress.clamp(0.0, 1.0);
+        let eased = t * t * (3.0 - 2.0 * t);
+        self.theme_from.lerp(self.theme, eased)
     }
 
     /// Switch the interface language and persist the preference.
@@ -458,7 +565,7 @@ impl AppView {
     pub fn go_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         if self.page != page {
             if page != Page::Play {
-                self.fast_forward = false;
+                self.fast_forward.clear();
                 self.audio.clear();
             }
             self.page = page;
@@ -477,6 +584,11 @@ impl AppView {
 
     pub fn set_theme(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
         if self.settings.theme != mode {
+            // Start from the currently displayed palette, so switching again
+            // mid-fade continues smoothly instead of jumping to a stale colour.
+            self.theme_from = self.theme();
+            self.theme_started = Instant::now();
+            self.theme_animating = true;
             self.settings.theme = mode;
             self.theme = Theme::from_mode(mode);
             let _ = self.settings.save();
@@ -489,8 +601,19 @@ impl AppView {
         if self.settings.fast_forward_speed != speed {
             self.settings.fast_forward_speed = speed;
             let _ = self.settings.save();
+            if self.fast_forward.is_active() {
+                self.reset_emulation_clock();
+            }
             cx.notify();
         }
+    }
+
+    /// Restart the emulation clock. Called whenever the effective speed changes
+    /// (fast-forward toggled, speed changed, paused/resumed) so wall-clock time
+    /// from the old speed never produces a catch-up burst of frames.
+    fn reset_emulation_clock(&mut self) {
+        self.last_tick = Instant::now();
+        self.accumulator = 0.0;
     }
 
     pub fn open_rom(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -526,11 +649,10 @@ impl AppView {
                 self.frame_image = None;
                 self.frame_display_size = (0.0, 0.0);
                 self.playing = true;
-                self.fast_forward = false;
+                self.fast_forward.clear();
                 self.keys_mask = 0;
                 self.stats = RuntimeStats::default();
-                self.accumulator = 0.0;
-                self.last_tick = Instant::now();
+                self.reset_emulation_clock();
                 self.overlay = None;
                 self.page = Page::Play;
                 self.rebind = None;
@@ -556,15 +678,38 @@ impl AppView {
         }
         self.playing = !self.playing;
         if !self.playing {
-            self.fast_forward = false;
             self.keys_mask = 0;
             if let Some(session) = self.session.as_mut() {
                 session.set_keys(0);
             }
             self.audio.clear();
         }
-        self.last_tick = Instant::now();
-        self.accumulator = 0.0;
+        // Pausing stops fast-forward; resuming always continues at normal
+        // speed until the player latches the toggle or holds Tab again.
+        self.fast_forward.clear();
+        self.reset_emulation_clock();
+        cx.notify();
+    }
+
+    /// Toggle latched fast-forward from the player toolbar. Clicking the control
+    /// while paused starts the game at the selected speed in one step; clicking
+    /// it again returns to normal speed. Tab hold remains an independent
+    /// shortcut and its keyup never reaches this latch.
+    pub fn toggle_fast_forward(&mut self, cx: &mut Context<Self>) {
+        if self.page != Page::Play || self.overlay.is_some() || self.session.is_none() {
+            return;
+        }
+        let was_paused = !self.playing;
+        let changed = self.fast_forward.toggle_latched();
+        if self.fast_forward.is_latched() && was_paused {
+            self.playing = true;
+            self.reset_emulation_clock();
+            cx.notify();
+            return;
+        }
+        if changed {
+            self.reset_emulation_clock();
+        }
         cx.notify();
     }
 
@@ -577,9 +722,11 @@ impl AppView {
                 self.audio.clear();
                 self.keys_mask = 0;
                 session.set_keys(0);
+                // A console reset returns to normal speed; a latched toggle must
+                // not carry over into the fresh session.
+                self.fast_forward.clear();
                 self.stats = RuntimeStats::default();
-                self.accumulator = 0.0;
-                self.last_tick = Instant::now();
+                self.reset_emulation_clock();
                 self.push_toast(self.lang.t("Console reset"), ToastKind::Info, cx);
             }
             Err(err) => {
@@ -623,11 +770,11 @@ impl AppView {
                 self.audio.clear();
                 self.keys_mask = 0;
                 session.set_keys(0);
-                self.accumulator = 0.0;
-                self.last_tick = Instant::now();
                 if let Ok((width, height)) = session.frame_bgra(&mut self.scratch_bgra) {
                     self.update_frame_image(width, height, window)
                 }
+                self.fast_forward.clear();
+                self.reset_emulation_clock();
                 self.push_toast(
                     i18n::tf(self.lang, "Loaded state · slot {0}", &[&slot.to_string()]),
                     ToastKind::Success,
@@ -715,8 +862,9 @@ impl AppView {
         let start = default_open_dir(self.settings.last_dir.as_deref());
         self.overlay = Some(Overlay::FileBrowser(BrowserState::open(Some(start), mode)));
         self.language_menu_open = false;
-        self.fast_forward = false;
+        self.fast_forward.clear();
         self.audio.clear();
+        self.reset_emulation_clock();
         cx.notify();
     }
 
@@ -727,8 +875,7 @@ impl AppView {
         }
         self.overlay = None;
         self.rebind = None;
-        self.last_tick = Instant::now();
-        self.accumulator = 0.0;
+        self.reset_emulation_clock();
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
@@ -924,10 +1071,17 @@ impl AppView {
             return;
         }
 
-        if key == "tab" && !ctrl && !alt {
-            self.fast_forward = true;
-            self.last_tick = Instant::now();
-            self.accumulator = 0.0;
+        if key == "tab" && !ctrl && !alt && !platform {
+            // Hold-Tab is an additional shortcut on top of the latched toolbar
+            // toggle. It only records the hold, so releasing Tab can never
+            // cancel a latched toggle. Auto-repeat keydowns change nothing and
+            // therefore do not reset the frame clock again.
+            if self.page == Page::Play && self.session.is_some() && self.playing {
+                if self.fast_forward.set_tab_held(true) {
+                    self.reset_emulation_clock();
+                    cx.notify();
+                }
+            }
             return;
         }
 
@@ -971,7 +1125,12 @@ impl AppView {
     pub fn on_key_up(&mut self, event: &KeyUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.to_lowercase();
         if key == "tab" {
-            self.fast_forward = false;
+            // Only the hold state ends here. When the toolbar toggle is latched
+            // the effective state stays active, so Tab keyup never cancels it.
+            if self.fast_forward.set_tab_held(false) {
+                self.reset_emulation_clock();
+                cx.notify();
+            }
             return;
         }
         if self.rebind.is_some() {
@@ -991,6 +1150,14 @@ impl AppView {
     fn on_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let now = Instant::now();
         let mut dirty = false;
+        if self.theme_animating {
+            if self.theme_started.elapsed() >= THEME_TRANSITION {
+                self.theme_animating = false;
+            }
+            // Keep repainting while the palette interpolates; this runs off the
+            // same vsync callback as the emulation loop and stops when settled.
+            dirty = true;
+        }
         if let Some(until) = self.toast_until
             && now >= until
         {
@@ -1003,11 +1170,8 @@ impl AppView {
             && self.overlay.is_none()
             && self.playing
             && self.session.is_some();
-        let speed = if self.fast_forward {
-            self.settings.fast_forward_speed.max(2) as f32
-        } else {
-            1.0
-        };
+        let fast_forward = self.fast_forward.is_active();
+        let speed = effective_speed(fast_forward, self.settings.fast_forward_speed) as f32;
         // The audio thread consumes source frames `speed` times faster during
         // fast-forward, so music and effects follow the emulation speed.
         self.audio
@@ -1024,7 +1188,7 @@ impl AppView {
         let dt = now.duration_since(self.last_tick).as_secs_f32().min(0.1);
         self.last_tick = now;
         self.accumulator += dt * speed;
-        let max_steps = if self.fast_forward { 12 } else { 4 };
+        let max_steps = max_frames_per_tick(fast_forward);
         let mut steps = 0u32;
         let mut error: Option<String> = None;
         let mut pcm = std::mem::take(&mut self.pcm_scratch);
@@ -1084,7 +1248,7 @@ impl AppView {
         }
         if let Some(err) = error {
             self.playing = false;
-            self.fast_forward = false;
+            self.fast_forward.clear();
             self.stats.last_error = Some(err.clone());
             self.error = Some(err.clone());
             self.audio.clear();
@@ -1172,7 +1336,7 @@ impl Render for AppView {
             .bg(rgb(theme.bg))
             .text_color(rgb(theme.text))
             .font_family(crate::theme::FONT_SANS)
-            .text_size(px(13.0))
+            .text_size(px(15.0))
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_key_up(cx.listener(Self::on_key_up))
@@ -1207,5 +1371,118 @@ impl Render for AppView {
 impl Drop for AppView {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn latched_toggle_turns_fast_forward_on_and_off() {
+        let mut ff = FastForwardState::default();
+        assert!(!ff.is_active());
+        assert!(!ff.is_latched());
+        assert!(!ff.is_tab_held());
+
+        assert!(ff.toggle_latched());
+        assert!(ff.is_active());
+        assert!(ff.is_latched());
+        assert!(!ff.is_tab_held());
+
+        assert!(ff.toggle_latched());
+        assert!(!ff.is_active());
+        assert!(!ff.is_latched());
+    }
+
+    #[test]
+    fn tab_keyup_never_cancels_a_latched_toggle() {
+        let mut ff = FastForwardState::default();
+        // Click the toolbar toggle on, then tap Tab while it is already active.
+        assert!(ff.toggle_latched());
+        assert!(!ff.set_tab_held(true), "effective state was already active");
+        assert!(!ff.set_tab_held(false), "Tab keyup must leave it active");
+        assert!(ff.is_active());
+        assert!(ff.is_latched());
+        assert!(!ff.is_tab_held());
+
+        // Holding Tab first and clicking the toggle on, then releasing Tab,
+        // keeps the latched fast-forward running as well.
+        let mut ff = FastForwardState::default();
+        assert!(ff.set_tab_held(true));
+        assert!(!ff.toggle_latched(), "still active through the Tab hold");
+        assert!(ff.is_latched());
+        assert!(!ff.set_tab_held(false));
+        assert!(ff.is_active());
+        assert!(ff.is_latched());
+
+        // Clicking the latched toggle off while Tab is still held keeps the
+        // hold-driven fast-forward alive until Tab is released.
+        let mut ff = FastForwardState::default();
+        assert!(ff.toggle_latched());
+        assert!(!ff.set_tab_held(true), "already active through the latch");
+        assert!(!ff.toggle_latched(), "Tab still holds it active");
+        assert!(!ff.is_latched());
+        assert!(ff.is_active());
+        assert!(ff.set_tab_held(false));
+        assert!(!ff.is_active());
+    }
+
+    #[test]
+    fn holding_tab_fast_forwards_without_latching() {
+        let mut ff = FastForwardState::default();
+        assert!(ff.set_tab_held(true));
+        assert!(ff.is_active());
+        assert!(!ff.is_latched());
+        assert!(ff.is_tab_held());
+        // Auto-repeat keydowns are not new transitions.
+        assert!(!ff.set_tab_held(true));
+
+        assert!(ff.set_tab_held(false));
+        assert!(!ff.is_active());
+        assert!(!ff.is_tab_held());
+        // A stray keyup after the hold already ended is harmless.
+        assert!(!ff.set_tab_held(false));
+    }
+
+    #[test]
+    fn clearing_stops_both_sources_and_ignores_a_later_tab_keyup() {
+        let mut ff = FastForwardState::default();
+        assert!(!ff.clear(), "nothing to clear on a fresh state");
+        assert!(ff.toggle_latched());
+        assert!(!ff.set_tab_held(true), "already active through the latch");
+        assert!(ff.is_tab_held());
+        assert!(ff.clear());
+        assert!(!ff.is_active());
+        assert!(!ff.is_latched());
+        assert!(!ff.is_tab_held());
+        assert!(!ff.clear());
+        assert!(
+            !ff.set_tab_held(false),
+            "keyup after pause/reset is a no-op"
+        );
+        assert!(!ff.is_active());
+
+        // A tab-only hold is cleared just the same.
+        let mut ff = FastForwardState::default();
+        assert!(ff.set_tab_held(true));
+        assert!(ff.clear());
+        assert!(!ff.is_active());
+    }
+
+    #[test]
+    fn effective_speed_and_frame_budget_follow_the_effective_state() {
+        assert_eq!(effective_speed(false, 6), 1);
+        assert_eq!(effective_speed(false, 1), 1);
+        assert_eq!(effective_speed(true, 2), 2);
+        assert_eq!(effective_speed(true, 3), 3);
+        assert_eq!(effective_speed(true, 4), 4);
+        assert_eq!(effective_speed(true, 6), 6);
+        assert_eq!(effective_speed(true, 1), 2);
+        assert_eq!(effective_speed(true, 99), MAX_FAST_FORWARD_SPEED);
+        assert_eq!(max_frames_per_tick(false), NORMAL_MAX_STEPS);
+        assert_eq!(max_frames_per_tick(true), FAST_FORWARD_MAX_STEPS);
+        assert!(max_frames_per_tick(true) > max_frames_per_tick(false));
+        assert_eq!(FAST_FORWARD_SPEEDS, [2, 3, 4, 6]);
     }
 }

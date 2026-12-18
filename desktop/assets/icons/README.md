@@ -18,6 +18,7 @@ The app embeds these files through `src/assets.rs` and tints them explicitly wit
 | `LOGO` | `sparkle.svg` | Brand mark |
 | `PLAY` | `play.svg` | Play / resume |
 | `PAUSE` | `pause.svg` | Pause |
+| `FAST_FORWARD` | `fast-forward.svg` | Toggle fast-forward / speed |
 | `PLUS` | `plus.svg` | Open ROM, add folder, increase volume |
 | `GAMEPAD` | `gamepad-2.svg` | Play navigation |
 | `HOME` | `house.svg` | Browser quick access: Home |
