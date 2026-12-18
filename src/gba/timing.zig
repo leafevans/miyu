@@ -174,7 +174,7 @@ pub const Batch = struct {
     /// Borrowed EWRAM, IWRAM or ROM bytes; empty when no mapping is active.
     bytes: []const u8 = &.{},
     /// Cycles charged by earlier bus work and not yet ticked.
-    pending: u8 = 0,
+    pending: u16 = 0,
     /// Set by `sync`; the enclosing run must return to the regular bus.
     barrier: bool = false,
 
@@ -776,7 +776,7 @@ const TestBus = struct {
     cpu_fallthrough: u32 = 0,
     dma: DmaStub = .{},
 
-    fn tick(_: *@This(), _: u8) void {}
+    fn tick(_: *@This(), _: u16) void {}
 
     fn swi(_: *@This(), _: u8, _: *[4]u32) !u32 {
         return 3;

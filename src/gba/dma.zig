@@ -186,10 +186,10 @@ fn request(self: *Dma, bus: anytype, ch: u2, event: Trigger) void {
 
 /// Ages every pending channel's startup delay by `cycles`. Startup overlaps
 /// other bus traffic, including another channel's startup.
-pub fn tick(self: *Dma, cycles: u8) void {
+pub fn tick(self: *Dma, cycles: u16) void {
     var ready = self.ready;
     while (ready != 0) : (ready &= ready - 1) {
-        self.channels[@ctz(ready)].delay -|= cycles;
+        self.channels[@ctz(ready)].delay -|= @intCast(@min(cycles, 255));
     }
 }
 
@@ -262,7 +262,7 @@ fn plainBurstAddr(addr: u32) bool {
 /// `ch`, zero startup delay, and a `limit` that doesn't cross an event.
 /// First/final beats, ROM or IO endpoints, and boundary-glitch beats stay on
 /// the exact `step` path.
-pub fn burstPlain(self: *Dma, bus: anytype, ch: u2, limit: u8) u8 {
+pub fn burstPlain(self: *Dma, bus: anytype, ch: u2, limit: u16) u16 {
     const c = &self.channels[ch];
     var total: u16 = 0;
     while (total < limit) {
@@ -274,7 +274,7 @@ pub fn burstPlain(self: *Dma, bus: anytype, ch: u2, limit: u8) u8 {
         std.debug.assert(got == cost);
         total += got;
     }
-    return @intCast(total);
+    return total;
 }
 
 /// Advances an overlapping DMA by `cycles` wall clocks while the CPU keeps

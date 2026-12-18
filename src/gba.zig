@@ -542,14 +542,16 @@ pub fn runUntil(self: *Self, cpu: anytype, cycles: *u64, budget: u64) !void {
             const c = &self.dma.channels[ch];
             const remaining = budget - (cycles.* -% start);
             if (self.dma.ready == (@as(u4, 1) << ch) and self.dma.owner == ch and c.delay == 0 and
-                c.left > 1 and !c.glitch and remaining >= 255)
+                c.left > 1 and !c.glitch)
             {
-                const limit = self.nextEvent(255);
-                const total = self.dma.burstPlain(self, ch, limit);
-                if (total != 0) {
-                    self.tick(total);
-                    cycles.* +%= total;
-                    continue;
+                const limit = self.nextEventWide(0xffff);
+                if (@as(u64, limit) <= remaining) {
+                    const total = self.dma.burstPlain(self, ch, limit);
+                    if (total != 0) {
+                        self.tick(total);
+                        cycles.* +%= total;
+                        continue;
+                    }
                 }
             }
         }
@@ -562,7 +564,7 @@ pub fn runUntil(self: *Self, cpu: anytype, cycles: *u64, budget: u64) !void {
             const remaining = budget - (cycles.* -% start);
             const dist = self.nextEventWide(0xffff);
             if (dist != 0 and @as(u64, dist) <= remaining) {
-                self.tickWide(dist);
+                self.tick(dist);
                 cycles.* +%= dist;
                 continue;
             }
@@ -575,7 +577,7 @@ pub fn runUntil(self: *Self, cpu: anytype, cycles: *u64, budget: u64) !void {
             }
         }
         const remaining = budget - (cycles.* -% start);
-        const deadline = self.nextEvent(@intCast(@min(remaining, 255)));
+        const deadline = self.nextEventWide(@intCast(@min(remaining, 0xffff)));
         if (self.multicart != null) batch = .{};
         const single = self.irq_delay != 7 or self.irqPending() or self.irq_inflight or self.wait_mask != null or self.dma.ready != 0 or self.multicart != null;
         if (cpu.cpsr & 0x20 != 0) {
@@ -587,7 +589,7 @@ pub fn runUntil(self: *Self, cpu: anytype, cycles: *u64, budget: u64) !void {
 }
 
 // A mode switch ends the specialized loop before the next instruction fetch.
-fn runInstructions(self: *Self, cpu: anytype, cycles: *u64, batch: *Timing.Batch, deadline: u8, single: bool, comptime thumb: bool) !void {
+fn runInstructions(self: *Self, cpu: anytype, cycles: *u64, batch: *Timing.Batch, deadline: u16, single: bool, comptime thumb: bool) !void {
     batch.barrier = false;
     var view: Timing.View(Self) = .{ .bus = self, .batch = batch };
     if (!single and self.idle.probe_active == false and
@@ -621,7 +623,7 @@ fn runInstructions(self: *Self, cpu: anytype, cycles: *u64, batch: *Timing.Batch
             // only an instruction overrun needs another lookup.
             if (!single and !batch.barrier and span >= deadline) {
                 self.advance(deadline);
-                if (span > deadline) self.tick(@intCast(span - deadline));
+                if (span > deadline) self.tick(span - deadline);
             } else if (span <= 255) {
                 if (span != 0) self.tick(@intCast(span));
             } else {
@@ -639,7 +641,7 @@ fn runInstructions(self: *Self, cpu: anytype, cycles: *u64, batch: *Timing.Batch
 /// span accumulation in locals, skips idle gates while the loop detector is
 /// quiescent, and falls back to the regular loop on any branch, ISA/PC change,
 /// MMIO barrier or event. Returns true when `runInstructions` must return.
-fn runStraight(self: *Self, cpu: anytype, cycles: *u64, batch: *Timing.Batch, deadline: u8, view: *Timing.View(Self), comptime thumb: bool) !bool {
+fn runStraight(self: *Self, cpu: anytype, cycles: *u64, batch: *Timing.Batch, deadline: u16, view: *Timing.View(Self), comptime thumb: bool) !bool {
     var cyc = cycles.*;
     const pc_step: u32 = if (thumb) 2 else 4;
     const thumb_bit: u32 = if (thumb) 0x20 else 0;
@@ -672,7 +674,7 @@ fn runStraight(self: *Self, cpu: anytype, cycles: *u64, batch: *Timing.Batch, de
             cycles.* = cyc;
             // Deadline reached by a plain sequential instruction.
             self.advance(deadline);
-            if (span > deadline) self.tick(@intCast(span - deadline));
+            if (span > deadline) self.tick(span - deadline);
             batch.pending = 0;
             return true;
         }
@@ -688,7 +690,7 @@ fn runStraight(self: *Self, cpu: anytype, cycles: *u64, batch: *Timing.Batch, de
         {
             if (!batch.barrier and span >= deadline) {
                 self.advance(deadline);
-                if (span > deadline) self.tick(@intCast(span - deadline));
+                if (span > deadline) self.tick(span - deadline);
             } else if (span <= 255) {
                 if (span != 0) self.tick(@intCast(span));
             } else {
@@ -1287,14 +1289,10 @@ inline fn tickTimers(self: *Self, cycles: u16) void {
 /// Advances peripherals, cartridge and LCD by `cycles` CPU cycles, splitting
 /// at each peripheral edge. A DMA completion IRQ from the last beat becomes
 /// visible only after that beat finishes.
-pub fn tick(self: *Self, cycles: u8) void {
-    self.tickWide(cycles);
-}
-
-fn tickWide(self: *Self, cycles: u16) void {
+pub fn tick(self: *Self, cycles: u16) void {
     if (self.stopped) {
         if (self.rtc.enabled) self.rtc.tick(cycles);
-        if (self.multicart) |*mc| mc.tick(@intCast(cycles));
+        if (self.multicart) |*mc| mc.tick(@intCast(@min(cycles, 255)));
         self.save.tick(cycles);
         return;
     }
@@ -1303,7 +1301,7 @@ fn tickWide(self: *Self, cycles: u16) void {
         self.io[registers.iflag + 1] |= @truncate(self.irq_gather >> 8);
         self.irq_gather = 0;
     }
-    if (self.dma.overlap and self.dma.ready != 0) self.dma.background(self, @intCast(cycles));
+    if (self.dma.overlap and self.dma.ready != 0) self.dma.background(self, @intCast(@min(cycles, 255)));
     var left = cycles;
     while (left != 0) {
         const span = self.nextEventWide(left);
@@ -1316,7 +1314,7 @@ fn tickWide(self: *Self, cycles: u16) void {
                 self.irq_inflight_timer = half(&self.io, registers.ie) & (half(&self.io, registers.iflag) | self.irq_gather) & 0x78 != 0;
             }
         }
-        if (self.dma.ready != 0 and !self.dma.overlap) self.dma.tick(@intCast(@min(span, 255)));
+        if (self.dma.ready != 0 and !self.dma.overlap) self.dma.tick(span);
         self.advance(span);
         left -= span;
     }
