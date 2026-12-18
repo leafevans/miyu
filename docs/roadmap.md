@@ -23,13 +23,14 @@
 - `0360730` **DMA middle-beat burst** for plain RAM/VRAM/OAM/palette endpoints (first/final beats, IO/ROM/glitch endpoints stay on the exact `Dma.step` path) plus **quiet-HALT/idle wide tick** to the next event (u16 `nextEventWide`/`tick`/`advance`, audio/timers/RTC widened): paired Mercury A/B **−5.0%** vs `a16fa63` (1.260 → 1.198 ms/frame); DMA service rounds 1033 → ~150 per frame.
 - On top: `runUntil` deadlines and the DMA burst limit widened from 255 cycles to the next event (`Batch.pending`, `Dma.tick`, `deadline` u16): **−2.6%** for deadlines (1.219 → 1.188), wider burst within noise; absolute **~1.18 ms/frame**, cumulative **~−6–7%**.
 - Accuracy unchanged: `balatro-gba-v0.3.1.gba` title motion median **0.699** vs reference **0.708**, frame 720 SHA-256 unchanged; `test-core` **402/402**, full Debug/ReleaseFast **1079/1079**.
-- Earlier rejected: 1024-slice comptime Thumb handler dispatch (**+8.2% slower**, 6/6 pairs, reverted); fetch/coalesced-fetch bookkeeping is not the main lever, so Track B1 was not pursued.
+- Evaluated and rejected (dispatch shape): 1024-slice comptime Thumb handler dispatch **+8.2% slower** (6/6 pairs); its out-of-line variant +8.8%; the reference-style 1024-entry function-pointer table **+1.1% slower** (14 pairs, core 402/402, reverted). The existing switch decoder is inlined into straight-line execution, so indirect calls lose more than the decode switch saves. Fetch/coalesced-fetch bookkeeping is not the main lever either.
+- **Current next action:** block cache / pre-decoded block execution (and native code generation if that is not enough); dispatch-only handler tables are closed.
 
 **Where the remaining time is:** after batching, interpreter + straight-line execution is **~60–70%**, `tick`/`advance` ~20% (including real audio/timer work), `servicePending` ~4%, `runUntil` loop ~10%. Per-event batching is near its ceiling: call counts roughly halved, wall gain ~6–7%. The next workstream is the execution model itself.
 
 **Next architecture workstream (in order of scope):**
 
-1. **Fixed-cycle handler table + coarse event scheduling.** Replace per-instruction fetch/decode and per-instruction timing accounting with **decoded blocks + a handler table**; handle events only at **HBlank / VBlank / timer / DMA boundaries**.
+1. **Fixed-cycle handler table + coarse event scheduling.** Replace per-instruction fetch/decode and per-instruction timing accounting with **decoded blocks + a handler table**; handle events only at **HBlank / VBlank / timer / DMA boundaries**. Dispatch-only table variants were rejected; revisit the fixed-cycle idea only as part of whole-block execution.
 2. **Block cache / pre-decoded block execution.** Cache basic blocks as compact **operation sequences / function pointers** to cut decode and switch overhead.
 3. **Native JIT / dynarec (x64 code generation).** Highest performance ceiling, largest engineering effort and the hardest to keep cross-platform; only after the two steps above are measured.
 

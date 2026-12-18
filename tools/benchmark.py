@@ -100,7 +100,7 @@ def main() -> int:
     rom = Path(args.rom).read_bytes()
     rom_buf = (C.c_uint8 * len(rom)).from_buffer_copy(rom)
     audio_buf = (C.c_int16 * (4096 * 2))()
-    libs = {"a": load_library(args.a)}
+    libs: dict[str, C.CDLL | None] = {"a": load_library(args.a)}
     libs["b"] = load_library(args.b) if args.b else None
 
     def run(key: str) -> float:
