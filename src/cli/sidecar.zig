@@ -19,7 +19,7 @@ pub fn candidate(allocator: std.mem.Allocator, rom_path: []const u8, suffix: []c
     const search_start = if (last_sep) |i| i + 1 else 0;
     var stem_end = rom_path.len;
     if (std.mem.lastIndexOfScalar(u8, rom_path, '.')) |dot| {
-        if (dot >= search_start) stem_end = dot;
+        if (dot > search_start) stem_end = dot;
     }
     return std.fmt.allocPrint(allocator, "{s}{s}", .{ rom_path[0..stem_end], suffix });
 }

@@ -549,6 +549,13 @@ pub fn freeBlockCache(self: *Self) void {
     }
 }
 
+/// Releases the heap-owned transients (Thumb block cache and AGB Print ring).
+/// Safe to call more than once; the next run or protect write reallocates lazily.
+pub fn deinit(self: *Self) void {
+    self.freeBlockCache();
+    self.agb_print.release();
+}
+
 /// Runs `cpu` for up to `budget` cycles, advancing `cycles` by the charged time
 /// and servicing pending waits between instructions. Always stops at an
 /// instruction boundary, so the final instruction may overshoot `budget`.
@@ -732,9 +739,10 @@ inline fn cachedBlockIdx(pc: u32) usize {
     return @intCast(((pc >> 1) ^ (pc >> 10) ^ (pc >> 19)) & (bcache.entry_count - 1));
 }
 
-fn compileCachedBlock(self: *Self, cache: *bcache.Cache, idx: usize, pc: u32, thumb: bool) ?*bcache.Block {
+/// Compiles a Thumb basic block; the cache path is Thumb-only by design.
+fn compileCachedBlock(self: *Self, cache: *bcache.Cache, idx: usize, pc: u32) ?*bcache.Block {
     const region = pc >> 24;
-    const w: u32 = if (thumb) 2 else 4;
+    const w: u32 = 2;
     const ram = region == 2 or region == 3;
     if (!ram) {
         // Special cartridges route ROM fetches through side-effecting readers;
@@ -751,12 +759,12 @@ fn compileCachedBlock(self: *Self, cache: *bcache.Cache, idx: usize, pc: u32, th
         if ((p >> 24) != region) break;
         if (p == self.idle.loop_addr) break;
         if (self.idle.extra_count != 0 and self.idle.isArmed(p)) break;
-        const raw_opt: ?u32 = if (thumb) (if (self.linear(u16, p)) |v| @as(u32, v) else null) else (if (self.linear(u32, p)) |v| @as(u32, v) else null);
+        const raw_opt: ?u32 = if (self.linear(u16, p)) |v| @as(u32, v) else null;
         if (raw_opt == null) {
             break;
         }
         const raw: u32 = raw_opt.?;
-        const op_opt: ?bcache.Op = if (thumb) bcache.decodeThumb(p, @truncate(raw)) else bcache.decodeArm(p, raw);
+        const op_opt: ?bcache.Op = bcache.decodeThumb(p, @truncate(raw));
         if (op_opt == null) {
             break;
         }
@@ -771,7 +779,7 @@ fn compileCachedBlock(self: *Self, cache: *bcache.Cache, idx: usize, pc: u32, th
         const b = &cache.entries[idx];
         b.* = .{};
         b.pc = pc;
-        b.thumb = thumb;
+        b.thumb = true;
         b.ram = ram;
         b.idle_loop = self.idle.loop_addr;
         b.idle_extra = self.idle.extra_count;
@@ -793,12 +801,12 @@ fn compileCachedBlock(self: *Self, cache: *bcache.Cache, idx: usize, pc: u32, th
         // The two prefetched tail instructions are part of the protected range:
         // writes to them must rebuild the block even though they are not ops.
         if (p +% 2 * w > region_end) return null;
-        tail0 = if (thumb) (self.linear(u16, p) orelse return null) else (self.linear(u32, p) orelse return null);
-        tail1 = if (thumb) (self.linear(u16, p +% w) orelse return null) else (self.linear(u32, p +% w) orelse return null);
+        tail0 = self.linear(u16, p) orelse return null;
+        tail1 = self.linear(u16, p +% w) orelse return null;
     }
     tmp.pc = pc;
     tmp.len = @intCast(n);
-    tmp.thumb = thumb;
+    tmp.thumb = true;
     tmp.ram = ram;
     tmp.idle_loop = self.idle.loop_addr;
     tmp.idle_extra = self.idle.extra_count;
@@ -820,7 +828,7 @@ fn compileCachedBlock(self: *Self, cache: *bcache.Cache, idx: usize, pc: u32, th
     return b;
 }
 
-fn cachedBlockAt(self: *Self, pc: u32, thumb: bool) ?*bcache.Block {
+fn cachedBlockAt(self: *Self, pc: u32) ?*bcache.Block {
     const cache = self.blockCacheFor() orelse return null;
     if (cache.smc_bypass != 0) return null;
     const region = pc >> 24;
@@ -828,7 +836,7 @@ fn cachedBlockAt(self: *Self, pc: u32, thumb: bool) ?*bcache.Block {
     if (pc == self.idle.loop_addr or (self.idle.extra_count != 0 and self.idle.isArmed(pc))) return null;
     const idx = cachedBlockIdx(pc);
     const b = &cache.entries[idx];
-    if (b.pc == pc and b.thumb == thumb and
+    if (b.pc == pc and b.thumb and
         b.idle_loop == self.idle.loop_addr and b.idle_extra == self.idle.extra_count)
     {
         if (!b.ram or cachedBlockFresh(cache, b)) {
@@ -836,18 +844,18 @@ fn cachedBlockAt(self: *Self, pc: u32, thumb: bool) ?*bcache.Block {
             return null; // negative entry: first instruction is not cacheable
         }
     }
-    return self.compileCachedBlock(cache, idx, pc, thumb);
+    return self.compileCachedBlock(cache, idx, pc);
 }
 
 /// Executes predecoded Thumb blocks until the deadline, a probe/guard exit, or
 /// an instruction/data address that must go through the baseline decoder.
-fn runCachedStraight(self: *Self, cpu: anytype, view: *Timing.View(Self), batch: *Timing.Batch, cyc: *u64, dl: *u16, comptime thumb: bool) CachedResult {
+fn runCachedStraight(self: *Self, cpu: anytype, view: *Timing.View(Self), batch: *Timing.Batch, cyc: *u64, dl: *u16) CachedResult {
     const bc = self.blockCacheFor() orelse return .fallback;
-    const w: u32 = if (thumb) 2 else 4;
+    const w: u32 = 2;
     var pending: u16 = batch.pending;
     var pc = cpu.r[15];
     outer: while (true) {
-        const b = self.cachedBlockAt(pc, thumb) orelse {
+        const b = self.cachedBlockAt(pc) orelse {
             batch.pending = pending;
             return .fallback;
         };
@@ -892,14 +900,14 @@ fn runCachedStraight(self: *Self, cpu: anytype, view: *Timing.View(Self), batch:
             // Fetch timing for this instruction (same as beginFetch + timing.fetch).
             const fetch_extra: u32 = self.cachedFetch(pc, w);
             view.fallthrough = next;
-            view.thumb = thumb;
+            view.thumb = true;
             view.data_count = 0;
             view.synced = 0;
             view.branch = false;
             view.extra = fetch_extra;
             cpu.r[15] = next;
             self.cpu_fallthrough = next;
-            self.cpu_thumb = thumb;
+            self.cpu_thumb = true;
             bc.smc_fresh = false;
             var base: u8 = 1;
             var control = false;
@@ -1064,7 +1072,7 @@ fn runStraight(self: *Self, cpu: anytype, cycles: *u64, batch: *Timing.Batch, de
         // baseline instruction below only for instructions it can't represent
         // or a runtime non-RAM data address.
         if (thumb and allow_cache and !self.dma.takeover_valid and (self.block_cache == null or self.block_cache.?.smc_bypass == 0)) {
-            switch (self.runCachedStraight(cpu, view, batch, &cyc, &dl, thumb)) {
+            switch (self.runCachedStraight(cpu, view, batch, &cyc, &dl)) {
                 .deadline => {
                     cycles.* = cyc;
                     return true;

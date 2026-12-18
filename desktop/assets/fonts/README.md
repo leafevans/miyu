@@ -6,7 +6,7 @@ The desktop UI embeds two font families so the intended typography does not depe
 
 - File: `harmonyos-sans/HarmonyOS_Sans_SC.ttf` (20.6 MB)
 - Family: **HarmonyOS Sans SC**; a variable font with a `wght` axis from 40 to 900 (default 400). GPUI/DirectWrite selects Regular, Medium, Bold and weights in between for our `font_weight` values.
-- Source: official Huawei HarmonyOS Sans package supplied in `HarmonyOS+Sans/HarmonyOS Sans/` (the same package also contains `HarmonyOS_Sans.ttf` for Latin, TC, condensed, italic and Naskh/Arabic faces).
+- Source: extracted from Huawei's official HarmonyOS Sans package (the `HarmonyOS-Sans-v3.zip` distribution linked from Huawei's design resources, <https://developer.huawei.com/consumer/cn/doc/design-guides/font-0000001157868583>). The same package also contains `HarmonyOS_Sans.ttf` for Latin, TC, condensed, italic and Naskh/Arabic faces. Only the extracted face below is vendored; the original download directory is not kept in the repository.
 - Why only SC: the app ships ten UI languages — English, 简体中文, 繁體中文, 日本語, Español, Français, Deutsch, Italiano, Português and Русский. A cmap audit of the bundled variable `HarmonyOS_Sans_SC.ttf` confirms it covers Latin (including accents), Cyrillic, Japanese kana and both Simplified and Traditional Han, so the Latin-only `HarmonyOS_Sans.ttf`, the TC face and the other faces in the official package are redundant for this UI. (Korean Hangul is not covered; Korean is therefore not offered.) If a language outside this coverage is added later, bundle its face and translations together.
 - Licence: HarmonyOS Sans Fonts License Agreement, © Huawei Device Co., Ltd. See `harmonyos-sans/LICENSE.txt` (and THIRD_PARTY_NOTICES.md). The licence allows bundling unmodified copies with software if the app carries a prominent notice, the files are not modified, they are not redistributed standalone and the copyright/licence are retained. The in-app notice is in Settings → About → Fonts.
 
@@ -14,7 +14,7 @@ The desktop UI embeds two font families so the intended typography does not depe
 
 - Files: `maple-mono/MapleMono-NF-CN-Regular.ttf`, `maple-mono/MapleMono-NF-CN-SemiBold.ttf` (20.56 MB and 20.54 MB)
 - Family: **Maple Mono NF CN** (v7.9). Only the two weights used by the UI are bundled: Regular (400) for most labels/counters/keycaps and SemiBold (600) for the remaining mono labels.
-- Source: the v7.9 `MapleMono-NF-CN-unhinted` package supplied in `desktop/MapleMono-NF-CN-unhinted/` (`config.json` reports `version: v7.9`, `ligature: true`). The other weights, italics, Nerd Font/CN variants were not copied.
+- Source: the v7.9 `MapleMono-NF-CN-unhinted` archive from the Maple Mono releases (<https://github.com/subframe7536/maple-font/releases/tag/v7.9>; `version: v7.9`, `ligature: true`). The other weights, italics, Nerd Font/CN variants were not copied; the original download directory is not kept in the repository.
 - The NF CN build includes CJK glyphs as well, so Chinese strings that use the mono style (shortcuts, stats, save slots) stay in Maple Mono rather than falling back to another system font.
 - Licence: SIL Open Font License 1.1, © 2022 The Maple Mono Project Authors. See `maple-mono/LICENSE.txt` (and THIRD_PARTY_NOTICES.md).
 

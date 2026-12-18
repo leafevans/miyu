@@ -157,7 +157,7 @@ pub fn build(b: *std.Build) void {
     b.step("c-abi-smoke", "Build and run the C ABI smoke consumer").dependOn(&c_smoke_run.step);
     test_step.dependOn(&c_smoke_run.step);
     // CLI modules are tested with the same package import the executables use.
-    for ([_][]const u8{ "src/cli/suite.zig", "src/cli/options.zig", "src/cli/cheats.zig" }) |source| {
+    for ([_][]const u8{ "src/cli/suite.zig", "src/cli/options.zig", "src/cli/cheats.zig", "src/cli/sidecar.zig" }) |source| {
         const tests = b.addTest(.{
             .root_module = b.createModule(.{
                 .root_source_file = b.path(source),

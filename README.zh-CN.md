@@ -2,7 +2,7 @@
 
 [English](README.md) · 简体中文
 
-用 Zig 0.17.1 编写的无界面 Game Boy、Game Boy Color 与 Game Boy Advance 模拟器。提供 Zig 库、CLI、带版本号的 C ABI、无头 libretro 核心与原生 GPUI 桌面应用；不分发 ROM 或固件。
+用 Zig 0.17.1 编写的 Game Boy、Game Boy Color 与 Game Boy Advance 模拟器。其模拟核心无界面，同时提供 Zig 库、CLI、带版本号的 C ABI、无头 libretro 核心与原生 GPUI 桌面应用；不分发 ROM 或固件。
 
 ## 快速开始
 
@@ -109,7 +109,7 @@ Miyu 建模的是可玩且确定性模拟所需的硬件行为，而非所有模
 
 - **GB / GBC / SGB：** SM83、常见 mapper 与存档芯片、SGB 边框/调色板/音频、相机与打印机、RTC、DMG 配色预设与修订型号。未含：完整 SPC700/DSP 级 S-APU、PSG 幅度 bit-exact、亚 M-cycle 时序及部分 APU/RTC 边角。
 - **GBA：** ARM7TDMI/Thumb、HLE 与真实 BIOS、模式 0–5、DMA/定时器/IRQ、存档、RTC、传感器与倾斜、GPIO/外设、e-Reader。未含：SOUNDBIAS sweep/过渡细节、部分 HBlank/Misc/SIO 时序边角、GameCube JoyBus TCP 与无线。
-- **宿主/工具：** Zig API、CLI、C ABI v1、libretro 核心与 GPUI 桌面应用（Windows 优先）；Lua 5.4 子集；调试器/GDB；作弊与钩子；PNG/WAV/AVI，以及经外部编码器的可选 MP4/WebM。没有：Python 绑定、交互式 CLI 调试器、反向执行、事件/AV-stream 回调或内存/寄存器/图层枚举。
+- **宿主/工具：** Zig API、CLI、C ABI v1、libretro 核心与 GPUI 桌面应用（仅支持 Windows x86_64）；Lua 5.4 子集；调试器/GDB；作弊与钩子；PNG/WAV/AVI，以及经外部编码器的可选 MP4/WebM。没有：Python 绑定、交互式 CLI 调试器、反向执行、事件/AV-stream 回调或内存/寄存器/图层枚举。
 
 完整能力表、格式契约、测试命令与已知限制见[验证与格式](docs/verification.md)。
 

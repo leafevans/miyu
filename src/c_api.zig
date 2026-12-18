@@ -120,7 +120,10 @@ pub const Handle = struct {
 };
 
 fn replaceCore(h: *Handle, next: *Core, rom: []u8, firmware: ?[]u8) void {
-    if (h.core) |old| allocator.destroy(old);
+    if (h.core) |old| {
+        old.deinit();
+        allocator.destroy(old);
+    }
     if (h.rom) |old_rom| allocator.free(old_rom);
     if (h.firmware) |old_fw| allocator.free(old_fw);
     h.core = next;
@@ -291,6 +294,7 @@ pub export fn miyu_create() callconv(.c) ?*Handle {
 pub export fn miyu_destroy(core: ?*Handle) callconv(.c) void {
     const h = core orelse return;
     if (h.core) |c| {
+        c.deinit();
         allocator.destroy(c);
         h.core = null;
     }

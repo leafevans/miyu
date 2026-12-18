@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Root application state, input handling and the 60 Hz emulation loop.
+//! Root application state, input handling and the ~59.73 Hz emulation loop.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -17,7 +17,7 @@ use crate::browser::{BrowserMode, BrowserState, default_open_dir};
 use crate::i18n::{self, Lang, Language};
 use crate::library::{GameInfo, inspect_rom, scan_library};
 use crate::runtime::{CoreInfo, Session, core_info, dll_path};
-use crate::settings::{APP_NAME, GameButton, KeyMap, RecentEntry, Settings, ThemeMode, pretty_key};
+use crate::settings::{APP_NAME, GameButton, RecentEntry, Settings, ThemeMode, pretty_key};
 use crate::theme::Theme;
 
 pub const SIDEBAR_WIDTH: f32 = 232.0;
@@ -31,7 +31,8 @@ pub const MAIN_PAD_X: f32 = 28.0;
 pub const MAIN_PAD_TOP: f32 = 20.0;
 pub const MAIN_PAD_BOTTOM: f32 = 22.0;
 
-pub const FRAME_DURATION: f32 = 1.0 / 59.72750056960583;
+/// One Game Boy Advance frame: 16.78 MHz / 280,896 dots (59.7275 Hz).
+pub const FRAME_DURATION: f32 = 1.0 / 59.7275;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
@@ -41,14 +42,6 @@ pub enum Page {
 }
 
 impl Page {
-    pub fn label(self) -> &'static str {
-        match self {
-            Page::Play => "Play",
-            Page::Library => "Library",
-            Page::Settings => "Settings",
-        }
-    }
-
     pub fn icon(self) -> &'static str {
         match self {
             Page::Play => crate::icons::GAMEPAD,
@@ -203,11 +196,11 @@ pub struct AppView {
     pub(crate) core_info: Result<CoreInfo, String>,
     pub(crate) dll_path: Option<PathBuf>,
     pub(crate) viewport_avail: (f32, f32),
-    pub(crate) last_volume_change: Option<Instant>,
     accumulator: f32,
     last_tick: Instant,
     scratch_bgra: Vec<u8>,
     scratch_scaled: Vec<u8>,
+    scratch_xmap: Vec<u32>,
     pcm_scratch: Vec<i16>,
     _tick_task: Task<()>,
 }
@@ -216,11 +209,11 @@ impl AppView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>, options: StartOptions) -> Self {
         let mut settings = Settings::load();
         let mut settings_dirty = false;
-        if let Some(theme) = options.theme {
-            if settings.theme != theme {
-                settings.theme = theme;
-                settings_dirty = true;
-            }
+        if let Some(theme) = options.theme
+            && settings.theme != theme
+        {
+            settings.theme = theme;
+            settings_dirty = true;
         }
         for dir in &options.libraries {
             if let Ok(dir) = dir.canonicalize() {
@@ -243,13 +236,13 @@ impl AppView {
         }
         if let Ok(cwd) = std::env::current_dir() {
             let dir = cwd.join("roms");
-            if dir.is_dir() {
-                if let Ok(dir) = dir.canonicalize() {
-                    let dir = strip_verbatim(&dir);
-                    if !settings.library_dirs.contains(&dir) {
-                        settings.library_dirs.push(dir);
-                        settings_dirty = true;
-                    }
+            if dir.is_dir()
+                && let Ok(dir) = dir.canonicalize()
+            {
+                let dir = strip_verbatim(&dir);
+                if !settings.library_dirs.contains(&dir) {
+                    settings.library_dirs.push(dir);
+                    settings_dirty = true;
                 }
             }
         }
@@ -264,10 +257,8 @@ impl AppView {
             }
         }
         settings.prune_recent();
-        if settings_dirty {
-            if let Err(err) = settings.save() {
-                eprintln!("Miyu: failed to save settings: {err}");
-            }
+        if settings_dirty && let Err(err) = settings.save() {
+            eprintln!("Miyu: failed to save settings: {err}");
         }
         let audio = AudioOutput::new();
         audio.set_volume(settings.volume);
@@ -318,11 +309,11 @@ impl AppView {
             core_info: core,
             dll_path: path,
             viewport_avail: (560.0, 360.0),
-            last_volume_change: None,
             accumulator: 0.0,
             last_tick: Instant::now(),
             scratch_bgra: Vec::new(),
             scratch_scaled: Vec::new(),
+            scratch_xmap: Vec::new(),
             pcm_scratch: Vec::with_capacity(8192),
             _tick_task: tick_task,
         };
@@ -383,7 +374,7 @@ impl AppView {
             }
         };
         let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
-        for pixel in self.scratch_bgra.chunks_exact(4) {
+        for pixel in self.scratch_bgra.as_chunks::<4>().0 {
             rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
         }
         let Some(buffer) = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(width, height, rgba) else {
@@ -451,10 +442,7 @@ impl AppView {
     }
 
     pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
-        let next = match self.settings.theme {
-            ThemeMode::Dark => ThemeMode::Light,
-            ThemeMode::Light => ThemeMode::Dark,
-        };
+        let next = self.settings.theme.toggled();
         self.set_theme(next, cx);
     }
 
@@ -502,7 +490,6 @@ impl AppView {
                 ];
                 let now = now_unix();
                 self.settings.touch_recent(&info, now);
-                self.settings.last_rom = Some(path.clone());
                 let _ = self.settings.save();
                 self.recent = self.settings.recent.clone();
                 self.session = Some(session);
@@ -609,9 +596,8 @@ impl AppView {
                 session.set_keys(0);
                 self.accumulator = 0.0;
                 self.last_tick = Instant::now();
-                match session.frame_bgra(&mut self.scratch_bgra) {
-                    Ok((width, height)) => self.update_frame_image(width, height, window),
-                    Err(_) => {}
+                if let Ok((width, height)) = session.frame_bgra(&mut self.scratch_bgra) {
+                    self.update_frame_image(width, height, window)
                 }
                 self.push_toast(
                     i18n::tf(self.lang, "Loaded state · slot {0}", &[&slot.to_string()]),
@@ -637,7 +623,6 @@ impl AppView {
         let volume = volume.clamp(0.0, 1.0);
         self.settings.volume = (volume * 20.0).round() / 20.0;
         self.audio.set_volume(self.settings.volume);
-        self.last_volume_change = Some(Instant::now());
         let _ = self.settings.save();
         cx.notify();
     }
@@ -672,24 +657,6 @@ impl AppView {
         self.settings.integer_scale = !self.settings.integer_scale;
         let _ = self.settings.save();
         cx.notify();
-    }
-
-    pub fn cycle_ff_speed(&mut self, cx: &mut Context<Self>) {
-        self.settings.fast_forward_speed = match self.settings.fast_forward_speed {
-            2 => 3,
-            3 => 4,
-            4 => 6,
-            _ => 2,
-        };
-        let _ = self.settings.save();
-        cx.notify();
-    }
-
-    pub fn clear_recent(&mut self, cx: &mut Context<Self>) {
-        self.settings.recent.clear();
-        let _ = self.settings.save();
-        self.recent.clear();
-        self.push_toast(self.lang.t("Recent games cleared"), ToastKind::Info, cx);
     }
 
     pub fn rescan_library(&mut self, cx: &mut Context<Self>) {
@@ -814,13 +781,8 @@ impl AppView {
         cx.notify();
     }
 
-    pub fn cancel_rebind(&mut self, cx: &mut Context<Self>) {
-        self.rebind = None;
-        cx.notify();
-    }
-
     pub fn reset_keymap(&mut self, cx: &mut Context<Self>) {
-        self.settings.keymap = KeyMap::default();
+        self.settings.keymap.reset();
         self.rebind = None;
         let _ = self.settings.save();
         self.push_toast(
@@ -956,14 +918,17 @@ impl AppView {
             }
         }
 
-        if self.page == Page::Play && self.session.is_some() && !ctrl && !alt && !platform {
-            if let Some(mask) = self.settings.keymap.mask_for(&key) {
-                if self.keys_mask & mask == 0 {
-                    self.keys_mask |= mask;
-                    if let Some(session) = self.session.as_mut() {
-                        session.set_keys(self.keys_mask);
-                    }
-                }
+        if self.page == Page::Play
+            && self.session.is_some()
+            && !ctrl
+            && !alt
+            && !platform
+            && let Some(mask) = self.settings.keymap.mask_for(&key)
+            && self.keys_mask & mask == 0
+        {
+            self.keys_mask |= mask;
+            if let Some(session) = self.session.as_mut() {
+                session.set_keys(self.keys_mask);
             }
         }
     }
@@ -977,12 +942,12 @@ impl AppView {
         if self.rebind.is_some() {
             return;
         }
-        if let Some(mask) = self.settings.keymap.mask_for(&key) {
-            if self.keys_mask & mask != 0 {
-                self.keys_mask &= !mask;
-                if let Some(session) = self.session.as_mut() {
-                    session.set_keys(self.keys_mask);
-                }
+        if let Some(mask) = self.settings.keymap.mask_for(&key)
+            && self.keys_mask & mask != 0
+        {
+            self.keys_mask &= !mask;
+            if let Some(session) = self.session.as_mut() {
+                session.set_keys(self.keys_mask);
             }
         }
         let _ = cx;
@@ -991,12 +956,12 @@ impl AppView {
     fn on_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let now = Instant::now();
         let mut dirty = false;
-        if let Some(until) = self.toast_until {
-            if now >= until {
-                self.toast = None;
-                self.toast_until = None;
-                dirty = true;
-            }
+        if let Some(until) = self.toast_until
+            && now >= until
+        {
+            self.toast = None;
+            self.toast_until = None;
+            dirty = true;
         }
 
         let should_run = self.page == Page::Play
@@ -1120,32 +1085,34 @@ impl AppView {
         let target_w = target_w.max(1);
         let target_h = target_h.max(1);
         let scaled_len = target_w as usize * target_h as usize * 4;
-        self.scratch_scaled.resize(scaled_len, 0);
+        let mut out = std::mem::take(&mut self.scratch_scaled);
+        out.resize(scaled_len, 0);
         let src = &self.scratch_bgra;
-        let dst = &mut self.scratch_scaled;
         let sw = width as usize;
         let sh = height as usize;
         let dw = target_w as usize;
         let dh = target_h as usize;
+        // Precompute the horizontal nearest-neighbour lookup once per frame: the
+        // inner loop then only performs integer adds and byte copies, not two
+        // divisions per destination pixel.
+        let mut xmap = std::mem::take(&mut self.scratch_xmap);
+        xmap.clear();
+        xmap.extend((0..dw).map(|x| (x * sw / dw) as u32));
         for y in 0..dh {
-            let sy = (y * sh / dh).min(sh - 1);
+            let sy = y * sh / dh;
             let src_row = sy * sw * 4;
             let dst_row = y * dw * 4;
-            for x in 0..dw {
-                let sx = (x * sw / dw).min(sw - 1);
-                let s = src_row + sx * 4;
+            for (x, &sx) in xmap.iter().enumerate() {
+                let s = src_row + sx as usize * 4;
                 let d = dst_row + x * 4;
-                dst[d] = src[s];
-                dst[d + 1] = src[s + 1];
-                dst[d + 2] = src[s + 2];
-                dst[d + 3] = 0xFF;
+                out[d] = src[s];
+                out[d + 1] = src[s + 1];
+                out[d + 2] = src[s + 2];
+                out[d + 3] = 0xFF;
             }
         }
-        let buffer = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(
-            target_w,
-            target_h,
-            self.scratch_scaled.clone(),
-        );
+        self.scratch_xmap = xmap;
+        let buffer = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(target_w, target_h, out);
         if let Some(buffer) = buffer {
             let frame = Frame::new(buffer);
             self.frame_image = Some(Arc::new(RenderImage::new(vec![frame])));

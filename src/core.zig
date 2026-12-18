@@ -239,6 +239,8 @@ pub const Core = union(enum) {
 
     /// Like `initInto`, with a Game Boy `mbc` override applied at
     /// construction. See `initWithMbc` for precedence and GBA handling.
+    /// `self` must be uninitialised storage or a Core that was already deinitialised;
+    /// call `deinit` first when re-initialising an existing Core.
     pub noinline fn initIntoWithMbc(self: *Core, model: Model, rom: []const u8, mapper: ?MapperKind, mbc: ?MbcOverride) !void {
         if (model == .gba and (mapper != null or mbc != null)) return error.InvalidMapper;
         switch (model) {
@@ -267,8 +269,8 @@ pub const Core = union(enum) {
         return core;
     }
 
-    /// `boot` into caller-owned storage; `core` must be disposable since its
-    /// previous contents are overwritten. For `.auto`, known firmware picks
+    /// `boot` into caller-owned storage; `core` must be uninitialised or already
+    /// deinitialised since its previous contents are overwritten. For `.auto`, known firmware picks
     /// the model first (CGB BIOS boots GBC, GBA BIOS boots GBA, and so on);
     /// custom/unknown firmware falls back to `autoModelForRom(rom)`.
     pub fn bootInto(core: *Core, model: Model, rom: []const u8, firmware: []const u8, mapper: ?MapperKind) !void {
@@ -561,6 +563,16 @@ pub const Core = union(enum) {
         try self.loadSave(save, now);
     }
 
+    /// Releases heap-owned transients (GBA Thumb block cache and AGB Print ring).
+    /// Call before destroying a Core, or before re-initialising its storage; safe
+    /// to call repeatedly and does not take ownership of the ROM or firmware.
+    pub fn deinit(self: *Core) void {
+        switch (self.*) {
+            .gb => {},
+            .gba => |*m| m.bus.deinit(),
+        }
+    }
+
     noinline fn resetGb(m: anytype) !void {
         const rom = m.bus.rom;
         const cgb_hw = m.bus.cgb_hw;
@@ -615,6 +627,9 @@ pub const Core = union(enum) {
         const idle_override = m.bus.idle.override_addr;
         const debug_sink = m.bus.debug_sink;
         const debug_sink_ctx = m.bus.debug_sink_ctx;
+        // Reset re-initialises the bus from scratch; release its lazily allocated
+        // caches first so repeated resets do not leak them.
+        m.bus.deinit();
         m.cpu = .{};
         try m.bus.initInto(rom);
         m.bus.idle.configure(if (idle_override == GbaIdle.none) null else idle_override);
@@ -885,8 +900,6 @@ pub const Core = union(enum) {
         if (self.* == .gba) self.gba.bus.sio.gbp = null;
     }
 
-    /// HuC3 buzzer tone (0..3) if speaker-enable nibble is 1 and HuC3 is active, else null.
-    /// Host-only alarm policy; actual tone state lives in mapped registers.
     /// Sets the host-side HuC3 IR receiver line (LSB read in IR mode 0xE).
     pub fn setHuc3IrInput(self: *Core, high: bool) void {
         if (self.* == .gb and self.gb.bus.mapper == .huc3) self.gb.bus.clock_mapper.ir_input = high;
@@ -897,6 +910,8 @@ pub const Core = union(enum) {
         return self.* == .gb and self.gb.bus.mapper == .huc3 and self.gb.bus.clock_mapper.ir_output;
     }
 
+    /// HuC3 buzzer tone (0..3) if speaker-enable nibble is 1 and HuC3 is active, else null.
+    /// Host-only alarm policy; actual tone state lives in mapped registers.
     pub fn huc3BuzzerTone(self: *const Core) ?u8 {
         if (self.* == .gb and self.gb.bus.mapper == .huc3) return self.gb.bus.clock_mapper.buzzerTone();
         return null;

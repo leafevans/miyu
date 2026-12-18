@@ -197,14 +197,6 @@ pub fn decodeThumb(pc: u32, o: u16) ?Op {
     }
 }
 
-/// ARM blocks are not cached yet: the straight-line ARM path keeps using the
-/// baseline decoder until the Thumb executor is measured.
-pub fn decodeArm(pc: u32, o: u32) ?Op {
-    _ = pc;
-    _ = o;
-    return null;
-}
-
 test "Thumb decode covers the common ALU, memory and branch forms" {
     const eq = std.testing.expectEqual;
     try eq(Tag.shift_imm, decodeThumb(0x03000000, 0x0080).?.tag);

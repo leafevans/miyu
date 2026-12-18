@@ -76,14 +76,14 @@ impl Platform {
 
     /// Best-effort platform from the file extension alone.
     ///
-    /// `.gba` -> GBA, `.gbc` -> GBC, `.sgb` -> SGB, anything else -> GB.
+    /// `.gba` -> GBA, `.gbc` -> GBC, anything else -> GB (refined by header
+    /// flags in [`inspect_rom`]).
     /// A `.gb` file carrying a CGB/SGB header flag is refined by
     /// [`inspect_rom`]; plain [`Platform::from_path`] cannot see the header.
     pub fn from_path(path: &Path) -> Self {
         match extension_lower(path).as_deref() {
             Some("gba") => Platform::Gba,
             Some("gbc") => Platform::Gbc,
-            Some("sgb") => Platform::Sgb,
             _ => Platform::Gb,
         }
     }
@@ -140,7 +140,7 @@ pub fn is_rom_path(path: &Path) -> bool {
 /// Returns `None` when the path is not a ROM path, is not a readable regular
 /// file, or is too short to contain the header fields that are read.
 ///
-/// * GBA (`.gba`): title at `0x0A0..0x0AB`, game code at `0x0AC..0x0AF`.
+/// * GBA (`.gba`): title at `0x0A0..0x0AC`, game code at `0x0AC..0x0B0`.
 /// * GB family: title at `0x134..0x143`; the CGB flag at `0x143` (`0x80` or
 ///   `0xC0`) selects GBC and the SGB flag at `0x146` (`0x03`) selects SGB.
 ///   `.gbc` files are always GBC; `.gba` files are always GBA.

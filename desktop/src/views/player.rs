@@ -455,9 +455,8 @@ impl AppView {
                         .child("F5 / F9"),
                 ),
         );
-        for idx in 0..3 {
+        for (idx, saved) in slots.into_iter().enumerate() {
             let slot = idx + 1;
-            let saved = slots[idx];
             let time_label = match saved {
                 Some(ts) => super::rel_time(lang, ts),
                 None => lang.t("Empty").to_string(),

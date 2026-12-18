@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::library::{GameInfo, format_size, inspect_rom, is_rom_path};
+use crate::library::{GameInfo, inspect_rom, is_rom_path};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BrowserMode {
@@ -103,18 +103,6 @@ impl BrowserState {
             _ => false,
         }
     }
-
-    pub fn breadcrumb(&self) -> String {
-        self.dir.display().to_string()
-    }
-
-    pub fn size_label(entry: &BrowserEntry) -> String {
-        if entry.is_dir {
-            "Folder".to_string()
-        } else {
-            format_size(entry.size)
-        }
-    }
 }
 
 pub fn home_dir() -> PathBuf {
@@ -169,10 +157,10 @@ pub fn quick_locations() -> Vec<(&'static str, PathBuf)> {
 }
 
 pub fn default_open_dir(last_dir: Option<&Path>) -> PathBuf {
-    if let Some(dir) = last_dir {
-        if dir.is_dir() {
-            return dir.to_path_buf();
-        }
+    if let Some(dir) = last_dir
+        && dir.is_dir()
+    {
+        return dir.to_path_buf();
     }
     home_dir()
 }

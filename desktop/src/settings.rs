@@ -28,7 +28,8 @@ pub const DEFAULT_FAST_FORWARD_SPEED: u32 = 3;
 /// Maximum number of recent games kept by [`Settings::touch_recent`].
 pub const MAX_RECENT: usize = 8;
 
-/// Per-user directory for settings, save states and battery saves.
+/// Per-user directory for settings and save states. Battery `.sav` files live
+/// beside their ROM instead.
 ///
 /// Resolution order:
 /// 1. `MIYU_DESKTOP_DATA_DIR` when set and non-empty.
@@ -119,14 +120,6 @@ impl ThemeMode {
     /// Both themes in display order.
     pub const ALL: [ThemeMode; 2] = [ThemeMode::Dark, ThemeMode::Light];
 
-    /// Label for menus: `Dark` or `Light`.
-    pub const fn label(self) -> &'static str {
-        match self {
-            ThemeMode::Dark => "Dark",
-            ThemeMode::Light => "Light",
-        }
-    }
-
     /// The other theme.
     pub const fn toggled(self) -> Self {
         match self {
@@ -209,7 +202,7 @@ impl GameButton {
 /// Keys are stored as keyboard key names (`"x"`, `"enter"`, `"space"`,
 /// `"left"`, ...). Matching in [`KeyMap::mask_for`] is case-insensitive and
 /// understands a few common aliases (`esc`/`escape`, `return`/`enter`,
-/// arrow keys/symbols). Defaults follow mGBA's keyboard layout.
+/// arrow keys/symbols). Defaults follow the conventional handheld emulator layout.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct KeyMap {
@@ -298,7 +291,7 @@ impl KeyMap {
         }
     }
 
-    /// Restore the default mGBA-style bindings.
+    /// Restore the default button bindings.
     pub fn reset(&mut self) {
         *self = Self::default();
     }
@@ -404,14 +397,14 @@ fn pretty_key_single(key: &str) -> String {
         return label.to_string();
     }
     // Function keys F1..F24.
-    if let Some(rest) = lower.strip_prefix('f') {
-        if !rest.is_empty() && rest.len() <= 2 && rest.chars().all(|c| c.is_ascii_digit()) {
-            if let Ok(number) = rest.parse::<u8>() {
-                if (1..=24).contains(&number) {
-                    return format!("F{number}");
-                }
-            }
-        }
+    if let Some(rest) = lower.strip_prefix('f')
+        && !rest.is_empty()
+        && rest.len() <= 2
+        && rest.chars().all(|c| c.is_ascii_digit())
+        && let Ok(number) = rest.parse::<u8>()
+        && (1..=24).contains(&number)
+    {
+        return format!("F{number}");
     }
     let mut chars = trimmed.chars();
     match (chars.next(), chars.next()) {
@@ -475,8 +468,6 @@ pub struct Settings {
     pub audio_enabled: bool,
     /// Prefer integer window scaling (pixel-perfect output).
     pub integer_scale: bool,
-    /// Enable the fast-forward hold/toggle.
-    pub fast_forward: bool,
     /// Fast-forward multiplier (e.g. 3 = 3x speed).
     pub fast_forward_speed: u32,
     /// Keyboard bindings.
@@ -487,8 +478,6 @@ pub struct Settings {
     pub library_dirs: Vec<PathBuf>,
     /// Last directory used in the file browser.
     pub last_dir: Option<PathBuf>,
-    /// Last ROM opened; restored on the next launch if it still exists.
-    pub last_rom: Option<PathBuf>,
 }
 
 impl Default for Settings {
@@ -500,13 +489,11 @@ impl Default for Settings {
             muted: false,
             audio_enabled: true,
             integer_scale: false,
-            fast_forward: false,
             fast_forward_speed: DEFAULT_FAST_FORWARD_SPEED,
             keymap: KeyMap::default(),
             recent: Vec::new(),
             library_dirs: Vec::new(),
             last_dir: None,
-            last_rom: None,
         }
     }
 }
@@ -566,10 +553,10 @@ impl Settings {
     }
 
     fn save_to(&self, path: &Path) -> io::Result<()> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
         }
         let mut json = serde_json::to_string_pretty(self).map_err(io::Error::other)?;
         json.push('\n');
@@ -655,13 +642,11 @@ mod tests {
         assert!(!settings.muted);
         assert!(settings.audio_enabled);
         assert!(!settings.integer_scale);
-        assert!(!settings.fast_forward);
         assert_eq!(settings.fast_forward_speed, 3);
         assert_eq!(settings.keymap, KeyMap::default());
         assert!(settings.recent.is_empty());
         assert!(settings.library_dirs.is_empty());
         assert_eq!(settings.last_dir, None);
-        assert_eq!(settings.last_rom, None);
         // config_path always ends in the settings file name.
         assert_eq!(config_path().file_name().unwrap(), CONFIG_FILE_NAME);
         // data_dir is absolute or at least rooted; MIYU_DESKTOP_DATA_DIR is the
@@ -688,7 +673,6 @@ mod tests {
         assert_eq!(ThemeMode::default(), ThemeMode::Dark);
         assert_eq!(ThemeMode::Dark.toggled(), ThemeMode::Light);
         assert_eq!(ThemeMode::Light.toggled(), ThemeMode::Dark);
-        assert_eq!(ThemeMode::Dark.label(), "Dark");
     }
 
     #[test]
@@ -717,7 +701,7 @@ mod tests {
     }
 
     #[test]
-    fn keymap_defaults_match_mgba_layout() {
+    fn keymap_defaults_match_standard_layout() {
         let map = KeyMap::default();
         assert_eq!(map.get(GameButton::A), "x");
         assert_eq!(map.get(GameButton::B), "z");
@@ -923,27 +907,29 @@ mod tests {
         let subdir = dir.path().join("folder.gb");
         std::fs::create_dir_all(&subdir).unwrap();
 
-        let mut settings = Settings::default();
-        settings.recent = vec![
-            RecentEntry {
-                path: existing.clone(),
-                title: "Keep".into(),
-                platform: Platform::Gba,
-                last_played: 3,
-            },
-            RecentEntry {
-                path: dir.path().join("missing.gba"),
-                title: "Missing".into(),
-                platform: Platform::Gba,
-                last_played: 2,
-            },
-            RecentEntry {
-                path: subdir.clone(),
-                title: "Directory".into(),
-                platform: Platform::Gb,
-                last_played: 1,
-            },
-        ];
+        let mut settings = Settings {
+            recent: vec![
+                RecentEntry {
+                    path: existing.clone(),
+                    title: "Keep".into(),
+                    platform: Platform::Gba,
+                    last_played: 3,
+                },
+                RecentEntry {
+                    path: dir.path().join("missing.gba"),
+                    title: "Missing".into(),
+                    platform: Platform::Gba,
+                    last_played: 2,
+                },
+                RecentEntry {
+                    path: subdir.clone(),
+                    title: "Directory".into(),
+                    platform: Platform::Gb,
+                    last_played: 1,
+                },
+            ],
+            ..Settings::default()
+        };
         assert_eq!(settings.prune_recent(), 2);
         assert_eq!(settings.recent.len(), 1);
         assert_eq!(settings.recent[0].path, existing);
@@ -953,14 +939,15 @@ mod tests {
 
     #[test]
     fn settings_serde_roundtrip() {
-        let mut settings = Settings::default();
-        settings.theme = ThemeMode::Light;
-        settings.volume = 0.35;
-        settings.muted = true;
-        settings.audio_enabled = false;
-        settings.integer_scale = true;
-        settings.fast_forward = true;
-        settings.fast_forward_speed = 8;
+        let mut settings = Settings {
+            theme: ThemeMode::Light,
+            volume: 0.35,
+            muted: true,
+            audio_enabled: false,
+            integer_scale: true,
+            fast_forward_speed: 8,
+            ..Settings::default()
+        };
         settings.keymap.set(GameButton::A, "q".to_string());
         settings.keymap.set(GameButton::R, "f2".to_string());
         settings.recent = vec![
@@ -979,7 +966,6 @@ mod tests {
         ];
         settings.library_dirs = vec![PathBuf::from("C:/Games"), PathBuf::from("D:/More Romz")];
         settings.last_dir = Some(PathBuf::from("C:/Games"));
-        settings.last_rom = Some(PathBuf::from("C:/Games/Pokemon.gba"));
 
         let json = serde_json::to_string(&settings).unwrap();
         let back: Settings = serde_json::from_str(&json).unwrap();
@@ -990,7 +976,6 @@ mod tests {
         assert_eq!(value["theme"], "light");
         assert_eq!(value["audio_enabled"], false);
         assert_eq!(value["integer_scale"], true);
-        assert_eq!(value["fast_forward"], true);
         assert_eq!(value["fast_forward_speed"], 8);
         assert_eq!(value["keymap"]["a"], "q");
         assert_eq!(value["keymap"]["r"], "f2");
@@ -1000,7 +985,6 @@ mod tests {
         assert_eq!(value["recent"][1]["platform"], "gb");
         assert_eq!(value["library_dirs"][1], "D:/More Romz");
         assert_eq!(value["last_dir"], "C:/Games");
-        assert_eq!(value["last_rom"], "C:/Games/Pokemon.gba");
 
         // Defaults roundtrip as well.
         let defaults = Settings::default();
@@ -1023,7 +1007,6 @@ mod tests {
         assert_eq!(settings.fast_forward_speed, 3);
         assert!(settings.recent.is_empty());
         assert!(settings.library_dirs.is_empty());
-        assert_eq!(settings.last_rom, None);
 
         // Unknown fields are ignored for forward compatibility.
         let future: Settings =
@@ -1039,11 +1022,15 @@ mod tests {
             .join("nested")
             .join("deeper")
             .join("settings.json");
-        let mut settings = Settings::default();
-        settings.theme = ThemeMode::Light;
-        settings.volume = 0.6;
-        settings.keymap.set(GameButton::B, "k".to_string());
-        settings.library_dirs.push(PathBuf::from("C:/Games"));
+        let mut keymap = KeyMap::default();
+        keymap.set(GameButton::B, "k".to_string());
+        let settings = Settings {
+            theme: ThemeMode::Light,
+            volume: 0.6,
+            keymap,
+            library_dirs: vec![PathBuf::from("C:/Games")],
+            ..Settings::default()
+        };
 
         settings
             .save_to(&path)

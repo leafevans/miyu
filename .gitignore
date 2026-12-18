@@ -1,8 +1,6 @@
 .zig-cache/
 .cache/
 zig-out/
-zig-pkg/
-*.o
 __pycache__/
 .ruff_cache/
 desktop/target/

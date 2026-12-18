@@ -39,8 +39,6 @@ pub struct Theme {
     pub viewport: u32,
     pub viewport_border: u32,
     pub glow_a: u32,
-    pub glow_b: u32,
-    pub scrollbar: u32,
     pub shadow: u32,
 }
 
@@ -80,8 +78,6 @@ impl Theme {
             viewport: 0x070708,
             viewport_border: 0x242428,
             glow_a: 0x1A3A2B,
-            glow_b: 0x0E0E10,
-            scrollbar: 0x333338,
             shadow: 0x00000088,
         }
     }
@@ -114,14 +110,8 @@ impl Theme {
             viewport: 0x0B0B0C,
             viewport_border: 0xDADAD5,
             glow_a: 0xDDF3E6,
-            glow_b: 0xFAFAF9,
-            scrollbar: 0xC7C7C1,
             shadow: 0x00000033,
         }
-    }
-
-    pub fn text_alpha(&self, alpha: f32) -> Hsla {
-        Hsla::from(rgb(self.text)).opacity(alpha)
     }
 
     pub fn popover_shadow(&self) -> Vec<BoxShadow> {

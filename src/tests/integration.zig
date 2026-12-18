@@ -1266,3 +1266,20 @@ test "GB forced unlicensed mbc values select matching board families" {
         try expect(!b.ram_enabled);
     }
 }
+
+test "GBA reset frees transients allocated during execution" {
+    var rom: [0x200]u8 = @splat(0);
+    rom[0] = 0xfe;
+    rom[1] = 0xe7; // Thumb: b $
+    var core = try Core.init(.gba, &rom);
+    defer core.deinit();
+    core.gba.cpu.cpsr = 0x20;
+    core.gba.cpu.r[15] = 0x08000000;
+    var cycles: u64 = 0;
+    try core.gba.bus.runUntil(&core.gba.cpu, &cycles, 120);
+    try expect(core.gba.bus.block_cache != null);
+    try expect(core.gba.bus.agb_print.ensureAllocated());
+    try core.reset(std.testing.allocator, 0);
+    try expect(core.gba.bus.block_cache == null);
+    try expect(core.gba.bus.agb_print.buffer == null);
+}

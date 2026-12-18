@@ -114,7 +114,6 @@ pub const ZH_HANS: &[(&str, &str)] = &[
     ("Screenshot failed: {0}", "截图失败：{0}"),
     ("Screenshot failed: invalid frame", "截图失败：无效画面"),
     ("Screenshot saved · {0}", "截图已保存 · {0}"),
-    ("Recent games cleared", "已清空最近游玩"),
     ("Folder removed from library", "已从游戏库移除文件夹"),
     ("Controls reset to defaults", "按键已恢复默认"),
     ("{0} is now bound to {1}", "{0} 现已绑定到 {1}"),
@@ -372,7 +371,6 @@ pub const ZH_HANT: &[(&str, &str)] = &[
     ("Screenshot failed: {0}", "截圖失敗：{0}"),
     ("Screenshot failed: invalid frame", "截圖失敗：無效畫面"),
     ("Screenshot saved · {0}", "截圖已儲存 · {0}"),
-    ("Recent games cleared", "已清除最近遊玩"),
     ("Folder removed from library", "已從遊戲庫移除資料夾"),
     ("Controls reset to defaults", "按鍵已還原為預設值"),
     ("{0} is now bound to {1}", "{0} 現已綁定到 {1}"),
@@ -648,7 +646,6 @@ pub const JA: &[(&str, &str)] = &[
         "Screenshot saved · {0}",
         "スクリーンショットを保存しました · {0}",
     ),
-    ("Recent games cleared", "最近プレイをクリアしました"),
     (
         "Folder removed from library",
         "ライブラリからフォルダーを削除しました",
@@ -924,7 +921,6 @@ pub const ES: &[(&str, &str)] = &[
         "Error al capturar: fotograma no válido",
     ),
     ("Screenshot saved · {0}", "Captura guardada · {0}"),
-    ("Recent games cleared", "Juegos recientes borrados"),
     (
         "Folder removed from library",
         "Carpeta quitada de la biblioteca",
@@ -1206,7 +1202,6 @@ pub const FR: &[(&str, &str)] = &[
         "Échec de la capture : image non valide",
     ),
     ("Screenshot saved · {0}", "Capture enregistrée · {0}"),
-    ("Recent games cleared", "Jeux récents effacés"),
     (
         "Folder removed from library",
         "Dossier retiré de la bibliothèque",
@@ -1491,7 +1486,6 @@ pub const DE: &[(&str, &str)] = &[
         "Screenshot fehlgeschlagen: ungültiger Frame",
     ),
     ("Screenshot saved · {0}", "Screenshot gespeichert · {0}"),
-    ("Recent games cleared", "Zuletzt gespielt gelöscht"),
     (
         "Folder removed from library",
         "Ordner aus Bibliothek entfernt",
@@ -1776,7 +1770,6 @@ pub const IT: &[(&str, &str)] = &[
         "Acquisizione schermo non riuscita: frame non valido",
     ),
     ("Screenshot saved · {0}", "Schermata salvata · {0}"),
-    ("Recent games cleared", "Giochi recenti cancellati"),
     (
         "Folder removed from library",
         "Cartella rimossa dalla libreria",
@@ -2055,7 +2048,6 @@ pub const PT: &[(&str, &str)] = &[
         "Falha na captura de tela: quadro inválido",
     ),
     ("Screenshot saved · {0}", "Captura salva · {0}"),
-    ("Recent games cleared", "Jogos recentes apagados"),
     (
         "Folder removed from library",
         "Pasta removida da biblioteca",
@@ -2331,7 +2323,6 @@ pub const RU: &[(&str, &str)] = &[
         "Ошибка снимка экрана: неверный кадр",
     ),
     ("Screenshot saved · {0}", "Снимок экрана сохранён · {0}"),
-    ("Recent games cleared", "Недавние игры очищены"),
     ("Folder removed from library", "Папка удалена из библиотеки"),
     ("Controls reset to defaults", "Управление сброшено"),
     ("{0} is now bound to {1}", "{0} теперь назначен на {1}"),

@@ -1294,3 +1294,19 @@ test "EXWAITCNT exposes defaults and scales EWRAM waits" {
     fc.r[15] = 0x03000004;
     try expect(5, try fresh.stepCpu(&fc));
 }
+
+test "Gba.deinit releases the Thumb block cache and AGB Print ring" {
+    var bus = try init(&.{ 0xfe, 0xe7, 0xfe, 0xe7 }); // Thumb: b $
+    var cpu: Cpu = .{};
+    cpu.cpsr = 0x20; // Thumb state
+    cpu.r[15] = 0x08000000;
+    var cycles: u64 = 0;
+    try bus.runUntil(&cpu, &cycles, 120);
+    try std.testing.expect(bus.block_cache != null);
+    try std.testing.expect(bus.agb_print.ensureAllocated());
+    bus.deinit();
+    try std.testing.expect(bus.block_cache == null);
+    try std.testing.expect(bus.agb_print.buffer == null);
+    try std.testing.expect(!bus.agb_print.allocated);
+    bus.deinit(); // idempotent
+}

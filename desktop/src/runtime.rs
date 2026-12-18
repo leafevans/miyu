@@ -3,9 +3,10 @@
 //!
 //! The shared library (`miyu.dll`) is loaded at runtime with raw Win32 FFI
 //! (`LoadLibraryW` / `GetProcAddress`), so the desktop binary has no link-time
-//! dependency on the Zig build. A [`Session`] owns one core handle and the loaded
-//! ROM copy; it is `Send` (the handle can move between threads) but not `Sync`:
-//! the C ABI allows one thread at a time to use a handle.
+//! dependency on the Zig build. A [`Session`] owns one core handle and the ROM
+//! metadata; the core keeps the ROM bytes after loading. It is `Send` (the
+//! handle can move between threads) but not `Sync`: the C ABI allows one
+//! thread at a time to use a handle.
 
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_int, c_void};
@@ -130,10 +131,10 @@ fn dll_candidates() -> Vec<PathBuf> {
             add_candidate(&mut candidates, path, cwd.as_deref());
         }
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            add_candidate(&mut candidates, dir.join(DLL_NAME), cwd.as_deref());
-        }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        add_candidate(&mut candidates, dir.join(DLL_NAME), cwd.as_deref());
     }
     if let Some(root) = Path::new(env!("CARGO_MANIFEST_DIR")).parent() {
         add_candidate(
@@ -455,10 +456,7 @@ impl Session {
             }
             Ok(())
         })();
-        if let Err(err) = setup {
-            // `core` is dropped here, calling miyu_destroy.
-            return Err(err);
-        }
+        setup?;
 
         // Sidecar saves are best effort; a bad save must not prevent booting the ROM.
         let last_error = load_sidecar_save(lib, core.ptr, &save_path);
@@ -564,7 +562,8 @@ impl Session {
         let src = unsafe { std::slice::from_raw_parts(src, pixels) };
         out.clear();
         out.resize(pixels * 4, 0);
-        for (pixel, dst) in src.iter().zip(out.chunks_exact_mut(4)) {
+        let (out_pixels, _) = out.as_chunks_mut::<4>();
+        for (pixel, dst) in src.iter().zip(out_pixels.iter_mut()) {
             let r5 = pixel & 0x1F;
             let g5 = (pixel >> 5) & 0x1F;
             let b5 = (pixel >> 10) & 0x1F;
@@ -806,10 +805,10 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
 
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
     }
     let mut temp_name = path.as_os_str().to_os_string();
     let nonce = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -1011,7 +1010,7 @@ mod tests {
         assert_eq!((out_w, out_h), (width, height));
         assert_eq!(bgra.len(), width as usize * height as usize * 4);
         assert!(
-            bgra.chunks_exact(4).all(|px| px[3] == 0xFF),
+            bgra.as_chunks::<4>().0.iter().all(|px| px[3] == 0xFF),
             "alpha must be 255"
         );
 

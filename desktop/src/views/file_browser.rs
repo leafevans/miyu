@@ -131,7 +131,7 @@ impl AppView {
             let target = path.clone();
             let active = *path == dir;
             let hover_bg = theme.surface_hover;
-            let is_root = path.parent().map_or(true, |parent| parent == path);
+            let is_root = path.parent().is_none_or(|parent| parent == path);
             let quick_icon = if *label == "Home" {
                 icons::HOME
             } else if is_root {
@@ -547,10 +547,10 @@ fn localize_browser_error(lang: Lang, error: &str) -> String {
     if let Some(rest) = error.strip_prefix("Not a folder: ") {
         return i18n::tf(lang, "Not a folder: {0}", &[rest]);
     }
-    if let Some(rest) = error.strip_prefix("Cannot open ") {
-        if let Some((path, detail)) = rest.split_once(": ") {
-            return i18n::tf(lang, "Cannot open {0}: {1}", &[path, detail]);
-        }
+    if let Some(rest) = error.strip_prefix("Cannot open ")
+        && let Some((path, detail)) = rest.split_once(": ")
+    {
+        return i18n::tf(lang, "Cannot open {0}: {1}", &[path, detail]);
     }
     error.to_string()
 }

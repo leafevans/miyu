@@ -753,8 +753,6 @@ inline fn thumb(s: *Cpu, bus: anytype, o: u32, pc: u32) !u8 {
     return if (group == 9) 3 else 1;
 }
 
-const transfer_codes = [_]u3{ 0, 4, 2, 6, 1, 5 };
-
 /// Pre-decoded Thumb operation helpers used by `Gba.runCachedStraight`. They
 /// mirror the corresponding `thumb()` cases exactly without opcode decoding.
 pub inline fn thumbShiftImmOp(s: *Cpu, d: u32, n: u32, kind: u2, off: u32) void {
@@ -808,8 +806,6 @@ pub inline fn thumbHiOp(s: *Cpu, dest: u32, src: u32, kind: u32, pc_arg: u32) vo
         else => unreachable,
     }
 }
-
-const transfer_sizes = [_]u32{ 4, 4, 1, 1, 2, 2 };
 
 /// Executes one instruction in the current instruction set, returning its cost
 /// in CPU cycles. Errors propagate, with r15 restored so the instruction retries.

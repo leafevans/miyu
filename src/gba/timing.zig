@@ -577,20 +577,6 @@ pub fn View(comptime Bus: type) type {
             return null;
         }
 
-        inline fn ramStore(self: *Self, comptime T: type, addr: u32, value: T) bool {
-            if (comptime @hasField(@TypeOf(self.bus.*), "iwram")) {
-                const a = addr & ~@as(u32, @sizeOf(T) - 1);
-                const data: *[@sizeOf(T)]u8 = switch (a >> 24) {
-                    2 => self.bus.ewram[a & 0x3ffff ..][0..@sizeOf(T)],
-                    3 => self.bus.iwram[a & 0x7fff ..][0..@sizeOf(T)],
-                    else => return false,
-                };
-                std.mem.writeInt(T, data, value, .little);
-                return true;
-            }
-            return false;
-        }
-
         /// Billing-included RAM fast paths: avoid the generic access switch and
         /// second region check for the dominant EWRAM/IWRAM data traffic.
         inline fn fastRamRead(self: *Self, comptime T: type, addr: u32) ?T {

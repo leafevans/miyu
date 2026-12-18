@@ -634,7 +634,6 @@ impl AppView {
         } else {
             let mut list = div().flex().flex_col().w_full().px(px(14.0)).pb(px(10.0));
             for (index, dir) in library_dirs.iter().enumerate() {
-                let path = dir.clone();
                 let label = crate::app::display_path(dir);
                 let del_path = dir.clone();
                 let del_btn = div()
@@ -679,7 +678,6 @@ impl AppView {
                         )
                         .child(del_btn),
                 );
-                let _ = path;
             }
             folders_card = folders_card.child(list);
         }

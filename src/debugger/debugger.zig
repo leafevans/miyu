@@ -80,9 +80,6 @@ pub const Access = struct {
 /// Fixed-size stored condition text and length; see `condition.Condition`.
 pub const Condition = condition.Condition;
 
-/// Errors from installing a condition: `InvalidCondition` or `ConditionTooLong`.
-pub const ConditionError = condition.Error;
-
 /// Debugger over a borrowed core; caller owns the core and keeps it alive.
 pub fn init(core: *Core) Self {
     return .{ .core = core };

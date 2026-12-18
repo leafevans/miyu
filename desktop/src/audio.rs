@@ -828,7 +828,7 @@ mod tests {
             .collect();
         audio.push_interleaved(&big);
         assert_eq!(
-            audio.queued_frames() as usize,
+            audio.queued_frames(),
             DEFAULT_SAMPLE_RATE as usize / 2,
             "sink queue is bounded to 0.5 s"
         );

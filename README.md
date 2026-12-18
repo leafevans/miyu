@@ -2,7 +2,7 @@
 
 English · [简体中文](README.zh-CN.md)
 
-A headless Game Boy, Game Boy Color and Game Boy Advance emulator written in Zig 0.17.1. It ships as a Zig library, a CLI, a versioned C ABI, a headless libretro core and a native GPUI desktop app; no ROMs or firmware are bundled.
+A Game Boy, Game Boy Color and Game Boy Advance emulator written in Zig 0.17.1. Its emulation core is headless, and it ships as a Zig library, a CLI, a versioned C ABI, a headless libretro core and a native GPUI desktop app; no ROMs or firmware are bundled.
 
 ## Quick start
 
@@ -109,7 +109,7 @@ Miyu models the hardware it needs for playable, deterministic emulation, not eve
 
 - **GB / GBC / SGB:** SM83, the common mappers and save chips, SGB border/palettes/audio, camera and printer, RTC, DMG colour presets and revision models. Missing: full SPC700/DSP-level S-APU, bit-exact PSG amplitude, sub-M-cycle timing and some APU/RTC edges.
 - **GBA:** ARM7TDMI/Thumb, HLE and real BIOS, modes 0–5, DMA/timers/IRQ, saves, RTC, sensors and tilt, GPIO/accessories, e-Reader. Missing: SOUNDBIAS sweep/transition detail, some HBlank/Misc/SIO timing edges, GameCube JoyBus TCP and wireless.
-- **Host/tooling:** Zig API, CLI, C ABI v1, libretro core and the GPUI desktop app (Windows-first); Lua 5.4 subset; debugger/GDB; cheats and hooks; PNG/WAV/AVI and optional MP4/WebM through an external encoder. Not present: Python bindings, interactive CLI debugger, reverse execution, event/AV-stream callbacks or memory/register/layer enumeration.
+- **Host/tooling:** Zig API, CLI, C ABI v1, libretro core and the GPUI desktop app (Windows-only, x86_64); Lua 5.4 subset; debugger/GDB; cheats and hooks; PNG/WAV/AVI and optional MP4/WebM through an external encoder. Not present: Python bindings, interactive CLI debugger, reverse execution, event/AV-stream callbacks or memory/register/layer enumeration.
 
 The full capability table, format contracts, test commands and known limitations are in [Verification and formats](docs/verification.md).
 
