@@ -5,3 +5,5 @@ zig-pkg/
 *.o
 __pycache__/
 .ruff_cache/
+desktop/target/
+.miyu-desktop/

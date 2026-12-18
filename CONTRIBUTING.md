@@ -26,8 +26,21 @@ Read [docs/architecture.md](docs/architecture.md) for the directory map, ownersh
 
 - `README.md` is the English overview and `README.zh-CN.md` its Chinese mirror; keep them in sync on key facts (options, formats, APIs). `docs/` is English-only.
 - Keep the project Miyu-native: describe hardware, formats and compatibility on Miyu's own terms. Do not introduce other emulators' names in docs, scripts, comments or test names (`mgba-suite` is the only compatibility-runner exception); hardware-test suite names appear only in verification results and changelog notes.
-- [docs/architecture.md](docs/architecture.md) covers code layout; [docs/frontend.md](docs/frontend.md) the libretro adapter; [docs/verification.md](docs/verification.md) tests, formats and limits; [tools/README.md](tools/README.md) scripts.
+- [docs/architecture.md](docs/architecture.md) covers code layout; [docs/frontend.md](docs/frontend.md) the libretro adapter; [docs/verification.md](docs/verification.md) tests, formats and limits; [desktop/README.md](desktop/README.md) the GPUI desktop app; [tools/README.md](tools/README.md) scripts.
 - Record user-visible changes under Unreleased in [CHANGELOG.md](CHANGELOG.md) as concise user-level bullets. Keep detailed measurements and trial logs in commit messages; keep current anchors in [docs/verification.md](docs/verification.md), and add format, coverage or limit facts there.
+
+## Desktop frontend (Rust + GPUI)
+
+`desktop/` is a standalone Cargo crate and is not built by `zig build` or included in the CI matrix. Build the core first so `zig-out/bin/miyu.dll` exists, then:
+
+```sh
+cd desktop
+cargo fmt --check
+cargo check --offline
+cargo test --lib --offline
+```
+
+The app is currently Windows-only: `runtime.rs` loads `miyu.dll` with Win32 `LoadLibraryW`/`GetProcAddress`, and `audio.rs` uses WinMM `waveOut`. Keep the UI accessible from the keyboard and preserve focus/key handling when changing views. See [desktop/README.md](desktop/README.md) for architecture, data locations and shortcuts.
 
 ## C style
 

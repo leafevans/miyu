@@ -1,0 +1,1107 @@
+//! Persistent user settings, key bindings and data-directory helpers.
+//!
+//! Settings live in a single pretty-printed JSON file (`settings.json`) inside
+//! the per-user [`data_dir`]. Every field has a serde default, so older or
+//! partial files keep loading as new fields are added.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::library::{GameInfo, Platform, state_key};
+
+/// Application name used for the per-user data directory.
+pub const APP_NAME: &str = "Miyu";
+/// File name of the JSON settings file inside [`data_dir`].
+pub const CONFIG_FILE_NAME: &str = "settings.json";
+/// Environment variable that overrides [`data_dir`] (useful for tests and
+/// portable installs). Checked before the platform-specific locations.
+pub const DATA_DIR_ENV: &str = "MIYU_DESKTOP_DATA_DIR";
+/// Default output volume (0.0 - 1.0).
+pub const DEFAULT_VOLUME: f32 = 0.8;
+/// Default fast-forward multiplier.
+pub const DEFAULT_FAST_FORWARD_SPEED: u32 = 3;
+/// Maximum number of recent games kept by [`Settings::touch_recent`].
+pub const MAX_RECENT: usize = 8;
+
+/// Per-user directory for settings, save states and battery saves.
+///
+/// Resolution order:
+/// 1. `MIYU_DESKTOP_DATA_DIR` when set and non-empty.
+/// 2. Windows: `%APPDATA%\\Miyu`, else `%USERPROFILE%\\AppData\\Roaming\\Miyu`,
+///    else `$HOME/AppData/Roaming/Miyu`.
+/// 3. macOS: `$HOME/Library/Application Support/Miyu`.
+/// 4. Other Unix: `$XDG_DATA_HOME/Miyu`, else `$HOME/.local/share/Miyu`.
+/// 5. Last resort: the OS temp directory (`<temp>/Miyu`).
+///
+/// The directory is not created here; [`Settings::save`] creates it on demand.
+pub fn data_dir() -> PathBuf {
+    if let Some(dir) = data_dir_override() {
+        return dir;
+    }
+    let home = env_path("HOME");
+    if cfg!(windows) {
+        if let Some(appdata) = env_path("APPDATA") {
+            return appdata.join(APP_NAME);
+        }
+        if let Some(profile) = env_path("USERPROFILE") {
+            return profile.join("AppData").join("Roaming").join(APP_NAME);
+        }
+        if let Some(home) = &home {
+            return home.join("AppData").join("Roaming").join(APP_NAME);
+        }
+    } else if cfg!(target_os = "macos") {
+        if let Some(home) = &home {
+            return home
+                .join("Library")
+                .join("Application Support")
+                .join(APP_NAME);
+        }
+    } else {
+        if let Some(xdg) = env_path("XDG_DATA_HOME") {
+            return xdg.join(APP_NAME);
+        }
+        if let Some(home) = &home {
+            return home.join(".local").join("share").join(APP_NAME);
+        }
+    }
+    if let Some(xdg) = env_path("XDG_DATA_HOME") {
+        return xdg.join(APP_NAME);
+    }
+    if let Some(home) = &home {
+        return home.join(".local").join("share").join(APP_NAME);
+    }
+    if let Some(profile) = env_path("USERPROFILE") {
+        return profile.join(".local").join("share").join(APP_NAME);
+    }
+    std::env::temp_dir().join(APP_NAME)
+}
+
+/// Path of the JSON settings file: [`data_dir`]`/settings.json`.
+pub fn config_path() -> PathBuf {
+    data_dir().join(CONFIG_FILE_NAME)
+}
+
+fn data_dir_override() -> Option<PathBuf> {
+    let raw = std::env::var_os(DATA_DIR_ENV)?;
+    if raw.is_empty() {
+        return None;
+    }
+    let text = raw.to_string_lossy();
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(trimmed))
+    }
+}
+
+fn env_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Colour theme. Serialized as `"dark"` or `"light"`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    #[default]
+    Dark,
+    Light,
+}
+
+impl ThemeMode {
+    /// Both themes in display order.
+    pub const ALL: [ThemeMode; 2] = [ThemeMode::Dark, ThemeMode::Light];
+
+    /// Label for menus: `Dark` or `Light`.
+    pub const fn label(self) -> &'static str {
+        match self {
+            ThemeMode::Dark => "Dark",
+            ThemeMode::Light => "Light",
+        }
+    }
+
+    /// The other theme.
+    pub const fn toggled(self) -> Self {
+        match self {
+            ThemeMode::Dark => ThemeMode::Light,
+            ThemeMode::Light => ThemeMode::Dark,
+        }
+    }
+}
+
+/// One emulated console button.
+///
+/// [`GameButton::mask`] bits follow the libretro/ABI mapping: A = bit 0,
+/// B = bit 1, Select = bit 2, Start = bit 3, Right = bit 4, Left = bit 5,
+/// Up = bit 6, Down = bit 7, R = bit 8, L = bit 9.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GameButton {
+    A,
+    B,
+    Select,
+    Start,
+    Right,
+    Left,
+    Up,
+    Down,
+    R,
+    L,
+}
+
+impl GameButton {
+    /// Every button, in the order shown by the key-binding editor.
+    pub const ALL: [GameButton; 10] = [
+        GameButton::A,
+        GameButton::B,
+        GameButton::Select,
+        GameButton::Start,
+        GameButton::Right,
+        GameButton::Left,
+        GameButton::Up,
+        GameButton::Down,
+        GameButton::R,
+        GameButton::L,
+    ];
+
+    /// Human-readable name shown in the key-binding editor.
+    pub const fn label(self) -> &'static str {
+        match self {
+            GameButton::A => "A",
+            GameButton::B => "B",
+            GameButton::Select => "Select",
+            GameButton::Start => "Start",
+            GameButton::Right => "Right",
+            GameButton::Left => "Left",
+            GameButton::Up => "Up",
+            GameButton::Down => "Down",
+            GameButton::R => "R",
+            GameButton::L => "L",
+        }
+    }
+
+    /// Input bit for this button as delivered to the runtime.
+    pub const fn mask(self) -> u16 {
+        match self {
+            GameButton::A => 1 << 0,
+            GameButton::B => 1 << 1,
+            GameButton::Select => 1 << 2,
+            GameButton::Start => 1 << 3,
+            GameButton::Right => 1 << 4,
+            GameButton::Left => 1 << 5,
+            GameButton::Up => 1 << 6,
+            GameButton::Down => 1 << 7,
+            GameButton::R => 1 << 8,
+            GameButton::L => 1 << 9,
+        }
+    }
+}
+
+/// Keyboard binding for each emulated button.
+///
+/// Keys are stored as keyboard key names (`"x"`, `"enter"`, `"space"`,
+/// `"left"`, ...). Matching in [`KeyMap::mask_for`] is case-insensitive and
+/// understands a few common aliases (`esc`/`escape`, `return`/`enter`,
+/// arrow keys/symbols). Defaults follow mGBA's keyboard layout.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KeyMap {
+    pub a: String,
+    pub b: String,
+    pub select: String,
+    pub start: String,
+    pub right: String,
+    pub left: String,
+    pub up: String,
+    pub down: String,
+    pub r: String,
+    pub l: String,
+}
+
+impl Default for KeyMap {
+    fn default() -> Self {
+        Self {
+            a: "x".to_string(),
+            b: "z".to_string(),
+            select: "backspace".to_string(),
+            start: "enter".to_string(),
+            right: "right".to_string(),
+            left: "left".to_string(),
+            up: "up".to_string(),
+            down: "down".to_string(),
+            r: "s".to_string(),
+            l: "a".to_string(),
+        }
+    }
+}
+
+impl KeyMap {
+    /// Bitmask of every button bound to `key`, or `None` when unbound.
+    ///
+    /// Matching ignores case and common key aliases. If several buttons share
+    /// the same key their masks are OR-ed together. An empty key (or an empty
+    /// binding) never matches.
+    pub fn mask_for(&self, key: &str) -> Option<u16> {
+        let wanted = canonical_key(key);
+        if wanted.is_empty() {
+            return None;
+        }
+        let mut mask = 0u16;
+        for button in GameButton::ALL {
+            let bound = canonical_key(self.get(button));
+            if !bound.is_empty() && bound == wanted {
+                mask |= button.mask();
+            }
+        }
+        if mask == 0 { None } else { Some(mask) }
+    }
+
+    /// Current key bound to `button` (as stored).
+    pub fn get(&self, button: GameButton) -> &str {
+        match button {
+            GameButton::A => &self.a,
+            GameButton::B => &self.b,
+            GameButton::Select => &self.select,
+            GameButton::Start => &self.start,
+            GameButton::Right => &self.right,
+            GameButton::Left => &self.left,
+            GameButton::Up => &self.up,
+            GameButton::Down => &self.down,
+            GameButton::R => &self.r,
+            GameButton::L => &self.l,
+        }
+    }
+
+    /// Bind `key` to `button`, replacing any previous binding of that button.
+    ///
+    /// The key is stored as given; [`KeyMap::mask_for`] and [`pretty_key`]
+    /// normalize it for matching and display.
+    pub fn set(&mut self, button: GameButton, key: String) {
+        match button {
+            GameButton::A => self.a = key,
+            GameButton::B => self.b = key,
+            GameButton::Select => self.select = key,
+            GameButton::Start => self.start = key,
+            GameButton::Right => self.right = key,
+            GameButton::Left => self.left = key,
+            GameButton::Up => self.up = key,
+            GameButton::Down => self.down = key,
+            GameButton::R => self.r = key,
+            GameButton::L => self.l = key,
+        }
+    }
+
+    /// Restore the default mGBA-style bindings.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Normalize a key name for matching (lowercase plus common aliases).
+fn canonical_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let lower = if trimmed.is_empty() {
+        if raw.is_empty() {
+            // Explicitly unbound: never matches anything.
+            return String::new();
+        }
+        if raw.contains('\t') {
+            return "tab".to_string();
+        }
+        if raw.contains('\n') || raw.contains('\r') {
+            return "enter".to_string();
+        }
+        // A literal space is the space bar.
+        "space".to_string()
+    } else {
+        trimmed.to_lowercase()
+    };
+    match lower.as_str() {
+        "esc" => "escape".to_string(),
+        "return" => "enter".to_string(),
+        "del" => "delete".to_string(),
+        "spacebar" => "space".to_string(),
+        "control" => "ctrl".to_string(),
+        "option" => "alt".to_string(),
+        "arrowup" | "↑" => "up".to_string(),
+        "arrowdown" | "↓" => "down".to_string(),
+        "arrowleft" | "←" => "left".to_string(),
+        "arrowright" | "→" => "right".to_string(),
+        "cmd" | "command" | "meta" | "super" | "windows" => "win".to_string(),
+        _ => lower,
+    }
+}
+
+/// Pretty label for a key name, for display in the UI.
+///
+/// `enter` -> `Enter`, `backspace` -> `Backspace`, arrow key names ->
+/// `↑ ↓ ← →`, `space` -> `Space`, `tab` -> `Tab`, `escape`/`esc` -> `Esc`,
+/// `shift` -> `Shift`, single letters uppercase, function keys `F1`..`F24`.
+/// `+`-separated combinations are formatted part by part (`Shift+A`). An
+/// empty binding renders as an em dash (`—`).
+pub fn pretty_key(key: &str) -> String {
+    if key.is_empty() {
+        return "—".to_string();
+    }
+    if key != "+" && key.contains('+') {
+        let parts: Vec<&str> = key.split('+').collect();
+        if parts.iter().all(|part| !part.is_empty()) {
+            return parts
+                .into_iter()
+                .map(pretty_key_single)
+                .collect::<Vec<_>>()
+                .join("+");
+        }
+    }
+    pretty_key_single(key)
+}
+
+fn pretty_key_single(key: &str) -> String {
+    match key {
+        " " => return "Space".to_string(),
+        "\t" => return "Tab".to_string(),
+        "\n" | "\r" => return "Enter".to_string(),
+        _ => {}
+    }
+    let trimmed = key.trim();
+    let lower = trimmed.to_lowercase();
+    let named = match lower.as_str() {
+        "enter" | "return" => Some("Enter"),
+        "backspace" => Some("Backspace"),
+        "up" | "arrowup" | "↑" => Some("↑"),
+        "down" | "arrowdown" | "↓" => Some("↓"),
+        "left" | "arrowleft" | "←" => Some("←"),
+        "right" | "arrowright" | "→" => Some("→"),
+        "space" | "spacebar" => Some("Space"),
+        "tab" => Some("Tab"),
+        "escape" | "esc" => Some("Esc"),
+        "shift" => Some("Shift"),
+        "ctrl" | "control" => Some("Ctrl"),
+        "alt" | "option" => Some("Alt"),
+        "win" | "meta" | "super" | "cmd" | "command" | "windows" => Some("Win"),
+        "delete" | "del" => Some("Delete"),
+        "insert" | "ins" => Some("Insert"),
+        "home" => Some("Home"),
+        "end" => Some("End"),
+        "pageup" | "page_up" | "prior" => Some("Page Up"),
+        "pagedown" | "page_down" | "next" => Some("Page Down"),
+        "capslock" | "caps_lock" => Some("Caps Lock"),
+        "numlock" | "num_lock" => Some("Num Lock"),
+        "scrolllock" | "scroll_lock" => Some("Scroll Lock"),
+        "printscreen" | "print_screen" => Some("Print Screen"),
+        "pause" => Some("Pause"),
+        "menu" | "contextmenu" => Some("Menu"),
+        _ => None,
+    };
+    if let Some(label) = named {
+        return label.to_string();
+    }
+    // Function keys F1..F24.
+    if let Some(rest) = lower.strip_prefix('f') {
+        if !rest.is_empty() && rest.len() <= 2 && rest.chars().all(|c| c.is_ascii_digit()) {
+            if let Ok(number) = rest.parse::<u8>() {
+                if (1..=24).contains(&number) {
+                    return format!("F{number}");
+                }
+            }
+        }
+    }
+    let mut chars = trimmed.chars();
+    match (chars.next(), chars.next()) {
+        (Some(single), None) => {
+            if single.is_alphabetic() {
+                single.to_uppercase().collect()
+            } else {
+                single.to_string()
+            }
+        }
+        (Some(_), Some(_)) => {
+            // Unknown multi-character key name: capitalize the first letter of
+            // the lowercase form and keep the rest lowercase.
+            let mut label: String = lower
+                .chars()
+                .next()
+                .map(|first| first.to_uppercase().collect::<String>())
+                .unwrap_or_default();
+            label.extend(lower.chars().skip(1));
+            label
+        }
+        (None, _) => key.to_string(),
+    }
+}
+
+/// One entry of the recently played list.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentEntry {
+    pub path: PathBuf,
+    pub title: String,
+    pub platform: Platform,
+    /// Unix timestamp in seconds of the most recent play.
+    pub last_played: u64,
+}
+
+impl RecentEntry {
+    /// Snapshot `info` as a recent entry played at `now` (Unix seconds).
+    pub fn from_info(info: &GameInfo, now: u64) -> Self {
+        Self {
+            path: info.path.clone(),
+            title: info.title.clone(),
+            platform: info.platform,
+            last_played: now,
+        }
+    }
+}
+
+/// All user preferences, persisted as pretty JSON.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// Colour theme.
+    pub theme: ThemeMode,
+    /// Output volume in `0.0..=1.0`.
+    pub volume: f32,
+    /// Output muted (volume is kept).
+    pub muted: bool,
+    /// Master switch for the audio backend.
+    pub audio_enabled: bool,
+    /// Prefer integer window scaling (pixel-perfect output).
+    pub integer_scale: bool,
+    /// Enable the fast-forward hold/toggle.
+    pub fast_forward: bool,
+    /// Fast-forward multiplier (e.g. 3 = 3x speed).
+    pub fast_forward_speed: u32,
+    /// Keyboard bindings.
+    pub keymap: KeyMap,
+    /// Most recently played games, newest first ([`MAX_RECENT`] entries max).
+    pub recent: Vec<RecentEntry>,
+    /// Folders scanned for ROMs.
+    pub library_dirs: Vec<PathBuf>,
+    /// Last directory used in the file browser.
+    pub last_dir: Option<PathBuf>,
+    /// Last ROM opened; restored on the next launch if it still exists.
+    pub last_rom: Option<PathBuf>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            theme: ThemeMode::Dark,
+            volume: DEFAULT_VOLUME,
+            muted: false,
+            audio_enabled: true,
+            integer_scale: false,
+            fast_forward: false,
+            fast_forward_speed: DEFAULT_FAST_FORWARD_SPEED,
+            keymap: KeyMap::default(),
+            recent: Vec::new(),
+            library_dirs: Vec::new(),
+            last_dir: None,
+            last_rom: None,
+        }
+    }
+}
+
+impl Settings {
+    /// Load settings from [`config_path`].
+    ///
+    /// Never fails: a missing, unreadable or malformed file yields
+    /// [`Settings::default`]. Missing fields fall back to their defaults and
+    /// the volume is clamped to `0.0..=1.0` (NaN becomes the default volume).
+    pub fn load() -> Self {
+        Self::load_from(&config_path())
+    }
+
+    /// Write settings as pretty-printed JSON to [`config_path`], creating the
+    /// data directory when needed.
+    pub fn save(&self) -> io::Result<()> {
+        self.save_to(&config_path())
+    }
+
+    /// Record that `info` was played at `now` (Unix seconds).
+    ///
+    /// The entry is moved to the front (deduplicated by [`state_key`], so case
+    /// or separator differences do not duplicate it), its title/platform/time
+    /// are refreshed, and the list is trimmed to [`MAX_RECENT`] entries.
+    pub fn touch_recent(&mut self, info: &GameInfo, now: u64) {
+        let key = state_key(&info.path);
+        self.recent.retain(|entry| state_key(&entry.path) != key);
+        self.recent.insert(0, RecentEntry::from_info(info, now));
+        self.recent.truncate(MAX_RECENT);
+    }
+
+    /// Drop recent entries whose ROM file no longer exists on disk.
+    ///
+    /// Returns the number of removed entries. The surviving order is kept.
+    pub fn prune_recent(&mut self) -> usize {
+        let before = self.recent.len();
+        self.recent.retain(|entry| entry.path.is_file());
+        before - self.recent.len()
+    }
+
+    fn normalize(&mut self) {
+        self.volume = sanitize_volume(self.volume);
+    }
+
+    fn load_from(path: &Path) -> Self {
+        let Ok(text) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        match serde_json::from_str::<Settings>(&text) {
+            Ok(mut settings) => {
+                settings.normalize();
+                settings
+            }
+            Err(_) => Self::default(),
+        }
+    }
+
+    fn save_to(&self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let mut json = serde_json::to_string_pretty(self).map_err(io::Error::other)?;
+        json.push('\n');
+        fs::write(path, json)
+    }
+}
+
+fn sanitize_volume(volume: f32) -> f32 {
+    if volume.is_nan() {
+        DEFAULT_VOLUME
+    } else {
+        volume.clamp(0.0, 1.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let unique = format!(
+                "miyu-desktop-settings-{tag}-{}-{}",
+                std::process::id(),
+                NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
+            );
+            let path = create_temp_dir(&unique);
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    /// Create a scratch directory under the OS temp dir, falling back to
+    /// `target/tmp` when the temp dir is not writable for this process (some
+    /// sandboxed Windows test runners deny writes outside the workspace).
+    fn create_temp_dir(unique: &str) -> PathBuf {
+        let primary = std::env::temp_dir().join(unique);
+        if std::fs::create_dir_all(&primary).is_ok() {
+            return primary;
+        }
+        let fallback = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("miyu-test-tmp")
+            .join(unique);
+        std::fs::create_dir_all(&fallback).expect("create temp dir");
+        fallback
+    }
+
+    fn info(path: &str, title: &str, platform: Platform) -> GameInfo {
+        GameInfo {
+            path: PathBuf::from(path),
+            title: title.to_string(),
+            platform,
+            size: 4096,
+            game_code: None,
+        }
+    }
+
+    #[test]
+    fn constants_and_defaults() {
+        assert_eq!(APP_NAME, "Miyu");
+        assert_eq!(CONFIG_FILE_NAME, "settings.json");
+        let settings = Settings::default();
+        assert_eq!(settings.theme, ThemeMode::Dark);
+        assert_eq!(settings.volume, 0.8);
+        assert!(!settings.muted);
+        assert!(settings.audio_enabled);
+        assert!(!settings.integer_scale);
+        assert!(!settings.fast_forward);
+        assert_eq!(settings.fast_forward_speed, 3);
+        assert_eq!(settings.keymap, KeyMap::default());
+        assert!(settings.recent.is_empty());
+        assert!(settings.library_dirs.is_empty());
+        assert_eq!(settings.last_dir, None);
+        assert_eq!(settings.last_rom, None);
+        // config_path always ends in the settings file name.
+        assert_eq!(config_path().file_name().unwrap(), CONFIG_FILE_NAME);
+        // data_dir is absolute or at least rooted; MIYU_DESKTOP_DATA_DIR is the
+        // only override, so this stays valid under any environment.
+        assert!(!data_dir().as_os_str().is_empty());
+    }
+
+    #[test]
+    fn theme_mode_uses_snake_case() {
+        assert_eq!(serde_json::to_string(&ThemeMode::Dark).unwrap(), "\"dark\"");
+        assert_eq!(
+            serde_json::to_string(&ThemeMode::Light).unwrap(),
+            "\"light\""
+        );
+        assert_eq!(
+            serde_json::from_str::<ThemeMode>("\"dark\"").unwrap(),
+            ThemeMode::Dark
+        );
+        assert_eq!(
+            serde_json::from_str::<ThemeMode>("\"light\"").unwrap(),
+            ThemeMode::Light
+        );
+        assert!(serde_json::from_str::<ThemeMode>("\"Dark\"").is_err());
+        assert_eq!(ThemeMode::default(), ThemeMode::Dark);
+        assert_eq!(ThemeMode::Dark.toggled(), ThemeMode::Light);
+        assert_eq!(ThemeMode::Light.toggled(), ThemeMode::Dark);
+        assert_eq!(ThemeMode::Dark.label(), "Dark");
+    }
+
+    #[test]
+    fn game_button_masks_and_labels() {
+        let expected = [
+            (GameButton::A, 1 << 0, "A"),
+            (GameButton::B, 1 << 1, "B"),
+            (GameButton::Select, 1 << 2, "Select"),
+            (GameButton::Start, 1 << 3, "Start"),
+            (GameButton::Right, 1 << 4, "Right"),
+            (GameButton::Left, 1 << 5, "Left"),
+            (GameButton::Up, 1 << 6, "Up"),
+            (GameButton::Down, 1 << 7, "Down"),
+            (GameButton::R, 1 << 8, "R"),
+            (GameButton::L, 1 << 9, "L"),
+        ];
+        assert_eq!(GameButton::ALL.len(), expected.len());
+        let mut all = 0u16;
+        for (index, (button, mask, label)) in expected.into_iter().enumerate() {
+            assert_eq!(GameButton::ALL[index], button);
+            assert_eq!(button.mask(), mask);
+            assert_eq!(button.label(), label);
+            all |= mask;
+        }
+        assert_eq!(all, 0x3FF);
+    }
+
+    #[test]
+    fn keymap_defaults_match_mgba_layout() {
+        let map = KeyMap::default();
+        assert_eq!(map.get(GameButton::A), "x");
+        assert_eq!(map.get(GameButton::B), "z");
+        assert_eq!(map.get(GameButton::Select), "backspace");
+        assert_eq!(map.get(GameButton::Start), "enter");
+        assert_eq!(map.get(GameButton::Right), "right");
+        assert_eq!(map.get(GameButton::Left), "left");
+        assert_eq!(map.get(GameButton::Up), "up");
+        assert_eq!(map.get(GameButton::Down), "down");
+        assert_eq!(map.get(GameButton::R), "s");
+        assert_eq!(map.get(GameButton::L), "a");
+        assert_eq!(map.a, "x");
+        assert_eq!(map.b, "z");
+        assert_eq!(map.select, "backspace");
+        assert_eq!(map.start, "enter");
+        assert_eq!(map.r, "s");
+        assert_eq!(map.l, "a");
+    }
+
+    #[test]
+    fn keymap_mask_for_default_bindings() {
+        let map = KeyMap::default();
+        assert_eq!(map.mask_for("x"), Some(1 << 0));
+        assert_eq!(map.mask_for("z"), Some(1 << 1));
+        assert_eq!(map.mask_for("backspace"), Some(1 << 2));
+        assert_eq!(map.mask_for("enter"), Some(1 << 3));
+        assert_eq!(map.mask_for("right"), Some(1 << 4));
+        assert_eq!(map.mask_for("left"), Some(1 << 5));
+        assert_eq!(map.mask_for("up"), Some(1 << 6));
+        assert_eq!(map.mask_for("down"), Some(1 << 7));
+        assert_eq!(map.mask_for("s"), Some(1 << 8));
+        assert_eq!(map.mask_for("a"), Some(1 << 9));
+        // Matching is case-insensitive and understands aliases.
+        assert_eq!(map.mask_for("X"), Some(1 << 0));
+        assert_eq!(map.mask_for("A"), Some(1 << 9));
+        assert_eq!(map.mask_for("ESC"), None);
+        assert_eq!(map.mask_for("q"), None);
+        assert_eq!(map.mask_for(""), None);
+        assert_eq!(map.mask_for(" "), None);
+        assert_eq!(map.mask_for("space"), None);
+    }
+
+    #[test]
+    fn keymap_set_mask_for_aliases_and_reset() {
+        let mut map = KeyMap::default();
+        map.set(GameButton::A, "space".to_string());
+        assert_eq!(map.get(GameButton::A), "space");
+        assert_eq!(map.mask_for("space"), Some(1 << 0));
+        assert_eq!(map.mask_for(" "), Some(1 << 0));
+        assert_eq!(map.mask_for("x"), None);
+
+        map.set(GameButton::B, "x".to_string());
+        // A and B now share the same key: both bits come back.
+        map.set(GameButton::A, "x".to_string());
+        assert_eq!(map.mask_for("x"), Some((1 << 0) | (1 << 1)));
+        assert_eq!(map.mask_for("X"), Some(3));
+
+        map.set(GameButton::Start, "escape".to_string());
+        assert_eq!(map.mask_for("esc"), Some(1 << 3));
+        assert_eq!(map.mask_for("Escape"), Some(1 << 3));
+        map.set(GameButton::Start, "return".to_string());
+        assert_eq!(map.mask_for("enter"), Some(1 << 3));
+        map.set(GameButton::R, "f1".to_string());
+        assert_eq!(map.mask_for("F1"), Some(1 << 8));
+        // Move Up off the arrow name so L can take the arrow alias alone.
+        map.set(GameButton::Up, "w".to_string());
+        map.set(GameButton::L, "↑".to_string());
+        assert_eq!(map.mask_for("up"), Some(1 << 9));
+        assert_eq!(map.mask_for("Up"), Some(1 << 9));
+        assert_eq!(map.mask_for("w"), Some(1 << 6));
+        // Two bindings on the same arrow alias are OR-ed together.
+        map.set(GameButton::Up, "up".to_string());
+        assert_eq!(map.mask_for("↑"), Some((1 << 6) | (1 << 9)));
+
+        // Unbinding with an empty string never matches.
+        map.set(GameButton::A, String::new());
+        assert_eq!(map.mask_for("x"), Some(1 << 1));
+        assert_eq!(map.mask_for(""), None);
+
+        map.reset();
+        assert_eq!(map, KeyMap::default());
+        assert_eq!(map.mask_for("x"), Some(1 << 0));
+    }
+
+    #[test]
+    fn keymap_missing_fields_use_defaults() {
+        let map: KeyMap = serde_json::from_str(r#"{"a":"q"}"#).unwrap();
+        assert_eq!(map.a, "q");
+        assert_eq!(map.b, "z");
+        assert_eq!(map.select, "backspace");
+        assert_eq!(map.start, "enter");
+        assert_eq!(map.r, "s");
+        assert_eq!(map.l, "a");
+        // Old files may lack the r/l fields entirely.
+        let old: KeyMap = serde_json::from_str(
+            r#"{"a":"x","b":"z","select":"backspace","start":"enter","right":"right","left":"left","up":"up","down":"down"}"#,
+        )
+        .unwrap();
+        assert_eq!(old.r, "s");
+        assert_eq!(old.l, "a");
+    }
+
+    #[test]
+    fn pretty_key_labels() {
+        assert_eq!(pretty_key("enter"), "Enter");
+        assert_eq!(pretty_key("return"), "Enter");
+        assert_eq!(pretty_key("backspace"), "Backspace");
+        assert_eq!(pretty_key("up"), "↑");
+        assert_eq!(pretty_key("down"), "↓");
+        assert_eq!(pretty_key("left"), "←");
+        assert_eq!(pretty_key("right"), "→");
+        assert_eq!(pretty_key("↑"), "↑");
+        assert_eq!(pretty_key("space"), "Space");
+        assert_eq!(pretty_key(" "), "Space");
+        assert_eq!(pretty_key("tab"), "Tab");
+        assert_eq!(pretty_key("escape"), "Esc");
+        assert_eq!(pretty_key("esc"), "Esc");
+        assert_eq!(pretty_key("shift"), "Shift");
+        assert_eq!(pretty_key("ctrl"), "Ctrl");
+        assert_eq!(pretty_key("alt"), "Alt");
+        assert_eq!(pretty_key("x"), "X");
+        assert_eq!(pretty_key("X"), "X");
+        assert_eq!(pretty_key("a"), "A");
+        assert_eq!(pretty_key("z"), "Z");
+        assert_eq!(pretty_key("1"), "1");
+        assert_eq!(pretty_key("-"), "-");
+        assert_eq!(pretty_key("f1"), "F1");
+        assert_eq!(pretty_key("F12"), "F12");
+        assert_eq!(pretty_key("delete"), "Delete");
+        assert_eq!(pretty_key("pageup"), "Page Up");
+        assert_eq!(pretty_key("shift+a"), "Shift+A");
+        assert_eq!(pretty_key("ctrl+shift+z"), "Ctrl+Shift+Z");
+        assert_eq!(pretty_key("+"), "+");
+        assert_eq!(pretty_key(""), "—");
+    }
+
+    #[test]
+    fn recent_entry_from_info() {
+        let game = info("C:/Games/Pokemon.gba", "Pokemon", Platform::Gba);
+        let entry = RecentEntry::from_info(&game, 1_700_000_123);
+        assert_eq!(entry.path, game.path);
+        assert_eq!(entry.title, "Pokemon");
+        assert_eq!(entry.platform, Platform::Gba);
+        assert_eq!(entry.last_played, 1_700_000_123);
+        let roundtrip: RecentEntry =
+            serde_json::from_str(&serde_json::to_string(&entry).unwrap()).unwrap();
+        assert_eq!(roundtrip, entry);
+    }
+
+    #[test]
+    fn touch_recent_moves_to_front_dedupes_and_trims() {
+        let mut settings = Settings::default();
+        let a = info("C:/Games/A.gba", "Alpha", Platform::Gba);
+        let b = info("C:/Games/B.gb", "Beta", Platform::Gb);
+        let c = info("C:/Games/C.gbc", "Gamma", Platform::Gbc);
+
+        settings.touch_recent(&a, 10);
+        settings.touch_recent(&b, 20);
+        settings.touch_recent(&c, 30);
+        let order: Vec<&str> = settings.recent.iter().map(|e| e.title.as_str()).collect();
+        assert_eq!(order, vec!["Gamma", "Beta", "Alpha"]);
+
+        // Touching A again moves it to the front and refreshes its timestamp.
+        let a_again = info("C:/Games/A.gba", "Alpha DX", Platform::Gba);
+        settings.touch_recent(&a_again, 40);
+        let order: Vec<&str> = settings.recent.iter().map(|e| e.title.as_str()).collect();
+        assert_eq!(order, vec!["Alpha DX", "Gamma", "Beta"]);
+        assert_eq!(settings.recent.len(), 3);
+        assert_eq!(settings.recent[0].last_played, 40);
+        assert_eq!(settings.recent[0].title, "Alpha DX");
+
+        // Case/separator variants of the same path dedupe as well.
+        let a_variant = info("c:/games/a.GBA", "Alpha", Platform::Gba);
+        settings.touch_recent(&a_variant, 50);
+        assert_eq!(settings.recent.len(), 3);
+        assert_eq!(settings.recent[0].last_played, 50);
+        assert_eq!(settings.recent[0].title, "Alpha");
+
+        // A ninth distinct game evicts the oldest entry.
+        for index in 0..10 {
+            let game = info(
+                &format!("C:/Games/G{index}.gb"),
+                &format!("Game {index}"),
+                Platform::Gb,
+            );
+            settings.touch_recent(&game, 100 + index);
+        }
+        assert_eq!(settings.recent.len(), MAX_RECENT);
+        assert_eq!(settings.recent[0].title, "Game 9");
+        assert_eq!(settings.recent[0].last_played, 109);
+        assert_eq!(settings.recent[MAX_RECENT - 1].title, "Game 2");
+        // The evicted games are gone; no duplicates remain.
+        let unique: std::collections::HashSet<&PathBuf> =
+            settings.recent.iter().map(|e| &e.path).collect();
+        assert_eq!(unique.len(), MAX_RECENT);
+    }
+
+    #[test]
+    fn prune_recent_removes_missing_files_only() {
+        let dir = TempDir::new("prune");
+        let existing = dir.path().join("keep.gba");
+        std::fs::write(&existing, b"rom").unwrap();
+        let subdir = dir.path().join("folder.gb");
+        std::fs::create_dir_all(&subdir).unwrap();
+
+        let mut settings = Settings::default();
+        settings.recent = vec![
+            RecentEntry {
+                path: existing.clone(),
+                title: "Keep".into(),
+                platform: Platform::Gba,
+                last_played: 3,
+            },
+            RecentEntry {
+                path: dir.path().join("missing.gba"),
+                title: "Missing".into(),
+                platform: Platform::Gba,
+                last_played: 2,
+            },
+            RecentEntry {
+                path: subdir.clone(),
+                title: "Directory".into(),
+                platform: Platform::Gb,
+                last_played: 1,
+            },
+        ];
+        assert_eq!(settings.prune_recent(), 2);
+        assert_eq!(settings.recent.len(), 1);
+        assert_eq!(settings.recent[0].path, existing);
+        assert_eq!(settings.prune_recent(), 0);
+        assert_eq!(settings.recent.len(), 1);
+    }
+
+    #[test]
+    fn settings_serde_roundtrip() {
+        let mut settings = Settings::default();
+        settings.theme = ThemeMode::Light;
+        settings.volume = 0.35;
+        settings.muted = true;
+        settings.audio_enabled = false;
+        settings.integer_scale = true;
+        settings.fast_forward = true;
+        settings.fast_forward_speed = 8;
+        settings.keymap.set(GameButton::A, "q".to_string());
+        settings.keymap.set(GameButton::R, "f2".to_string());
+        settings.recent = vec![
+            RecentEntry {
+                path: PathBuf::from("C:/Games/Pokemon.gba"),
+                title: "Pokemon".into(),
+                platform: Platform::Gba,
+                last_played: 1_700_000_000,
+            },
+            RecentEntry {
+                path: PathBuf::from("C:/Games/Tetris.gb"),
+                title: "Tetris".into(),
+                platform: Platform::Gb,
+                last_played: 1_699_000_000,
+            },
+        ];
+        settings.library_dirs = vec![PathBuf::from("C:/Games"), PathBuf::from("D:/More Romz")];
+        settings.last_dir = Some(PathBuf::from("C:/Games"));
+        settings.last_rom = Some(PathBuf::from("C:/Games/Pokemon.gba"));
+
+        let json = serde_json::to_string(&settings).unwrap();
+        let back: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, settings);
+
+        // The wire format uses the documented snake_case names and values.
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["theme"], "light");
+        assert_eq!(value["audio_enabled"], false);
+        assert_eq!(value["integer_scale"], true);
+        assert_eq!(value["fast_forward"], true);
+        assert_eq!(value["fast_forward_speed"], 8);
+        assert_eq!(value["keymap"]["a"], "q");
+        assert_eq!(value["keymap"]["r"], "f2");
+        assert_eq!(value["keymap"]["select"], "backspace");
+        assert_eq!(value["recent"][0]["platform"], "gba");
+        assert_eq!(value["recent"][0]["last_played"], 1_700_000_000u64);
+        assert_eq!(value["recent"][1]["platform"], "gb");
+        assert_eq!(value["library_dirs"][1], "D:/More Romz");
+        assert_eq!(value["last_dir"], "C:/Games");
+        assert_eq!(value["last_rom"], "C:/Games/Pokemon.gba");
+
+        // Defaults roundtrip as well.
+        let defaults = Settings::default();
+        let back: Settings =
+            serde_json::from_str(&serde_json::to_string(&defaults).unwrap()).unwrap();
+        assert_eq!(back, defaults);
+    }
+
+    #[test]
+    fn partial_settings_json_falls_back_to_defaults() {
+        let settings: Settings =
+            serde_json::from_str(r#"{"theme":"light","volume":0.5,"keymap":{"a":"q"}}"#).unwrap();
+        assert_eq!(settings.theme, ThemeMode::Light);
+        assert_eq!(settings.volume, 0.5);
+        assert_eq!(settings.keymap.a, "q");
+        assert_eq!(settings.keymap.b, "z");
+        assert_eq!(settings.keymap.r, "s");
+        assert!(settings.audio_enabled);
+        assert!(!settings.muted);
+        assert_eq!(settings.fast_forward_speed, 3);
+        assert!(settings.recent.is_empty());
+        assert!(settings.library_dirs.is_empty());
+        assert_eq!(settings.last_rom, None);
+
+        // Unknown fields are ignored for forward compatibility.
+        let future: Settings =
+            serde_json::from_str(r#"{"volume":0.25,"some_future_option":true}"#).unwrap();
+        assert_eq!(future.volume, 0.25);
+    }
+
+    #[test]
+    fn save_to_and_load_from_roundtrip_in_pretty_json() {
+        let dir = TempDir::new("file-roundtrip");
+        let path = dir
+            .path()
+            .join("nested")
+            .join("deeper")
+            .join("settings.json");
+        let mut settings = Settings::default();
+        settings.theme = ThemeMode::Light;
+        settings.volume = 0.6;
+        settings.keymap.set(GameButton::B, "k".to_string());
+        settings.library_dirs.push(PathBuf::from("C:/Games"));
+
+        settings
+            .save_to(&path)
+            .expect("save creates parent directories");
+        assert!(path.is_file());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.ends_with('\n'));
+        assert!(text.contains("\n  \"theme\": \"light\""));
+        assert!(text.lines().count() > 10, "expected pretty-printed JSON");
+        // The file is valid JSON on its own.
+        let _: serde_json::Value = serde_json::from_str(&text).unwrap();
+
+        let loaded = Settings::load_from(&path);
+        assert_eq!(loaded, settings);
+    }
+
+    #[test]
+    fn load_from_tolerates_missing_and_malformed_files() {
+        let dir = TempDir::new("load-errors");
+        let missing = dir.path().join("does-not-exist.json");
+        assert_eq!(Settings::load_from(&missing), Settings::default());
+
+        let broken = dir.path().join("broken.json");
+        std::fs::write(&broken, b"{ this is not json").unwrap();
+        assert_eq!(Settings::load_from(&broken), Settings::default());
+
+        let empty = dir.path().join("empty.json");
+        std::fs::write(&empty, b"").unwrap();
+        assert_eq!(Settings::load_from(&empty), Settings::default());
+
+        let wrong_type = dir.path().join("wrong-type.json");
+        std::fs::write(&wrong_type, br#"{"volume":"loud"}"#).unwrap();
+        assert_eq!(Settings::load_from(&wrong_type), Settings::default());
+    }
+
+    #[test]
+    fn load_from_clamps_volume() {
+        let dir = TempDir::new("volume");
+        let path = dir.path().join("settings.json");
+
+        std::fs::write(&path, br#"{"volume":2.5}"#).unwrap();
+        let loaded = Settings::load_from(&path);
+        assert_eq!(loaded.volume, 1.0);
+        assert_eq!(loaded.theme, ThemeMode::Dark);
+
+        std::fs::write(&path, br#"{"volume":-3.0}"#).unwrap();
+        assert_eq!(Settings::load_from(&path).volume, 0.0);
+
+        std::fs::write(&path, br#"{"volume":0.25}"#).unwrap();
+        assert_eq!(Settings::load_from(&path).volume, 0.25);
+
+        // NaN cannot appear in JSON, but a NaN in memory is repaired too.
+        let mut settings = Settings {
+            volume: f32::NAN,
+            ..Settings::default()
+        };
+        settings.normalize();
+        assert_eq!(settings.volume, DEFAULT_VOLUME);
+        assert!(settings.volume.is_finite());
+        let mut settings = Settings {
+            volume: f32::INFINITY,
+            ..Settings::default()
+        };
+        settings.normalize();
+        assert_eq!(settings.volume, 1.0);
+    }
+}

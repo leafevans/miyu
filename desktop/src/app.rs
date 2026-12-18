@@ -1,0 +1,1148 @@
+//! Root application state, input handling and the 60 Hz emulation loop.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use gpui::prelude::*;
+use gpui::{
+    Context, FocusHandle, IntoElement, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent,
+    ParentElement, Render, RenderImage, Styled, Task, Window, div, px, rgb,
+};
+use image::{Frame, ImageBuffer, Rgba};
+
+use crate::audio::AudioOutput;
+use crate::browser::{BrowserMode, BrowserState, default_open_dir};
+use crate::library::{GameInfo, inspect_rom, scan_library};
+use crate::runtime::{CoreInfo, Session, core_info, dll_path};
+use crate::settings::{APP_NAME, GameButton, KeyMap, RecentEntry, Settings, ThemeMode, pretty_key};
+use crate::theme::Theme;
+
+pub const SIDEBAR_WIDTH: f32 = 232.0;
+pub const TITLEBAR_HEIGHT: f32 = 38.0;
+pub const PLAYER_PANEL_WIDTH: f32 = 272.0;
+pub const PLAYER_GAP: f32 = 20.0;
+pub const PLAYER_STAGE_PAD: f32 = 16.0;
+pub const PLAYER_HEADER_HEIGHT: f32 = 56.0;
+pub const PLAYER_HEADER_GAP: f32 = 16.0;
+pub const MAIN_PAD_X: f32 = 28.0;
+pub const MAIN_PAD_TOP: f32 = 20.0;
+pub const MAIN_PAD_BOTTOM: f32 = 22.0;
+
+pub const FRAME_DURATION: f32 = 1.0 / 59.72750056960583;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Page {
+    Play,
+    Library,
+    Settings,
+}
+
+impl Page {
+    pub fn label(self) -> &'static str {
+        match self {
+            Page::Play => "Play",
+            Page::Library => "Library",
+            Page::Settings => "Settings",
+        }
+    }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            Page::Play => crate::icons::GAMEPAD,
+            Page::Library => crate::icons::LIBRARY,
+            Page::Settings => crate::icons::SETTINGS,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ToastKind {
+    Info,
+    Success,
+    Error,
+}
+
+#[derive(Clone, Debug)]
+pub struct Toast {
+    pub message: String,
+    pub kind: ToastKind,
+}
+
+#[derive(Clone, Debug)]
+pub enum Overlay {
+    FileBrowser(BrowserState),
+}
+
+#[derive(Clone, Debug)]
+pub struct RuntimeStats {
+    pub fps: f32,
+    pub frame_ms: f32,
+    pub frames: u64,
+    window_start: Instant,
+    window_frames: u32,
+    pub last_error: Option<String>,
+}
+
+impl Default for RuntimeStats {
+    fn default() -> Self {
+        Self {
+            fps: 0.0,
+            frame_ms: 0.0,
+            frames: 0,
+            window_start: Instant::now(),
+            window_frames: 0,
+            last_error: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct StartOptions {
+    pub rom: Option<PathBuf>,
+    pub libraries: Vec<PathBuf>,
+    pub page: Option<Page>,
+    pub theme: Option<ThemeMode>,
+}
+
+impl StartOptions {
+    pub fn parse<I: IntoIterator<Item = String>>(iter: I) -> Result<Self, String> {
+        let mut options = StartOptions::default();
+        let mut args = iter.into_iter();
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--library" => {
+                    let dir = args.next().ok_or("--library requires a folder")?;
+                    options.libraries.push(PathBuf::from(dir));
+                }
+                "--page" => {
+                    let value = args.next().ok_or("--page requires play|library|settings")?;
+                    options.page = Some(match value.as_str() {
+                        "play" => Page::Play,
+                        "library" => Page::Library,
+                        "settings" => Page::Settings,
+                        other => return Err(format!("unknown page: {other}")),
+                    });
+                }
+                "--theme" => {
+                    let value = args.next().ok_or("--theme requires dark|light")?;
+                    options.theme = Some(match value.as_str() {
+                        "dark" => ThemeMode::Dark,
+                        "light" => ThemeMode::Light,
+                        other => return Err(format!("unknown theme: {other}")),
+                    });
+                }
+                "--rom" => {
+                    let path = args.next().ok_or("--rom requires a path")?;
+                    options.rom = Some(PathBuf::from(path));
+                }
+                "-h" | "--help" => return Err(usage()),
+                other if other.starts_with('-') => {
+                    return Err(format!("unknown option: {other}\n\n{}", usage()));
+                }
+                other => options.rom = Some(PathBuf::from(other)),
+            }
+        }
+        Ok(options)
+    }
+}
+
+pub fn usage() -> String {
+    format!(
+        "{APP_NAME} desktop\n\nUsage: miyu-desktop [ROM] [--library DIR]... [--page play|library|settings] [--theme dark|light]\n\n  --library DIR   Add a ROM folder to the library and scan it\n  --page PAGE     Open play, library or settings\n  --theme MODE    Start in dark or light theme\n  --rom PATH      ROM to load on startup\n\nThe Miyu C ABI library (miyu.dll) is loaded at runtime from MIYU_DLL, the executable folder, or zig-out/bin."
+    )
+}
+
+pub fn strip_verbatim(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix("\\\\?\\UNC\\") {
+        PathBuf::from(format!("\\\\{rest}"))
+    } else if let Some(rest) = text.strip_prefix("\\\\?\\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+pub fn display_path(path: &Path) -> String {
+    strip_verbatim(path).display().to_string()
+}
+
+pub fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub struct AppView {
+    pub(crate) focus_handle: FocusHandle,
+    pub(crate) settings: Settings,
+    pub(crate) theme: Theme,
+    pub(crate) page: Page,
+    pub(crate) overlay: Option<Overlay>,
+    pub(crate) session: Option<Session>,
+    pub(crate) frame_image: Option<Arc<RenderImage>>,
+    pub(crate) frame_display_size: (f32, f32),
+    pub(crate) playing: bool,
+    pub(crate) fast_forward: bool,
+    pub(crate) keys_mask: u16,
+    pub(crate) audio: AudioOutput,
+    pub(crate) library: Vec<GameInfo>,
+    pub(crate) recent: Vec<RecentEntry>,
+    pub(crate) stats: RuntimeStats,
+    pub(crate) slots: [Option<u64>; 3],
+    pub(crate) toast: Option<Toast>,
+    pub(crate) toast_until: Option<Instant>,
+    pub(crate) rebind: Option<GameButton>,
+    pub(crate) error: Option<String>,
+    pub(crate) core_info: Result<CoreInfo, String>,
+    pub(crate) dll_path: Option<PathBuf>,
+    pub(crate) viewport_avail: (f32, f32),
+    pub(crate) last_volume_change: Option<Instant>,
+    accumulator: f32,
+    last_tick: Instant,
+    scratch_bgra: Vec<u8>,
+    scratch_scaled: Vec<u8>,
+    pcm_scratch: Vec<i16>,
+    _tick_task: Task<()>,
+}
+
+impl AppView {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>, options: StartOptions) -> Self {
+        let mut settings = Settings::load();
+        let mut settings_dirty = false;
+        if let Some(theme) = options.theme {
+            if settings.theme != theme {
+                settings.theme = theme;
+                settings_dirty = true;
+            }
+        }
+        for dir in &options.libraries {
+            if let Ok(dir) = dir.canonicalize() {
+                let dir = strip_verbatim(&dir);
+                if dir.is_dir() && !settings.library_dirs.contains(&dir) {
+                    settings.library_dirs.push(dir);
+                    settings_dirty = true;
+                }
+            }
+        }
+        if let Ok(dir) = std::env::var("MIYU_ROM_DIR") {
+            let dir = PathBuf::from(dir);
+            if let Ok(dir) = dir.canonicalize() {
+                let dir = strip_verbatim(&dir);
+                if dir.is_dir() && !settings.library_dirs.contains(&dir) {
+                    settings.library_dirs.push(dir);
+                    settings_dirty = true;
+                }
+            }
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            let dir = cwd.join("roms");
+            if dir.is_dir() {
+                if let Ok(dir) = dir.canonicalize() {
+                    let dir = strip_verbatim(&dir);
+                    if !settings.library_dirs.contains(&dir) {
+                        settings.library_dirs.push(dir);
+                        settings_dirty = true;
+                    }
+                }
+            }
+        }
+        for dir in settings.library_dirs.clone() {
+            let cleaned = strip_verbatim(&dir);
+            if cleaned != dir {
+                settings.library_dirs.retain(|d| d != &dir);
+                if !settings.library_dirs.contains(&cleaned) {
+                    settings.library_dirs.push(cleaned);
+                }
+                settings_dirty = true;
+            }
+        }
+        settings.prune_recent();
+        if settings_dirty {
+            if let Err(err) = settings.save() {
+                eprintln!("Miyu: failed to save settings: {err}");
+            }
+        }
+        let audio = AudioOutput::new();
+        audio.set_volume(settings.volume);
+        audio.set_muted(settings.muted || !settings.audio_enabled);
+        let library = scan_library(&settings.library_dirs);
+        let recent = settings.recent.clone();
+        let theme = Theme::from_mode(settings.theme);
+        let focus_handle = cx.focus_handle();
+        let core = core_info();
+        let path = dll_path();
+        let page = options.page.unwrap_or(Page::Play);
+
+        let tick_task = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(8))
+                    .await;
+                let alive = this.update_in(cx, |this, window, cx| this.on_tick(window, cx));
+                if alive.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut view = Self {
+            focus_handle: focus_handle.clone(),
+            settings,
+            theme,
+            page,
+            overlay: None,
+            session: None,
+            frame_image: None,
+            frame_display_size: (0.0, 0.0),
+            playing: false,
+            fast_forward: false,
+            keys_mask: 0,
+            audio,
+            library,
+            recent,
+            stats: RuntimeStats::default(),
+            slots: [None, None, None],
+            toast: None,
+            toast_until: None,
+            rebind: None,
+            error: None,
+            core_info: core,
+            dll_path: path,
+            viewport_avail: (560.0, 360.0),
+            last_volume_change: None,
+            accumulator: 0.0,
+            last_tick: Instant::now(),
+            scratch_bgra: Vec::new(),
+            scratch_scaled: Vec::new(),
+            pcm_scratch: Vec::with_capacity(8192),
+            _tick_task: tick_task,
+        };
+        if let Some(rom) = options.rom {
+            view.open_rom(rom, window, cx);
+        }
+        focus_handle.focus(window, cx);
+        view
+    }
+
+    pub fn theme(&self) -> Theme {
+        self.theme
+    }
+
+    pub fn current_game(&self) -> Option<&GameInfo> {
+        self.session.as_ref().map(|session| session.info())
+    }
+
+    pub fn push_toast(
+        &mut self,
+        message: impl Into<String>,
+        kind: ToastKind,
+        cx: &mut Context<Self>,
+    ) {
+        self.toast = Some(Toast {
+            message: message.into(),
+            kind,
+        });
+        self.toast_until = Some(Instant::now() + Duration::from_millis(2800));
+        cx.notify();
+    }
+
+    pub fn take_screenshot(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let rom_path = session.info().path.clone();
+        let (width, height) = match session.frame_bgra(&mut self.scratch_bgra) {
+            Ok(dims) => dims,
+            Err(err) => {
+                self.push_toast(format!("Screenshot failed: {err}"), ToastKind::Error, cx);
+                return;
+            }
+        };
+        let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+        for pixel in self.scratch_bgra.chunks_exact(4) {
+            rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
+        }
+        let Some(buffer) = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(width, height, rgba) else {
+            self.push_toast(
+                "Screenshot failed: invalid frame".to_string(),
+                ToastKind::Error,
+                cx,
+            );
+            return;
+        };
+        let dir = rom_path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let stem = rom_path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "miyu".to_string());
+        let mut index = 1u32;
+        let mut target = dir.join(format!("{stem}-{index}.png"));
+        while target.exists() && index < 10_000 {
+            index += 1;
+            target = dir.join(format!("{stem}-{index}.png"));
+        }
+        match buffer.save(&target) {
+            Ok(()) => {
+                let name = target
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| target.display().to_string());
+                self.push_toast(format!("Screenshot saved · {name}"), ToastKind::Success, cx);
+            }
+            Err(err) => {
+                self.push_toast(format!("Screenshot failed: {err}"), ToastKind::Error, cx);
+            }
+        }
+    }
+
+    pub fn clear_error(&mut self, cx: &mut Context<Self>) {
+        self.error = None;
+        cx.notify();
+    }
+
+    pub fn go_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page != page {
+            if page != Page::Play {
+                self.fast_forward = false;
+                self.audio.clear();
+            }
+            self.page = page;
+            self.overlay = None;
+            self.rebind = None;
+        }
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+        let next = match self.settings.theme {
+            ThemeMode::Dark => ThemeMode::Light,
+            ThemeMode::Light => ThemeMode::Dark,
+        };
+        self.set_theme(next, cx);
+    }
+
+    pub fn set_theme(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
+        if self.settings.theme != mode {
+            self.settings.theme = mode;
+            self.theme = Theme::from_mode(mode);
+            let _ = self.settings.save();
+            cx.notify();
+        }
+    }
+
+    pub fn set_ff_speed(&mut self, speed: u32, cx: &mut Context<Self>) {
+        let speed = speed.clamp(2, 8);
+        if self.settings.fast_forward_speed != speed {
+            self.settings.fast_forward_speed = speed;
+            let _ = self.settings.save();
+            cx.notify();
+        }
+    }
+
+    pub fn open_rom(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let path = if path.is_absolute() {
+            path
+        } else {
+            std::env::current_dir().unwrap_or_default().join(path)
+        };
+        let info = match inspect_rom(&path) {
+            Some(info) => info,
+            None => {
+                let msg = format!("Not a supported ROM: {}", path.display());
+                self.error = Some(msg.clone());
+                self.push_toast(msg, ToastKind::Error, cx);
+                return;
+            }
+        };
+        let rate = self.audio.sample_rate();
+        match Session::open(&path, rate) {
+            Ok(session) => {
+                let saved = [
+                    session.saved_at(1),
+                    session.saved_at(2),
+                    session.saved_at(3),
+                ];
+                let now = now_unix();
+                self.settings.touch_recent(&info, now);
+                self.settings.last_rom = Some(path.clone());
+                let _ = self.settings.save();
+                self.recent = self.settings.recent.clone();
+                self.session = Some(session);
+                self.slots = saved;
+                self.frame_image = None;
+                self.frame_display_size = (0.0, 0.0);
+                self.playing = true;
+                self.fast_forward = false;
+                self.keys_mask = 0;
+                self.stats = RuntimeStats::default();
+                self.accumulator = 0.0;
+                self.last_tick = Instant::now();
+                self.overlay = None;
+                self.page = Page::Play;
+                self.rebind = None;
+                self.error = None;
+                self.audio.clear();
+                window.focus(&self.focus_handle, cx);
+                self.push_toast(format!("Loaded {}", info.title), ToastKind::Success, cx);
+            }
+            Err(err) => {
+                self.error = Some(err.clone());
+                self.push_toast(err, ToastKind::Error, cx);
+            }
+        }
+    }
+
+    pub fn toggle_pause(&mut self, cx: &mut Context<Self>) {
+        if self.session.is_none() {
+            return;
+        }
+        self.playing = !self.playing;
+        if !self.playing {
+            self.fast_forward = false;
+            self.keys_mask = 0;
+            if let Some(session) = self.session.as_mut() {
+                session.set_keys(0);
+            }
+            self.audio.clear();
+        }
+        self.last_tick = Instant::now();
+        self.accumulator = 0.0;
+        cx.notify();
+    }
+
+    pub fn reset_game(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        match session.reset() {
+            Ok(()) => {
+                self.audio.clear();
+                self.keys_mask = 0;
+                session.set_keys(0);
+                self.stats = RuntimeStats::default();
+                self.accumulator = 0.0;
+                self.last_tick = Instant::now();
+                self.push_toast("Console reset", ToastKind::Info, cx);
+            }
+            Err(err) => {
+                self.push_toast(err, ToastKind::Error, cx);
+            }
+        }
+    }
+
+    pub fn save_slot(&mut self, slot: usize, cx: &mut Context<Self>) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        match session.save_state(slot) {
+            Ok(saved_at) => {
+                if (1..=3).contains(&slot) {
+                    self.slots[slot - 1] = Some(saved_at);
+                }
+                self.push_toast(format!("Saved state · slot {slot}"), ToastKind::Success, cx);
+            }
+            Err(err) => {
+                self.push_toast(format!("Save failed: {err}"), ToastKind::Error, cx);
+            }
+        }
+    }
+
+    pub fn load_slot(&mut self, slot: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        match session.load_state(slot) {
+            Ok(()) => {
+                self.audio.clear();
+                self.keys_mask = 0;
+                session.set_keys(0);
+                self.accumulator = 0.0;
+                self.last_tick = Instant::now();
+                match session.frame_bgra(&mut self.scratch_bgra) {
+                    Ok((width, height)) => self.update_frame_image(width, height, window),
+                    Err(_) => {}
+                }
+                self.push_toast(
+                    format!("Loaded state · slot {slot}"),
+                    ToastKind::Success,
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.push_toast(err, ToastKind::Error, cx);
+            }
+        }
+    }
+
+    pub fn quick_save(&mut self, cx: &mut Context<Self>) {
+        self.save_slot(1, cx);
+    }
+
+    pub fn quick_load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.load_slot(1, window, cx);
+    }
+
+    pub fn set_volume(&mut self, volume: f32, cx: &mut Context<Self>) {
+        let volume = volume.clamp(0.0, 1.0);
+        self.settings.volume = (volume * 20.0).round() / 20.0;
+        self.audio.set_volume(self.settings.volume);
+        self.last_volume_change = Some(Instant::now());
+        let _ = self.settings.save();
+        cx.notify();
+    }
+
+    pub fn adjust_volume(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.set_volume(self.settings.volume + delta, cx);
+    }
+
+    pub fn toggle_mute(&mut self, cx: &mut Context<Self>) {
+        self.settings.muted = !self.settings.muted;
+        self.audio
+            .set_muted(self.settings.muted || !self.settings.audio_enabled);
+        if self.settings.muted {
+            self.audio.clear();
+        }
+        let _ = self.settings.save();
+        cx.notify();
+    }
+
+    pub fn toggle_audio_enabled(&mut self, cx: &mut Context<Self>) {
+        self.settings.audio_enabled = !self.settings.audio_enabled;
+        self.audio
+            .set_muted(self.settings.muted || !self.settings.audio_enabled);
+        if !self.settings.audio_enabled {
+            self.audio.clear();
+        }
+        let _ = self.settings.save();
+        cx.notify();
+    }
+
+    pub fn toggle_pixel_scale(&mut self, cx: &mut Context<Self>) {
+        self.settings.integer_scale = !self.settings.integer_scale;
+        let _ = self.settings.save();
+        cx.notify();
+    }
+
+    pub fn cycle_ff_speed(&mut self, cx: &mut Context<Self>) {
+        self.settings.fast_forward_speed = match self.settings.fast_forward_speed {
+            2 => 3,
+            3 => 4,
+            4 => 6,
+            _ => 2,
+        };
+        let _ = self.settings.save();
+        cx.notify();
+    }
+
+    pub fn clear_recent(&mut self, cx: &mut Context<Self>) {
+        self.settings.recent.clear();
+        let _ = self.settings.save();
+        self.recent.clear();
+        self.push_toast("Recent games cleared", ToastKind::Info, cx);
+    }
+
+    pub fn rescan_library(&mut self, cx: &mut Context<Self>) {
+        self.settings.prune_recent();
+        let _ = self.settings.save();
+        self.recent = self.settings.recent.clone();
+        self.library = scan_library(&self.settings.library_dirs);
+        self.push_toast(
+            format!("Library refreshed · {} games", self.library.len()),
+            ToastKind::Info,
+            cx,
+        );
+    }
+
+    pub fn remove_library_dir(&mut self, dir: &Path, cx: &mut Context<Self>) {
+        self.settings.library_dirs.retain(|d| d != dir);
+        let _ = self.settings.save();
+        self.library = scan_library(&self.settings.library_dirs);
+        self.push_toast("Folder removed from library", ToastKind::Info, cx);
+    }
+
+    pub fn open_browser(&mut self, mode: BrowserMode, cx: &mut Context<Self>) {
+        let start = default_open_dir(self.settings.last_dir.as_deref());
+        self.overlay = Some(Overlay::FileBrowser(BrowserState::open(Some(start), mode)));
+        self.fast_forward = false;
+        self.audio.clear();
+        cx.notify();
+    }
+
+    pub fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(Overlay::FileBrowser(browser)) = &self.overlay {
+            self.settings.last_dir = Some(browser.dir.clone());
+            let _ = self.settings.save();
+        }
+        self.overlay = None;
+        self.rebind = None;
+        self.last_tick = Instant::now();
+        self.accumulator = 0.0;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    pub fn browser_navigate(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        if let Some(Overlay::FileBrowser(browser)) = &mut self.overlay {
+            browser.navigate(dir);
+            self.settings.last_dir = Some(browser.dir.clone());
+            cx.notify();
+        }
+    }
+
+    pub fn browser_up(&mut self, cx: &mut Context<Self>) {
+        if let Some(Overlay::FileBrowser(browser)) = &mut self.overlay {
+            browser.go_up();
+            self.settings.last_dir = Some(browser.dir.clone());
+            cx.notify();
+        }
+    }
+
+    pub fn browser_reload(&mut self, cx: &mut Context<Self>) {
+        if let Some(Overlay::FileBrowser(browser)) = &mut self.overlay {
+            browser.reload();
+            cx.notify();
+        }
+    }
+
+    pub fn browser_entry_clicked(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(Overlay::FileBrowser(browser)) = &self.overlay else {
+            return;
+        };
+        let Some(entry) = browser.entries.get(index).cloned() else {
+            return;
+        };
+        let mode = browser.mode;
+        if entry.is_dir {
+            self.browser_navigate(entry.path, cx);
+            return;
+        }
+        if mode == BrowserMode::OpenRom {
+            self.settings.last_dir = Some(browser.dir.clone());
+            let _ = self.settings.save();
+            self.overlay = None;
+            self.open_rom(entry.path, window, cx);
+        }
+    }
+
+    pub fn browser_select_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Overlay::FileBrowser(browser)) = &self.overlay else {
+            return;
+        };
+        if browser.mode != BrowserMode::AddFolder {
+            return;
+        }
+        let dir = browser.dir.clone();
+        self.settings.last_dir = Some(dir.clone());
+        if !self.settings.library_dirs.contains(&dir) {
+            self.settings.library_dirs.push(dir);
+        }
+        let _ = self.settings.save();
+        self.overlay = None;
+        self.library = scan_library(&self.settings.library_dirs);
+        self.last_tick = Instant::now();
+        self.accumulator = 0.0;
+        window.focus(&self.focus_handle, cx);
+        self.push_toast(
+            format!("Added folder to library · {} games", self.library.len()),
+            ToastKind::Success,
+            cx,
+        );
+    }
+
+    pub fn begin_rebind(&mut self, button: GameButton, cx: &mut Context<Self>) {
+        self.rebind = Some(button);
+        cx.notify();
+    }
+
+    pub fn cancel_rebind(&mut self, cx: &mut Context<Self>) {
+        self.rebind = None;
+        cx.notify();
+    }
+
+    pub fn reset_keymap(&mut self, cx: &mut Context<Self>) {
+        self.settings.keymap = KeyMap::default();
+        self.rebind = None;
+        let _ = self.settings.save();
+        self.push_toast("Controls reset to defaults", ToastKind::Info, cx);
+    }
+
+    pub fn shutdown(&mut self) {
+        if let Some(session) = self.session.as_mut() {
+            let _ = session.save_battery();
+        }
+        let _ = self.settings.save();
+    }
+
+    pub fn on_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.to_lowercase();
+        let ctrl = event.keystroke.modifiers.control;
+        let alt = event.keystroke.modifiers.alt;
+        let platform = event.keystroke.modifiers.platform;
+        let first = !event.is_held;
+
+        if let Some(button) = self.rebind {
+            if key == "escape" {
+                self.rebind = None;
+                cx.notify();
+                return;
+            }
+            if matches!(
+                key.as_str(),
+                "control" | "alt" | "shift" | "platform" | "function" | "win" | "cmd" | "super"
+            ) {
+                return;
+            }
+            let old_key = self.settings.keymap.get(button).to_string();
+            for other in GameButton::ALL {
+                if other != button && self.settings.keymap.get(other) == key {
+                    self.settings.keymap.set(other, old_key.clone());
+                }
+            }
+            self.settings.keymap.set(button, key.clone());
+            self.rebind = None;
+            let _ = self.settings.save();
+            self.push_toast(
+                format!("{} is now bound to {}", button.label(), pretty_key(&key)),
+                ToastKind::Info,
+                cx,
+            );
+            return;
+        }
+
+        if first && ctrl {
+            if key == "o" {
+                self.open_browser(BrowserMode::OpenRom, cx);
+                return;
+            }
+            if key == "," {
+                self.go_page(Page::Settings, window, cx);
+                return;
+            }
+            if key == "r" {
+                self.reset_game(cx);
+                return;
+            }
+            if key == "p" {
+                if self.page == Page::Play && self.session.is_some() {
+                    self.toggle_pause(cx);
+                }
+                return;
+            }
+        }
+
+        if first && key == "f11" && !ctrl && !alt {
+            window.toggle_fullscreen();
+            return;
+        }
+
+        if key == "escape" && first {
+            if self.overlay.is_some() {
+                self.close_overlay(window, cx);
+                return;
+            }
+            if self.page != Page::Play {
+                self.go_page(Page::Play, window, cx);
+                return;
+            }
+        }
+
+        if self.overlay.is_some() {
+            if first && key == "backspace" {
+                self.browser_up(cx);
+                return;
+            }
+            return;
+        }
+
+        if key == "tab" && !ctrl && !alt {
+            self.fast_forward = true;
+            self.last_tick = Instant::now();
+            self.accumulator = 0.0;
+            return;
+        }
+
+        if key == "space" && !ctrl && !alt && first {
+            if self.page == Page::Play && self.session.is_some() {
+                self.toggle_pause(cx);
+            }
+            return;
+        }
+
+        if first && !ctrl && !alt && !platform {
+            if key == "f5" {
+                self.quick_save(cx);
+                return;
+            }
+            if key == "f9" {
+                self.quick_load(window, cx);
+                return;
+            }
+            if key == "f12" {
+                self.take_screenshot(cx);
+                return;
+            }
+        }
+
+        if self.page == Page::Play && self.session.is_some() && !ctrl && !alt && !platform {
+            if let Some(mask) = self.settings.keymap.mask_for(&key) {
+                if self.keys_mask & mask == 0 {
+                    self.keys_mask |= mask;
+                    if let Some(session) = self.session.as_mut() {
+                        session.set_keys(self.keys_mask);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn on_key_up(&mut self, event: &KeyUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.to_lowercase();
+        if key == "tab" {
+            self.fast_forward = false;
+            return;
+        }
+        if self.rebind.is_some() {
+            return;
+        }
+        if let Some(mask) = self.settings.keymap.mask_for(&key) {
+            if self.keys_mask & mask != 0 {
+                self.keys_mask &= !mask;
+                if let Some(session) = self.session.as_mut() {
+                    session.set_keys(self.keys_mask);
+                }
+            }
+        }
+        let _ = cx;
+    }
+
+    fn on_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let mut dirty = false;
+        if let Some(until) = self.toast_until {
+            if now >= until {
+                self.toast = None;
+                self.toast_until = None;
+                dirty = true;
+            }
+        }
+
+        let should_run = self.page == Page::Play
+            && self.overlay.is_none()
+            && self.playing
+            && self.session.is_some();
+        if !should_run {
+            self.last_tick = now;
+            self.accumulator = 0.0;
+            if dirty {
+                cx.notify();
+            }
+            return;
+        }
+
+        let dt = now.duration_since(self.last_tick).as_secs_f32().min(0.1);
+        self.last_tick = now;
+        let speed = if self.fast_forward {
+            self.settings.fast_forward_speed.max(2) as f32
+        } else {
+            1.0
+        };
+        self.accumulator += dt * speed;
+        let max_steps = if self.fast_forward { 12 } else { 4 };
+        let mut steps = 0u32;
+        let mut error: Option<String> = None;
+        let mut pcm = std::mem::take(&mut self.pcm_scratch);
+        pcm.clear();
+
+        while self.accumulator >= FRAME_DURATION && steps < max_steps {
+            let Some(session) = self.session.as_mut() else {
+                break;
+            };
+            let started = Instant::now();
+            match session.run_frame() {
+                Ok(()) => {}
+                Err(err) => {
+                    error = Some(err);
+                    break;
+                }
+            }
+            self.accumulator -= FRAME_DURATION;
+            steps += 1;
+            session.drain_audio(&mut pcm);
+            let ms = started.elapsed().as_secs_f32() * 1000.0;
+            self.stats.frame_ms = if self.stats.frame_ms <= 0.0 {
+                ms
+            } else {
+                self.stats.frame_ms * 0.9 + ms * 0.1
+            };
+        }
+
+        if steps > 0 {
+            if self.settings.audio_enabled {
+                self.audio.push_interleaved(&pcm);
+            }
+            pcm.clear();
+            if let Some(session) = self.session.as_mut() {
+                match session.frame_bgra(&mut self.scratch_bgra) {
+                    Ok((width, height)) => {
+                        self.update_frame_image(width, height, window);
+                        self.stats.frames += u64::from(steps);
+                    }
+                    Err(err) => {
+                        error = Some(err);
+                    }
+                }
+            }
+            self.stats.window_frames += steps;
+            let elapsed = now.duration_since(self.stats.window_start).as_secs_f32();
+            if elapsed >= 0.5 {
+                self.stats.fps = self.stats.window_frames as f32 / elapsed;
+                self.stats.window_start = now;
+                self.stats.window_frames = 0;
+            }
+            dirty = true;
+        }
+        self.pcm_scratch = pcm;
+        if self.accumulator > 0.25 {
+            self.accumulator = 0.0;
+        }
+        if let Some(err) = error {
+            self.playing = false;
+            self.fast_forward = false;
+            self.stats.last_error = Some(err.clone());
+            self.error = Some(err.clone());
+            self.audio.clear();
+            self.push_toast(err, ToastKind::Error, cx);
+            dirty = true;
+        }
+        if dirty {
+            cx.notify();
+        }
+    }
+
+    fn update_frame_image(&mut self, width: u32, height: u32, window: &Window) {
+        if width == 0
+            || height == 0
+            || self.scratch_bgra.len() < width as usize * height as usize * 4
+        {
+            return;
+        }
+        let sf = window.scale_factor().max(0.5);
+        let (avail_w, avail_h) = self.viewport_avail;
+        let avail_px_w = (avail_w * sf).max(64.0);
+        let avail_px_h = (avail_h * sf).max(64.0);
+        let (target_w, target_h) = if self.settings.integer_scale {
+            let fit = (avail_px_w / width as f32).min(avail_px_h / height as f32);
+            let scale = fit.floor().max(1.0);
+            (
+                (width as f32 * scale).round() as u32,
+                (height as f32 * scale).round() as u32,
+            )
+        } else {
+            let fit = (avail_px_w / width as f32).min(avail_px_h / height as f32);
+            (
+                (width as f32 * fit).round().max(1.0) as u32,
+                (height as f32 * fit).round().max(1.0) as u32,
+            )
+        };
+        let target_w = target_w.max(1);
+        let target_h = target_h.max(1);
+        let scaled_len = target_w as usize * target_h as usize * 4;
+        self.scratch_scaled.resize(scaled_len, 0);
+        let src = &self.scratch_bgra;
+        let dst = &mut self.scratch_scaled;
+        let sw = width as usize;
+        let sh = height as usize;
+        let dw = target_w as usize;
+        let dh = target_h as usize;
+        for y in 0..dh {
+            let sy = (y * sh / dh).min(sh - 1);
+            let src_row = sy * sw * 4;
+            let dst_row = y * dw * 4;
+            for x in 0..dw {
+                let sx = (x * sw / dw).min(sw - 1);
+                let s = src_row + sx * 4;
+                let d = dst_row + x * 4;
+                dst[d] = src[s];
+                dst[d + 1] = src[s + 1];
+                dst[d + 2] = src[s + 2];
+                dst[d + 3] = 0xFF;
+            }
+        }
+        let buffer = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(
+            target_w,
+            target_h,
+            self.scratch_scaled.clone(),
+        );
+        if let Some(buffer) = buffer {
+            let frame = Frame::new(buffer);
+            self.frame_image = Some(Arc::new(RenderImage::new(vec![frame])));
+            self.frame_display_size = (target_w as f32 / sf, target_h as f32 / sf);
+        }
+    }
+}
+
+impl Render for AppView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme();
+        let mut root = div()
+            .id("miyu-app")
+            .relative()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(rgb(theme.bg))
+            .text_color(rgb(theme.text))
+            .font_family(crate::theme::FONT_SANS)
+            .text_size(px(13.0))
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_key_up(cx.listener(Self::on_key_up))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    window.focus(&this.focus_handle, cx);
+                }),
+            )
+            .child(self.render_titlebar(window, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .child(self.render_sidebar(window, cx))
+                    .child(self.render_main(window, cx)),
+            );
+        if let Some(overlay) = self.render_overlay(window, cx) {
+            root = root.child(overlay);
+        }
+        if let Some(toast) = self.render_toast(cx) {
+            root = root.child(toast);
+        }
+        root
+    }
+}
+
+impl Drop for AppView {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
