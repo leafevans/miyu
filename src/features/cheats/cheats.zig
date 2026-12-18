@@ -222,12 +222,14 @@ pub fn addAuto(self: *Self, text: []const u8) !void {
     if (line.len == 11 and line[3] == '-' and line[7] == '-') return self.add(.game_genie, line);
     if (line.len == 9 and line[6] == '-') return self.add(.gb_codebreaker, line);
     if (line.len == 7 and line[4] == ':') return self.add(.gb_vba, line);
-    var all_hex = true;
-    for (line) |c| if (!codec.isHexDigit(c)) {
-        all_hex = false;
-        break;
-    };
-    if (all_hex and line.len == 8) return self.add(.gb_gameshark, line);
+    if (line.len == 8) {
+        var all_hex = true;
+        for (line) |c| if (!codec.isHexDigit(c)) {
+            all_hex = false;
+            break;
+        };
+        if (all_hex) return self.add(.gb_gameshark, line);
+    }
     if (line.len > 8 and line[8] == ':') return self.add(.vba, line);
     if (line.len < 8) return error.InvalidCode;
     _ = try codec.parseHex(line[0..8]);

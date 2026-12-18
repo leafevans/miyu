@@ -66,45 +66,93 @@ pub fn advance(bus: anytype) void {
         video_cache.capture_line = 0xff;
         return;
     }
+    const start: usize = video_cache.capture_next;
+    if (start >= 240 or video_cache.capture_dot > bus.dot) return;
+    // Every pixel whose fetch dot the machine clock has reached is due; a
+    // normal HBlank tick drains the rest of the line in one span.
+    const step_shift: u5 = if (step == 4) 2 else 1;
+    const reached = @as(u32, bus.dot - video_cache.capture_dot) >> step_shift;
+    const count: usize = @min(240 - start, @as(usize, reached) + 1);
     const row: *[240]u16 = bus.pixels[@as(usize, y) * 240 ..][0..240];
-    while (video_cache.capture_next < 240 and video_cache.capture_dot <= bus.dot) {
-        const x: usize = video_cache.capture_next;
-        row[x] = samplePixel(bus, y, x);
-        video_cache.capture_next += 1;
-        video_cache.capture_dot +%= video_cache.capture_step;
-    }
+    captureSpan(bus, y, start, count, row);
+    video_cache.capture_next = @intCast(start + count);
+    video_cache.capture_dot +%= @intCast(count * step);
     if (video_cache.capture_next == 240) {
         video_cache.capture_line = 0xff;
         video_cache.captured_line = y;
     }
 }
 
-/// Samples one pixel of a simple mode 2-4 line at its fetch cycle.
-fn samplePixel(bus: anytype, y: usize, x: usize) u16 {
+/// Samples `count` pixels starting at `start` of a simple mode 2-4 line. The
+/// line-invariant state (mode, backdrop, affine origin and matrix) is read
+/// once; only VRAM and layer enables could have changed since the last tick.
+fn captureSpan(bus: anytype, y: usize, start: usize, count: usize, row: *[240]u16) void {
     const io = &bus.io;
     const backdrop = cache.backdrop(bus);
     const mode = io[dispcnt] & 7;
-    if (mode == 2) return sampleMode2(bus, x, y, backdrop);
+    if (mode == 2) {
+        for (start..start + count) |x| row[x] = sampleMode2(bus, x, y, backdrop);
+        return;
+    }
     // Modes 3 and 4 draw with BG2's direct bitmap and affine matrix.
-    if (io[dispcnt_hi] & 4 == 0) return backdrop;
+    if (io[dispcnt_hi] & 4 == 0) {
+        @memset(row[start .. start + count], backdrop);
+        return;
+    }
     const origin = bus.affine.origin[0];
     const pa: i32 = std.mem.readInt(i16, io[bg2_pa..][0..2], .little);
     const pc: i32 = std.mem.readInt(i16, io[bg2_pc..][0..2], .little);
-    const fx = @as(i32, origin[0]) + @as(i32, @intCast(x)) * pa;
-    const fy = @as(i32, origin[1]) + @as(i32, @intCast(x)) * pc;
-    // Negative fixed-point references bitcast to huge unsigned coordinates
-    // and fail the bitmap bounds check below.
-    const u = @as(u32, @bitCast(fx)) >> 8;
-    const v = @as(u32, @bitCast(fy)) >> 8;
-    if (u >= 240 or v >= 160) return backdrop;
     if (mode == 3) {
-        const offset: usize = @intCast(v * 480 + u * 2);
-        return std.mem.readInt(u16, bus.vram[offset..][0..2], .little) & cache.color_mask;
+        // The overwhelmingly common identity orientation (PA=1.0, PC=0) maps
+        // pixel x to a fixed destination row and consecutive source columns.
+        if (pa == 256 and pc == 0 and origin[0] >= 0) {
+            const v = @as(u32, @bitCast(@as(i32, origin[1]))) >> 8;
+            if (v >= 160) {
+                @memset(row[start .. start + count], backdrop);
+                return;
+            }
+            const fx0 = @as(i32, origin[0]) + @as(i32, @intCast(start)) * 256;
+            const col0 = @as(u32, @bitCast(fx0)) >> 8;
+            const base: usize = @as(usize, @intCast(v)) * 480;
+            for (start..start + count) |x| {
+                const u = col0 + @as(u32, @intCast(x - start));
+                row[x] = if (u < 240)
+                    std.mem.readInt(u16, bus.vram[base + @as(usize, u) * 2 ..][0..2], .little) & cache.color_mask
+                else
+                    backdrop;
+            }
+            return;
+        }
+        // Negative fixed-point references bitcast to huge unsigned coordinates
+        // and fail the bitmap bounds check. Stepping the references by the
+        // matrix avoids re-multiplying both axes for every pixel.
+        var fx: i32 = @as(i32, origin[0]) + @as(i32, @intCast(start)) * pa;
+        var fy: i32 = @as(i32, origin[1]) + @as(i32, @intCast(start)) * pc;
+        for (start..start + count) |x| {
+            const u = @as(u32, @bitCast(fx)) >> 8;
+            const v = @as(u32, @bitCast(fy)) >> 8;
+            row[x] = if (u < 240 and v < 160)
+                std.mem.readInt(u16, bus.vram[@as(usize, v) * 480 + @as(usize, u) * 2 ..][0..2], .little) & cache.color_mask
+            else
+                backdrop;
+            fx +%= pa;
+            fy +%= pc;
+        }
+        return;
     }
     const page: usize = if (io[dispcnt] & 16 != 0) 0xa000 else 0;
-    const index: usize = bus.vram[page + @as(usize, @intCast(v * 240 + u))];
-    if (index == 0) return backdrop;
-    return cache.color(bus, index);
+    var fx: i32 = @as(i32, origin[0]) + @as(i32, @intCast(start)) * pa;
+    var fy: i32 = @as(i32, origin[1]) + @as(i32, @intCast(start)) * pc;
+    for (start..start + count) |x| {
+        const u = @as(u32, @bitCast(fx)) >> 8;
+        const v = @as(u32, @bitCast(fy)) >> 8;
+        if (u < 240 and v < 160) {
+            const index = bus.vram[page + @as(usize, v) * 240 + @as(usize, u)];
+            row[x] = if (index == 0) backdrop else cache.color(bus, index);
+        } else row[x] = backdrop;
+        fx +%= pa;
+        fy +%= pc;
+    }
 }
 
 /// Mode 2 pixel: BG2 and BG3 affine tiles compete by priority, and BG2 wins

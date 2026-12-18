@@ -559,7 +559,9 @@ fn capturedIndex(self: *const Sgb, index: usize) u8 {
 
 /// Packs the rendered 2-bit screen indices into 8x8 2bpp tiles and applies the
 /// 4 KiB VRAM transfer of the command in flight.
-fn captureTransfer(self: *Sgb) void {
+/// Kept out of line: the 4 KiB staging buffer would otherwise be hoisted into
+/// the PPU's per-tick frame as a stack probe on every dot.
+noinline fn captureTransfer(self: *Sgb) void {
     var captured: [0x1000]u8 = undefined;
     for (0..18) |band| {
         for (0..20) |col| {
@@ -605,7 +607,9 @@ fn captureTransfer(self: *Sgb) void {
 /// Called when the PPU wraps from line 153 to line 0: performs the 4 KiB
 /// capture on the second frame after a transfer command and clocks the SGB
 /// sound envelope once per frame.
-pub fn finishFrame(self: *Sgb) void {
+/// Out of line so `video.tick` (called for every few dots) keeps a small frame
+/// regardless of the larger transfer/render helpers reachable from here.
+pub noinline fn finishFrame(self: *Sgb) void {
     if (!self.enabled) return;
     if (self.transfer_active) {
         if (self.transfer_frames == 1) self.captureTransfer();

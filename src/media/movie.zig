@@ -32,6 +32,12 @@ pub const MovieRecorder = struct {
     pub const default_webm_crf: u8 = 32;
     pub const default_webm_cpu_used: u8 = 2;
     pub const default_webm_audio_bitrate: u16 = 128;
+    /// Encoder tuning bounds, also enforced by `encode`.
+    pub const max_mp4_crf: u8 = 51;
+    pub const max_webm_crf: u8 = 63;
+    pub const max_webm_cpu_used: u8 = 5;
+    pub const min_audio_bitrate_kbps: u16 = 8;
+    pub const max_audio_bitrate_kbps: u16 = 512;
 
     pub const Mp4Options = struct {
         preset: []const u8 = default_mp4_preset,
@@ -176,8 +182,8 @@ pub const MovieRecorder = struct {
         if (self.frame_count == 0) return error.NoFrames;
         if (std.meta.activeTag(options) != self.container) return error.ContainerMismatch;
         switch (options) {
-            .mp4 => |o| if (o.crf > 51 or o.audio_bitrate_kbps < 8 or o.audio_bitrate_kbps > 512) return error.InvalidEncodeOptions,
-            .webm => |o| if (o.crf > 63 or o.cpu_used > 5 or o.audio_bitrate_kbps < 8 or o.audio_bitrate_kbps > 512) return error.InvalidEncodeOptions,
+            .mp4 => |o| if (o.crf > max_mp4_crf or o.audio_bitrate_kbps < min_audio_bitrate_kbps or o.audio_bitrate_kbps > max_audio_bitrate_kbps) return error.InvalidEncodeOptions,
+            .webm => |o| if (o.crf > max_webm_crf or o.cpu_used > max_webm_cpu_used or o.audio_bitrate_kbps < min_audio_bitrate_kbps or o.audio_bitrate_kbps > max_audio_bitrate_kbps) return error.InvalidEncodeOptions,
         }
         self.closeFiles();
         defer {

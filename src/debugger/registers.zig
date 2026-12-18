@@ -142,23 +142,15 @@ fn setPairByte(pair: u16, high: bool, value: u32) u16 {
     return if (high) (pair & 0x00ff) | ((byte & 0xff) << 8) else (pair & 0xff00) | (byte & 0xff);
 }
 
-fn gbConditionRegister(name: []const u8) bool {
-    const names = [_][]const u8{ "a", "b", "c", "d", "e", "f", "h", "l", "af", "bc", "de", "hl", "pc", "sp" };
-    for (names) |n| if (eqName(name, n)) return true;
-    return false;
-}
-
 /// Value of a named register for condition expressions. During validation only
 /// the name is checked and zero is returned, so validity never depends on
 /// current register values. ARM values keep their unsigned 32-bit pattern;
 /// SM83 pairs stay 16-bit. Returns null for an unknown name.
 pub fn conditionValue(core: *const Core, name: []const u8, validation: bool) ?u64 {
     if (validation) {
-        const known = switch (core.*) {
-            .gba => gbaRegisterIndex(name) != null or eqName(name, "cpsr"),
-            .gb => gbConditionRegister(name),
-        };
-        return if (known) 0 else null;
+        // `read` is side-effect free and shares the name lookup with writes,
+        // so a known name validates without depending on register values.
+        return if (read(core, name) != null) 0 else null;
     }
     const value = read(core, name) orelse return null;
     return switch (core.*) {

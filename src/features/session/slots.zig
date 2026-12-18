@@ -149,6 +149,18 @@ pub fn importData(self: *Self, core: *const Core, slot: usize, data: []const u8)
     const temp = try self.allocator.create(Core);
     defer self.allocator.destroy(temp);
     temp.* = core.*;
+    // The scratch Core is a shallow copy: detach the live core's heap-owned
+    // transients so loading cannot free or overwrite its buffers. `temp.deinit`
+    // then releases only transients allocated for the imported state.
+    switch (temp.*) {
+        .gba => |*m| {
+            m.bus.block_cache = null;
+            m.bus.agb_print.buffer = null;
+            m.bus.agb_print.allocated = false;
+        },
+        .gb => {},
+    }
+    defer temp.deinit();
     try temp.loadState(self.allocator, data[header_len..end]);
     const state = try self.allocator.dupe(u8, data[header_len..end]);
     errdefer self.allocator.free(state);
@@ -203,4 +215,60 @@ test "portable preview and transactional import" {
     try std.testing.expectError(error.InvalidSlotData, slots.importData(core, 2, data[0..4]));
     try std.testing.expectEqual(0x100000001, try slots.load(core, 2));
     try std.testing.expectEqual(0x1234, core.gba.bus.pixels[4]);
+}
+
+test "slot import leaves the live core's AGB Print ring untouched" {
+    const a = std.testing.allocator;
+    const core = try a.create(Core);
+    defer {
+        core.deinit();
+        a.destroy(core);
+    }
+    core.* = try Core.init(.gba, &@as([32768]u8, @splat(0)));
+    const ring = &core.gba.bus.agb_print;
+    try std.testing.expect(ring.ensureAllocated());
+    ring.protect = 0x20;
+    ring.buffer.?[0x10] = 'H';
+    ring.buffer.?[0x11] = 'i';
+    const live_buffer = ring.buffer.?;
+    var slots = init(a);
+    defer slots.deinit();
+
+    // Snapshot without a ring: importing it must not release the live ring.
+    try slots.save(core, 0, 0);
+    const ring_snapshot = try slots.exportData(a, 0);
+    defer a.free(ring_snapshot);
+    const plain_core = try a.create(Core);
+    defer {
+        plain_core.deinit();
+        a.destroy(plain_core);
+    }
+    plain_core.* = try Core.init(.gba, &@as([32768]u8, @splat(0)));
+    try slots.save(plain_core, 1, 0);
+    const plain_state = try slots.exportData(a, 1);
+    defer a.free(plain_state);
+    try slots.importData(core, 2, plain_state);
+    try std.testing.expect(ring.allocated and ring.buffer == live_buffer);
+    try std.testing.expectEqual(@as(?u16, 0x6948), ring.load16(0x08fd0010));
+
+    // Snapshot with a different ring: importing must not overwrite the live one.
+    const other = try a.create(Core);
+    defer {
+        other.deinit();
+        a.destroy(other);
+    }
+    other.* = try Core.init(.gba, &@as([32768]u8, @splat(0)));
+    const other_ring = &other.gba.bus.agb_print;
+    try std.testing.expect(other_ring.ensureAllocated());
+    other_ring.buffer.?[0x10] = 'O';
+    other_ring.buffer.?[0x11] = 'K';
+    try slots.save(other, 3, 0);
+    const other_state = try slots.exportData(a, 3);
+    defer a.free(other_state);
+    try slots.importData(core, 4, other_state);
+    try std.testing.expect(ring.allocated and ring.buffer == live_buffer);
+    try std.testing.expectEqual(@as(?u16, 0x6948), ring.load16(0x08fd0010));
+    // Restoring the imported slot yields the other ring's contents.
+    _ = try slots.load(core, 4);
+    try std.testing.expectEqual(@as(?u16, 0x4b4f), ring.load16(0x08fd0010));
 }

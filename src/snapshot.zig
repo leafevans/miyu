@@ -54,6 +54,10 @@ fn imageDigests(core: *const Core) [64]u8 {
 pub fn encode(allocator: std.mem.Allocator, core: *const Core) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
+    // One allocation up front: the wire layout is bounded by the serialized
+    // machine struct plus the optional AGB Print ring, so avoid repeated
+    // growth copies while appending hundreds of fields.
+    try out.ensureTotalCapacity(allocator, capacityHint(core));
     const h = try out.addManyAsSlice(allocator, header);
     h[0..4].* = "MIYU".*;
     std.mem.writeInt(u16, h[4..6], version, .little);
@@ -66,6 +70,17 @@ pub fn encode(allocator: std.mem.Allocator, core: *const Core) ![]u8 {
     const sum = digest(out.items);
     try out.appendSlice(allocator, &sum);
     return out.toOwnedSlice(allocator);
+}
+
+/// Safe upper bound for one encoded snapshot. The model struct covers every
+/// serialized field; only the GBA AGB Print ring is heap-owned and appended
+/// to the wire when allocated. The extra bytes cover header, digest and
+/// struct padding/`usize`-to-`u64` widening differences.
+fn capacityHint(core: *const Core) usize {
+    return switch (core.*) {
+        .gb => @sizeOf(GB) + 256,
+        .gba => @sizeOf(GBA) + @as(usize, AgbPrint.size) + 256,
+    };
 }
 
 /// Restores a snapshot from `encode` (same version/model/ROM/firmware). Decodes
@@ -133,6 +148,16 @@ pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void
             const ids: [64]u8 = digest(m.bus.rom) ++ (if (m.bus.firmware) |fw| digest(fw) else @as(Digest, @splat(0)));
             if (!std.mem.eql(u8, data[7..71], &ids)) return error.StateImageMismatch;
             const orig_reader = m.bus.reader != null;
+            // The scratch machine is a byte copy of the live core, so its owned
+            // transients still alias the live core's allocations. Detach them
+            // before decoding: a failed load must leave the live core untouched,
+            // including its rings and buffers.
+            const previous_print = m.bus.agb_print.buffer;
+            m.bus.agb_print.buffer = null;
+            m.bus.agb_print.allocated = false;
+            const previous_cache = m.bus.block_cache;
+            m.bus.block_cache = null;
+            errdefer m.bus.agb_print.release();
             try fields(&reader, m);
             const b = &m.bus;
             if ((b.reader != null) != orig_reader) return error.InvalidState;
@@ -162,8 +187,18 @@ pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void
             if (reader.rest.len != 0) return error.InvalidState;
             b.video_cache = .{};
             b.fetch_pipe = .{};
-            if (b.block_cache) |cache| @memset(std.mem.asBytes(cache), 0);
             b.affine.latched_line = if (b.io[registers.vcount] < registers.visible_lines) b.io[registers.vcount] else 0xff;
+            // Every check passed: release the live core's old ring and cache
+            // through the public bus API, keeping the freshly decoded ring. The
+            // final byte copy hands the scratch machine's transients to the core.
+            const decoded_print = m.bus.agb_print.buffer;
+            m.bus.agb_print.buffer = previous_print;
+            m.bus.agb_print.allocated = previous_print != null;
+            m.bus.agb_print.release();
+            m.bus.agb_print.buffer = decoded_print;
+            m.bus.agb_print.allocated = decoded_print != null;
+            m.bus.block_cache = previous_cache;
+            m.bus.freeBlockCache();
         },
     }
     @memcpy(std.mem.asBytes(core), std.mem.asBytes(next));
@@ -1166,6 +1201,105 @@ test "snapshot round trips Matrix Memory and AGB Print state" {
     const bad = try encode(a, core);
     defer a.free(bad);
     try std.testing.expectError(error.InvalidState, decode(a, restored, bad));
+}
+
+test "snapshot capacity hint covers the largest encoded machine" {
+    const a = std.testing.allocator;
+    const rom: [512]u8 = @splat(0);
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    try core.initInto(.gba, &rom, null);
+    try std.testing.expect(core.gba.bus.agb_print.ensureAllocated());
+    const gba_bytes = try encode(a, core);
+    defer a.free(gba_bytes);
+    core.gba.bus.agb_print.release();
+    try std.testing.expect(gba_bytes.len <= capacityHint(core));
+    try core.initInto(.sgb, &rom, null);
+    const audio = &core.gb.bus.audio;
+    @memset(audio.samples[0..], .{ 0, 0 });
+    audio.head = 0;
+    audio.count = audio.samples.len;
+    const gb_bytes = try encode(a, core);
+    defer a.free(gb_bytes);
+    try std.testing.expect(gb_bytes.len <= capacityHint(core));
+}
+
+test "failed snapshot decode leaves the live AGB Print ring intact" {
+    const a = std.testing.allocator;
+    const rom: [4]u8 = .{ 0, 0, 0, 0 };
+    const source = try a.create(Core);
+    defer {
+        source.deinit();
+        a.destroy(source);
+    }
+    try source.initInto(.gba, &rom, null);
+    // Snapshot without an AGB Print ring (allocated=false on the wire).
+    const plain = try encode(a, source);
+    defer a.free(plain);
+
+    const live = try a.create(Core);
+    defer {
+        live.deinit();
+        a.destroy(live);
+    }
+    try live.initInto(.gba, &rom, null);
+    const p = &live.gba.bus.agb_print;
+    p.protect = 0x20;
+    try std.testing.expect(p.ensureAllocated());
+    p.buffer.?[0x10] = 'H';
+    p.buffer.?[0x11] = 'i';
+    // Same snapshot plus one stray byte before a recomputed checksum: all
+    // fields decode, then the trailing-byte check rejects the payload.
+    var bad: std.ArrayList(u8) = .empty;
+    defer bad.deinit(a);
+    try bad.appendSlice(a, plain[0 .. plain.len - 32]);
+    try bad.append(a, 0);
+    var sum: Digest = undefined;
+    std.crypto.hash.Blake3.hash(bad.items, &sum, .{});
+    try bad.appendSlice(a, &sum);
+    try std.testing.expectError(error.InvalidState, decode(a, live, bad.items));
+    try std.testing.expect(p.allocated and p.buffer != null);
+    try std.testing.expectEqual(@as(?u16, 0x6948), p.load16(0x08fd0010));
+}
+
+test "successful snapshot decode replaces or drops the live AGB Print ring" {
+    const a = std.testing.allocator;
+    const rom: [4]u8 = .{ 0, 0, 0, 0 };
+    const source = try a.create(Core);
+    defer {
+        source.deinit();
+        a.destroy(source);
+    }
+    try source.initInto(.gba, &rom, null);
+    const sp = &source.gba.bus.agb_print;
+    try std.testing.expect(sp.ensureAllocated());
+    sp.protect = 0x20;
+    sp.buffer.?[0x10] = 'H';
+    sp.buffer.?[0x11] = 'i';
+    const with_ring = try encode(a, source);
+    defer a.free(with_ring);
+    sp.release();
+    const plain = try encode(a, source);
+    defer a.free(plain);
+
+    const live = try a.create(Core);
+    defer {
+        live.deinit();
+        a.destroy(live);
+    }
+    try live.initInto(.gba, &rom, null);
+    const lp = &live.gba.bus.agb_print;
+    try std.testing.expect(lp.ensureAllocated());
+    lp.buffer.?[0x10] = 'X';
+    const old_buffer = lp.buffer.?;
+    try decode(a, live, with_ring);
+    try std.testing.expect(lp.allocated);
+    const new_buffer = lp.buffer.?;
+    try std.testing.expect(new_buffer != old_buffer);
+    try std.testing.expectEqual(@as(?u16, 0x6948), lp.load16(0x08fd0010));
+    // A snapshot without a ring drops the live one instead of keeping stale state.
+    try decode(a, live, plain);
+    try std.testing.expect(!lp.allocated and lp.buffer == null);
 }
 
 test "snapshot round trips EXWAITCNT and EWRAM wait timing" {

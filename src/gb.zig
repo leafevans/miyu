@@ -535,13 +535,20 @@ pub fn clockSize(self: *const Self) usize {
 
 /// Returns whether the mapper exposes an RTC (MBC3 timer carts, HuC3 or TAMA5).
 pub fn hasClock(self: *const Self) bool {
-    return self.mapper == .huc3 or self.mapper == .tama5 or self.hasMbc3Rtc();
+    return switch (self.mapper) {
+        .huc3, .tama5, .mbc3_rtc => true,
+        .mbc3 => self.hasMbc3Rtc(),
+        else => false,
+    };
 }
 
 /// Returns whether the cart exposes the MBC3 RTC register/latch interface.
 pub fn hasMbc3Rtc(self: *const Self) bool {
-    return self.mapper == .mbc3_rtc or
-        (self.mapper == .mbc3 and (self.rom[0x147] == 0x0f or self.rom[0x147] == 0x10));
+    return switch (self.mapper) {
+        .mbc3_rtc => true,
+        .mbc3 => self.rom[0x147] == 0x0f or self.rom[0x147] == 0x10,
+        else => false,
+    };
 }
 
 // MBC30 extends the MBC3 bank registers for cartridges above 2 MiB / 32 KiB.
@@ -825,16 +832,31 @@ fn openBusRam(self: *Self, pc: ?u16) u8 {
 
 fn readMappedAt(self: *Self, addr: u16, pc: ?u16) u8 {
     if (self.boot) |image| {
+        @branchHint(.unlikely);
         if (addr < 0x100 or (addr >= 0x200 and addr < image.len)) return image[addr];
         if (addr == 0xff50) return 0xfe;
     }
     // Reading outside the cart address space moves the active bus region off
     // the cart, dropping the latched cart bus value.
     if (pc != null and ((addr >= 0x8000 and addr < 0xa000) or addr >= 0xc000)) self.cart_bus = 0xff;
-    if (addr >= 0xc000 and self.mapper == .unlicensed and self.unlicensed.kind == .sachen_mmc2)
+    if (self.mapper == .unlicensed and addr >= 0xc000 and self.unlicensed.kind == .sachen_mmc2)
         _ = self.unlicensed.read(self.rom, self.sram[0..self.ram_size], addr);
     return switch (addr) {
         0...0x7fff => blk: {
+            // Fast path: the first 16 KiB map straight onto the image for every
+            // mapper except those that remap the low bank (MBC1 mode 1, M161,
+            // MMM01) or use their own low-window semantics (unlicensed).
+            if (addr < 0x4000 and self.rom.len >= 0x4000) {
+                const low_fixed = switch (self.mapper) {
+                    .mbc1, .mbc1m => !self.ram_mode,
+                    .m161, .mmm01, .unlicensed => false,
+                    else => true,
+                };
+                if (low_fixed) {
+                    @branchHint(.likely);
+                    break :blk self.finishCartRead(self.rom[addr], pc);
+                }
+            }
             var bank: usize = if (addr < 0x4000) 0 else self.rom_bank;
             switch (self.mapper) {
                 .mbc1, .mbc1m => if (self.ram_mode or addr >= 0x4000) {
@@ -851,8 +873,10 @@ fn readMappedAt(self: *Self, addr: u16, pc: ?u16) u8 {
             if (addr >= self.rom.len) break :blk self.finishCartRead(0xff, pc);
             // Invalid banks wrap modulo the next power-of-two ROM span, like the
             // cartridge bank switch; bytes beyond a non-power-of-two image are 0xFF.
-            var span: usize = 0x4000;
-            while (span < self.rom.len) span <<= 1;
+            const span: usize = if (self.rom.len <= 0x4000)
+                0x4000
+            else
+                @as(usize, 1) << @as(std.math.Log2Int(usize), @intCast(std.math.log2_int_ceil(usize, self.rom.len)));
             const index = (bank * 0x4000 + (addr & 0x3fff)) & (span - 1);
             break :blk self.finishCartRead(if (index < self.rom.len) self.rom[index] else 0xff, pc);
         },
@@ -910,14 +934,18 @@ pub fn write(self: *Self, addr: u16, v: u8) void {
         }
         return;
     }
-    if (addr >= 0xc000 and addr < 0xe000 and self.mapper == .unlicensed and self.unlicensed.kind == .sachen_mmc2)
+    if (self.mapper == .unlicensed and addr >= 0xc000 and addr < 0xe000 and self.unlicensed.kind == .sachen_mmc2)
         self.unlicensed.write(self.sram[0..self.ram_size], addr, v);
     const reg = &self.io[addr & 255];
     switch (addr) {
         0...0x7fff => {
             if (self.mapper == .mbc6 and addr >= 0x4000 and self.banks.flash[(addr >> 13) & 1]) self.flashWrite(addr, v) else self.select(addr, v);
         },
-        0x8000...0x9fff, 0xfe00...0xfe9f, 0xff40...0xff45, 0xff47...0xff4b, 0xff4f, 0xff68...0xff6b => {
+        // SCY/SCX are plain storage latches read by the PPU on fetch; writing
+        // them never touches STAT or VRAM, so skip the PPU write dispatcher.
+        0xff42 => self.video.scy = v,
+        0xff43 => self.video.scx = v,
+        0x8000...0x9fff, 0xfe00...0xfe9f, 0xff40, 0xff41, 0xff44, 0xff45, 0xff47...0xff4b, 0xff4f, 0xff68...0xff6b => {
             self.video.write(addr, v);
             if (addr == 0xff40 or addr == 0xff41 or addr == 0xff45) self.io[15] |= self.video.tick(0);
         },
@@ -1030,6 +1058,13 @@ pub fn speed(self: *const Self) u1 {
     return @intCast(self.io[0x4d] >> 7);
 }
 
+/// Live interrupt request mask (IF & IE bits 0-4) for the CPU, read straight
+/// from the I/O image without bus side effects. The I/O mirrors hold the same
+/// raw bits `read(0xff0f)`/`read(0xffff)` return once masked to five bits.
+pub inline fn pendingIrq(self: *const Self) u8 {
+    return self.io[15] & self.io[255] & 31;
+}
+
 /// Batch-advance only when VBlank is the sole possible wake source.
 /// Returns 0 if another source could fire within `budget`; else the skipped
 /// base-clock dots (caller adds them to its cycle count).
@@ -1063,7 +1098,7 @@ pub fn step(self: *Self, cpu: *Cpu) !u8 {
     if (self.switch_wait != 0) {
         self.switch_wait -= 1;
         const dots = @as(u8, 4) >> (shift ^ 1);
-        self.tickBase(dots, self.timer.divider, 0);
+        self.tickBase(dots, self.timer.divider, 0, shift);
         return dots;
     }
     if (self.dma.left != 0) {
@@ -1083,11 +1118,26 @@ pub fn tick(self: *Self, cycles: u8) void {
     // the whole instruction before the audio/PPU edge callback, so a reload on
     // that edge was seen out of order. Each segment is <= one instruction with
     // at most one edge (shortest DIV period is 8192 T-cycles).
+    const speed_bit = self.speed();
+    const period: u16 = @as(u16, 0x2000) << speed_bit;
+    const old_div = self.timer.divider;
+    // Fast path: the whole span ends at or before the next DIV falling edge,
+    // the next serial event and (by construction) the next audio edge, so the
+    // loop below would run exactly once with part == cycles. Short instruction
+    // ticks almost always land here.
+    if ((old_div & (period - 1)) + cycles <= period and self.serial.nextEvent() >= cycles) {
+        @branchHint(.likely);
+        const total = @as(u16, cycles) + self.half_dot;
+        const dots: u8 = @intCast(total >> speed_bit);
+        self.half_dot = @truncate(total & speed_bit);
+        self.serial.tick(self, cycles);
+        self.timer.tick(self, cycles);
+        self.tickBase(dots, old_div, cycles, speed_bit);
+        return;
+    }
     var remaining: u8 = cycles;
-    var old_div = self.timer.divider;
+    var segment_old_div = old_div;
     while (remaining != 0) {
-        const speed_bit = self.speed();
-        const period: u16 = @as(u16, 0x2000) << speed_bit;
         const to_edge: u16 = period - (self.timer.divider & (period - 1));
         // Also end a segment when an active serial transfer completes, so its
         // IF bit is raised between segments, not after a full instruction.
@@ -1098,28 +1148,53 @@ pub fn tick(self: *Self, cycles: u8) void {
         self.half_dot = @truncate(total & speed_bit);
         self.serial.tick(self, part);
         self.timer.tick(self, part);
-        self.tickBase(dots, old_div, part);
-        old_div = self.timer.divider;
+        self.tickBase(dots, segment_old_div, part, speed_bit);
+        segment_old_div = self.timer.divider;
         remaining -= part;
     }
 }
 
-fn updateSgbPcm(self: *Self, dots: u8) void {
-    if (!self.video.sgb.enabled) {
-        self.audio.sgb_mix = 0;
-        return;
-    }
-    self.sgb_phase +%= @as(u32, dots) * 1024;
-    self.audio.sgb_mix = @as(i32, self.video.sgb.sound.pcmSample(self.sgb_phase)) >> 1;
+/// SGB S-APU sample injection; only SGB models produce a non-zero mix.
+inline fn updateSgbPcm(self: *Self, dots: u8) void {
+    if (self.video.sgb.enabled) {
+        self.sgb_phase +%= @as(u32, dots) * 1024;
+        self.audio.sgb_mix = @as(i32, self.video.sgb.sound.pcmSample(self.sgb_phase)) >> 1;
+    } else self.audio.sgb_mix = 0;
 }
 
-fn tickBase(self: *Self, dots: u8, old_div: u16, advance: u16) void {
+/// Advances audio, RTC and video for one bus segment. Inlined so the common
+/// no-edge audio path and the mode-0/1 PPU fast lane avoid two call frames per
+/// bus tick; the rare DIV-edge split lives in `tickBaseEdges`.
+inline fn tickBase(self: *Self, dots: u8, old_div: u16, advance: u16, speed_bit: u1) void {
     self.updateSgbPcm(dots);
     // Split the audio tick at DIV edges so the frame sequencer and envelope
     // clock inputs see them on the exact half-dot. Both edges are 8192 dots
-    // apart (16384 at double speed), so at most one edge per bus tick.
-    const speed_bit = self.speed();
+    // apart (16384 at double speed), so at most one edge per bus tick. The
+    // caller already loaded KEY1 and derived the DIV period.
     const period: u16 = @as(u16, 0x2000) << speed_bit;
+    const half_period: u16 = period >> 1;
+    const edge: u16 = old_div & (period - 1);
+    const next = edge + advance;
+    // Common case: the span crosses neither DIV-APU edge (the divider bit
+    // selected by `half_period` is equal at both ends) and no carried half-dot
+    // edge is pending, so the whole span is a single audio tick.
+    if (!self.audio_edge_pending and advance != 0 and next < period and (edge ^ next) & half_period == 0) {
+        @branchHint(.likely);
+        self.audio.tickUnitsGb(@intCast(@as(u32, dots) * 2));
+    } else {
+        self.tickBaseEdges(dots, edge, next, advance, half_period, period, speed_bit);
+    }
+    self.tickClock(dots);
+    if (self.io[0x55] >= 128) {
+        self.tickVideo(dots);
+        return;
+    }
+    self.dma.tick(self, dots);
+}
+
+/// Cold half of `tickBase`: a DIV-APU rising/falling edge or a carried
+/// half-dot lands inside the span, so audio must be split at the exact cycle.
+noinline fn tickBaseEdges(self: *Self, dots: u8, edge: u16, next: u16, advance: u16, half_period: u16, period: u16, speed_bit: u1) void {
     const total_units: u32 = @as(u32, dots) * 2;
     if (self.audio_edge_pending) {
         // Falling edge landed after the previous tick's last whole dot: consume
@@ -1130,18 +1205,16 @@ fn tickBase(self: *Self, dots: u8, old_div: u16, advance: u16) void {
             self.audio.tickUnitsGb(@intCast(total_units - 1));
             self.audio_edge_pending = false;
         }
-    } else if (advance != 0 and (old_div & (period - 1)) < (period >> 1) and
-        (old_div & (period - 1)) + advance >= (period >> 1))
-    {
+    } else if (advance != 0 and edge < half_period) {
         // Rising edge of the APU divider bit (half a DIV-APU period before the
         // falling edge): sets pending envelope clocks.
-        const distance: u32 = @as(u32, period >> 1) - @as(u32, old_div & (period - 1));
+        const distance: u32 = @as(u32, half_period) - @as(u32, edge);
         const edge_units: u32 = distance * (@as(u32, 2) >> speed_bit);
         self.audio.tickUnitsGb(@intCast(edge_units));
         self.audio.divSecondaryEdge();
         self.audio.tickUnitsGb(@intCast(total_units - edge_units));
-    } else if (advance != 0 and (old_div & (period - 1)) + advance >= period) {
-        const distance: u32 = @as(u32, period) - @as(u32, old_div & (period - 1));
+    } else if (advance != 0 and next >= period) {
+        const distance: u32 = @as(u32, period) - @as(u32, edge);
         const edge_units: u32 = distance * (@as(u32, 2) >> speed_bit);
         if (edge_units <= total_units) {
             self.audio.tickUnitsGb(@intCast(edge_units));
@@ -1154,17 +1227,36 @@ fn tickBase(self: *Self, dots: u8, old_div: u16, advance: u16) void {
             self.audio_edge_pending = true;
         }
     } else self.audio.tickUnitsGb(@intCast(total_units));
-    self.tickClock(dots);
-    if (self.io[0x55] >= 128) {
-        self.io[15] |= self.video.tick(dots);
-        return;
+}
+
+/// Clocks the PPU for `dots` and folds any raised IRQs into IF. Mode 0/1 spans
+/// that stay inside the current line only move the dot counter, so handle them
+/// here instead of entering the full `video.tick` state machine.
+inline fn tickVideo(self: *Self, dots: u8) void {
+    const v = &self.video;
+    if (v.lcdc & 0x80 != 0 and v.mode <= 1 and v.dot >= 4) {
+        const end_dot: u16 = v.dot + @as(u16, dots);
+        if (end_dot < 456 and !(v.cgb_hw and v.line == 143 and end_dot >= 452)) {
+            @branchHint(.likely);
+            v.dot = end_dot;
+            if (v.pending != 0) {
+                self.io[15] |= v.pending;
+                v.pending = 0;
+            }
+            return;
+        }
     }
-    self.dma.tick(self, dots);
+    self.io[15] |= v.tick(dots);
 }
 
 /// Advances the real-time clock (MBC3 RTC or the HuC3/TAMA5 clock mapper).
-fn tickClock(self: *Self, cycles: u8) void {
-    self.rtc.tick(self, cycles);
+/// Only clock-capable mappers reach the RTC state machine; the switch folds to
+/// a bit test for every other cartridge, the overwhelmingly common case.
+inline fn tickClock(self: *Self, cycles: u8) void {
+    switch (self.mapper) {
+        .mbc3, .mbc3_rtc, .huc3, .tama5 => self.rtc.tick(self, cycles),
+        else => {},
+    }
 }
 
 test "double-speed audio frame edge in an odd half-dot is deferred to next dot" {

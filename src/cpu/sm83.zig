@@ -133,6 +133,9 @@ fn idle(bus: anytype) void {
 // interrupt can become pending during the HALT opcode's own fetch M-cycle.
 fn pendingInterrupts(bus: anytype) u8 {
     const irq_bus = if (@hasField(@TypeOf(bus.*), "irq_bus")) bus.irq_bus else bus;
+    // Buses with direct interrupt-flag storage (the GB bus) answer from their
+    // I/O state instead of routing two read-only bus transactions per step.
+    if (@hasDecl(@TypeOf(irq_bus.*), "pendingIrq")) return irq_bus.pendingIrq();
     const requests = irq_bus.read(0xff0f);
     return if (requests & 31 == 0) 0 else requests & irq_bus.read(0xffff) & 31;
 }
@@ -209,30 +212,33 @@ fn prefix(self: *Cpu, bus: anytype) u8 {
 /// `read`/`write`; `irq_bus`, `idle` and `stop` are optional.
 pub fn step(self: *Cpu, bus: anytype) !u8 {
     const irq_bus = if (@hasField(@TypeOf(bus.*), "irq_bus")) bus.irq_bus else bus;
-    const pending = pendingInterrupts(bus);
-    if (pending != 0) {
-        self.halted = false;
-        if (self.ime) {
-            self.ime = false;
-            self.enable_next = false;
-            self.halt_bug = false;
-            idle(bus);
-            idle(bus);
-            self.sp -%= 1;
-            bus.write(self.sp, @truncate(self.pc >> 8));
-            // IE can change through the high-byte push, cancelling or
-            // redirecting dispatch; the low byte is pushed too late.
-            const flags = irq_bus.read(0xff0f);
-            const active = flags & irq_bus.read(0xffff) & 31;
-            self.sp -%= 1;
-            bus.write(self.sp, @truncate(self.pc));
-            self.pc = 0;
-            if (active != 0) {
-                const irq: u3 = @intCast(@ctz(active));
-                irq_bus.write(0xff0f, irq_bus.read(0xff0f) & ~(@as(u8, 1) << irq));
-                self.pc = 0x40 + @as(u16, irq) * 8;
+    // A pending interrupt only changes this step when it can dispatch (IME set)
+    // or wake a halted CPU; otherwise the check below is a no-op.
+    if (self.ime or self.halted) {
+        const pending = pendingInterrupts(bus);
+        if (pending != 0) {
+            self.halted = false;
+            if (self.ime) {
+                self.ime = false;
+                self.enable_next = false;
+                self.halt_bug = false;
+                idle(bus);
+                idle(bus);
+                self.sp -%= 1;
+                bus.write(self.sp, @truncate(self.pc >> 8));
+                // IE can change through the high-byte push, cancelling or
+                // redirecting dispatch; the low byte is pushed too late.
+                const active = pendingInterrupts(bus);
+                self.sp -%= 1;
+                bus.write(self.sp, @truncate(self.pc));
+                self.pc = 0;
+                if (active != 0) {
+                    const irq: u3 = @intCast(@ctz(active));
+                    irq_bus.write(0xff0f, irq_bus.read(0xff0f) & ~(@as(u8, 1) << irq));
+                    self.pc = 0x40 + @as(u16, irq) * 8;
+                }
+                return 20;
             }
-            return 20;
         }
     }
     if (self.halted) return 4;

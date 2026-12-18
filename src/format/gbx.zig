@@ -54,11 +54,9 @@ pub fn parse(data: []const u8) Error!Meta {
     const footer_size = readBe32(data[data.len - 16 ..][0..4]);
     const major = readBe32(data[data.len - 12 ..][0..4]);
     const minor = readBe32(data[data.len - 8 ..][0..4]);
-    if (footer_size < 64 or footer_size > data.len or major != 1) return error.InvalidGbx;
-    const footer = data[data.len - footer_size ..];
-    if (footer_size != 64) return error.InvalidGbx;
-    var mapper_id: [4]u8 = undefined;
-    @memcpy(&mapper_id, footer[0..4]);
+    if (footer_size != 64 or major != 1) return error.InvalidGbx;
+    const footer = data[data.len - 64 ..];
+    const mapper_id: [4]u8 = footer[0..4].*;
     var id_len: usize = mapper_id.len;
     while (id_len > 0 and (mapper_id[id_len - 1] == 0 or mapper_id[id_len - 1] == ' ')) id_len -= 1;
     const trimmed = mapper_id[0..id_len];

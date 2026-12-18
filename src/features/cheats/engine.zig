@@ -26,6 +26,23 @@ fn signedValue(value: u32, width: u8) i32 {
     return @as(i32, @bitCast(value << shift)) >> shift;
 }
 
+/// Evaluates a value condition kind against `old`. Returns null for kinds that
+/// are not plain value comparisons; `keys` and `never` are handled by callers.
+fn compare(kind: OperationKind, old: u32, value: u32, width: u8) ?bool {
+    return switch (kind) {
+        .eq => old == value,
+        .ne => old != value,
+        .gt => old > value,
+        .ge => old >= value,
+        .lt => old < value,
+        .le => old <= value,
+        .signed_lt => signedValue(old, width) < signedValue(value, width),
+        .signed_gt => signedValue(old, width) > signedValue(value, width),
+        .bits => old & value != 0,
+        else => null,
+    };
+}
+
 /// Evaluates a condition against the ROM mirror before boot. Returns null when
 /// the operands are not statically readable from `rom` (RAM/IO/keys or an
 /// out-of-range address), which makes the caller skip the conditional body.
@@ -39,19 +56,7 @@ fn evaluateRomCondition(operation: Operation, rom: []const u8) ?bool {
         4 => std.mem.readInt(u32, rom[offset..][0..4], .little),
         else => return null,
     };
-    const value = operation.value;
-    return switch (operation.kind) {
-        .eq => old == value,
-        .ne => old != value,
-        .gt => old > value,
-        .lt => old < value,
-        .ge => old >= value,
-        .le => old <= value,
-        .bits => old & value != 0,
-        .signed_lt => signedValue(old, operation.width) < signedValue(value, operation.width),
-        .signed_gt => signedValue(old, operation.width) > signedValue(value, operation.width),
-        else => null,
-    };
+    return compare(operation.kind, old, operation.value, operation.width);
 }
 
 /// True for operations that test a condition instead of writing.
@@ -176,18 +181,9 @@ noinline fn applyGba(set: *const Cheats, bus: anytype) void {
             .bit_and => old & value,
             else => {
                 const pass = switch (operation.kind) {
-                    .eq => old == value,
-                    .ne => old != value,
-                    .gt => old > value,
-                    .ge => old >= value,
-                    .lt => old < value,
-                    .le => old <= value,
-                    .signed_lt => signedValue(old, operation.width) < signedValue(value, operation.width),
-                    .signed_gt => signedValue(old, operation.width) > signedValue(value, operation.width),
-                    .bits => old & value != 0,
                     .keys => old & value == 0,
                     .never => false,
-                    else => unreachable,
+                    else => compare(operation.kind, old, value, operation.width) orelse unreachable,
                 };
                 if (!pass) {
                     // A failed condition skips the rest of its block or continuation chain.

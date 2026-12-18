@@ -63,6 +63,19 @@ fn parseHexFixed(bytes: []const u8, pos: *usize, count: usize) ?u32 {
     return value;
 }
 
+/// `addr,length` prefix shared by the `m`, `M` and `X` packets; `pos` points
+/// just past the length when present.
+const Range = struct { address: u32, length: u32, pos: usize };
+
+fn parseRange(packet: []const u8) ?Range {
+    var pos: usize = 1;
+    const address = parseHex(packet, &pos) orelse return null;
+    if (pos >= packet.len or packet[pos] != ',') return null;
+    pos += 1;
+    const length = parseHex(packet, &pos) orelse return null;
+    return .{ .address = address, .length = length, .pos = pos };
+}
+
 fn hexChar(value: u4) u8 {
     return "0123456789abcdef"[value];
 }
@@ -180,12 +193,8 @@ pub const GdbStub = struct {
     fn writeRegister(self: *GdbStub, reg: u32, value: u32) bool {
         if (self.debugger.core.* != .gba) return false;
         const cpu = &self.debugger.core.gba.cpu;
-        if (reg < 15) {
+        if (reg <= 15) {
             cpu.r[reg] = value;
-            return true;
-        }
-        if (reg == 15) {
-            cpu.r[15] = value;
             return true;
         }
         if (reg == 25) {
@@ -322,45 +331,26 @@ pub const GdbStub = struct {
                 try self.hexPayload(allocator, out, if (self.writeRegister(reg, value)) "OK" else "E01");
             },
             'm' => {
-                var pos: usize = 1;
-                const address = parseHex(packet, &pos) orelse {
+                const range = parseRange(packet) orelse {
                     try self.hexPayload(allocator, out, "E01");
                     return;
                 };
-                if (pos >= packet.len or packet[pos] != ',') {
-                    try self.hexPayload(allocator, out, "E01");
-                    return;
-                }
-                pos += 1;
-                const length = parseHex(packet, &pos) orelse {
-                    try self.hexPayload(allocator, out, "E01");
-                    return;
-                };
-                if (length > max_transfer) {
+                if (range.length > max_transfer) {
                     try self.hexPayload(allocator, out, "E01");
                     return;
                 }
                 out.clearRetainingCapacity();
                 try out.append(allocator, '$');
-                for (0..length) |i| try appendHex8(out, allocator, self.debugger.peek(address +% @as(u32, @intCast(i))));
+                for (0..range.length) |i| try appendHex8(out, allocator, self.debugger.peek(range.address +% @as(u32, @intCast(i))));
                 try self.finishFrame(allocator, out);
             },
             'M' => {
-                var pos: usize = 1;
-                const address = parseHex(packet, &pos) orelse {
+                const range = parseRange(packet) orelse {
                     try self.hexPayload(allocator, out, "E01");
                     return;
                 };
-                if (pos >= packet.len or packet[pos] != ',') {
-                    try self.hexPayload(allocator, out, "E01");
-                    return;
-                }
-                pos += 1;
-                const length = parseHex(packet, &pos) orelse {
-                    try self.hexPayload(allocator, out, "E01");
-                    return;
-                };
-                const n: usize = @intCast(length);
+                const n: usize = @intCast(range.length);
+                var pos = range.pos;
                 if (n > max_transfer or pos >= packet.len or packet[pos] != ':') {
                     try self.hexPayload(allocator, out, "E01");
                     return;
@@ -379,7 +369,7 @@ pub const GdbStub = struct {
                         try self.hexPayload(allocator, out, "E01");
                         return;
                     };
-                    self.debugger.poke(address +% @as(u32, @intCast(i)), hi << 4 | lo);
+                    self.debugger.poke(range.address +% @as(u32, @intCast(i)), hi << 4 | lo);
                 }
                 try self.hexPayload(allocator, out, "OK");
             },
@@ -387,21 +377,12 @@ pub const GdbStub = struct {
                 // Binary write: X addr,len:data. Bytes in `data` escape '#', '$',
                 // '}' and '*' as '}' followed by byte ^ 0x20. Validate and decode
                 // fully before poking anything, so a malformed packet has no effect.
-                var pos: usize = 1;
-                const address = parseHex(packet, &pos) orelse {
+                const range = parseRange(packet) orelse {
                     try self.hexPayload(allocator, out, "E01");
                     return;
                 };
-                if (pos >= packet.len or packet[pos] != ',') {
-                    try self.hexPayload(allocator, out, "E01");
-                    return;
-                }
-                pos += 1;
-                const length = parseHex(packet, &pos) orelse {
-                    try self.hexPayload(allocator, out, "E01");
-                    return;
-                };
-                const n: usize = @intCast(length);
+                const n: usize = @intCast(range.length);
+                var pos = range.pos;
                 if (n > max_transfer or pos >= packet.len or packet[pos] != ':') {
                     try self.hexPayload(allocator, out, "E01");
                     return;
@@ -426,7 +407,7 @@ pub const GdbStub = struct {
                     }
                     decoded[i] = byte;
                 }
-                for (0..n) |j| self.debugger.poke(address +% @as(u32, @intCast(j)), decoded[j]);
+                for (0..n) |j| self.debugger.poke(range.address +% @as(u32, @intCast(j)), decoded[j]);
                 try self.hexPayload(allocator, out, "OK");
             },
             'Z', 'z' => {

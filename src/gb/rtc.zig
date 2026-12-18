@@ -105,16 +105,30 @@ pub const Rtc = struct {
     /// Hz unless the day-counter halt flag is set; HuC3/TAMA5 clocks are
     /// advanced through the cartridge clock mapper instead.
     pub fn tick(self: *Rtc, bus: anytype, cycles: u8) void {
-        if (bus.mapper == .huc3 or bus.mapper == .tama5) return bus.clock_mapper.tick(cycles);
+        // HuC3/TAMA5 keep their own cartridge clock; route that cold path out
+        // of line so the per-tick frame stays small for the common MBC3 case.
+        if (bus.mapper == .huc3 or bus.mapper == .tama5) {
+            @branchHint(.unlikely);
+            return tickCartClock(bus, cycles);
+        }
         // Host mode samples wall time on latch/write/save instead.
-        if (self.host_clock != null) return;
-        if (bus.hasClock() and self.regs[4] & 64 == 0) {
+        if (self.host_clock != null) {
+            @branchHint(.unlikely);
+            return;
+        }
+        if (self.regs[4] & 64 == 0 and bus.hasClock()) {
             self.cycles += cycles;
             if (self.cycles >= 4194304) {
                 self.cycles -= 4194304;
                 self.second();
             }
         }
+    }
+
+    /// Advances the HuC3/TAMA5 cartridge clock mapper; kept out of line because
+    /// its state machine is only reachable for those two mappers.
+    noinline fn tickCartClock(bus: anytype, cycles: u8) void {
+        bus.clock_mapper.tick(cycles);
     }
 
     /// Advances seconds -> minutes -> hours -> days, toggling the day counter

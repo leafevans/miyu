@@ -228,8 +228,7 @@ pub fn addConditionalWatchpoint(self: *Self, addr: u32, length: u8, kind: Watchp
 pub fn removeWatchpoint(self: *Self, slot: usize) bool {
     if (slot >= self.watch_count) return false;
     self.watch_count -= 1;
-    var i = slot;
-    while (i < self.watch_count) : (i += 1) self.watchpoints[i] = self.watchpoints[i + 1];
+    std.mem.copyForwards(Watchpoint, self.watchpoints[slot..self.watch_count], self.watchpoints[slot + 1 .. self.watch_count + 1]);
     return true;
 }
 
@@ -465,11 +464,7 @@ pub fn runTraced(self: *Self, budget: usize, out: []Trace) !Stop {
     var n: usize = 0;
     while (true) : (n += 1) {
         const pc = self.core.pc();
-        if (self.index(pc)) |bi| {
-            if (condition.evaluate(self.core, &self.point_conditions[bi], 0, 0, false)) {
-                return .{ .reason = .breakpoint, .steps = n, .pc = pc };
-            }
-        }
+        if (self.breakpointHit(pc)) return .{ .reason = .breakpoint, .steps = n, .pc = pc };
         if (n == budget) return .{ .reason = .budget, .steps = n, .pc = pc };
         if (n < out.len) {
             out[n] = try self.step();

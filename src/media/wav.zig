@@ -32,9 +32,10 @@ pub const WavRecorder = struct {
 
     /// Appends stereo frames in the same layout returned by `Core.drainAudio`.
     pub fn append(self: *WavRecorder, frames: []const [2]i16) !void {
+        try self.samples.ensureUnusedCapacity(self.allocator, frames.len * 2);
         for (frames) |frame| {
-            try self.samples.append(self.allocator, frame[0]);
-            try self.samples.append(self.allocator, frame[1]);
+            self.samples.appendAssumeCapacity(frame[0]);
+            self.samples.appendAssumeCapacity(frame[1]);
         }
     }
 

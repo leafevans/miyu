@@ -1134,10 +1134,36 @@ fn runStraight(self: *Self, cpu: anytype, cycles: *u64, batch: *Timing.Batch, de
         self.commitIrqGather();
         const due = elapsed - view.synced;
         const span = @as(u16, batch.pending) + due;
-        if (batch.barrier or (irq_committed and self.irqPending()) or self.timing.timing_debt != 0 or
+        if (batch.barrier) {
+            // The MMIO access already settled prior batch work in `access`.
+            // Charge this instruction's own cycles; if the write left the
+            // machine quiescent, keep running straight-line code in place
+            // instead of paying a scheduler round trip for every IO store.
+            if (span <= 255) {
+                if (span != 0) self.tick(@intCast(span));
+            } else {
+                batch.sync(self);
+                self.tick(due);
+            }
+            batch.pending = 0;
+            if (span < dl and !view.swi_return and self.straightContinuable(cpu, thumb_bit) and
+                !self.idle.probe_active and self.idle.override_addr == Idle.none)
+            {
+                const next_dl = self.nextEventWide(dl - span);
+                if (next_dl != 0) {
+                    dl = next_dl;
+                    batch.barrier = false;
+                    cycles.* = cyc;
+                    continue;
+                }
+            }
+            cycles.* = cyc;
+            return true;
+        }
+        if ((irq_committed and self.irqPending()) or self.timing.timing_debt != 0 or
             (cpu.cpsr & 0x20) != thumb_bit or span >= dl)
         {
-            if (!batch.barrier and span >= dl) {
+            if (span >= dl) {
                 self.advance(dl);
                 if (span > dl) self.tick(span - dl);
             } else if (span <= 255) {
@@ -1160,6 +1186,16 @@ fn runStraight(self: *Self, cpu: anytype, cycles: *u64, batch: *Timing.Batch, de
         cycles.* = cyc;
         return false;
     }
+}
+
+/// True when an MMIO barrier instruction left nothing for `runUntil`'s
+/// scheduler round (DMA, IRQ, wait state, halt, mode switch) to service, so
+/// the straight-line loop may keep executing from the next instruction.
+inline fn straightContinuable(self: *const Self, cpu: anytype, thumb_bit: u32) bool {
+    return self.timing.timing_debt == 0 and !cpu.irq_unmasked and !self.stopped and
+        self.dma.ready == 0 and self.pending == null and self.wait_mask == null and
+        self.irq_delay == 7 and !self.irq_inflight and !self.halted and !self.irqPending() and
+        self.irq_gather == 0 and self.multicart == null and (cpu.cpsr & 0x20) == thumb_bit;
 }
 
 /// Executes one instruction or wait step; returns the CPU cycles consumed.
@@ -1350,6 +1386,10 @@ inline fn nextEventWide(self: *const Self, limit: u16) u16 {
             if (control & 0x84 != 0x80) continue;
             const shift = shifts[control & 3];
             const ticks = 0x10000 - @as(u32, half(&self.io, i));
+            if (shift == 0) {
+                left = @min(left, ticks);
+                continue;
+            }
             const phase = (@as(u32, self.timer_phase) + 1024 - self.timer_offset[ch]) & ((@as(u32, 1) << shift) - 1);
             left = @min(left, (ticks << shift) - phase);
         }
@@ -1719,7 +1759,9 @@ inline fn tickTimers(self: *Self, cycles: u16) void {
         overflows = 0;
         const shift = shifts[control & 3];
         const off: u32 = self.timer_offset[ch];
-        const ticks = if (control & 4 != 0) carried else ((end + 1024 - off) >> shift) - ((start + 1024 - off) >> shift);
+        // Prescaler 1 (shift 0) advances one counter per CPU cycle regardless
+        // of the shared phase.
+        const ticks = if (control & 4 != 0) carried else if (shift == 0) @as(u32, cycles) else ((end + 1024 - off) >> shift) - ((start + 1024 - off) >> shift);
         if (ticks == 0) continue;
 
         var value = half(&self.io, i) + ticks;
@@ -1727,7 +1769,15 @@ inline fn tickTimers(self: *Self, cycles: u16) void {
             const reload: u32 = half(&self.timer_reload, 2 * ch);
             const period = 0x10000 - reload;
             const extra = value - 0x10000;
-            overflows = 1 + extra / period;
+            // Spans normally end at the first overflow, so the remainder is
+            // below one period and no division is needed.
+            if (extra < period) {
+                overflows = 1;
+                value = reload + extra;
+            } else {
+                overflows = 1 + extra / period;
+                value = reload + extra % period;
+            }
             // nextEvent ends the span at the first upstream overflow.
             self.timer_reloaded |= @as(u8, 1) << @as(u3, @intCast(ch));
             self.timer_offset[ch] = 0;
@@ -1736,7 +1786,6 @@ inline fn tickTimers(self: *Self, cycles: u16) void {
                 if (requests & 1 != 0) self.dma.requestFifo(self, 0x040000a0);
                 if (requests & 2 != 0) self.dma.requestFifo(self, 0x040000a4);
             }
-            value = reload + extra % period;
             if (control & 0x40 != 0) {
                 self.timer_irq_phase[ch] = @truncate(end);
                 self.raiseIrq(@as(u16, 8) << @as(u4, @intCast(ch)));

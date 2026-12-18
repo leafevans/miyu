@@ -125,26 +125,22 @@ pub const Options = struct {
                 opts.mp4_preset = value;
             } else if (std.mem.eql(u8, option, "--mp4-crf")) {
                 const crf = std.fmt.parseInt(u8, value, 10) catch return error.InvalidMp4Crf;
-                if (crf > 51) return error.InvalidMp4Crf;
+                if (crf > miyu.MovieRecorder.max_mp4_crf) return error.InvalidMp4Crf;
                 opts.mp4_crf = crf;
             } else if (std.mem.eql(u8, option, "--mp4-audio-bitrate")) {
-                const bitrate = std.fmt.parseInt(u16, value, 10) catch return error.InvalidMp4AudioBitrate;
-                if (bitrate < 8 or bitrate > 512) return error.InvalidMp4AudioBitrate;
-                opts.mp4_audio_bitrate = bitrate;
+                opts.mp4_audio_bitrate = parseAudioBitrate(value) orelse return error.InvalidMp4AudioBitrate;
             } else if (std.mem.eql(u8, option, "--webm")) {
                 opts.webm_path = value;
             } else if (std.mem.eql(u8, option, "--webm-crf")) {
                 const crf = std.fmt.parseInt(u8, value, 10) catch return error.InvalidWebmCrf;
-                if (crf > 63) return error.InvalidWebmCrf;
+                if (crf > miyu.MovieRecorder.max_webm_crf) return error.InvalidWebmCrf;
                 opts.webm_crf = crf;
             } else if (std.mem.eql(u8, option, "--webm-cpu-used")) {
                 const cpu = std.fmt.parseInt(u8, value, 10) catch return error.InvalidWebmCpuUsed;
-                if (cpu > 5) return error.InvalidWebmCpuUsed;
+                if (cpu > miyu.MovieRecorder.max_webm_cpu_used) return error.InvalidWebmCpuUsed;
                 opts.webm_cpu_used = cpu;
             } else if (std.mem.eql(u8, option, "--webm-audio-bitrate")) {
-                const bitrate = std.fmt.parseInt(u16, value, 10) catch return error.InvalidWebmAudioBitrate;
-                if (bitrate < 8 or bitrate > 512) return error.InvalidWebmAudioBitrate;
-                opts.webm_audio_bitrate = bitrate;
+                opts.webm_audio_bitrate = parseAudioBitrate(value) orelse return error.InvalidWebmAudioBitrate;
             } else if (std.mem.eql(u8, option, "--script")) {
                 opts.script_path = value;
             } else if (std.mem.eql(u8, option, "--cheats")) {
@@ -212,6 +208,14 @@ fn isMp4Preset(value: []const u8) bool {
         if (std.mem.eql(u8, value, preset)) return true;
     }
     return false;
+}
+
+/// Parses an audio bitrate shared by the MP4 and WebM options; null when the
+/// value is not a decimal integer in the encoder's accepted range.
+fn parseAudioBitrate(value: []const u8) ?u16 {
+    const bitrate = std.fmt.parseInt(u16, value, 10) catch return null;
+    if (bitrate < miyu.MovieRecorder.min_audio_bitrate_kbps or bitrate > miyu.MovieRecorder.max_audio_bitrate_kbps) return null;
+    return bitrate;
 }
 
 const expect = std.testing.expectEqual;

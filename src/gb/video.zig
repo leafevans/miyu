@@ -231,6 +231,24 @@ fn updateStat(s: *Self) void {
 /// Advances the PPU by `cycles` base-clock dots and returns raised IRQ bits
 /// (VBlank bit 0, STAT bit 1). The caller adds them to IF.
 pub fn tick(s: *Self, cycles: u8) u8 {
+    // LCD off: no dot or STAT state advances; just hand back queued IRQs.
+    if (s.lcdc & 0x80 == 0) {
+        const irq = s.pending;
+        s.pending = 0;
+        return irq;
+    }
+    // Fast lane for spans wholly inside the current line in mode 0/1: only the
+    // dot counter moves, so skip the fetch/FIFO/STAT state machine. CGB hardware
+    // still raises the OAM STAT source at dot 452 of line 143.
+    const end_dot: u16 = s.dot + @as(u16, cycles);
+    if (s.mode <= 1 and s.dot >= 4 and end_dot < 456 and
+        !(s.cgb_hw and s.line == 143 and end_dot >= 452))
+    {
+        s.dot = end_dot;
+        const irq = s.pending;
+        s.pending = 0;
+        return irq;
+    }
     var left: u16 = cycles;
     while (left != 0 and s.lcdc & 0x80 != 0) {
         if (s.mode == 3) {
@@ -444,7 +462,50 @@ fn transfer(s: *Self, budget: u8) u8 {
     span = @min(span, s.fifo_left);
     const enabled = s.cgb or s.lcdc & 1 != 0;
     const start = @as(usize, s.line) * 160 + s.x;
-    for (0..span) |i| {
+    // Fast lane for the common case: SGB side buffers are inert and no sprite
+    // can win a pixel on this span (none selected, or OBJ disabled). The BG
+    // colour of each FIFO byte then comes from a four-entry palette table, so
+    // skip compose() and its per-pixel sprite/priority/window checks.
+    if (!s.sgb.enabled and (s.count == 0 or s.lcdc & 2 == 0)) {
+        if (enabled) {
+            var lut: [4]u16 = undefined;
+            if (s.cgb) {
+                const base: usize = @as(usize, s.fifo_attr & 7) * 8;
+                for (&lut, 0..) |*c, k| {
+                    c.* = @as(u16, s.pal[0][base + k * 2]) |
+                        (@as(u16, s.pal[0][base + k * 2 + 1] & 0x7f) << 8);
+                }
+            } else {
+                for (&lut, 0..) |*c, k| c.* = s.dmg_palette[(s.bgp >> @intCast(k * 2)) & 3];
+            }
+            const top = s.fifo_left - 1;
+            for (0..span) |i| s.pixels[start + i] = lut[s.fifo[top - i] & 3];
+        } else {
+            // DMG with BG disabled and no visible sprites: backdrop colour only.
+            @memset(s.pixels[start..][0..span], 0x7fff);
+        }
+    } else if (s.sgb.enabled and enabled and s.sgb.render_mode == 0 and (s.count == 0 or s.lcdc & 2 == 0)) {
+        // SGB fast lane for the same no-sprite/no-window case: resolve the SGB
+        // palette and border directly instead of searching sprites in compose().
+        const sg = &s.sgb;
+        const row: usize = @as(usize, s.line) >> 3;
+        const gy: usize = 40 + @as(usize, s.line);
+        const top = s.fifo_left - 1;
+        for (0..span) |i| {
+            const win_x = s.x + @as(u8, @intCast(i));
+            const bg = s.fifo[top - i] & 3;
+            const idx: u8 = (s.bgp >> @intCast(bg * 2)) & 3;
+            const tile_col: usize = @as(usize, win_x) >> 3;
+            const attr = sg.attributes[(tile_col >> 2) + 5 * row];
+            const shift: u3 = @intCast(6 - 2 * (tile_col & 3));
+            const bg_color = sg.paletteColor((attr >> shift) & 3, idx);
+            const gx: usize = 48 + @as(usize, win_x);
+            const out = sg.borderPixelAt(gx, gy) orelse bg_color;
+            sg.screen_indices[start + i] = idx;
+            sg.frame[gy * 256 + gx] = out;
+            s.pixels[start + i] = out;
+        }
+    } else for (0..span) |i| {
         const bg = if (enabled) s.fifo[s.fifo_left - 1 - i] else 0;
         const win_x = s.x + @as(u8, @intCast(i));
         const px = s.compose(win_x, bg, enabled);

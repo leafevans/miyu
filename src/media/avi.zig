@@ -6,6 +6,12 @@ const Frame = @import("../core.zig").Frame;
 
 pub const default_rate: u32 = 60;
 
+/// Expands a 5-bit BGR555 channel to 8 bits by repeating its high bits.
+fn expand5(pixel: u16) u8 {
+    const channel = pixel & 31;
+    return @intCast((channel << 3) | (channel >> 2));
+}
+
 pub const AviRecorder = struct {
     allocator: std.mem.Allocator,
     width: u16 = 0,
@@ -43,15 +49,14 @@ pub const AviRecorder = struct {
             const source_y: usize = self.height - 1 - stored_row;
             for (0..self.width) |x| {
                 const pixel = frame.pixels[source_y * self.width + x];
-                const r: u8 = @intCast((pixel & 31) << 3 | ((pixel >> 0) & 31) >> 2);
-                const g: u8 = @intCast(((pixel >> 5) & 31) << 3 | ((pixel >> 5) & 31) >> 2);
-                const b: u8 = @intCast(((pixel >> 10) & 31) << 3 | ((pixel >> 10) & 31) >> 2);
+                const r = expand5(pixel);
+                const g = expand5(pixel >> 5);
+                const b = expand5(pixel >> 10);
                 self.data.appendAssumeCapacity(b);
                 self.data.appendAssumeCapacity(g);
                 self.data.appendAssumeCapacity(r);
             }
-            var pad: u32 = @as(u32, self.width) * 3;
-            while (pad < self.stride) : (pad += 1) self.data.appendAssumeCapacity(0);
+            self.data.appendNTimesAssumeCapacity(0, self.stride - @as(u32, self.width) * 3);
         }
         self.frame_count += 1;
     }

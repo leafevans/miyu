@@ -165,8 +165,8 @@ fn run(init: std.process.Init, suite: Suite, path: []const u8, limit: u32, resul
         // case names reach stderr.
         core.gba.bus.debug_sink = debugFailSink;
         core.gba.bus.debug_sink_ctx = null;
+        return runAdvance(core, limit, result);
     }
-    if (suite == .mgba) return runAdvance(core, limit, result);
     return runGameBoy(&core.gb, suite, limit, result);
 }
 

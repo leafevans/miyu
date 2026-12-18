@@ -226,6 +226,19 @@ pub fn write(self: *Self, offset: u16, v: u8) void {
 pub fn overflow(self: *Self, timer: usize, count: u32) u2 {
     if (!self.enabled or timer > 1 or count == 0) return 0;
     var requests: u2 = 0;
+    // Spans usually end at the first timer overflow; handle the single-byte
+    // case without the per-channel counter loop.
+    if (count == 1) {
+        inline for (0..2) |i| {
+            const route = self.routing >> @intCast(i * 4);
+            if (route & 3 != 0 and (route >> 2) & 1 == timer) {
+                const channel = &self.fifo[i];
+                if (channel.words() < 4) requests |= @as(u2, 1) << @intCast(i);
+                channel.consume(1);
+            }
+        }
+        return requests;
+    }
     for (&self.fifo, 0..) |*channel, i| {
         const route = self.routing >> @intCast(i * 4);
         if (route & 3 == 0 or (route >> 2) & 1 != timer) continue;
