@@ -268,6 +268,9 @@ pub fn write(self: *Self, addr: u16, v: u8) void {
             voice.length = if (i == 2) 256 - @as(u16, v) else 64 - @as(u16, v & 63);
             return;
         }
+        // Settle first: a duty step at this exact instant still uses the old
+        // NRx1 value, as the reference runs the APU before latching the write.
+        self.run(@as(u8, 1) << @intCast(i), null);
         self.regs[r] = v;
         voice.length = if (i == 2) 256 - @as(u16, v) else 64 - @as(u16, v & 63);
         return;
@@ -482,12 +485,23 @@ fn nrx2GlitchCgb(self: *Self, i: usize, value: u8, old_value: u8) void {
 /// period counter reloads from NRx2 and the lock input samples the volume.
 fn clockEnvelope(self: *Self, i: usize) void {
     var e = self.envGet(i);
-    if (e.clock) return;
     const env = self.regs[i * 5 + 2];
-    const direction = env & 8 != 0;
-    e.clock = true;
-    e.countdown = @truncate(env & 7);
-    e.should_lock = (self.voices[i].volume == 0x0f and direction) or (self.voices[i].volume == 0 and !direction);
+    const period: u3 = @truncate(env & 7);
+    const was_clock = e.clock;
+    // The reference passes the reloaded period counter as set_envelope_clock's
+    // value: a zero period field clears a pending clock instead of setting one.
+    e.countdown = period;
+    const value = period != 0;
+    if (was_clock != value) {
+        if (value) {
+            e.clock = true;
+            const direction = env & 8 != 0;
+            e.should_lock = (self.voices[i].volume == 0x0f and direction) or (self.voices[i].volume == 0 and !direction);
+        } else {
+            e.clock = false;
+            e.locked = e.locked or e.should_lock;
+        }
+    }
     self.envSet(i, e);
 }
 
