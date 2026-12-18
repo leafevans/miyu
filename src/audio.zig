@@ -233,6 +233,8 @@ fn writeNR52(self: *Self, v: u8) void {
         self.frame_skip = false;
         self.noise_sum = 0;
         self.noise_count = 0;
+        // CGB bus path: remember power-on time for LF divider and noise alignment.
+        if (self.external_frame and self.style() == .cgb) self.frame_cycles = self.now;
     }
 }
 
@@ -284,7 +286,11 @@ pub fn write(self: *Self, addr: u16, v: u8) void {
                 // NR30: DAC enable; disabling stops channel 3 immediately.
                 self.run(0x4, null);
                 self.regs[10] = v;
-                if (v & 0x80 == 0) voice.active = false;
+                if (v & 0x80 == 0) {
+                    voice.active = false;
+                    voice.sample = 0;
+                    voice.high = false;
+                }
             },
             else => self.regs[r] = v,
         },
@@ -292,7 +298,7 @@ pub fn write(self: *Self, addr: u16, v: u8) void {
             self.run(channel_mask, null);
             self.regs[r] = v;
             if (i == 2) {
-                self.updateWaveSample();
+                if (voice.active and (self.style() != .cgb or voice.high)) self.updateWaveSample();
             } else {
                 // Envelope zombie: writing NRx2 while playing can nudge the
                 // current volume, with different rules on DMG and CGB.
@@ -310,18 +316,23 @@ pub fn write(self: *Self, addr: u16, v: u8) void {
                     voice.volume &= 0x0f;
                 }
                 self.updateEnvelopeDead(env, i);
+                if (voice.active) self.updateSquareVolume(i);
                 if (env >> 4 == 0 and env & 8 == 0) voice.active = false;
             }
         },
         3 => {
             self.run(channel_mask, null);
+            const old_freq = self.frequency(i);
             self.regs[r] = v;
+            if (i < 2 and voice.active and self.external_frame) self.rescheduleSquare(i, old_freq);
         },
         4 => {
             // NRx4: settle under the old stop/length state, apply the stop-bit
             // edge, then trigger. Bit 7 latches freq upper bits before triggering.
             self.run(channel_mask, null);
+            const old_freq = self.frequency(i);
             self.regs[r] = v;
+            if (i < 2 and voice.active and self.external_frame and v & 0x80 == 0) self.rescheduleSquare(i, old_freq);
             const was_stop = old & 0x40 != 0;
             const stop = v & 0x40 != 0;
             if (!was_stop and stop and voice.length != 0 and self.frame & 1 == 0) {
@@ -370,6 +381,14 @@ fn updateSquareSample(self: *Self, i: usize) void {
     voice.sample = if (voice.high) voice.volume else 0;
 }
 
+/// Volume-only update: the duty bit is latched on each duty step, so NRx2
+/// writes and envelope clocks change the level against the retained bit and a
+/// new NRx1 duty only takes effect at the next step.
+fn updateSquareVolume(self: *Self, i: usize) void {
+    const voice = &self.voices[i];
+    voice.sample = if (voice.high) voice.volume else 0;
+}
+
 // Envelope dead-state bookkeeping shared by trigger and NRx2 writes: `dead` is
 // 1 when pinned at 15 and 2 when pinned at 0; only a live envelope clocks on
 // step 7 of the frame sequencer.
@@ -403,7 +422,12 @@ fn resetEnvelope(self: *Self, env: u8, i: usize) bool {
 /// at `last_update`, so frequency writes apply immediately.
 fn runSquare(self: *Self, i: usize, now: u32, mask: u8) void {
     const voice = &self.voices[i];
-    if (!((voice.active and voice.dead != 2) or
+    // CGB duty sequencers only run while the channel is active; a write to an
+    // inactive channel must not advance its phase from a stale anchor. DMG/GBA
+    // keep the old settle-on-write and long-idle wrap behaviour.
+    if (self.style() == .cgb) {
+        if (!voice.active) return;
+    } else if (!((voice.active and voice.dead != 2) or
         @as(i32, @bitCast(now -% voice.last_update)) > 0x40000000 or
         mask == @as(u8, 1) << @intCast(i))) return;
     const period: i32 = 8 * (2048 - @as(i32, self.frequency(i)));
@@ -433,6 +457,7 @@ fn runWave(self: *Self, now: u32, gba: ?*Gba) void {
             }
         }
         self.updateWaveSample();
+        voice.high = true;
         self.next_update +%= steps * cycles;
         self.readable = true;
     }
@@ -449,6 +474,27 @@ fn runNoise(self: *Self, now: u32) void {
     const voice = &self.voices[3];
     if (!voice.active) return;
     const poly = self.regs[18];
+    if (self.style() == .cgb and self.external_frame) {
+        const cycles: u32 = @as(u32, @intCast(if (poly & 7 == 0) 2 else @as(u32, poly & 7) << 2)) << @intCast(((poly >> 4) & 15) + 1) << 2;
+        // last_update is the time of the next LFSR shift, so a shift at
+        // exactly now still executes.
+        const diff: i32 = @bitCast(now -% voice.last_update);
+        if (diff < 0) return;
+        const steps: u32 = @as(u32, @intCast(diff)) / cycles + 1;
+        voice.last_update +%= steps * cycles;
+        const volume: i32 = voice.volume;
+        var signed_sum: i32 = 0;
+        var remaining = steps;
+        while (remaining != 0) : (remaining -= 1) {
+            self.noiseShiftCgb(poly);
+            signed_sum += if ((self.lfsr & 1) != 0) volume else -volume;
+            voice.high = self.lfsr & 1 != 0;
+            voice.sample = if (voice.high) voice.volume else 0;
+        }
+        self.noise_sum += signed_sum;
+        self.noise_count += steps;
+        return;
+    }
     const ratio: u32 = poly & 7;
     const divisor: u32 = if (ratio == 0) 1 else 2 * ratio;
     const cycles: u32 = (divisor << @intCast((poly >> 4) & 15)) * 16;
@@ -487,6 +533,7 @@ fn run(self: *Self, mask: u8, gba: ?*Gba) void {
 
 fn triggerSquare(self: *Self, i: usize) void {
     const voice = &self.voices[i];
+    const was_active = voice.active;
     const env = self.regs[i * 5 + 2];
     voice.active = self.resetEnvelope(env, i);
     if (i == 0) {
@@ -504,7 +551,45 @@ fn triggerSquare(self: *Self, i: usize) void {
         voice.length = 64;
         if (ctrl & 0x40 != 0 and self.frame & 1 == 0) voice.length -= 1;
     }
-    self.updateSquareSample(i);
+    // Duty phase isn't reset by a trigger; only power-off returns it to step 0.
+    // The first step after a trigger is delayed: 5 APU ticks from rest or 3 if
+    // already running (CGB-E, 1 MHz phase). In half-dot units the countdown
+    // starts 4*(delay-1) after the trigger; runSquare then waits one full duty
+    // period before advancing the index.
+    if (self.external_frame and voice.active) {
+        const delay: u32 = if (was_active) 4 - self.lfDiv() else 6 - self.lfDiv();
+        voice.last_update = self.now +% 4 * (delay - 1);
+        if (was_active) {
+            self.updateSquareSample(i);
+        } else {
+            voice.sample = 0;
+            voice.high = false;
+        }
+    } else {
+        self.updateSquareSample(i);
+    }
+}
+
+/// A square frequency write only affects the timer after the current duty
+/// step completes: keep the pending step on its old schedule and let later
+/// steps use the new period by rebasing last_update.
+fn rescheduleSquare(self: *Self, i: usize, old_freq: u16) void {
+    const voice = &self.voices[i];
+    const new_freq = self.frequency(i);
+    if (new_freq == old_freq) return;
+    const old_period: i32 = 8 * (2048 - @as(i32, old_freq));
+    const new_period: i32 = 8 * (2048 - @as(i32, new_freq));
+    const next_old: i32 = @as(i32, @bitCast(voice.last_update)) +% old_period;
+    voice.last_update = @bitCast(next_old -% new_period);
+}
+
+/// 1 MHz divider phase for trigger delays: toggles each 2 MHz APU tick in
+/// double speed, stays high in single speed (ticks come in pairs). Power-on
+/// sets it to 1; frame_cycles carries the power-on time for the GB bus path
+/// (auto-clock modes use it for the frame sequencer).
+inline fn lfDiv(self: *const Self) u8 {
+    if (self.style() != .cgb or !self.external_frame) return 1;
+    return @intCast(1 ^ (((self.now -% self.frame_cycles) >> 2) & 1));
 }
 
 fn triggerWave(self: *Self) void {
@@ -536,7 +621,19 @@ fn triggerWave(self: *Self) void {
         }
     }
     voice.phase = 0;
-    if (self.style() == .dmg) voice.sample = 0;
+    if (self.style() == .dmg) {
+        voice.sample = 0;
+    } else if (self.style() == .cgb) {
+        // CGB: a retrigger keeps the previously fetched sample audible during
+        // the phantom-sample delay; a fresh start holds zero until the first
+        // fetch. "high" doubles as the wave-fetched/live flag for channel 3.
+        if (!was_playing) {
+            voice.sample = 0;
+            voice.high = false;
+        } else {
+            voice.high = true;
+        }
+    }
     if (voice.active) {
         const cycles: u32 = 4 * (2048 - @as(u32, self.frequency(2)));
         self.readable = self.style() != .dmg;
@@ -544,8 +641,16 @@ fn triggerWave(self: *Self) void {
     }
 }
 
+fn noiseShiftCgb(self: *Self, poly: u8) void {
+    const feedback = (self.lfsr ^ (self.lfsr >> 1) ^ 1) & 1;
+    self.lfsr >>= 1;
+    const mask: u16 = if (poly & 8 != 0) 0x4040 else 0x4000;
+    if (feedback != 0) self.lfsr |= mask else self.lfsr &= ~mask;
+}
+
 fn triggerNoise(self: *Self) void {
     const voice = &self.voices[3];
+    if (self.style() == .cgb and self.external_frame) return self.triggerNoiseCgb();
     voice.active = self.resetEnvelope(self.regs[17], 3);
     self.lfsr = 0x7fff;
     const ctrl = self.regs[19];
@@ -556,6 +661,68 @@ fn triggerNoise(self: *Self) void {
     self.noise_sum = 0;
     self.noise_count = 0;
     if (voice.active) voice.last_update = self.now;
+}
+
+/// CGB noise start alignment, following the reference's counter-based model:
+/// the first LFSR shift happens after the loaded counter countdown, and later
+/// shifts follow the counter bit selected by NR43's shift.
+fn triggerNoiseCgb(self: *Self) void {
+    const voice = &self.voices[3];
+    const was_active = voice.active;
+    const nr42 = self.regs[17];
+    const nr43 = self.regs[18];
+    const ctrl = self.regs[19];
+    const divisor: u8 = nr43 & 7;
+    const shift: u4 = @truncate(nr43 >> 4);
+    const ticks: u32 = (self.now -% self.frame_cycles) >> 2;
+    const alignment: u3 = @truncate(ticks);
+    const flags = voice.phase;
+    const was_bg = flags & 1 != 0;
+    const counter_active = nr42 & 0xf8 != 0;
+    var countdown: i32 = if (divisor == 0) 6 else @as(i32, divisor) * 4 + 6;
+    if (alignment & 1 != 0) {
+        if (divisor == 0) {
+            countdown += if (was_bg) -1 else 1;
+        } else if (alignment & 2 != 0) {
+            countdown += if (divisor == 1 and !was_active) 1 else -3;
+        } else {
+            countdown -= 1;
+            if (divisor == 1 and was_active) countdown -= 4;
+        }
+    } else if (divisor != 0) {
+        if (alignment & 2 != 0) {
+            countdown -= 2;
+        } else if (divisor > 1) {
+            countdown -= 4;
+        } else if (divisor == 1 and was_active and nr43 & 0xf0 == 0) {
+            countdown -= 4;
+        }
+    }
+    if (divisor > 1) {
+        if (!counter_active and alignment == 0) countdown += 4;
+    } else if (was_bg and !was_active and alignment == 0 and divisor != 0) {
+        countdown -= 4;
+    }
+    // Retrigger alignment: the noise counter keeps its phase across a restart,
+    // so the first clock of the restarted channel lands one 1 MHz tick later.
+    if (was_active and divisor == 0) countdown += 1;
+    voice.phase = @as(u5, @intFromBool(true)) | (@as(u5, @intFromBool(counter_active)) << 1);
+
+    voice.active = self.resetEnvelope(nr42, 3);
+    self.lfsr = if (divisor == 0 and was_active and alignment == 3) 0x0055 else 0;
+    if (voice.length == 0) {
+        voice.length = 64;
+        if (ctrl & 0x40 != 0 and self.frame & 1 == 0) voice.length -= 1;
+    }
+    self.noise_sum = 0;
+    self.noise_count = 0;
+    voice.high = false;
+    voice.sample = 0;
+    if (voice.active) {
+        const run_divisor: u32 = if (divisor == 0) 2 else @as(u32, divisor) << 2;
+        const first_delay_ticks: u32 = @as(u32, @intCast(@max(countdown, 0))) + ((@as(u32, 1) << shift) - 1) * run_divisor;
+        voice.last_update = self.now +% first_delay_ticks * 4;
+    }
 }
 
 /// Runs one sweep calculation. `initial` is the trigger-time overflow check —
@@ -656,7 +823,7 @@ fn frameEdgeGba(self: *Self, gba: ?*Gba) void {
                 voice.sample = if (was_positive) voice.volume else 0;
                 voice.high = voice.sample != 0;
             } else {
-                self.updateSquareSample(i);
+                self.updateSquareVolume(i);
             }
         }
     }
@@ -678,10 +845,16 @@ pub fn divReset(self: *Self, old_div: u16, speed_bit: u1) void {
 pub fn pcm(self: *Self, second: bool) u8 {
     if (!self.powered) return 0;
     self.run(if (second) 0xC else 0x3, null);
+    // A channel that is not active reads as zero, matching the reference PCM
+    // readback (stale latched samples are masked out).
+    const s0: u8 = if (self.voices[0].active) self.voices[0].sample else 0;
+    const s1: u8 = if (self.voices[1].active) self.voices[1].sample else 0;
+    const s2: u8 = if (self.voices[2].active) self.voices[2].sample else 0;
+    const s3: u8 = if (self.voices[3].active) self.voices[3].sample else 0;
     return if (second)
-        (self.voices[2].sample & 0x0f) | ((self.voices[3].sample & 0x0f) << 4)
+        (s2 & 0x0f) | ((s3 & 0x0f) << 4)
     else
-        (self.voices[0].sample & 0x0f) | ((self.voices[1].sample & 0x0f) << 4);
+        (s0 & 0x0f) | ((s1 & 0x0f) << 4);
 }
 
 /// True when settling all four voices can't change state: every voice is

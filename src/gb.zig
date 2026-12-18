@@ -1109,6 +1109,9 @@ fn updateSgbPcm(self: *Self, dots: u8) void {
 
 fn tickBase(self: *Self, dots: u8, old_div: u16, advance: u16) void {
     self.updateSgbPcm(dots);
+    // The PSG reads the speed mode for its 1 MHz trigger phase and noise
+    // alignment; carry it in the unused noise duty-index bits.
+    self.audio.voices[3].index = @intFromBool(self.speed() == 1);
     // Split the audio tick at a DIV falling edge so the frame sequencer clocks
     // on the exact half-dot. Edges are 8192 dots apart (16384 in double speed),
     // so ≤1 per bus tick.
