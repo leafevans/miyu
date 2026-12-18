@@ -31,7 +31,7 @@ impl AppView {
             .flex()
             .flex_col()
             .w_full()
-            .max_w(px(980.0))
+            .max_w(px(1180.0))
             .gap(px(0.0))
             .pb(px(8.0));
 
@@ -529,6 +529,7 @@ impl AppView {
             .id("home-scroll")
             .flex()
             .flex_col()
+            .items_center()
             .flex_1()
             .min_h(px(0.0))
             .w_full()

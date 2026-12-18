@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Settings page: appearance, audio, controls, library folders and about.
 
+use std::time::Duration;
+
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, ElementId, FontWeight, IntoElement, ParentElement,
-    SharedString, Stateful, Styled, Window, div, px, relative, rgb, rgba,
+    Animation, AnimationExt as _, AnyElement, ClickEvent, Context, Div, ElementId, FontWeight,
+    IntoElement, MouseButton, MouseDownEvent, ParentElement, SharedString, Stateful, Styled,
+    Window, div, ease_out_quint, px, relative, rgb, rgba,
 };
 
 use crate::app::{AppView, MAIN_PAD_X};
@@ -212,8 +215,10 @@ impl AppView {
         let rebind = self.rebind;
         let volume = settings.volume;
         let volume_percent = (volume * 100.0).round() as i32;
-        let max_inner = 820.0;
-        let bind_w = (max_inner - 28.0 - 10.0) / 2.0;
+        let max_inner = 1080.0;
+        // Leave room for the row padding, column gap and the card's 1 px borders
+        // so the binding grid stays two columns instead of wrapping.
+        let bind_w = (max_inner - 28.0 - 10.0 - 2.0) / 2.0;
 
         let header = div()
             .flex()
@@ -270,55 +275,148 @@ impl AppView {
                     cx.listener(|this, _: &ClickEvent, _, cx| this.set_theme(ThemeMode::Light, cx)),
                 ),
             );
-        let mut language_options = div()
+        let language_open = self.language_menu_open;
+        let language_menu_key = self.language_menu_seq;
+        let language_hover = theme.surface_hover;
+        let chevron = icon_c(
+            if language_open {
+                icons::CHEVRON_UP
+            } else {
+                icons::CHEVRON_DOWN
+            },
+            12.0,
+            rgb(if language_open {
+                theme.text
+            } else {
+                theme.text_muted
+            }),
+        );
+        let language_trigger = div()
+            .id("language-trigger")
             .flex()
-            .flex_wrap()
             .items_center()
-            .gap(px(6.0))
-            .w_full();
+            .justify_between()
+            .gap(px(10.0))
+            .h(px(34.0))
+            .min_w(px(164.0))
+            .pl(px(11.0))
+            .pr(px(9.0))
+            .rounded(px(10.0))
+            .bg(rgb(theme.bg))
+            .border_1()
+            .border_color(rgb(if language_open {
+                theme.border_strong
+            } else {
+                theme.border
+            }))
+            .text_color(rgb(theme.text))
+            .cursor_pointer()
+            .hover(move |style| {
+                style
+                    .bg(rgb(language_hover))
+                    .border_color(rgb(theme.border_strong))
+            })
+            .active(|style| style.opacity(0.85))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                }),
+            )
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_language_menu(cx)))
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .font_family(FONT_SANS)
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(settings.language.label(lang)),
+            )
+            .child(chevron);
+
+        let mut language_menu = div()
+            .id("language-menu")
+            .flex()
+            .flex_col()
+            .gap(px(1.0))
+            .w(px(320.0))
+            .p(px(5.0))
+            .rounded(px(12.0))
+            .bg(rgb(theme.surface_raised))
+            .border_1()
+            .border_color(rgb(theme.border_strong))
+            .shadow(theme.popover_shadow());
         for language in Language::ALL {
             let active = settings.language == language;
-            let hover_bg = theme.surface_hover;
-            language_options = language_options.child(
-                div()
-                    .id(("language", language as usize))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .h(px(28.0))
-                    .px(px(11.0))
-                    .rounded(px(8.0))
-                    .bg(rgb(if active {
-                        theme.surface_active
-                    } else {
-                        theme.bg
-                    }))
-                    .border_1()
-                    .border_color(rgb(if active {
-                        theme.border_strong
-                    } else {
-                        theme.border
-                    }))
-                    .text_color(rgb(if active { theme.text } else { theme.text_muted }))
-                    .text_size(px(11.0))
-                    .font_family(FONT_SANS)
-                    .font_weight(if active {
-                        FontWeight::MEDIUM
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .cursor_pointer()
-                    .hover(move |style| style.bg(rgb(hover_bg)).text_color(rgb(theme.text)))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.set_language(language, cx)
-                    }))
-                    .child(language.label(lang)),
-            );
+            let is_system = language == Language::System;
+            let option_hover = theme.surface_hover;
+            let row = div()
+                .id(("language-option", language as usize))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .h(px(34.0))
+                .px(px(9.0))
+                .rounded(px(8.0))
+                .bg(if active {
+                    rgb(theme.surface_active)
+                } else {
+                    rgba(0x00000000)
+                })
+                .cursor_pointer()
+                .hover(move |style| style.bg(rgb(option_hover)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|_, _: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                    }),
+                )
+                .on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| this.set_language(language, cx)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .min_w(px(0.0))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_family(FONT_SANS)
+                                .font_weight(if active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(rgb(if active { theme.text } else { theme.text_muted }))
+                                .child(language.label(lang)),
+                        )
+                        .when(is_system, |this| {
+                            this.child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .font_family(FONT_SANS)
+                                    .text_color(rgb(theme.text_faint))
+                                    .child(format!("· {}", lang.native_name())),
+                            )
+                        }),
+                )
+                .when(active, |this| {
+                    this.child(icon_c(icons::CHECK, 13.0, rgb(theme.accent)))
+                });
+            language_menu = language_menu.child(row);
         }
+        let language_menu = div().flex().justify_end().w_full().pt(px(6.0)).child(
+            language_menu.relative().with_animation(
+                ("language-menu", language_menu_key),
+                Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
+                |el, t| el.opacity(t).top(px(-6.0 * (1.0 - t))),
+            ),
+        );
         let language_row = div()
             .flex()
             .flex_col()
-            .gap(px(4.0))
             .w_full()
             .px(px(14.0))
             .py(px(10.0))
@@ -326,23 +424,41 @@ impl AppView {
             .border_color(rgb(theme.border))
             .child(
                 div()
-                    .text_size(px(12.5))
-                    .font_family(FONT_SANS)
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(theme.text))
-                    .child(lang.t("Language")),
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(16.0))
+                    .w_full()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_family(FONT_SANS)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(theme.text))
+                                    .child(lang.t("Language")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .line_height(relative(1.45))
+                                    .font_family(FONT_SANS)
+                                    .text_color(rgb(theme.text_muted))
+                                    .child(lang.t(
+                                        "Interface language. Follow the Windows display language, or set it explicitly.",
+                                    )),
+                            ),
+                    )
+                    .child(language_trigger),
             )
-            .child(
-                div()
-                    .text_size(px(10.5))
-                    .line_height(relative(1.45))
-                    .font_family(FONT_SANS)
-                    .text_color(rgb(theme.text_muted))
-                    .child(lang.t(
-                        "Interface language. Follow the Windows display language, or set it explicitly.",
-                    )),
-            )
-            .child(div().mt(px(3.0)).w_full().child(language_options));
+            .when(language_open, |this| this.child(language_menu));
         let scale_toggle = toggle("toggle-scale", settings.integer_scale, &theme)
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_pixel_scale(cx)));
         let ff_options = [2u32, 3, 4, 6];

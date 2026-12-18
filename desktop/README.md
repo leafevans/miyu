@@ -10,9 +10,9 @@ The interface is deliberately calm and Codex-inspired: near-black neutral surfac
 
 - **Platform:** Windows 10/11 (x86_64) only. The DLL loader and audio backend use Win32 directly; Linux and macOS are not supported.
 - **Built and verified with:** Zig 0.17.1 (`miyu.dll` ReleaseFast build), Rust 1.100.1, GPUI 0.3.0 / gpui_platform 0.3.0, Windows 11 at 125% DPI.
-- **Validated:** live GBA and GBC gameplay at 59–60 fps, keyboard input/remapping, pause and fast-forward, three save slots, PNG screenshots, file browser, library scanning, dark/light themes, language switching and settings persistence. `cargo test --lib` passes 61/61 unit tests.
+- **Validated:** live GBA and GBC gameplay at 59–60 fps, keyboard input/remapping, pause and fast-forward (with audio following the 2×/3×/4×/6× speed), three save slots, PNG screenshots, file browser, library scanning, dark/light themes, language switching and settings persistence. `cargo test --lib` passes 63/63 unit tests.
 - **Typography (bundled):** HarmonyOS Sans SC for UI text and Maple Mono NF CN for monospace labels/counters/keycaps. The three font files are embedded in the executable and registered at startup via GPUI's `add_fonts`, so no system font installation is required. Details, provenance and licences: [`assets/fonts/README.md`](assets/fonts/README.md) and [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md). The in-app notice is under Settings → About → Fonts.
-- **Languages:** English, 简体中文, 繁體中文, 日本語, Español, Français, Deutsch, Italiano, Português and Русский. The stored preference defaults to **System** (the Windows display language), and any language can be selected immediately in Settings → Appearance → Language. See [Languages](#languages).
+- **Languages:** English, 简体中文, 繁體中文, 日本語, Español, Français, Deutsch, Italiano, Português and Русский. The stored preference defaults to **System** (the Windows display language), and any language can be selected from the dropdown list in Settings → Appearance → Language. See [Languages](#languages).
 - **Not yet:** gamepads, BIOS picker, rewind, cheats/debugger UI, packaging/installer, macOS/Linux support, additional UI languages. The app is not built by `zig build`; it is a separate Cargo crate.
 
 ## Run it
@@ -46,10 +46,10 @@ cargo run --release -- "C:\path\to\Pokemon.gba" --library "C:\path\to\roms"
 
 ![Player](docs/screenshots/player-gba.png)
 
-- **Play** — the game-first stage with nearest-neighbour scaling (pixel-perfect by default, or fill the stage), live session stats (FPS, frame ms, frames, speed), save-state slots with timestamps, current controls and a quick pause/reset/FF toolbar. When no game is open, the same page becomes a home screen with the recent-games list, a new-session panel and an empty-state hint.
+- **Play** — the game-first stage with nearest-neighbour scaling (pixel-perfect by default, or fill the stage), live session stats (FPS, frame ms, frames, speed), save-state slots with timestamps, current controls and a quick pause/reset/FF toolbar. Fast-forward runs at the selected 2×/3×/4×/6× speed and the audio thread resamples music and effects at the same rate so BGM stays in step with the game. When no game is open, the same page becomes a home screen with the recent-games list, a new-session panel and an empty-state hint.
 - **Library** — every `.gb`, `.gbc` and `.gba` file found under the configured folders, shown as a clean card grid with ROM-title, game code, size, platform and last-played time. `Rescan` picks up new files without restarting.
 - **File browser** — an in-app modal (no native dialog dependency) for opening a ROM or adding a library folder. Quick access to Home, Desktop, Documents, Downloads and drives; single click opens a ROM; Backspace/Up button goes up a level; Esc/Cancel closes.
-- **Settings** — theme (Dark/Light), pixel-perfect scaling, fast-forward speed (2×/3×/4×/6×), audio output switch, mute, volume, full keyboard remapping with conflict swapping, fixed app shortcuts, library folder management and an About card that reports the loaded `miyu.dll` version and ABI.
+- **Settings** — theme (Dark/Light), language dropdown, pixel-perfect scaling, fast-forward speed (2×/3×/4×/6×), audio output switch, mute, volume, full keyboard remapping with conflict swapping, fixed app shortcuts, library folder management and an About card that reports the loaded `miyu.dll` version and ABI.
 - **Everything persists** in `%APPDATA%\Miyu\settings.json` (override the directory with `MIYU_DESKTOP_DATA_DIR`; if the per-user folder cannot be created, the app falls back to `./.miyu-desktop`): theme, volume, controls, recent games, library folders and the last browser directory/ROM.
 
 ![Library](docs/screenshots/library.png)
@@ -98,9 +98,9 @@ desktop/
   assets/icons/*.svg           vendored Lucide v1.94.0 icons (ISC) + LICENSE/README (AssetSource)
   assets/fonts/                bundled HarmonyOS Sans SC + Maple Mono NF CN faces, licences and provenance
   src/main.rs                  application entry, window options, native close hook
-  src/app.rs                   AppView state, key handling, 60 Hz tick loop, screenshot
+  src/app.rs                   AppView state, key handling, ~59.73 Hz tick loop, frame scaling, motion keys, screenshot
   src/runtime.rs               dynamic miyu.dll loader + safe Session wrapper over C ABI v1
-  src/audio.rs                 WinMM waveOut output thread, 48 kHz stereo i16 ring queue
+  src/audio.rs                 WinMM waveOut output thread, 48 kHz stereo i16 queue, fast-forward resampler
   src/library.rs               ROM header parsing, scanning, formatting, path keys
   src/settings.rs              settings schema, key map, recent list, data directory
   src/browser.rs               file/folder browser state (read_dir + filtering)
@@ -108,11 +108,17 @@ desktop/
   src/fonts.rs                 embeds and registers the bundled fonts with GPUI at startup
   src/i18n.rs                  language preference/system detection, translation lookup, plural and time helpers
   src/locales.rs               UI strings for ten languages keyed by English source text
-  src/components.rs, icons.rs, assets.rs
+  src/components.rs, icons.rs (32 Lucide icons), assets.rs
   src/views/                   titlebar, sidebar, home, player, library, settings, file browser
 ```
 
 **Runtime loop.** `AppView` owns a `Session` and a `gpui::Task` that wakes every 8 ms on the GPUI foreground executor, steps frames against the 1/59.7275 s clock, drains PCM into the audio queue, converts the latest borrowed BGR555 frame to BGRA and asks GPUI to repaint. The core itself runs on the UI thread (≈0.3–1.7 ms per frame on the tested workloads). The emulator is paused whenever a modal/settings/library page is in front, and resumes where it left off.
+
+**Fast-forward audio.** During fast-forward the tick sets the audio thread's playback speed to the selected 2×/3×/4×/6×. `render_into` then consumes source frames that many times faster than the 48 kHz output rate with linear interpolation between adjacent stereo frames and a carried fractional phase — the standard resampler model between an emulated audio buffer and a fixed-rate device. Music and effects therefore rise in pitch and tempo with the game instead of piling up in the queue. Normal-speed playback stays bit-exact; `clear()` resets the phase, speeds clamp to 1.0..=8.0, and volume/mute still apply to the resampled output.
+
+**Layout and motion.** Home and Settings use wider centred columns (1180 / 1080 logical px), the Library grid adapts from one to five columns and fills the row with the games available, and the Player stage keeps filling the remaining width. Page, theme, language and session changes fade/slide content in over 220 ms; the sidebar selection highlight, language dropdown and file-browser overlay fade over 180 ms, and toasts fade/slide over 200 ms. All use GPUI's `with_animation` (which respects `App::reduce_motion`) so no animation frames are scheduled once settled or when motion is reduced. The language control is a dropdown list with native names, a checkmark on the active choice, an optional resolved-language hint for System, Esc/click-outside dismissal and a crossfade on open.
+
+**Frame presentation.** The nearest-neighbour scaler precomputes the horizontal source lookup once per frame and transfers the scaled buffer directly into `RenderImage`; the per-pixel divisions and the whole-buffer clone from the first implementation are gone.
 
 **Pixel-perfect output.** GPUI 0.3's D3D11 renderer samples images bilinearly and exposes no nearest-neighbour switch. The app therefore upscales the native BGRA frame itself with nearest-neighbour sampling to the stage's exact device-pixel size (integer multiples when **Pixel-perfect scaling** is on) and draws the `RenderImage` at the matching logical size. The result is crisp pixels at any window size and DPI.
 
@@ -140,7 +146,7 @@ The app ships **ten UI languages** through a dependency-free table layer:
 | Português (Portuguese) | `portuguese` |
 | Русский (Russian) | `russian` |
 
-`Settings.language` stores the preference (`system` by default). On Windows `Language::System` calls `GetUserDefaultUILanguage()` and maps the display language to one of the ten languages: Chinese sublanguages pick Simplified (zh-CN/zh-SG) or Traditional (zh-TW/zh-HK/zh-MO), Japanese/Spanish/French/German/Italian/Portuguese/Russian map by primary LANGID, and anything else falls back to English. On other systems `LC_ALL`/`LC_MESSAGES`/`LANG` are parsed instead. Selecting a language in **Settings → Appearance → Language** applies immediately and persists to `settings.json`; choosing **System** returns to automatic detection.
+`Settings.language` stores the preference (`system` by default); the Settings control is a dropdown list rather than an inline chip grid. On Windows `Language::System` calls `GetUserDefaultUILanguage()` and maps the display language to one of the ten languages: Chinese sublanguages pick Simplified (zh-CN/zh-SG) or Traditional (zh-TW/zh-HK/zh-MO), Japanese/Spanish/French/German/Italian/Portuguese/Russian map by primary LANGID, and anything else falls back to English. On other systems `LC_ALL`/`LC_MESSAGES`/`LANG` are parsed instead. Selecting a language in **Settings → Appearance → Language** applies immediately and persists to `settings.json`; choosing **System** returns to automatic detection.
 
 Copy is looked up by its English source text (`lang.t("Open ROM")`); templates use `{0}` placeholders via `i18n::tf`, and plurals/relative time are handled by small helpers with proper Russian/Spanish/French/German/Italian/Portuguese singular/plural forms. The translated tables live in [`src/locales.rs`](src/locales.rs) and an unknown key intentionally falls back to English. Unit tests enforce that all nine translation tables have the same 154 keys in the same order and keep `{0}` placeholders intact, and cover system-locale detection for every language plus plural/time helpers.
 
@@ -163,6 +169,6 @@ cargo test --lib --offline
 
 Rust formatting follows the repository-root `rustfmt.toml` (edition 2024, 100 columns, four spaces, LF line endings); run `cargo fmt` from `desktop/`. All Rust sources and the Cargo manifest carry `SPDX-License-Identifier: MPL-2.0` headers; third-party assets (Lucide icons and the two bundled font families) keep their upstream licenses and are listed in [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md). `.editorconfig`/`.gitattributes` cover Rust indentation and LF endings. CI runs only `cargo fmt --check` for the desktop crate; the GUI build and tests stay local.
 
-The library tests (61) cover the runtime against the real `miyu.dll` (when present), synthetic GB/GBA save/RTC round trips, BGRA conversion, waveOut queue/mute/volume behavior, ROM header parsing, library scanning, key mapping, settings serialization, translation-table integrity/placeholder parity, language resolution and localized plural/time helpers. They do not require a GPU or a window. Tests use the workspace `target/` for temporary fixtures, so they also work where the OS temp directory is restricted. The app was visually verified on Windows 11 (125% DPI) against the real GBA/GBC workloads: all ten languages on the home and settings screens, plus the player, library, controls card and file browser in English, Simplified Chinese, Russian and German. There is no automated UI test harness yet.
+The library tests (63) cover the runtime against the real `miyu.dll` (when present), synthetic GB/GBA save/RTC round trips, BGRA conversion, waveOut queue/mute/volume and fast-forward resampling behavior (interpolation, carried phase, speed clamp, gain/mute), ROM header parsing, library scanning, key mapping, settings serialization, translation-table integrity/placeholder parity, language resolution and localized plural/time helpers. They do not require a GPU or a window. Tests use the workspace `target/` for temporary fixtures, so they also work where the OS temp directory is restricted. The app was visually verified on Windows 11 (125% DPI) against the real GBA/GBC workloads: all ten languages on the home and settings screens, plus the player, library, controls card and file browser in English, Simplified Chinese, Russian and German. There is no automated UI test harness yet.
 
 To make a portable folder, copy `desktop/target/release/miyu-desktop.exe` and `miyu.dll` together — icons and fonts are embedded in the executable, so no other resource files are needed. `miyu.dll` needs no other Zig runtime files. The app is licensed MPL-2.0 like the rest of Miyu; GPUI and its crates are Apache-2.0/MIT-style dependencies resolved through Cargo; HarmonyOS Sans and Maple Mono remain under their own licences as listed in [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md).

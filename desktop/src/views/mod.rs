@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! View rendering for the Miyu desktop app.
 
+use std::time::Duration;
+
 mod file_browser;
 mod home;
 mod library;
@@ -11,7 +13,8 @@ mod titlebar;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Context, Div, IntoElement, ParentElement, Stateful, Styled, Window, div, px, rgb,
+    Animation, AnimationExt as _, AnyElement, Context, Div, IntoElement, ParentElement, Stateful,
+    Styled, Window, div, ease_out_quint, px, rgb,
 };
 
 use crate::app::{AppView, Page, ToastKind};
@@ -36,6 +39,12 @@ impl AppView {
             Page::Library => self.render_library(window, cx).into_any_element(),
             Page::Settings => self.render_settings(window, cx).into_any_element(),
         };
+        // A short fade/slide plays whenever the page, theme, language or session
+        // presence changes, so navigation and theme switches never jump abruptly.
+        let anim_key = (self.page as u64)
+            | (u64::from(self.theme.dark) << 2)
+            | (u64::from(self.session.is_some()) << 3)
+            | ((self.lang as u64) << 4);
         div()
             .flex()
             .flex_col()
@@ -43,7 +52,13 @@ impl AppView {
             .min_w(px(0.0))
             .min_h(px(0.0))
             .h_full()
+            .relative()
             .child(content)
+            .with_animation(
+                ("page-content", anim_key),
+                Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()),
+                |el, t| el.opacity(t).top(px(8.0 * (1.0 - t))),
+            )
             .into_any_element()
     }
 
@@ -53,7 +68,19 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if self.overlay.is_some() {
-            Some(self.render_file_browser(window, cx).into_any_element())
+            let overlay = self.render_file_browser(window, cx).into_any_element();
+            Some(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .child(overlay)
+                    .with_animation(
+                        "browser-overlay",
+                        Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
+                        |el, t| el.opacity(t),
+                    )
+                    .into_any_element(),
+            )
         } else {
             None
         }
@@ -61,6 +88,7 @@ impl AppView {
 
     pub(crate) fn render_toast(&mut self, _cx: &mut Context<Self>) -> Option<AnyElement> {
         let toast = self.toast.clone()?;
+        let toast_seq = self.toast_seq;
         let theme = self.theme();
         let (icon_path, color, bg) = match toast.kind {
             ToastKind::Info => (icons::INFO, theme.text, theme.surface_raised),
@@ -95,6 +123,11 @@ impl AppView {
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .child(toast.message),
                         ),
+                )
+                .with_animation(
+                    ("toast", toast_seq),
+                    Animation::new(Duration::from_millis(200)).with_easing(ease_out_quint()),
+                    |el, t| el.opacity(t).bottom(px(22.0 - 8.0 * (1.0 - t))),
                 )
                 .into_any_element(),
         )

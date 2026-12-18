@@ -29,7 +29,9 @@ The app embeds these files through `src/assets.rs` and tints them explicitly wit
 | `LOAD` | `folder-open.svg` | Load state |
 | `VOLUME` | `volume-2.svg` | Audio output on |
 | `VOLUME_OFF` | `volume-x.svg` | Muted audio |
+| `CHEVRON_DOWN` | `chevron-down.svg` | Dropdown closed affordance |
 | `CHEVRON_RIGHT` | `chevron-right.svg` | Row and link affordance |
+| `CHEVRON_UP` | `chevron-up.svg` | Dropdown open affordance |
 | `ARROW_UP` | `arrow-up.svg` | Parent folder |
 | `X` | `x.svg` | Close / dismiss |
 | `MINUS` | `minus.svg` | Minimise / decrease volume |

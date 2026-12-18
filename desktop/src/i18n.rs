@@ -83,16 +83,7 @@ impl Language {
     pub fn label(self, ui: Lang) -> &'static str {
         match self {
             Language::System => tr(ui, "System"),
-            Language::English => "English",
-            Language::SimplifiedChinese => "简体中文",
-            Language::TraditionalChinese => "繁體中文",
-            Language::Japanese => "日本語",
-            Language::Spanish => "Español",
-            Language::French => "Français",
-            Language::German => "Deutsch",
-            Language::Italian => "Italiano",
-            Language::Portuguese => "Português",
-            Language::Russian => "Русский",
+            _ => self.resolve().native_name(),
         }
     }
 }
@@ -130,6 +121,22 @@ impl Lang {
     /// Translate a static English UI string.
     pub fn t(self, en: &'static str) -> &'static str {
         tr(self, en)
+    }
+
+    /// The language's own name, independent of the current UI language.
+    pub const fn native_name(self) -> &'static str {
+        match self {
+            Lang::En => "English",
+            Lang::ZhHans => "简体中文",
+            Lang::ZhHant => "繁體中文",
+            Lang::Ja => "日本語",
+            Lang::Es => "Español",
+            Lang::Fr => "Français",
+            Lang::De => "Deutsch",
+            Lang::It => "Italiano",
+            Lang::Pt => "Português",
+            Lang::Ru => "Русский",
+        }
     }
 }
 

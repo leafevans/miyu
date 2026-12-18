@@ -31,6 +31,8 @@ const BUFFER_MILLIS: u32 = 20;
 const QUEUE_MILLIS: u32 = 500;
 /// How long the audio thread sleeps between checks for completed buffers.
 const THREAD_SLEEP_MS: u64 = 4;
+/// Highest resampling factor for fast-forward playback.
+const MAX_PLAYBACK_SPEED: f32 = 8.0;
 
 /// State shared between the [`AudioOutput`] handle and its audio thread.
 struct Shared {
@@ -40,6 +42,10 @@ struct Shared {
     max_samples: usize,
     /// Playback gain, stored as `f32` bits; clamped to 0.0..=1.0.
     volume: AtomicU32,
+    /// Source frames consumed per output frame; 1.0 = normal playback.
+    playback_speed: AtomicU32,
+    /// Fractional source-frame position carried between resampled renders.
+    resample_phase: AtomicU32,
     /// When true, queued audio is consumed but rendered as silence.
     muted: AtomicBool,
     /// Incremented by [`AudioOutput::clear`]; the audio thread resets the device
@@ -60,6 +66,8 @@ impl Shared {
             queue: Mutex::new(VecDeque::new()),
             max_samples: frames * CHANNELS,
             volume: AtomicU32::new(1.0f32.to_bits()),
+            playback_speed: AtomicU32::new(1.0f32.to_bits()),
+            resample_phase: AtomicU32::new(0.0f32.to_bits()),
             muted: AtomicBool::new(false),
             flush_epoch: AtomicU64::new(0),
             stop: AtomicBool::new(false),
@@ -100,21 +108,84 @@ fn render_into(shared: &Shared, out: &mut [i16]) {
     } else {
         f32::from_bits(shared.volume.load(Ordering::Relaxed))
     };
+    let requested = f32::from_bits(shared.playback_speed.load(Ordering::Relaxed));
+    let speed = if requested.is_finite() && requested > 1.0 {
+        requested.min(MAX_PLAYBACK_SPEED)
+    } else {
+        1.0
+    };
     let mut queue = shared.lock_queue();
-    // Only consume complete stereo frames so channel alignment can never drift.
-    let take = queue.len().min(out.len()) & !1;
-    for (dst, src) in out[..take].iter_mut().zip(queue.drain(..take)) {
-        *dst = if gain == 1.0 {
-            src
-        } else if gain == 0.0 {
-            0
-        } else {
-            // `as` casts from float saturate, so the result is always in i16 range.
-            (src as f32 * gain) as i16
-        };
+    if speed <= 1.0 {
+        shared
+            .resample_phase
+            .store(0.0f32.to_bits(), Ordering::Relaxed);
+        // Only consume complete stereo frames so channel alignment can never drift.
+        let take = queue.len().min(out.len()) & !1;
+        for (dst, src) in out[..take].iter_mut().zip(queue.drain(..take)) {
+            *dst = apply_gain(src, gain);
+        }
+        for dst in &mut out[take..] {
+            *dst = 0;
+        }
+        return;
     }
-    for dst in &mut out[take..] {
+
+    // Fast-forward playback: interpolate source frames at `speed` frames per
+    // output frame, like a resampler between the core's audio buffer and the
+    // device. Music and effects then follow emulation speed instead of piling
+    // up in the fixed-rate queue.
+    let available = queue.len() / CHANNELS;
+    let mut pos = f32::from_bits(shared.resample_phase.load(Ordering::Relaxed));
+    if !pos.is_finite() || !(0.0..1.0).contains(&pos) {
+        pos = 0.0;
+    }
+    let mut produced = 0usize;
+    while produced < out.len() / CHANNELS {
+        let index = pos as usize;
+        if index + 1 >= available {
+            break;
+        }
+        let frac = pos - index as f32;
+        let a = index * CHANNELS;
+        let b = a + CHANNELS;
+        for channel in 0..CHANNELS {
+            let from = f32::from(queue[a + channel]);
+            let to = f32::from(queue[b + channel]);
+            let value = from + (to - from) * frac;
+            out[produced * CHANNELS + channel] = apply_gain_f32(value, gain);
+        }
+        produced += 1;
+        pos += speed;
+    }
+    let consumed = (pos as usize).min(available);
+    queue.drain(..consumed * CHANNELS);
+    shared
+        .resample_phase
+        .store((pos - consumed as f32).to_bits(), Ordering::Relaxed);
+    for dst in &mut out[produced * CHANNELS..] {
         *dst = 0;
+    }
+}
+
+/// Apply playback gain to one integer sample, preserving bit-exact unity gain.
+fn apply_gain(sample: i16, gain: f32) -> i16 {
+    if gain == 1.0 {
+        sample
+    } else if gain == 0.0 {
+        0
+    } else {
+        (sample as f32 * gain) as i16
+    }
+}
+
+/// Apply playback gain to one interpolated sample; float-to-int casts saturate.
+fn apply_gain_f32(value: f32, gain: f32) -> i16 {
+    if gain == 1.0 {
+        value as i16
+    } else if gain == 0.0 {
+        0
+    } else {
+        (value * gain) as i16
     }
 }
 
@@ -535,6 +606,23 @@ impl AudioOutput {
         self.shared.muted.store(muted, Ordering::Relaxed);
     }
 
+    /// Set how many source frames the audio thread consumes per output frame.
+    ///
+    /// `1.0` is normal playback; values in `2.0..=8.0` resample faster so music
+    /// and effects follow fast-forward (pitch and tempo), matching emulation
+    /// speed instead of accumulating in the queue. Lower or non-finite values
+    /// clamp to `1.0`. Takes effect on the next rendered device buffer.
+    pub fn set_playback_speed(&self, speed: f32) {
+        let speed = if speed.is_finite() {
+            speed.clamp(1.0, MAX_PLAYBACK_SPEED)
+        } else {
+            1.0
+        };
+        self.shared
+            .playback_speed
+            .store(speed.to_bits(), Ordering::Relaxed);
+    }
+
     /// Discard all queued audio and ask the audio thread to flush the device
     /// buffers as well (normally heard within a few milliseconds). New samples
     /// pushed after `clear()` are kept.
@@ -542,6 +630,9 @@ impl AudioOutput {
         {
             let mut queue = self.shared.lock_queue();
             queue.clear();
+            self.shared
+                .resample_phase
+                .store(0.0f32.to_bits(), Ordering::Relaxed);
         }
         self.shared.flush_epoch.fetch_add(1, Ordering::AcqRel);
     }
@@ -843,6 +934,66 @@ mod tests {
         assert_eq!(
             message,
             "waveOutOpen failed: no audio output device/driver is available (MMSYSERR_NODRIVER, code 6)"
+        );
+    }
+
+    #[test]
+    fn playback_speed_resamples_interpolates_and_carries_phase() {
+        let audio = test_sink(DEFAULT_SAMPLE_RATE);
+        // Ten source frames: left = index*100, right = -index*100.
+        let source: Vec<i16> = (0..10i16).flat_map(|i| [i * 100, -i * 100]).collect();
+        audio.push_interleaved(&source);
+        audio.set_playback_speed(1.5);
+        let mut out = [0i16; 6]; // three output frames at source positions 0, 1.5, 3
+        render_into(&audio.shared, &mut out);
+        assert_eq!(out, [0, 0, 150, -150, 300, -300]);
+        assert_eq!(audio.queued_frames(), 6, "four source frames were consumed");
+        // The carried phase of 0.5 interpolates frame 4..5, then reads frame 6.
+        let mut more = [0i16; 4];
+        render_into(&audio.shared, &mut more);
+        assert_eq!(more, [450, -450, 600, -600]);
+        assert_eq!(audio.queued_frames(), 3);
+        // Default speed stays bit-exact, and clear() resets the fractional phase.
+        audio.set_playback_speed(1.0);
+        audio.clear();
+        audio.push_interleaved(&[11, -11, 22, -22]);
+        let mut exact = [0i16; 4];
+        render_into(&audio.shared, &mut exact);
+        assert_eq!(exact, [11, -11, 22, -22]);
+        assert_eq!(
+            f32::from_bits(audio.shared.resample_phase.load(Ordering::Relaxed)),
+            0.0
+        );
+    }
+
+    #[test]
+    fn playback_speed_clamps_and_applies_volume_mute() {
+        let audio = test_sink(DEFAULT_SAMPLE_RATE);
+        // Values below 1 and non-finite speeds fall back to normal (1.0) playback.
+        for speed in [0.5f32, 0.0, -2.0, f32::NAN, f32::INFINITY] {
+            audio.set_playback_speed(speed);
+            audio.push_interleaved(&[1000, -1000, 2000, -2000]);
+            let mut out = [0i16; 4];
+            render_into(&audio.shared, &mut out);
+            assert_eq!(out, [1000, -1000, 2000, -2000], "speed {speed}");
+        }
+        // At 2x, positions 0 and 2 are played, then gain and mute still apply.
+        audio.set_playback_speed(2.0);
+        audio.set_volume(0.5);
+        audio.push_interleaved(&[1000, -1000, 2000, -2000, 3000, -3000, 4000, -4000]);
+        let mut out = [0i16; 4];
+        render_into(&audio.shared, &mut out);
+        assert_eq!(out, [500, -500, 1500, -1500]);
+        audio.set_muted(true);
+        audio.push_interleaved(&[1000, -1000, 2000, -2000]);
+        let mut silent = [7i16; 4];
+        render_into(&audio.shared, &mut silent);
+        assert_eq!(silent, [0, 0, 0, 0]);
+        // Extreme speeds clamp to the supported maximum instead of panicking.
+        audio.set_playback_speed(1_000.0);
+        assert_eq!(
+            f32::from_bits(audio.shared.playback_speed.load(Ordering::Relaxed)),
+            MAX_PLAYBACK_SPEED
         );
     }
 }

@@ -28,13 +28,19 @@ impl AppView {
         let vp = window.viewport_size();
         let main_w = (f32::from(vp.width) - SIDEBAR_WIDTH - 2.0 * MAIN_PAD_X).max(320.0);
         let gap = 14.0;
-        let cols: usize = if main_w >= 840.0 {
+        let fitted: usize = if main_w >= 1560.0 {
+            5
+        } else if main_w >= 1200.0 {
+            4
+        } else if main_w >= 840.0 {
             3
         } else if main_w >= 580.0 {
             2
         } else {
             1
         };
+        // Few items should fill the width instead of leaving an empty right side.
+        let cols = fitted.min(library.len().max(1));
         let card_w = ((main_w - gap * (cols as f32 - 1.0)) / cols as f32)
             .floor()
             .max(230.0);

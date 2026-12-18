@@ -191,6 +191,9 @@ pub struct AppView {
     pub(crate) slots: [Option<u64>; 3],
     pub(crate) toast: Option<Toast>,
     pub(crate) toast_until: Option<Instant>,
+    pub(crate) toast_seq: u64,
+    pub(crate) language_menu_open: bool,
+    pub(crate) language_menu_seq: u64,
     pub(crate) rebind: Option<GameButton>,
     pub(crate) error: Option<String>,
     pub(crate) core_info: Result<CoreInfo, String>,
@@ -304,6 +307,9 @@ impl AppView {
             slots: [None, None, None],
             toast: None,
             toast_until: None,
+            toast_seq: 0,
+            language_menu_open: false,
+            language_menu_seq: 0,
             rebind: None,
             error: None,
             core_info: core,
@@ -330,10 +336,30 @@ impl AppView {
 
     /// Switch the interface language and persist the preference.
     pub fn set_language(&mut self, language: Language, cx: &mut Context<Self>) {
+        self.language_menu_open = false;
         if self.settings.language != language {
             self.settings.language = language;
             self.lang = language.resolve();
             let _ = self.settings.save();
+            cx.notify();
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// Show or hide the language dropdown in Settings.
+    pub fn toggle_language_menu(&mut self, cx: &mut Context<Self>) {
+        self.language_menu_open = !self.language_menu_open;
+        if self.language_menu_open {
+            self.language_menu_seq = self.language_menu_seq.wrapping_add(1);
+        }
+        cx.notify();
+    }
+
+    /// Dismiss the language dropdown without changing the selection.
+    pub fn close_language_menu(&mut self, cx: &mut Context<Self>) {
+        if self.language_menu_open {
+            self.language_menu_open = false;
             cx.notify();
         }
     }
@@ -353,6 +379,7 @@ impl AppView {
             kind,
         });
         self.toast_until = Some(Instant::now() + Duration::from_millis(2800));
+        self.toast_seq = self.toast_seq.wrapping_add(1);
         cx.notify();
     }
 
@@ -436,6 +463,7 @@ impl AppView {
             self.page = page;
             self.overlay = None;
             self.rebind = None;
+            self.language_menu_open = false;
         }
         window.focus(&self.focus_handle, cx);
         cx.notify();
@@ -685,6 +713,7 @@ impl AppView {
     pub fn open_browser(&mut self, mode: BrowserMode, cx: &mut Context<Self>) {
         let start = default_open_dir(self.settings.last_dir.as_deref());
         self.overlay = Some(Overlay::FileBrowser(BrowserState::open(Some(start), mode)));
+        self.language_menu_open = false;
         self.fast_forward = false;
         self.audio.clear();
         cx.notify();
@@ -844,6 +873,11 @@ impl AppView {
             return;
         }
 
+        if first && key == "escape" && self.language_menu_open && self.overlay.is_none() {
+            self.close_language_menu(cx);
+            return;
+        }
+
         if first && ctrl {
             if key == "o" {
                 self.open_browser(BrowserMode::OpenRom, cx);
@@ -968,6 +1002,15 @@ impl AppView {
             && self.overlay.is_none()
             && self.playing
             && self.session.is_some();
+        let speed = if self.fast_forward {
+            self.settings.fast_forward_speed.max(2) as f32
+        } else {
+            1.0
+        };
+        // The audio thread consumes source frames `speed` times faster during
+        // fast-forward, so music and effects follow the emulation speed.
+        self.audio
+            .set_playback_speed(if should_run { speed } else { 1.0 });
         if !should_run {
             self.last_tick = now;
             self.accumulator = 0.0;
@@ -979,11 +1022,6 @@ impl AppView {
 
         let dt = now.duration_since(self.last_tick).as_secs_f32().min(0.1);
         self.last_tick = now;
-        let speed = if self.fast_forward {
-            self.settings.fast_forward_speed.max(2) as f32
-        } else {
-            1.0
-        };
         self.accumulator += dt * speed;
         let max_steps = if self.fast_forward { 12 } else { 4 };
         let mut steps = 0u32;
@@ -1141,6 +1179,7 @@ impl Render for AppView {
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseDownEvent, window, cx| {
                     window.focus(&this.focus_handle, cx);
+                    this.close_language_menu(cx);
                 }),
             )
             .child(self.render_titlebar(window, cx))

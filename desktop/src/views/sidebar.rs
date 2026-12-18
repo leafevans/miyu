@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Left navigation sidebar with Open ROM, nav items, recents and core status.
 
+use std::time::Duration;
+
 use gpui::prelude::*;
 use gpui::{
-    ClickEvent, Context, FontWeight, IntoElement, ParentElement, Styled, Window, div, px, rgb, rgba,
+    Animation, AnimationExt as _, ClickEvent, Context, FontWeight, IntoElement, ParentElement,
+    Styled, Window, div, ease_out_quint, px, rgb,
 };
 
 use super::rel_time;
@@ -70,25 +73,36 @@ impl AppView {
             let hover_bg = theme.surface_hover;
             let active_bg = theme.surface_active;
             let accent = theme.accent;
+            // The selected background fades in on its own layer so the label and
+            // icon stay crisp while switching pages.
+            let highlight = active.then(|| {
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(8.0))
+                    .bg(rgb(active_bg))
+                    .with_animation(
+                        ("nav-active", target as u64 * 8 + page as u64),
+                        Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
+                        |el, t| el.opacity(t),
+                    )
+            });
             div()
                 .id(("nav", target as usize))
+                .relative()
                 .flex()
                 .items_center()
                 .gap(px(10.0))
                 .h(px(34.0))
                 .px(px(10.0))
                 .rounded(px(8.0))
-                .bg(if active {
-                    rgb(active_bg)
-                } else {
-                    rgba(0x00000000)
-                })
                 .text_color(rgb(fg))
                 .cursor_pointer()
                 .hover(move |style| style.bg(rgb(hover_bg)))
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.go_page(target, window, cx)
                 }))
+                .when_some(highlight, |this, bg| this.child(bg))
                 .child(icon_c(
                     target.icon(),
                     16.0,
