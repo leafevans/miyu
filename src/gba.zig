@@ -535,12 +535,10 @@ pub fn runUntil(self: *Self, cpu: anytype, cycles: *u64, budget: u64) !void {
 fn runInstructions(self: *Self, cpu: anytype, cycles: *u64, batch: *Timing.Batch, deadline: u8, single: bool, comptime thumb: bool) !void {
     batch.barrier = false;
     var view: Timing.View(Self) = .{ .bus = self, .batch = batch };
-    if (comptime !thumb) {
-        if (!single and self.idle.probe_active == false and self.idle.extra_count == 0 and
-            self.idle.override_addr == Idle.none and self.timing.timing_debt == 0 and self.irq_gather == 0)
-        {
-            if (try self.runArmStraight(cpu, cycles, batch, deadline, &view)) return;
-        }
+    if (!single and self.idle.probe_active == false and
+        self.idle.override_addr == Idle.none and self.timing.timing_debt == 0 and self.irq_gather == 0)
+    {
+        if (try self.runStraight(cpu, cycles, batch, deadline, &view, thumb)) return;
     }
     while (true) {
         // Logical cycle at this instruction boundary; Idle measures the natural
@@ -582,28 +580,33 @@ fn runInstructions(self: *Self, cpu: anytype, cycles: *u64, batch: *Timing.Batch
     }
 }
 
-/// Straight-line ARM segment: keeps cycle/span accumulation in locals, skips
-/// idle gates while the loop detector is quiescent, and falls back to the
-/// regular loop on any branch, ISA/PC change, MMIO barrier or event.
-/// Returns true when the caller must return from `runInstructions`.
-fn runArmStraight(self: *Self, cpu: anytype, cycles: *u64, batch: *Timing.Batch, deadline: u8, view: *Timing.View(Self)) !bool {
+/// Straight-line segment for ARM or Thumb code in RAM/ROM: keeps cycle and
+/// span accumulation in locals, skips idle gates while the loop detector is
+/// quiescent, and falls back to the regular loop on any branch, ISA/PC change,
+/// MMIO barrier or event. Returns true when `runInstructions` must return.
+fn runStraight(self: *Self, cpu: anytype, cycles: *u64, batch: *Timing.Batch, deadline: u8, view: *Timing.View(Self), comptime thumb: bool) !bool {
     var cyc = cycles.*;
+    const pc_step: u32 = if (thumb) 2 else 4;
+    const thumb_bit: u32 = if (thumb) 0x20 else 0;
     while (true) {
         const pc = cpu.r[15];
-        if (pc >> 24 != 3 or pc == self.idle.loop_addr) {
+        const region = pc >> 24;
+        if (!(region == 2 or region == 3 or (region >= 8 and region <= 13)) or pc == self.idle.loop_addr or
+            (self.idle.extra_count != 0 and self.idle.isArmed(pc)))
+        {
             cycles.* = cyc;
             return false;
         }
         view.beginInstruction();
-        const elapsed = self.executeCpu(cpu, view, false) catch |err| {
+        const elapsed = self.executeCpu(cpu, view, thumb) catch |err| {
             cycles.* = cyc;
             batch.sync(self);
             return err;
         };
         cyc +%= elapsed;
         const next = cpu.r[15];
-        const simple = !view.branch and next == pc +% 4 and next >> 24 == 3 and !view.swi_return and
-            (cpu.cpsr & 0x20) == 0 and !batch.barrier and view.synced == 0 and
+        const simple = !view.branch and next == pc +% pc_step and !view.swi_return and
+            (cpu.cpsr & 0x20) == thumb_bit and !batch.barrier and view.synced == 0 and
             self.timing.timing_debt == 0 and self.irq_gather == 0;
         if (simple) {
             const span = @as(u16, batch.pending) + elapsed;
@@ -626,7 +629,7 @@ fn runArmStraight(self: *Self, cpu: anytype, cycles: *u64, batch: *Timing.Batch,
         const due = elapsed - view.synced;
         const span = @as(u16, batch.pending) + due;
         if (batch.barrier or (irq_committed and self.irqPending()) or self.timing.timing_debt != 0 or
-            (cpu.cpsr & 0x20) != 0 or span >= deadline)
+            (cpu.cpsr & 0x20) != thumb_bit or span >= deadline)
         {
             if (!batch.barrier and span >= deadline) {
                 self.advance(deadline);

@@ -255,10 +255,10 @@ pub fn View(comptime Bus: type) type {
         /// `fallthrough`, `thumb`, `extra`; `next_data` is valid only after
         /// `data_count` records an earlier access.
         pub inline fn beginInstruction(self: *Self) void {
-            self.swi_return = false;
+            // `branch` and `swi_return` are overwritten/handled by the fetch and
+            // executeMode paths, so only the data-cycle counters reset here.
             self.data_count = 0;
             self.synced = 0;
-            self.branch = false;
         }
 
         inline fn noteIdleRead(self: *Self, addr: u32) void {
@@ -445,6 +445,7 @@ pub fn View(comptime Bus: type) type {
                 if (self.swi_return) {
                     // HLE BIOS call returns via refill; must refetch, not reuse prefetches.
                     self.invalidatePipe();
+                    self.swi_return = false;
                 } else {
                     // Internal cycles (multiply, shift, load) break sequential
                     // fetch unless the prefetcher owns the bus.
@@ -457,6 +458,7 @@ pub fn View(comptime Bus: type) type {
                 const same_isa_fallthrough = self.branch and self.thumb == thumb and self.fallthrough == cpu.r[15];
                 self.extra += timing.refill(cpu.r[15], if (thumb) 2 else 4, !same_isa_fallthrough);
                 self.invalidatePipe();
+                self.swi_return = false;
             }
             // Slow block transfers and BIOS calls can blow the step budget.
             const total = self.extra + base;

@@ -405,7 +405,7 @@ fn swi(s: *Cpu, bus: anytype, id: u8) !u8 {
     return unsupported;
 }
 
-fn arm(s: *Cpu, bus: anytype, o: u32, pc: u32) !u8 {
+inline fn arm(s: *Cpu, bus: anytype, o: u32, pc: u32) !u8 {
     const condition = o >> 28;
     if (condition != 0xe and !s.cond(@truncate(condition))) return 1;
     const n = o >> 16 & 15;
@@ -633,7 +633,7 @@ fn arm(s: *Cpu, bus: anytype, o: u32, pc: u32) !u8 {
     return if (reg) 2 else 1;
 }
 
-fn thumb(s: *Cpu, bus: anytype, o: u32, pc: u32) !u8 {
+inline fn thumb(s: *Cpu, bus: anytype, o: u32, pc: u32) !u8 {
     const d = o & 7;
     const n = o >> 3 & 7;
     const m = o >> 6 & 7;
