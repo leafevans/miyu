@@ -7,33 +7,31 @@ zig fmt --check build.zig build.zig.zon src
 python tools/format_c.py --check
 ruff check tools
 ruff format --check tools
+python -m compileall -q tools
 zig build
 zig build test-core
 zig build test
 zig build test -Doptimize=ReleaseFast
+zig build test-libretro
 zig build bench -Doptimize=ReleaseFast
 ```
 
-CI also runs `python -m compileall -q tools`, `python tools/format_c.py --check` (clang-format 18.1.8), Ruff (`ruff check tools` and `ruff format --check tools`, pinned to 0.17.7) and the self-contained tool scripts; optional fixture tools are indexed in [tools/README.md](tools/README.md).
+CI runs the syntax, C-format (clang-format 18.1.8) and Ruff (`ruff.toml`, 0.17.7) checks on Ubuntu, plus build, the encoder-free tool scripts, `test-core`, Debug and ReleaseFast `test`, `test-libretro` and `zig build bench` on Ubuntu, Windows and macOS. Optional MP4/WebM checks and fixture-based tools (`suite.py`, `stability.py`, `compatibility.py`, `cinema.py`) need an external encoder or local ROMs and are not in CI; `tools/benchmark.py` is manual paired A/B tooling, separate from the CI benchmark. [tools/README.md](tools/README.md) indexes scripts and flags.
 
-## Module boundaries
+## Architecture and module boundaries
 
-- `src/core.zig`, `src/model.zig`, `src/snapshot.zig`, `src/root.zig` are the public machine API, model/firmware identity, snapshot format and package exports; `miyu-core` must stay independent of host features.
-- `src/gb.zig`/`src/gba.zig` are the machine facades; blocks live under `src/gb/`, `src/gba/` (with `gba/ereader/` and `gba/video/`), `src/gba/cartridge/` and `src/cartridge/`.
-- `src/cpu/` holds `arm7tdmi.zig` and `sm83.zig`; `src/audio.zig` the PSG/FIFO/DAC engine; `src/debugger/` the debugger facade, disassembly, conditions, stack/registers/memory, GDB stub/TCP transport and symbols; `src/host/` config/log/paths; `src/media/` recorders; `src/script/` the Lua facade, `api/` modules, preludes and C shim; `src/features/` grouped host managers (`cheats/`, `session/`, `link/`, `search.zig`); `src/format/` patches and save-exchange formats.
-- `src/cli/` holds parsing, cheat preparation, persistence and the benchmark/regression/suite runners; `src/tests/` holds cross-module tests.
-- The `miyu` module alone links vendored Lua (`vendor/lua` via `src/script/lua_c.h` and `build.zig` translate-c). Never import Lua or `src/script/` from `core.zig`, machine hardware, `debugger/` or `media/`.
-See [docs/architecture.md](docs/architecture.md) for the dependency map and feature-addition steps.
+Read [docs/architecture.md](docs/architecture.md) for the directory map, ownership rules and feature-addition steps. In short: `miyu-core` must stay independent of host features; `src/gb/` and `src/gba/` own hardware state; `features/`, `debugger/`, `media/`, `script/` and `cli/` build on `Core`; `miyu` alone links vendored Lua (`vendor/lua`); `root.zig` is the only public re-export surface.
 
-## Documentation and naming
+## Documentation
 
 - `README.md` is the English overview and `README.zh-CN.md` its Chinese mirror; keep them in sync on key facts (options, formats, APIs). `docs/` is English-only.
-- Keep the project Miyu-native: describe hardware, formats and compatibility on Miyu's own terms. Do not reintroduce other emulators' or external test suites' names in docs, scripts, comments or test names (`mgba-suite` is the only exception).
-- Format decisions live in [docs/verification.md](docs/verification.md); priorities in [docs/roadmap.md](docs/roadmap.md); user-visible changes under Unreleased in [CHANGELOG.md](CHANGELOG.md). `docs/` is English-only.
+- Keep the project Miyu-native: describe hardware, formats and compatibility on Miyu's own terms. Do not introduce other emulators' names in docs, scripts, comments or test names (`mgba-suite` is the only compatibility-runner exception); hardware-test suite names appear only in verification results and changelog notes.
+- [docs/architecture.md](docs/architecture.md) covers code layout; [docs/frontend.md](docs/frontend.md) the libretro adapter; [docs/verification.md](docs/verification.md) tests, formats and limits; [tools/README.md](tools/README.md) scripts.
+- Record user-visible changes under Unreleased in [CHANGELOG.md](CHANGELOG.md) as concise user-level bullets. Keep detailed measurements and trial logs in commit messages; keep current anchors in [docs/verification.md](docs/verification.md), and add format, coverage or limit facts there.
 
 ## C style
 
-- C sources and headers use LLVM `clang-format` with project overrides in `.clang-format`: 4-space indentation (matching Zig), a 100-column limit, attached braces, right-aligned pointers, sorted includes, multiline function definitions, no reflowed comments, unpadded escaped newlines and non-packed long parameter lists; `.clang-format-ignore` excludes `vendor/` and build/cache output.
+- C sources and headers use LLVM `clang-format` with project overrides in `.clang-format`: 4-space indentation (matching Zig), a 100-column limit, attached braces, right-aligned pointers, sorted includes, multiline function definitions, no reflowed comments, unpadded escaped newlines and non-packed long parameter lists. `.clang-format-ignore` excludes `vendor/` and build/cache output.
 - Run `python tools/format_c.py` to format tracked C/C++/header files (or pass explicit files); `python tools/format_c.py --check` fails with a unified diff when anything is unformatted. It finds `clang-format` on `PATH`, or use `CLANG_FORMAT=/path/to/clang-format`.
 - Keep the public ABI header `include/miyu.h`, `tests/c_abi_smoke.c` and C shims such as `src/script/lua_c.h` formatted. CI runs the check on Ubuntu with `clang-format==18.1.8`; `.editorconfig` mirrors the 4-space C/C++ indentation for editors.
 - Python tools and tests use Ruff with the root `ruff.toml` (88-column default, 4-space indentation, `E4`/`E7`/`E9`/`F`/`I` lint rules). Run `ruff check tools` and `ruff format tools`; CI pins `ruff==0.17.7` and runs both checks on Ubuntu.
@@ -43,10 +41,11 @@ See [docs/architecture.md](docs/architecture.md) for the dependency map and feat
 
 ## Zig style
 
-- Follow `zig fmt`. Separate functions with a blank line. Types are `PascalCase`, functions/methods `camelCase`, fields/locals `snake_case`; prefer domain words over abbreviations.
-- Start every module with `//!` after its SPDX line: what it models, its key invariants and known approximations. Give public declarations `///` comments in complete sentences covering ownership, error conditions, units and register names.
-- Inline `//` comments explain why or which hardware quirk applies, not what the code does. Keep comments in English; mention upstream source files when they aid verification, but describe current behaviour.
-- Use `@branchHint(.unlikely)` only on cold device/error branches; measure hot-path work with `zig build bench -Doptimize=ReleaseFast` before changing hints or layout; record meaningful A/B results in [docs/verification.md](docs/verification.md).
+- Follow `zig fmt`. Separate functions with a blank line. Files use `lower_snake`; types are `PascalCase`, functions/methods `camelCase`, fields/locals `snake_case`; prefer domain words over abbreviations. Use `register_map.zig` names (`iflag`, `vcount`, `capture_latch_line`) instead of raw MMIO offsets or scanline numbers in hot bus code; import modules through top-level typed aliases rather than inline `@import` in field/signature types.
+- Start every module with a `//!` summary after its SPDX line: what it models, ownership, key invariants and known approximations. Give public declarations `///` comments in complete sentences covering units, side effects, ranges, ownership and errors.
+- Inline `//` comments explain why or which hardware quirk applies, not what the next line does. Keep comments in English and describe current behaviour; mention hardware references only when they aid verification.
+- Tests use behaviour sentences, not implementation or bug numbers. Module tests live beside their source (`gba/tests.zig`, `gb/tests.zig`, `debugger/tests.zig`, `script/tests.zig`, `host/config/tests.zig`); cross-module tests live under `src/tests/`.
+- Use `@branchHint(.unlikely)` only on cold device/error branches; measure hot-path work with `zig build bench -Doptimize=ReleaseFast` before changing hints or layout; record meaningful A/B results in [docs/verification.md](docs/verification.md) and user-visible performance notes in the changelog.
 
 ## Lua style
 

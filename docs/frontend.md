@@ -1,5 +1,7 @@
 # Frontend adapter (libretro)
 
+[Miyu](../README.md) · [Architecture](architecture.md) · [Verification and formats](verification.md)
+
 `zig build` installs a headless libretro core built over the C ABI:
 
 - Windows: `zig-out/bin/miyu_libretro.dll`
@@ -26,14 +28,14 @@ Note: RetroArch stores our RTC memory buffer as a `.rtc` file (the full MIYU sav
 
 ## Core options
 
-Options are published with legacy `RETRO_ENVIRONMENT_SET_VARIABLES` during `retro_init` and read with `RETRO_ENVIRONMENT_GET_VARIABLE` during `retro_load_game`. `GET_VARIABLE_UPDATE` always answers false; change an option and reload the game for it to take effect. The frontend owns persistence of option values.
+Options are published with legacy `RETRO_ENVIRONMENT_SET_VARIABLES` during `retro_init` and read with `RETRO_ENVIRONMENT_GET_VARIABLE` during `retro_load_game`. The core does not poll `GET_VARIABLE_UPDATE`; change an option and reload the game for it to take effect. The frontend owns persistence of option values.
 
 | Key | Default | Values / effect |
 | --- | --- | --- |
 | `miyu_model` | `auto` | `auto`, `gb`, `gbc`, `sgb`, `sgb2`, `gba`; explicit model forces hardware, invalid values fail the load |
 | `miyu_save_kind` | `auto` | `auto`, `none`, `sram`, `sram64`, `flash64`, `flash128`, `eeprom512`, `eeprom8k`; GBA only, before the first frame (non-auto values are ignored on GB) |
 | `miyu_rtc_mode` | `emulated` | `emulated` (tick from the machine/RTC state) or `host` (host wall clock callback for GBA SIIRTC and MBC3 RTC) |
-| `miyu_rtc_utc_offset` | `0` | integer minutes east of UTC, `-720..840`; applied when the cart has an RTC, otherwise ignored |
+| `miyu_rtc_utc_offset` | `0` | integer minutes east of UTC, `-720..840`; out-of-range or non-numeric values are ignored; applied when the cart has an RTC, otherwise ignored |
 | `miyu_pixel_format` | `xrgb8888` | `xrgb8888` or `rgb565`; if the frontend rejects RGB565 the core falls back to XRGB8888 and reports it via `SET_MESSAGE` |
 | `miyu_sgb_border` | `enabled` | `enabled` or `disabled`; SGB-family models only, selects 256x224 border output vs 160x144 |
 
@@ -42,12 +44,12 @@ Options are published with legacy `RETRO_ENVIRONMENT_SET_VARIABLES` during `retr
 - Fixed timing: `59.72750056960583` fps, 48,000 Hz stereo. `retro_get_system_av_info` reports the current base geometry, max `256x224`, base width/height aspect ratio and those timing values.
 - Geometries: GB/GBC `160x144`, SGB `256x224` (border enabled; disabled `160x144`), GBA `240x160`. `SET_GEOMETRY` is called if the frame size changes while running; geometry changes on load are visible through `retro_get_system_av_info`.
 - Every `retro_run` delivers one frame through `retro_video_refresh`. XRGB8888 uses `0xFFRRGGBB` (alpha 0xFF, RGB expanded from BGR555 5-bit channels); RGB565 uses `(r5 << 11) | (g6 << 5) | b5` with `g6 = (g5 << 1) | (g5 >> 4)`.
-- Pitch is `width * 4` for XRGB8888 and `width * 2` for RGB565. The core never passes NULL for a duplicate frame (`GET_CAN_DUPE` returns true, but every emitted frame has a buffer).
+- Pitch is `width * 4` for XRGB8888 and `width * 2` for RGB565. Every emitted frame has a valid buffer; the core never passes NULL for a duplicate frame.
 
 ## Audio and input
 
 - Audio is interleaved stereo `int16_t` at 48,000 Hz. The core prefers `retro_audio_sample_batch` when registered, otherwise calls `retro_audio_sample` per stereo frame; all queued audio is drained after each frame. With neither callback, audio is still drained internally.
-- Port 0 joypad only. Mapping (libretro id -> Miyu active-high bit): A(8)->A0, B(0)->B1, Select(2)->Select2, Start(3)->Start3, Right(7)->Right4, Left(6)->Left5, Up(4)->Up6, Down(5)->Down7, R(11)->R8, L(10)->L9. Input descriptors are published; `input_poll` and `input_state` are called once per `retro_run`.
+- Port 0 joypad only. Mapping (libretro id -> Miyu active-high bit): A(8)->A0, B(0)->B1, Select(2)->Select2, Start(3)->Start3, Right(7)->Right4, Left(6)->Left5, Up(4)->Up6, Down(5)->Down7, R(11)->R8, L(10)->L9. Input descriptors are published; `input_poll` is called once per `retro_run`, and `input_state` is called once per mapped button (10 queries per run).
 - Rumble uses `RETRO_ENVIRONMENT_GET_RUMBLE_INTERFACE` when offered, driving the strong channel from the core's motor state.
 - Analog sticks, tilt/gyro/solar sensors, camera, e-Reader injection and keyboard input are not mapped by the libretro adapter (the C ABI exposes them to custom hosts).
 
@@ -63,10 +65,10 @@ Options are published with legacy `RETRO_ENVIRONMENT_SET_VARIABLES` during `retr
 
 ## Environment support
 
-Handled commands: `GET_OVERSCAN` (false), `GET_CAN_DUPE` (true), `SET_MESSAGE`, `SET_PIXEL_FORMAT`, `SET_INPUT_DESCRIPTORS`, `GET_VARIABLE`, `SET_VARIABLES`, `GET_VARIABLE_UPDATE` (false), `GET_RUMBLE_INTERFACE`, `SET_GEOMETRY`. Other commands return false. There is no hardware renderer, disk control, keyboard callback, file I/O or system-directory lookup; errors and option warnings are delivered with `SET_MESSAGE`.
+Environment commands used by the core: `SET_MESSAGE`, `SET_PIXEL_FORMAT`, `SET_INPUT_DESCRIPTORS`, `GET_VARIABLE`, `SET_VARIABLES`, `GET_RUMBLE_INTERFACE` and `SET_GEOMETRY`. No other commands are sent. There is no hardware renderer, disk control, keyboard callback, file I/O or system-directory lookup; errors and option warnings are delivered with `SET_MESSAGE`.
 
 ## Limitations and validation
 
-- Legacy v1 core options only (no v2 option metadata); one game instance; frontend must serialize on its own thread; no cheats (stubs), no BIOS file lookup, no rewind (use frontend snapshots) and no analog/sensor input.
-- `zig build test-libretro` unit-tests pad mapping and both pixel conversions. `tools/test_libretro.py` is the headless fake frontend used in CI: it exercises lifecycle, options, GB/GBA loading, XRGB8888/RGB565 output, input polling, audio batch and sample paths, SAVE_RAM/RTC memory, serialization, geometry and failure messages against the installed core library.
-- The headless test runs on a 16 MiB thread because Debug builds of the library use much larger stack frames than release cores; ReleaseFast cores run in ordinary frontend threads. **Mature-host validation (RetroArch 1.22.2 on Windows, GBA content) is complete:** content loads through the `.info` extension metadata, title/menu/naming screens render, input works and the RTC save updates. GB/GBC content and other mature hosts were not separately exercised in RetroArch; they remain covered by the headless ABI-compatible frontend.
+- Legacy v1 core options only (no v2 option metadata); one game instance; the frontend must serialize on its own thread; no cheats (stubs), no BIOS file lookup, no rewind (use frontend snapshots) and no analog/sensor input.
+- `zig build test-libretro` unit-tests pad mapping and both pixel conversions; `tools/test_libretro.py` (CI) is a headless fake frontend that exercises lifecycle, options, GB/GBA loading, XRGB8888/RGB565 output, input polling, audio batch/sample paths, SAVE_RAM/RTC memory, serialization, geometry and failure messages against the installed core.
+- The headless test runs on a 16 MiB thread because Debug library builds have much larger stack frames than release cores; ReleaseFast cores run on ordinary frontend threads. Mature-host validation: RetroArch 1.22.2 on Windows with GBA content (the `.info` metadata exposes `.gba` files; title/menu/naming screens render, input works, RTC save updates). GB/GBC content and other hosts rely on the headless frontend; project-wide status is in [verification.md](verification.md).

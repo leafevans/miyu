@@ -1,8 +1,8 @@
 # Tools
 
-[Miyu](../README.md) · [Verification and formats](../docs/verification.md) · [Roadmap](../docs/roadmap.md)
+[Miyu](../README.md) · [Architecture](../docs/architecture.md) · [Verification and formats](../docs/verification.md)
 
-Python scripts for battery-format checks, CLI cheat checks, optional MP4/WebM checks, ROM-suite runs, deterministic replay, stability and image regression. Nothing here is needed to build or use the emulator. CI runs the syntax check, C formatting (`clang-format`), and the save, battery, exchange, CLI cheat, PNG screenshot/Lua image, CLI flag and C ABI shared-library checks.
+Python scripts for battery-format checks, CLI cheat checks, optional MP4/WebM checks, ROM-suite runs, deterministic replay, stability and image regression. Nothing here is needed to build or use the emulator. CI runs the syntax, formatting/lint and encoder-free tool checks listed in [docs/verification.md](../docs/verification.md) and [CONTRIBUTING.md](../CONTRIBUTING.md).
 
 ## Prerequisites
 
@@ -18,9 +18,9 @@ Run scripts from the repository root as `python tools/<script>.py`. Paths in `to
 
 | Script | Purpose | Notes / example |
 | --- | --- | --- |
-| `format_c.py` | Check or apply `clang-format` to tracked C/C++/header files (`vendor/` and build output excluded); `--check` prints a unified diff and fails when unformatted; optional explicit files. | LLVM `clang-format` on `PATH` or `CLANG_FORMAT`; `.clang-format` (LLVM base; 4 spaces, 100 cols, manual comment wrapping, multiline functions); skips `vendor/` itself and `vendor/.clang-format` disables editor formatting there; CI runs `--check` with clang-format 18.1.8 on Ubuntu. |
+| `format_c.py` | Check or apply `clang-format` to tracked C/C++/header files (`vendor/` and build output excluded); `--check` prints a unified diff and fails when unformatted; optional explicit files. | Finds `clang-format` on `PATH` or uses `CLANG_FORMAT`; project style rules and the CI pin are in [CONTRIBUTING.md](../CONTRIBUTING.md). |
 | `common.py` | Shared `ROOT`, `BIN`, `MIYU`, `executable(name)` paths and `workspace_tempdir(prefix)`; not runnable. | `workspace_tempdir` keeps synthetic fixtures under `.cache/` and cleans them up, avoiding restricted OS temp dirs. |
-| `benchmark.py` | Paired CPU-time benchmark of one or two installed C ABI libraries on a ROM: warmup, alternating order, per-run `ms cpu/frame` and median B/A ratio. | Built shared `miyu` (`zig build`); `--a PATH`, optional `--b PATH`, `--rom PATH`, `--frames`/`--warmup`/`--repeats`; standard library only; not in CI (host-noise sensitive, use paired runs and record results in `docs/verification.md`). |
+| `benchmark.py` | Paired CPU-time benchmark of one or two installed C ABI libraries on a ROM: warmup, alternating order, per-run `ms cpu/frame` and median B/A ratio. | Built shared `miyu` (`zig build`); `--a PATH`, optional `--b PATH`, `--rom PATH`, `--frames`/`--warmup`/`--repeats`; standard library only; manual only, not in CI (host-noise sensitive; use paired runs and record anchors in `docs/verification.md`). `zig build bench` is the separate synthetic CI benchmark. |
 | `test_save.py` | Raw battery saves across one-frame CLI runs: GB/GBC MBC1 SRAM, GBA 32 KiB SRAM, import/persist, ambiguous 64 KiB and inferred-width cases. | Built `miyu`; `--miyu PATH`; synthetic, no ROMs. |
 | `test_battery.py` | GBA Flash 64/128 KiB, EEPROM 512 B/8 KiB and GB MBC3 RTC battery protocols; restart, protection and invalid-size rejection. | Built `miyu`; `--miyu PATH`; synthetic. |
 | `test_exchange.py` | Round-trips six GBA save kinds through SPS, GSV and the `.xps` alias (encoded as SPS); checks the raw save is untouched. | Built `miyu`; no arguments; synthetic. |
@@ -32,7 +32,7 @@ Run scripts from the repository root as `python tools/<script>.py`. Paths in `to
 | `test_mp4.py` | Process-level optional MP4 check: H.264 video, AAC stereo audio at 48 kHz, tuning flags, red-frame round trip, GB/GBC/SGB frame sizes, missing-encoder error and temp cleanup. | Built `miyu`; an ffmpeg-compatible encoder (`--encoder PATH`, `MIYU_ENCODER`, or PATH); skips when absent; not part of CI. |
 | `test_webm.py` | Process-level optional WebM check: VP9 video, Opus stereo audio at 48 kHz, tuning flags, red-frame round trip, missing-encoder error and temp cleanup. | Built `miyu`; an ffmpeg-compatible encoder (`--encoder PATH`, `MIYU_ENCODER`, or PATH); skips when absent; not part of CI. |
 | `cinema.py` | Compares GBA cases against `baseline_*.png` frames and `config.ini` metadata, one CLI frame at a time. | Optional PNG decoder; ROMs + baselines; `--miyu`, `--bgr555`; example: `python tools/cinema.py path/to/cinema/gba --bgr555`. |
-| `suite.py` | Runs `.gb`/`.gbc`/`.gba` ROMs through the suite runner and reports `pass`/`fail`/`timeout`/`unsupported` as JSON. | Standard library; external ROMs. Flags: paths, `--suite`, `--model gb|gbc|gbc_auto|sgb|gba`, `--frames`, `--timeout`, `--runner`, `--output`. |
+| `suite.py` | Runs `.gb`/`.gbc`/`.gba` ROMs through the suite runner and reports `pass`/`fail`/`timeout`/`unsupported` as JSON. | Standard library; external ROMs. Flags: paths, `--suite`, `--model gb\|gbc\|gbc_auto\|sgb\|gba`, `--frames`, `--timeout`, `--runner`, `--output`. |
 | `stability.py` | Compares six 600-frame video/audio digests and the final snapshot for a continuous 3600-frame run versus two split runs. | Standard library; external ROMs under a cinema root. Example: `python tools/stability.py path/to/cinema`. |
 | `compatibility.py` | Deterministic replay smoke test: continuous, checkpoint and resumed runs compared for changed pixels, replay pixels, state and digests. | Python 3.11+; built `miyu`; local ROMs. Flags: ROMs, `--cli`, `--model`, `--frames`, `--split`, `--timeout`. |
 
@@ -58,4 +58,4 @@ python tools/compatibility.py --frames 600 game.gb game.gba > report.json
 python tools/benchmark.py --a old.dll --b zig-out/bin/miyu.dll --rom path/to/game.gba
 ```
 
-Expected results and fixture notes live in [docs/verification.md](../docs/verification.md). The scripts use no network access and never modify ROMs; exchange/import tools write only to temporary directories.
+Test status and fixture notes live in [docs/verification.md](../docs/verification.md). The scripts use no network access and never modify ROMs; exchange/import tools write only to temporary directories.
