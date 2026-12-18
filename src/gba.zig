@@ -24,6 +24,8 @@ const Audio = @import("gba/audio.zig");
 const Idle = @import("gba/idle.zig").Idle;
 const GameBoyPlayer = @import("gba/gameboyplayer.zig");
 const registers = @import("gba/register_map.zig");
+const bcache = @import("gba/block_cache.zig");
+const ArmOps = @import("cpu/arm7tdmi.zig");
 const Self = @This();
 // Frequently accessed execution state precedes the large backing stores.
 reader: ?EReader = null,
@@ -67,6 +69,8 @@ cpu_fallthrough: u32 = 0,
 cpu_thumb: bool = false,
 /// Transient instruction pipeline cache (not serialized; see Timing.FetchPipe).
 fetch_pipe: Timing.FetchPipe = .{},
+/// Transient pre-decoded basic-block cache for `runStraight` (not serialized).
+block_cache: ?*bcache.Cache = null,
 /// Transient: set by `Timing.View` around CPU stores when the storing
 /// instruction fetched from BIOS. POSTFLG/HALTCNT only accept such stores.
 cpu_bios_write: bool = false,
@@ -521,6 +525,30 @@ inline fn dmaOverlapEligible(self: *const Self, cpu: anytype) bool {
         !self.irqPending() and thumb_prefetch;
 }
 
+/// Called before a RAM byte/store lands: bumps the line's generation if it ever
+/// held cached code, and records the stale prefetch window.
+pub inline fn noteCodeWrite(self: *Self, addr: u32, size: u32) void {
+    if (self.block_cache) |cache| _ = cache.touchWrite(addr, size);
+}
+
+/// Lazily allocates the transient block cache on first use so the bus/Core
+/// struct does not grow by the cache size (large Debug stack temporaries).
+fn blockCacheFor(self: *Self) ?*bcache.Cache {
+    if (self.block_cache) |cache| return cache;
+    const cache = std.heap.page_allocator.create(bcache.Cache) catch return null;
+    @memset(std.mem.asBytes(cache), 0);
+    self.block_cache = cache;
+    return cache;
+}
+
+/// Releases the transient block cache (host/Core teardown or reset).
+pub fn freeBlockCache(self: *Self) void {
+    if (self.block_cache) |cache| {
+        std.heap.page_allocator.destroy(cache);
+        self.block_cache = null;
+    }
+}
+
 /// Runs `cpu` for up to `budget` cycles, advancing `cycles` by the charged time
 /// and servicing pending waits between instructions. Always stops at an
 /// instruction boundary, so the final instruction may overshoot `budget`.
@@ -607,12 +635,22 @@ fn runInstructions(self: *Self, cpu: anytype, cycles: *u64, batch: *Timing.Batch
             break;
         }
         view.beginInstruction();
+        var smc_before: u8 = 0;
+        if (self.block_cache) |cache| {
+            cache.smc_fresh = false;
+            smc_before = cache.smc_bypass;
+        }
         const pc = cpu.r[15];
         const elapsed = self.executeCpu(cpu, &view, thumb) catch |err| {
             batch.sync(self);
             return err;
         };
         cycles.* +%= elapsed;
+        if (smc_before != 0) {
+            if (self.block_cache) |cache| {
+                if (!self.fetch_pipe.valid) cache.smc_bypass = 0 else cache.smc_bypass -= 1;
+            }
+        }
         self.idle.afterFast(pc, cpu.r[15]);
         const irq_committed = self.irq_gather != 0;
         self.commitIrqGather();
@@ -637,12 +675,379 @@ fn runInstructions(self: *Self, cpu: anytype, cycles: *u64, batch: *Timing.Batch
     }
 }
 
+const CachedResult = enum { fallback, stop, deadline };
+
+/// Fetches the sequential instruction at `pc` through the same timing model as
+/// `Timing.View.beginFetch`/`Timing.fetch`, without touching the two-slot
+/// opcode pipe (the predecoded block already supplies the opcode). Returns
+/// `extra` cycles beyond the core's base count.
+inline fn cachedFetch(self: *Self, pc: u32, width: u32) u32 {
+    const timing = &self.timing;
+    const ahead = pc +% (2 * width);
+    if (timing.pipeline_active and timing.next_fetch != null and timing.next_fetch.? != ahead) timing.flush();
+    const fetch_pc: u32 = if (timing.pipeline_active) ahead else pc;
+    const region = fetch_pc >> 24;
+    const wide = width == 4;
+    const seq_ok = timing.next_fetch == fetch_pc and (fetch_pc & 0x1ffff) != 0;
+    var cost: u8 = 1;
+    switch (region) {
+        2 => cost = if (wide) 2 * timing.ewram_wait + 2 else timing.ewram_wait + 1,
+        8...13 => {
+            const i = (region - 8) / 2;
+            const first = if (seq_ok) timing.seq_wait[i] else timing.first_wait[i];
+            cost = if (wide) first + timing.seq_wait[i] else first;
+        },
+        else => cost = 1,
+    }
+    const next = fetch_pc +% width;
+    if (timing.prefetch_credit == 0) {
+        timing.next_fetch = next;
+        return @as(u32, cost) - 1;
+    }
+    if (!seq_ok) timing.prefetch_credit = 0;
+    const spent = @min(timing.prefetch_credit, cost);
+    timing.prefetch_credit -= spent;
+    timing.next_fetch = next;
+    if ((next >> 25) != (fetch_pc >> 25)) timing.prefetch_credit = 0;
+    if (spent == cost) Timing.prefetchIdle(timing, 1);
+    const out: u16 = @max(@as(u16, 1), @as(u16, cost) - spent);
+    return @as(u32, out) - 1;
+}
+
+fn cachedBlockFresh(cache: *const bcache.Cache, b: *const bcache.Block) bool {
+    const w: u32 = if (b.thumb) 2 else 4;
+    const last = b.pc +% ((@as(u32, b.len) + 2) * w) - 1;
+    const l0 = bcache.Cache.lineIndex(b.pc) orelse return false;
+    const l1 = bcache.Cache.lineIndex(last) orelse return false;
+    const gen = &cache.line_gen;
+    if (gen[l0] != b.gen[0]) return false;
+    if (l1 == l0) return true;
+    if (gen[l0 + 1] != b.gen[1]) return false;
+    if (l1 == l0 + 1) return true;
+    if (l1 != l0 + 2) return false;
+    return gen[l0 + 2] == b.gen[2];
+}
+
+inline fn cachedBlockIdx(pc: u32) usize {
+    return @intCast(((pc >> 1) ^ (pc >> 10) ^ (pc >> 19)) & (bcache.entry_count - 1));
+}
+
+fn compileCachedBlock(self: *Self, cache: *bcache.Cache, idx: usize, pc: u32, thumb: bool) ?*bcache.Block {
+    const region = pc >> 24;
+    const w: u32 = if (thumb) 2 else 4;
+    const ram = region == 2 or region == 3;
+    if (!ram) {
+        // Special cartridges route ROM fetches through side-effecting readers;
+        // keep those on the baseline fetch path.
+        if (self.matrix != null or self.vfame != null or self.multicart != null) {
+            return null;
+        }
+    }
+    const region_end: u32 = if (ram) (if (region == 2) @as(u32, 0x02040000) else 0x03008000) else ((region + 1) << 24);
+    var tmp: bcache.Block = .{};
+    var n: usize = 0;
+    var p = pc;
+    while (n < bcache.max_ops) {
+        if ((p >> 24) != region) break;
+        if (p == self.idle.loop_addr) break;
+        if (self.idle.extra_count != 0 and self.idle.isArmed(p)) break;
+        const raw_opt: ?u32 = if (thumb) (if (self.linear(u16, p)) |v| @as(u32, v) else null) else (if (self.linear(u32, p)) |v| @as(u32, v) else null);
+        if (raw_opt == null) {
+            break;
+        }
+        const raw: u32 = raw_opt.?;
+        const op_opt: ?bcache.Op = if (thumb) bcache.decodeThumb(p, @truncate(raw)) else bcache.decodeArm(p, raw);
+        if (op_opt == null) {
+            break;
+        }
+        const op = op_opt.?;
+        tmp.ops[n] = op;
+        tmp.raw[n] = raw;
+        n += 1;
+        p += w;
+        if (bcache.isBranch(op.tag)) break;
+    }
+    if (n == 0) {
+        const b = &cache.entries[idx];
+        b.* = .{};
+        b.pc = pc;
+        b.thumb = thumb;
+        b.ram = ram;
+        b.idle_loop = self.idle.loop_addr;
+        b.idle_extra = self.idle.extra_count;
+        if (ram) {
+            const l0 = bcache.Cache.lineIndex(pc) orelse return null;
+            const l1 = bcache.Cache.lineIndex(pc +% 2 * w - 1) orelse return null;
+            if (l1 < l0 or l1 - l0 > 1) return null;
+            var l = l0;
+            while (l <= l1) : (l += 1) {
+                cache.markCodeLine(l);
+                b.gen[l - l0] = cache.line_gen[l];
+            }
+        }
+        return null;
+    }
+    var tail0: u32 = 0;
+    var tail1: u32 = 0;
+    if (ram) {
+        // The two prefetched tail instructions are part of the protected range:
+        // writes to them must rebuild the block even though they are not ops.
+        if (p +% 2 * w > region_end) return null;
+        tail0 = if (thumb) (self.linear(u16, p) orelse return null) else (self.linear(u32, p) orelse return null);
+        tail1 = if (thumb) (self.linear(u16, p +% w) orelse return null) else (self.linear(u32, p +% w) orelse return null);
+    }
+    tmp.pc = pc;
+    tmp.len = @intCast(n);
+    tmp.thumb = thumb;
+    tmp.ram = ram;
+    tmp.idle_loop = self.idle.loop_addr;
+    tmp.idle_extra = self.idle.extra_count;
+    tmp.tail0 = tail0;
+    tmp.tail1 = tail1;
+    if (ram) {
+        const last = pc +% ((@as(u32, @intCast(n)) + 2) * w) - 1;
+        const l0 = bcache.Cache.lineIndex(pc) orelse return null;
+        const l1 = bcache.Cache.lineIndex(last) orelse return null;
+        if (l1 < l0 or l1 - l0 > 2) return null;
+        var l = l0;
+        while (l <= l1) : (l += 1) {
+            cache.markCodeLine(l);
+            tmp.gen[l - l0] = cache.line_gen[l];
+        }
+    }
+    const b = &cache.entries[idx];
+    b.* = tmp;
+    return b;
+}
+
+fn cachedBlockAt(self: *Self, pc: u32, thumb: bool) ?*bcache.Block {
+    const cache = self.blockCacheFor() orelse return null;
+    if (cache.smc_bypass != 0) return null;
+    const region = pc >> 24;
+    if (!(region == 2 or region == 3 or (region >= 8 and region <= 13))) return null;
+    if (pc == self.idle.loop_addr or (self.idle.extra_count != 0 and self.idle.isArmed(pc))) return null;
+    const idx = cachedBlockIdx(pc);
+    const b = &cache.entries[idx];
+    if (b.pc == pc and b.thumb == thumb and
+        b.idle_loop == self.idle.loop_addr and b.idle_extra == self.idle.extra_count)
+    {
+        if (!b.ram or cachedBlockFresh(cache, b)) {
+            if (b.len != 0) return b;
+            return null; // negative entry: first instruction is not cacheable
+        }
+    }
+    return self.compileCachedBlock(cache, idx, pc, thumb);
+}
+
+/// Executes predecoded Thumb blocks until the deadline, a probe/guard exit, or
+/// an instruction/data address that must go through the baseline decoder.
+fn runCachedStraight(self: *Self, cpu: anytype, view: *Timing.View(Self), batch: *Timing.Batch, cyc: *u64, dl: *u16, comptime thumb: bool) CachedResult {
+    const bc = self.blockCacheFor() orelse return .fallback;
+    const w: u32 = if (thumb) 2 else 4;
+    var pending: u16 = batch.pending;
+    var pc = cpu.r[15];
+    outer: while (true) {
+        const b = self.cachedBlockAt(pc, thumb) orelse {
+            batch.pending = pending;
+            return .fallback;
+        };
+        // Cached ops bypass the two-slot opcode pipe; a normal exit leaves it
+        // invalid so the baseline reloads from live memory (SMC exits rebuild it).
+        self.fetch_pipe.valid = false;
+        var i: usize = 0;
+        while (i < b.len) : (i += 1) {
+            const op = b.ops[i];
+            const opc = pc;
+            const next = pc +% w;
+            var data_addr: u32 = 0;
+            if (op.tag == .ldr_lit) {
+                data_addr = op.imm;
+                const rr = data_addr >> 24;
+                if (rr != 2 and rr != 3) {
+                    batch.pending = pending;
+                    return .fallback;
+                }
+            } else if (op.tag == .mem_reg) {
+                data_addr = cpu.r[op.c] +% cpu.r[@as(usize, op.imm)];
+                const rr = data_addr >> 24;
+                if (rr != 2 and rr != 3) {
+                    batch.pending = pending;
+                    return .fallback;
+                }
+            } else if (op.tag == .mem_imm) {
+                data_addr = cpu.r[op.c] +% op.imm;
+                const rr = data_addr >> 24;
+                if (rr != 2 and rr != 3) {
+                    batch.pending = pending;
+                    return .fallback;
+                }
+            } else if (op.tag == .mem_sp) {
+                data_addr = cpu.r[13] +% op.imm;
+                const rr = data_addr >> 24;
+                if (rr != 2 and rr != 3) {
+                    batch.pending = pending;
+                    return .fallback;
+                }
+            }
+            // Fetch timing for this instruction (same as beginFetch + timing.fetch).
+            const fetch_extra: u32 = self.cachedFetch(pc, w);
+            view.fallthrough = next;
+            view.thumb = thumb;
+            view.data_count = 0;
+            view.synced = 0;
+            view.branch = false;
+            view.extra = fetch_extra;
+            cpu.r[15] = next;
+            self.cpu_fallthrough = next;
+            self.cpu_thumb = thumb;
+            bc.smc_fresh = false;
+            var base: u8 = 1;
+            var control = false;
+            var target: u32 = next;
+            var reuse_ok = true;
+            switch (op.tag) {
+                .shift_imm => {
+                    const kind: u2 = @intCast(op.imm >> 8);
+                    ArmOps.thumbShiftImmOp(cpu, op.a, op.b, kind, op.imm & 31);
+                },
+                .addsub => ArmOps.thumbAddSubOp(cpu, op.a, op.b, op.c, (op.imm & 1) != 0, (op.imm & 2) != 0),
+                .mov_imm => cpu.r[op.a] = ArmOps.nz(cpu, op.imm),
+                .cmp_imm => _ = ArmOps.add(cpu, cpu.r[op.a], ~op.imm, true, true),
+                .add_imm => cpu.r[op.a] = ArmOps.add(cpu, cpu.r[op.a], op.imm, false, true),
+                .sub_imm => cpu.r[op.a] = ArmOps.add(cpu, cpu.r[op.a], ~op.imm, true, true),
+                .alu8 => base = ArmOps.thumbAluLowOp(cpu, op.a, op.b, @intCast(op.imm)),
+                .hi => ArmOps.thumbHiOp(cpu, op.a, op.b, op.imm, opc +% 4),
+                .ldr_lit => {
+                    cpu.r[op.a] = ArmOps.word(view, data_addr);
+                    base = 3;
+                },
+                .mem_reg, .mem_imm, .mem_sp => {
+                    const kind: u3 = @intCast(op.a);
+                    _ = ArmOps.transfer(cpu, view, kind, op.b, data_addr);
+                    base = if (kind >= 3) 3 else 2;
+                },
+                .load_addr_pc => cpu.r[op.a] = op.imm,
+                .load_addr_sp => cpu.r[op.a] = cpu.r[13] +% op.imm,
+                .b_cond => {
+                    if (ArmOps.cond(cpu, @intCast(op.a))) {
+                        base = 3;
+                        if (op.imm != next) {
+                            control = true;
+                            target = op.imm;
+                            reuse_ok = true;
+                        }
+                    }
+                },
+                .b_uncond => {
+                    base = 3;
+                    control = true;
+                    target = op.imm;
+                    reuse_ok = op.imm != next;
+                },
+                .bl_prefix => cpu.r[14] = opc +% 4 +% op.imm,
+                .bl_suffix => {
+                    const t = (cpu.r[14] +% op.imm) & 0xfffffffe;
+                    cpu.r[14] = opc +% 3;
+                    base = 3;
+                    if (t != next) {
+                        control = true;
+                        target = t;
+                        reuse_ok = true;
+                    }
+                },
+            }
+            if (control) {
+                cpu.r[15] = target;
+                view.extra += self.timing.refill(target, w, reuse_ok);
+                self.fetch_pipe.valid = false;
+                const total = view.extra + base;
+                std.debug.assert(total <= 255);
+                const elapsed: u8 = @intCast(@min(total, 255));
+                cyc.* +%= elapsed;
+                self.idle.afterFast(opc, target);
+                const span: u16 = pending + @as(u16, elapsed);
+                if (span >= dl.*) {
+                    const d = dl.*;
+                    self.advance(d);
+                    if (span > d) self.tick(span - d);
+                    batch.pending = 0;
+                    return .deadline;
+                }
+                pending = span;
+                if (self.idle.probe_active or self.idle.override_addr != Idle.none) {
+                    batch.pending = pending;
+                    return .stop;
+                }
+                const tr = target >> 24;
+                if (!(tr == 2 or tr == 3 or (tr >= 8 and tr <= 13)) or target == self.idle.loop_addr or
+                    (self.idle.extra_count != 0 and self.idle.isArmed(target)))
+                {
+                    batch.pending = pending;
+                    return .stop;
+                }
+                pc = target;
+                continue :outer;
+            }
+            // Sequential instruction: mirror executeMode's internal-cycle
+            // prefetch handling and View's data-access billing (done above).
+            const dc: u8 = @intCast(view.data_count);
+            const internal: u8 = if (base > dc + 1) base - (dc + 1) else 0;
+            if (internal != 0) {
+                if (self.timing.prefetch_enabled) {
+                    Timing.prefetchIdle(&self.timing, internal);
+                } else {
+                    self.timing.next_fetch = null;
+                    self.timing.prefetch_credit = 0;
+                }
+            }
+            const total = view.extra + base;
+            std.debug.assert(total <= 255);
+            const elapsed: u8 = @intCast(@min(total, 255));
+            cyc.* +%= elapsed;
+            const span: u16 = pending + @as(u16, elapsed);
+            if (bc.smc_fresh) {
+                // A store in this block hit cached code. Baseline would still retire the
+                // two instructions already latched in the fetch pipe; rebuild that pipe
+                // from the block's old opcodes, then let baseline consume it before the
+                // cache is consulted again.
+                const cur_raw: u32 = if (i + 1 < b.len) b.raw[i + 1] else b.tail0;
+                const foll_raw: u32 = if (i + 2 < b.len) b.raw[i + 2] else if (i + 1 < b.len) b.tail0 else b.tail1;
+                self.fetch_pipe = .{ .current = cur_raw, .following = foll_raw, .addr = next, .width = w, .valid = true };
+                bc.smc_bypass = 2;
+                if (span >= dl.*) {
+                    const d = dl.*;
+                    self.advance(d);
+                    if (span > d) self.tick(span - d);
+                    batch.pending = 0;
+                    return .deadline;
+                }
+                batch.pending = span;
+                return .fallback;
+            }
+            if (span >= dl.*) {
+                const d = dl.*;
+                self.advance(d);
+                if (span > d) self.tick(span - d);
+                batch.pending = 0;
+                return .deadline;
+            }
+            pending = span;
+            pc = next;
+        }
+        // Block exhausted without a branch (max length or an unsupported
+        // following instruction): keep chaining at the next PC.
+        pc = cpu.r[15];
+    }
+}
+
 /// Straight-line segment for ARM or Thumb code in RAM/ROM: accumulates cycles
-/// and span in locals, skips idle gates while the loop detector is quiescent,
-/// and falls back to the regular loop on any branch, ISA/PC change, MMIO
-/// barrier or event. Returns true when `runInstructions` must return.
+/// and span in locals, runs predecoded Thumb blocks where possible, and falls
+/// back to the baseline decoder for unsupported instructions or non-RAM data
+/// addresses. Returns true when `runInstructions` must return.
 fn runStraight(self: *Self, cpu: anytype, cycles: *u64, batch: *Timing.Batch, deadline: u16, view: *Timing.View(Self), comptime thumb: bool) !bool {
     var cyc = cycles.*;
+    var dl = deadline;
+    var allow_cache = true;
     const pc_step: u32 = if (thumb) 2 else 4;
     const thumb_bit: u32 = if (thumb) 0x20 else 0;
     while (true) {
@@ -654,7 +1059,33 @@ fn runStraight(self: *Self, cpu: anytype, cycles: *u64, batch: *Timing.Batch, de
             cycles.* = cyc;
             return false;
         }
+        // Pre-decoded basic-block path. Runs whole blocks (ending branch
+        // included) with local timing/deadline accounting, dropping to the
+        // baseline instruction below only for instructions it can't represent
+        // or a runtime non-RAM data address.
+        if (thumb and allow_cache and !self.dma.takeover_valid and (self.block_cache == null or self.block_cache.?.smc_bypass == 0)) {
+            switch (self.runCachedStraight(cpu, view, batch, &cyc, &dl, thumb)) {
+                .deadline => {
+                    cycles.* = cyc;
+                    return true;
+                },
+                .stop => {
+                    cycles.* = cyc;
+                    return false;
+                },
+                .fallback => {
+                    allow_cache = false;
+                    continue;
+                },
+            }
+        }
+        allow_cache = true;
         view.beginInstruction();
+        var smc_before: u8 = 0;
+        if (self.block_cache) |cache| {
+            cache.smc_fresh = false;
+            smc_before = cache.smc_bypass;
+        }
         const elapsed = self.executeCpu(cpu, view, thumb) catch |err| {
             cycles.* = cyc;
             batch.sync(self);
@@ -662,39 +1093,45 @@ fn runStraight(self: *Self, cpu: anytype, cycles: *u64, batch: *Timing.Batch, de
         };
         cyc +%= elapsed;
         const next = cpu.r[15];
+        // Consume the two-instruction old-prefetch window after a store that
+        // hit cached code; a refill/branch invalidates the pipe and ends it.
+        if (smc_before != 0) {
+            if (self.block_cache) |cache| {
+                if (!self.fetch_pipe.valid) cache.smc_bypass = 0 else cache.smc_bypass -= 1;
+            }
+        }
         const simple = !view.branch and next == pc +% pc_step and !view.swi_return and
             (cpu.cpsr & 0x20) == thumb_bit and !batch.barrier and view.synced == 0 and
             self.timing.timing_debt == 0 and self.irq_gather == 0;
         if (simple) {
             const span = @as(u16, batch.pending) + elapsed;
-            if (span < deadline) {
+            if (span < dl) {
                 batch.pending = @intCast(span);
                 continue;
             }
             cycles.* = cyc;
             // Deadline reached by a plain sequential instruction.
-            self.advance(deadline);
-            if (span > deadline) self.tick(span - deadline);
+            self.advance(dl);
+            if (span > dl) self.tick(span - dl);
             batch.pending = 0;
             return true;
         }
-        // A control-flow change, IO barrier, timing debt or IRQ gather ends the
-        // block. Branches/calls/returns with no MMIO/IRQ/debt side effect stay
-        // in the block loop, accumulating real cycles locally; the next pass
-        // re-checks the target region and idle-loop guards. This is the coarse
-        // block executor: events settle only at the deadline or when an
-        // instruction actually touches bus/IRQ state.
+        // A control-flow change, I/O barrier, timing debt or IRQ gather ends the
+        // block. Branches/calls/returns with no MMIO/IRQ/debt side effect stay in
+        // the loop, accumulating cycles locally; the next pass re-checks the
+        // target region and idle-loop guards. Coarse block executor: events
+        // settle only at the deadline or when an instruction touches bus/IRQ.
         self.idle.afterFast(pc, next);
         const irq_committed = self.irq_gather != 0;
         self.commitIrqGather();
         const due = elapsed - view.synced;
         const span = @as(u16, batch.pending) + due;
         if (batch.barrier or (irq_committed and self.irqPending()) or self.timing.timing_debt != 0 or
-            (cpu.cpsr & 0x20) != thumb_bit or span >= deadline)
+            (cpu.cpsr & 0x20) != thumb_bit or span >= dl)
         {
-            if (!batch.barrier and span >= deadline) {
-                self.advance(deadline);
-                if (span > deadline) self.tick(span - deadline);
+            if (!batch.barrier and span >= dl) {
+                self.advance(dl);
+                if (span > dl) self.tick(span - dl);
             } else if (span <= 255) {
                 if (span != 0) self.tick(@intCast(span));
             } else {
@@ -983,8 +1420,14 @@ fn writeByte(self: *Self, addr: u32, v: u8) void {
     }
     if (addr >= 0x04fff700 and addr <= 0x04fff7ff) return;
     switch (addr >> 24) {
-        2 => self.ewram[addr & 0x3ffff] = v,
-        3 => self.iwram[addr & 0x7fff] = v,
+        2 => {
+            self.noteCodeWrite(addr, 1);
+            self.ewram[addr & 0x3ffff] = v;
+        },
+        3 => {
+            self.noteCodeWrite(addr, 1);
+            self.iwram[addr & 0x7fff] = v;
+        },
         4 => if (addr < 0x04000400) {
             const i = addr & 0x3ff;
             const old = self.io[i];

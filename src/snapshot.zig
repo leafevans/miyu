@@ -68,9 +68,9 @@ pub fn encode(allocator: std.mem.Allocator, core: *const Core) ![]u8 {
     return out.toOwnedSlice(allocator);
 }
 
-/// Restores a snapshot from `encode` (same version/model/ROM/firmware).
-/// Decodes into a scratch machine first; `core` is untouched on failure.
-/// Errors: `InvalidState`, `UnsupportedStateVersion`, `StateModelMismatch`,
+/// Restores a snapshot from `encode` (same version/model/ROM/firmware). Decodes
+/// into a scratch machine first, so `core` is untouched on failure. Errors:
+/// `InvalidState`, `UnsupportedStateVersion`, `StateModelMismatch`,
 /// `StateImageMismatch`, `OutOfMemory`.
 pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void {
     if (data.len < header + 32 or !std.mem.eql(u8, data[0..4], "MIYU")) return error.InvalidState;
@@ -85,10 +85,10 @@ pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void
     // pointers alive.
     @memcpy(std.mem.asBytes(next), std.mem.asBytes(core));
     var reader: Reader = .{ .rest = data[header..end] };
-    // Single switch only. Debug builds materialize a full Core copy per switch
-    // or per `core.gb`/`next.gba` access; validations thus grab the small
-    // original metadata before `fields`, + don't touch `core` again until the
-    // final byte copy. Keeps Lua loadStateBuffer within a 1 MiB stack.
+    // Single switch only. Debug builds copy the whole Core on each switch or
+    // `core.gb`/`next.gba` access, so validations grab the small original
+    // metadata into `fields` first, then avoid `core` until the final byte copy.
+    // Keeps Lua's loadStateBuffer under 1 MiB of stack.
     switch (next.*) {
         .gb => |*m| {
             const expected_model: u8 = m.bus.model.snapshotTag();
@@ -162,6 +162,7 @@ pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void
             if (reader.rest.len != 0) return error.InvalidState;
             b.video_cache = .{};
             b.fetch_pipe = .{};
+            if (b.block_cache) |cache| @memset(std.mem.asBytes(cache), 0);
             b.affine.latched_line = if (b.io[registers.vcount] < registers.visible_lines) b.io[registers.vcount] else 0xff;
         },
     }
@@ -328,9 +329,9 @@ fn fields(io: anytype, ptr: anytype) !void {
                 return;
             }
             if (T == GbaDma.Channel) {
-                // `intern`, `glitch` and the shared ROM address latch are
-                // transient tracking rebuilt from `src`/`dst` on restore; the
-                // snapshot wire keeps the original channel layout unchanged.
+                // `intern`, `glitch` and the shared ROM address latch are transient
+                // state, rebuilt from `src`/`dst` on restore; the snapshot wire format
+                // leaves the channel layout unchanged.
                 inline for (s.field_names) |name| {
                     if (comptime (std.mem.eql(u8, name, "intern") or std.mem.eql(u8, name, "glitch") or
                         std.mem.eql(u8, name, "rom_addr") or std.mem.eql(u8, name, "rom_used"))) continue;
@@ -385,7 +386,7 @@ fn fields(io: anytype, ptr: anytype) !void {
                 // pipeline cache, or the debug-console fields (enable/string/sink/context).
                 // Idle wake state is appended below; its probe/failure caches and counters stay
                 // host-local, as does gbp_detection (config, not guest state).
-                if (s.field_names.len != gba_fields.len + 16) @compileError("Review GBA snapshot fields");
+                if (s.field_names.len != gba_fields.len + 17) @compileError("Review GBA snapshot fields");
                 inline for (gba_fields) |name| try fields(io, &@field(ptr.*, name));
                 var wake: GbaIdle.Wake = if (writing) ptr.idle.wakeState() else .{};
                 try fields(io, &wake);

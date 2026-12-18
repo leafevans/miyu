@@ -46,11 +46,11 @@ inline fn ror(x: u32, n: u5) u32 {
     return (x >> n) | (x << (0 -% n));
 }
 
-inline fn flag(s: *Cpu, mask: u32, on: bool) void {
+pub inline fn flag(s: *Cpu, mask: u32, on: bool) void {
     s.cpsr = if (on) s.cpsr | mask else s.cpsr & ~mask;
 }
 
-inline fn nz(s: *Cpu, x: u32) u32 {
+pub inline fn nz(s: *Cpu, x: u32) u32 {
     s.cpsr = (s.cpsr & ~(N | Z)) | (x & N) | (if (x == 0) Z else 0);
     return x;
 }
@@ -84,12 +84,12 @@ const cond_masks = blk: {
     break :blk masks;
 };
 
-inline fn cond(s: *const Cpu, k: u4) bool {
+pub inline fn cond(s: *const Cpu, k: u4) bool {
     return (cond_masks[k] >> @truncate(s.cpsr >> 28)) & 1 != 0;
 }
 
 // Addition with complemented operands also implements subtraction without borrow.
-inline fn add(s: *Cpu, a: u32, b: u32, carry: bool, set: bool) u32 {
+pub inline fn add(s: *Cpu, a: u32, b: u32, carry: bool, set: bool) u32 {
     const sum = @as(u64, a) + b + @as(u64, @intFromBool(carry));
     const x: u32 = @truncate(sum);
     if (set) {
@@ -101,7 +101,7 @@ inline fn add(s: *Cpu, a: u32, b: u32, carry: bool, set: bool) u32 {
     return x;
 }
 
-inline fn shift(s: *Cpu, x: u32, kind: u2, amount: u32, reg: bool, set: bool) u32 {
+pub inline fn shift(s: *Cpu, x: u32, kind: u2, amount: u32, reg: bool, set: bool) u32 {
     if (amount == 0) {
         if (reg or kind == 0) return x;
         if (kind == 3) {
@@ -207,13 +207,13 @@ inline fn bx(s: *Cpu, target: u32) u8 {
     return 3;
 }
 
-inline fn word(bus: anytype, a: u32) u32 {
+pub inline fn word(bus: anytype, a: u32) u32 {
     // The bus aligns normal memory but loads need the original byte lane.
     return ror(bus.read32(a), @truncate(a << 3));
 }
 
 // Transfer codes follow Thumb register-offset encodings.
-inline fn transfer(s: *Cpu, bus: anytype, kind: u3, d: u32, a: u32) u8 {
+pub inline fn transfer(s: *Cpu, bus: anytype, kind: u3, d: u32, a: u32) u8 {
     const x = if (d == 15) s.r[15] +% 8 else s.r[d];
     switch (kind) {
         0 => bus.write32(a, x),
@@ -754,6 +754,61 @@ inline fn thumb(s: *Cpu, bus: anytype, o: u32, pc: u32) !u8 {
 }
 
 const transfer_codes = [_]u3{ 0, 4, 2, 6, 1, 5 };
+
+/// Pre-decoded Thumb operation helpers used by `Gba.runCachedStraight`. They
+/// mirror the corresponding `thumb()` cases exactly without opcode decoding.
+pub inline fn thumbShiftImmOp(s: *Cpu, d: u32, n: u32, kind: u2, off: u32) void {
+    s.r[d] = s.nz(s.shift(s.r[n], kind, off, false, true));
+}
+
+pub inline fn thumbAddSubOp(s: *Cpu, d: u32, n: u32, m: u32, imm_form: bool, sub: bool) void {
+    const y = s.r[n];
+    const b = if (imm_form) m else s.r[m];
+    s.r[d] = s.add(y, if (sub) ~b else b, sub, true);
+}
+
+pub inline fn thumbAluLowOp(s: *Cpu, d: u32, n: u32, k: u4) u8 {
+    const x = s.r[d];
+    const y = s.r[n];
+    const c = s.cpsr & C != 0;
+    const result = switch (k) {
+        0, 8 => x & y,
+        1 => x ^ y,
+        2...4, 7 => s.shift(x, if (k == 7) 3 else @truncate(k - 2), y & 255, true, true),
+        5 => s.add(x, y, c, true),
+        6 => s.add(x, ~y, c, true),
+        9 => s.add(0, ~y, true, true),
+        10 => s.add(x, ~y, true, true),
+        11 => s.add(x, y, false, true),
+        12 => x | y,
+        13 => x *% y,
+        14 => x & ~y,
+        15 => ~y,
+    };
+    _ = s.nz(result);
+    if (k != 8 and k != 10 and k != 11) s.r[d] = result;
+    if (k == 13) {
+        const carry = if (mulFull(x, true)) multiplyCarrySimple(x) else multiplyCarryLo(y, x, 0);
+        s.flag(C, carry);
+        return mulCycles(x, true, false, false);
+    }
+    if (k == 7 or (k >= 2 and k <= 4)) return 2;
+    return 1;
+}
+
+/// High-register ADD/CMP/MOV with a non-PC destination (PC writes stay on the
+/// baseline decoder so the branch-refill path is unchanged).
+pub inline fn thumbHiOp(s: *Cpu, dest: u32, src: u32, kind: u32, pc_arg: u32) void {
+    const a = s.r[dest];
+    const b = if (src == 15) pc_arg else s.r[src];
+    switch (kind) {
+        0 => s.r[dest] = a +% b,
+        1 => _ = s.add(a, ~b, true, true),
+        2 => s.r[dest] = b,
+        else => unreachable,
+    }
+}
+
 const transfer_sizes = [_]u32{ 4, 4, 1, 1, 2, 2 };
 
 /// Executes one instruction in the current instruction set, returning its cost

@@ -36,9 +36,9 @@ pub const Info = struct {
 
 /// GB domains in table order exposed through `emu.memory`.
 pub const gb_domains = [_]Domain{ .mem, .cart0, .vram, .sram, .wram, .oam, .io, .hram };
-/// GBA domains in table order; save domains are filtered by `info`. `sram` is
-/// the domain name for both SRAM and Flash saves (short name "Flash" for the
-/// latter); `flash` is kept as a Miyu alias for Flash carts.
+/// GBA domains in table order; save domains are filtered by `info`. `sram`
+/// names both SRAM and Flash saves (the latter's short name: "Flash"); `flash`
+/// stays as a Miyu alias for Flash carts.
 pub const gba_domains = [_]Domain{ .mem, .bios, .wram, .iwram, .io, .palette, .vram, .oam, .cart0, .cart1, .cart2, .sram, .flash, .eeprom };
 
 /// Returns the null-terminated Lua field name for `id`.
@@ -198,8 +198,14 @@ pub fn write8(core: *Core, id: Domain, offset: u32, value: u8) void {
             else => {},
         },
         .gba => |*m| switch (id) {
-            .wram => m.bus.ewram[offset % 0x40000] = value,
-            .iwram => m.bus.iwram[offset % 0x8000] = value,
+            .wram => {
+                m.bus.noteCodeWrite(0x02000000 + (offset % 0x40000), 1);
+                m.bus.ewram[offset % 0x40000] = value;
+            },
+            .iwram => {
+                m.bus.noteCodeWrite(0x03000000 + (offset % 0x8000), 1);
+                m.bus.iwram[offset % 0x8000] = value;
+            },
             .sram, .flash, .eeprom => {
                 const bytes = m.bus.save.data[0..@intCast(inf.size)];
                 const bank: u32 = if (id != .eeprom and m.bus.save.kind == .flash128) @intCast(m.bus.save.bank) else 0;

@@ -166,6 +166,11 @@ inline fn idle(timing: *Timing, cycles: u16) void {
     timing.prefetch_credit = @intCast(@min(limit, timing.prefetch_credit + cycles));
 }
 
+/// Public wrapper for the cached block executor's prefetch-idle accounting.
+pub inline fn prefetchIdle(timing: *Timing, cycles: u16) void {
+    timing.idle(cycles);
+}
+
 /// A live slice of one backing store that serves instruction fetches without
 /// the byte bus. Any IO, save or cartridge access must call `sync` first.
 pub const Batch = struct {
@@ -629,6 +634,7 @@ pub fn View(comptime Bus: type) type {
                     if (timing.prefetch_enabled) timing.idle(1) else timing.interruptFetch();
                 }
                 const a = addr & ~@as(u32, @sizeOf(T) - 1);
+                if (@hasDecl(@TypeOf(self.bus.*), "noteCodeWrite")) self.bus.noteCodeWrite(a, @sizeOf(T));
                 const data: *[@sizeOf(T)]u8 = if (region == 2)
                     self.bus.ewram[a & 0x3ffff ..][0..@sizeOf(T)]
                 else
