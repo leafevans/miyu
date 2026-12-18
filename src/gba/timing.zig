@@ -65,10 +65,10 @@ pub fn flush(timing: *Timing) void {
 }
 
 /// Restarts the fetch pipeline at `pc` and returns the cycles for its first
-/// two fetches beyond the two single-cycle slots the core already counts.
-/// `width` is 2 for Thumb or 4 for ARM; later fetches run two slots ahead.
-/// `reuse_ok` allows a target already covered by the prefetched stream to
-/// continue sequentially; a branch to the very next instruction does not.
+/// two fetches, beyond the two single-cycle slots the core already counts.
+/// `width` is 2 (Thumb) or 4 (ARM); later fetches run two slots ahead.
+/// `reuse_ok` lets a target already covered by the prefetched stream continue
+/// sequentially; a branch to the very next instruction does not.
 pub fn refill(timing: *Timing, pc: u32, width: u32, reuse_ok: bool) u8 {
     // A branch target still living in the prefetched stream (between the current
     // fetch head and the next address the prefetcher would read) is served along
@@ -92,9 +92,9 @@ pub fn refill(timing: *Timing, pc: u32, width: u32, reuse_ok: bool) u8 {
         }
     }
     if (reuse) {
-        // The target and its successor are already buffered; consume them
-        // from the remaining prefetch credit. A Thumb target exactly at the
-        // buffer head leaves the rest for following instructions.
+        // Target and successor are already buffered; consume them from the
+        // remaining prefetch credit. A Thumb target exactly at the buffer
+        // head leaves the rest for following instructions.
         if (!keep_credit) timing.prefetch_credit = 0;
         timing.next_fetch = pc;
         const first = timing.fetch(pc, width);
@@ -362,8 +362,7 @@ pub fn View(comptime Bus: type) type {
 
         /// Latches the instruction at `addr` and the next two fetches before
         /// the decoder touches data. Only writable user memory (EWRAM, IWRAM,
-        /// palette, VRAM, OAM) needs the shadow copy — ROM can't change, and
-        /// BIOS/IO keep their open-bus path.
+        /// palette, VRAM, OAM) is shadowed — ROM can't change, BIOS/IO stay open-bus.
         inline fn beginPipe(self: *Self, addr: u32, width: u32) void {
             const pipe = &self.bus.fetch_pipe;
             self.has_fetched = false;
@@ -471,9 +470,8 @@ pub fn View(comptime Bus: type) type {
             return self.bus.firmware != null;
         }
 
-        /// Performs an HLE software interrupt and charges for it: BIOS
-        /// service-byte read, the `bios.service` body, and the return-address
-        /// refill. `regs` is r0-r3 in/out. Returns the capped cycle count.
+        /// Runs an HLE SWI and charges for it: service-byte read, `bios.service`
+        /// body, return-address refill. `regs` is r0-r3 in/out; returns capped cycles.
         pub fn swi(self: *Self, id: u8, regs: *[4]u32) !u8 {
             self.noteIdleWrite();
             if (self.batch) |batch| batch.sync(self.bus);
@@ -586,13 +584,69 @@ pub fn View(comptime Bus: type) type {
             return false;
         }
 
+        /// Billing-included RAM fast paths: avoid the generic access switch and
+        /// second region check for the dominant EWRAM/IWRAM data traffic.
+        inline fn fastRamRead(self: *Self, comptime T: type, addr: u32) ?T {
+            if (comptime @hasField(@TypeOf(self.bus.*), "iwram")) {
+                const region = addr >> 24;
+                if (region != 2 and region != 3) return null;
+                const timing = &self.bus.timing;
+                self.data_count += 1;
+                self.next_data = addr +% @sizeOf(T);
+                if (region == 2) {
+                    const wait = timing.ewram_wait;
+                    const cycles: u8 = if (@sizeOf(T) == 4) 2 * wait + 2 else wait + 1;
+                    self.extra += cycles - 1;
+                    if (timing.prefetch_enabled) timing.idle(cycles) else timing.interruptFetch();
+                } else {
+                    if (timing.prefetch_enabled) timing.idle(1) else timing.interruptFetch();
+                }
+                const a = addr & ~@as(u32, @sizeOf(T) - 1);
+                const data: *const [@sizeOf(T)]u8 = if (region == 2)
+                    self.bus.ewram[a & 0x3ffff ..][0..@sizeOf(T)]
+                else
+                    self.bus.iwram[a & 0x7fff ..][0..@sizeOf(T)];
+                return std.mem.readInt(T, data, .little);
+            }
+            return null;
+        }
+
+        inline fn fastRamWrite(self: *Self, comptime T: type, addr: u32, value: T) bool {
+            if (comptime @hasField(@TypeOf(self.bus.*), "iwram")) {
+                const region = addr >> 24;
+                if (region != 2 and region != 3) return false;
+                const timing = &self.bus.timing;
+                self.data_count += 1;
+                self.next_data = addr +% @sizeOf(T);
+                if (region == 2) {
+                    const wait = timing.ewram_wait;
+                    const cycles: u8 = if (@sizeOf(T) == 4) 2 * wait + 2 else wait + 1;
+                    self.extra += cycles - 1;
+                    if (timing.prefetch_enabled) timing.idle(cycles) else timing.interruptFetch();
+                } else {
+                    if (timing.prefetch_enabled) timing.idle(1) else timing.interruptFetch();
+                }
+                const a = addr & ~@as(u32, @sizeOf(T) - 1);
+                const data: *[@sizeOf(T)]u8 = if (region == 2)
+                    self.bus.ewram[a & 0x3ffff ..][0..@sizeOf(T)]
+                else
+                    self.bus.iwram[a & 0x7fff ..][0..@sizeOf(T)];
+                std.mem.writeInt(T, data, value, .little);
+                return true;
+            }
+            return false;
+        }
+
         /// Read one byte through the timed bus and charge the access. A BIOS
         /// read below 0x4000 returns the protected fetch value, not firmware.
         pub fn read8(self: *Self, addr: u32) u8 {
             self.noteIdleRead(addr);
+            if (self.fastRamRead(u8, addr)) |v| {
+                hook.note(self.bus, addr, 1, false, v);
+                return v;
+            }
             self.access(addr, 1, true);
             const value: u8 = blk: {
-                if (self.ramLoad(u8, addr)) |v| break :blk v;
                 if (addr < 0x02000000 or addr >= 0x10000000) {
                     if (self.protectedRead(u8, addr)) |v| break :blk v;
                 }
@@ -606,11 +660,11 @@ pub fn View(comptime Bus: type) type {
         /// Writes one byte through the timed bus and charges the access.
         pub fn write8(self: *Self, addr: u32, value: u8) void {
             self.noteIdleWrite();
-            self.access(addr, 1, false);
-            if (self.ramStore(u8, addr, value)) {
+            if (self.fastRamWrite(u8, addr, value)) {
                 hook.note(self.bus, addr, 1, true, value);
                 return;
             }
+            self.access(addr, 1, false);
             self.bus.dma.cpu_write = true;
             self.beginBiosWrite();
             self.bus.write8(addr, value);
@@ -622,9 +676,12 @@ pub fn View(comptime Bus: type) type {
         /// Reads one halfword through the timed bus and charges the access.
         pub inline fn read16(self: *Self, addr: u32) u16 {
             self.noteIdleRead(addr);
+            if (self.fastRamRead(u16, addr)) |v| {
+                hook.note(self.bus, addr, 2, false, v);
+                return v;
+            }
             self.access(addr, 2, true);
             const value: u16 = blk: {
-                if (self.ramLoad(u16, addr)) |v| break :blk v;
                 if (addr < 0x02000000 or addr >= 0x10000000) {
                     if (self.protectedRead(u16, addr)) |v| break :blk v;
                 }
@@ -638,11 +695,11 @@ pub fn View(comptime Bus: type) type {
         /// Writes one halfword through the timed bus and charges the access.
         pub inline fn write16(self: *Self, addr: u32, value: u16) void {
             self.noteIdleWrite();
-            self.access(addr, 2, false);
-            if (self.ramStore(u16, addr, value)) {
+            if (self.fastRamWrite(u16, addr, value)) {
                 hook.note(self.bus, addr, 2, true, value);
                 return;
             }
+            self.access(addr, 2, false);
             self.bus.dma.cpu_write = true;
             self.beginBiosWrite();
             self.bus.write16(addr, value);
@@ -654,9 +711,12 @@ pub fn View(comptime Bus: type) type {
         /// Reads one word through the timed bus and charges the access.
         pub inline fn read32(self: *Self, addr: u32) u32 {
             self.noteIdleRead(addr);
+            if (self.fastRamRead(u32, addr)) |v| {
+                hook.note(self.bus, addr, 4, false, v);
+                return v;
+            }
             self.access(addr, 4, true);
             const value: u32 = blk: {
-                if (self.ramLoad(u32, addr)) |v| break :blk v;
                 if (addr < 0x02000000 or addr >= 0x10000000) {
                     if (self.protectedRead(u32, addr)) |v| break :blk v;
                 }
@@ -673,11 +733,11 @@ pub fn View(comptime Bus: type) type {
         /// Write one word through the timed bus and charge the access.
         pub inline fn write32(self: *Self, addr: u32, value: u32) void {
             self.noteIdleWrite();
-            self.access(addr, 4, false);
-            if (self.ramStore(u32, addr, value)) {
+            if (self.fastRamWrite(u32, addr, value)) {
                 hook.note(self.bus, addr, 4, true, value);
                 return;
             }
+            self.access(addr, 4, false);
             self.bus.dma.cpu_write = true;
             self.beginBiosWrite();
             self.bus.write32(addr, value);
@@ -687,9 +747,8 @@ pub fn View(comptime Bus: type) type {
         }
 
         /// Tag CPU stores with the writing instruction's region. BIOS-only regs
-        /// (POSTFLG/HALTCNT) use this instead of the post-store fetch, so an
-        /// instruction at ROM's end can't borrow the BIOS region from a
-        /// following SWI/vector.
+        /// (POSTFLG/HALTCNT) use this, not the post-store fetch, so an instruction
+        /// at ROM's end can't borrow BIOS region from a following SWI/vector.
         inline fn beginBiosWrite(self: *Self) void {
             if (comptime @hasField(@TypeOf(self.bus.*), "cpu_bios_write")) {
                 const width: u32 = if (self.thumb) 2 else 4;

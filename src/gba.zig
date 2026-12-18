@@ -535,6 +535,13 @@ pub fn runUntil(self: *Self, cpu: anytype, cycles: *u64, budget: u64) !void {
 fn runInstructions(self: *Self, cpu: anytype, cycles: *u64, batch: *Timing.Batch, deadline: u8, single: bool, comptime thumb: bool) !void {
     batch.barrier = false;
     var view: Timing.View(Self) = .{ .bus = self, .batch = batch };
+    if (comptime !thumb) {
+        if (!single and self.idle.probe_active == false and self.idle.extra_count == 0 and
+            self.idle.override_addr == Idle.none and self.timing.timing_debt == 0 and self.irq_gather == 0)
+        {
+            if (try self.runArmStraight(cpu, cycles, batch, deadline, &view)) return;
+        }
+    }
     while (true) {
         // Logical cycle at this instruction boundary; Idle measures the natural
         // poll period/phase from these stamps to wake VCOUNT parks in phase.
@@ -575,8 +582,73 @@ fn runInstructions(self: *Self, cpu: anytype, cycles: *u64, batch: *Timing.Batch
     }
 }
 
-/// Executes one instruction or wait step and returns the CPU cycles consumed.
-/// Costs above 255 are capped and carried as timing debt.
+/// Straight-line ARM segment: keeps cycle/span accumulation in locals, skips
+/// idle gates while the loop detector is quiescent, and falls back to the
+/// regular loop on any branch, ISA/PC change, MMIO barrier or event.
+/// Returns true when the caller must return from `runInstructions`.
+fn runArmStraight(self: *Self, cpu: anytype, cycles: *u64, batch: *Timing.Batch, deadline: u8, view: *Timing.View(Self)) !bool {
+    var cyc = cycles.*;
+    while (true) {
+        const pc = cpu.r[15];
+        if (pc >> 24 != 3 or pc == self.idle.loop_addr) {
+            cycles.* = cyc;
+            return false;
+        }
+        view.beginInstruction();
+        const elapsed = self.executeCpu(cpu, view, false) catch |err| {
+            cycles.* = cyc;
+            batch.sync(self);
+            return err;
+        };
+        cyc +%= elapsed;
+        const next = cpu.r[15];
+        const simple = !view.branch and next == pc +% 4 and next >> 24 == 3 and !view.swi_return and
+            (cpu.cpsr & 0x20) == 0 and !batch.barrier and view.synced == 0 and
+            self.timing.timing_debt == 0 and self.irq_gather == 0;
+        if (simple) {
+            const span = @as(u16, batch.pending) + elapsed;
+            if (span < deadline) {
+                batch.pending = @intCast(span);
+                continue;
+            }
+            cycles.* = cyc;
+            // Deadline reached by a plain sequential instruction.
+            self.advance(deadline);
+            if (span > deadline) self.tick(@intCast(span - deadline));
+            batch.pending = 0;
+            return true;
+        }
+        // A control-flow change, IO barrier, timing debt or IRQ gather ends the
+        // straight-line segment; mirror the regular loop's tail exactly.
+        self.idle.afterFast(pc, next);
+        const irq_committed = self.irq_gather != 0;
+        self.commitIrqGather();
+        const due = elapsed - view.synced;
+        const span = @as(u16, batch.pending) + due;
+        if (batch.barrier or (irq_committed and self.irqPending()) or self.timing.timing_debt != 0 or
+            (cpu.cpsr & 0x20) != 0 or span >= deadline)
+        {
+            if (!batch.barrier and span >= deadline) {
+                self.advance(deadline);
+                if (span > deadline) self.tick(@intCast(span - deadline));
+            } else if (span <= 255) {
+                if (span != 0) self.tick(@intCast(span));
+            } else {
+                batch.sync(self);
+                self.tick(due);
+            }
+            batch.pending = 0;
+            cycles.* = cyc;
+            return true;
+        }
+        batch.pending = @intCast(span);
+        cycles.* = cyc;
+        return false;
+    }
+}
+
+/// Executes one instruction or wait step; returns the CPU cycles consumed.
+/// Costs above 255 are capped, the excess carried as timing debt.
 pub fn step(self: *Self, cpu: anytype) !u8 {
     if (try self.servicePending(cpu)) |elapsed| {
         self.tick(elapsed);
@@ -636,12 +708,11 @@ pub fn servicePending(self: *Self, cpu: anytype) !?u8 {
         self.stopped = false;
     }
     if (self.dma.ready != 0) {
-        // A DMA master stalls the CPU, including code running from IWRAM, until
-        // its final beat and completion tail finish; startup delay, beats and
-        // the tail are charged as wait cycles. The only exception is Thumb code
-        // with prefetch credit: an instruction already buffered in the prefetch
-        // queue may finish while DMA owns the cartridge bus. Without credit the
-        // CPU waits for the transfer.
+        // A DMA master stalls the CPU — including IWRAM code — until its final
+        // beat and completion tail finish; startup delay, beats and tail are
+        // charged as wait cycles. The only exception: Thumb code with prefetch
+        // credit, where an already-buffered instruction may finish while DMA
+        // owns the cartridge bus. Without credit the CPU waits.
         const region = cpu.r[15] >> 24;
         const thumb_prefetch = cpu.cpsr & 0x20 != 0 and self.timing.prefetch_enabled and
             self.timing.prefetch_credit != 0 and self.timing.seq_wait[0] == 2 and region >= 8 and region <= 13;
@@ -653,9 +724,9 @@ pub fn servicePending(self: *Self, cpu: anytype) !?u8 {
         }
         self.dma.overlap = false;
         const cycles = self.dma.step(self);
-        // DMA completion is an external memory update. Idle-parked polling loops (not
-        // guest HALT) must re-run to observe the new flag bytes, even with no interrupt
-        // enabled.
+        // DMA completion is an external memory update. Idle-parked polling loops
+        // (not guest HALT) must re-run to observe the new flag bytes, even with no
+        // interrupt enabled.
         if (self.dma.ready == 0 and self.idle.waiting) {
             self.halted = false;
             self.idle.wake();
@@ -692,9 +763,9 @@ pub fn servicePending(self: *Self, cpu: anytype) !?u8 {
     // HALT keep the full propagation delay.
     if (self.irq_delay != 0 and self.halted) {
         // The BIOS does IntrWait bookkeeping after the handler; HLE resumes
-        // directly, so keep the wake aligned with the hardware path. A plain
-        // Halt woken by SIO only pays IRQ propagation plus the pipeline tail;
-        // the serial start/stop clocks already include the rest.
+        // directly, so keep the wake aligned with the hardware path. A Halt
+        // woken by SIO only pays IRQ propagation + the pipeline tail; the
+        // serial start/stop clocks already cover the rest.
         return self.irq_delay + (if (self.wait_mask != null) hle_intr_wait_wake else 0) +
             (if (self.wait_mask == null and flags & 0x80 != 0) hle_halt_sio_wake else 0);
     }
@@ -737,9 +808,9 @@ inline fn irqPending(self: *const Self) bool {
 const shifts = [_]u5{ 0, 6, 8, 10 };
 /// IntrWait return-path clocks that the HLE wake has to account for.
 const hle_intr_wait_wake: u8 = 43;
-/// Extra SIO IRQ clocks beyond propagation when a plain Halt wakes: the SIO
-/// line only overlaps the pipeline tail, so the BIOS frame is mostly paid by
-/// the serial transfer's own start/stop overhead.
+/// Extra SIO IRQ clocks beyond propagation when a Halt wakes: the SIO line
+/// only overlaps the pipeline tail, so the BIOS frame is mostly paid by the
+/// serial transfer's own start/stop overhead.
 const hle_halt_sio_wake: u8 = 3;
 
 inline fn nextEvent(self: *const Self, limit: u8) u8 {
@@ -769,13 +840,12 @@ inline fn nextEvent(self: *const Self, limit: u8) u8 {
     return @intCast(left);
 }
 
-/// Reads the little-endian word at `addr` (unaligned selects the aligned word).
-/// Without firmware, the low BIOS exception vectors are synthesized so the ARM
-/// decoder can run them.
+/// Reads the little-endian word at `addr` (unaligned → aligned word). Without
+/// firmware, the low BIOS exception vectors are synthesized so the ARM decoder
+/// can run them.
 pub inline fn read32(self: *Self, addr: u32) u32 {
     if (self.linear(u32, addr)) |value| return value;
-    // Synthetic IRQ vector for firmware-less runs; the normal ARM decoder runs
-    // it, keeping stack and return semantics accurate.
+    // Synthetic IRQ vector (firmware-less); stack + return semantics stay accurate.
     if (self.firmware == null and addr >= 0x18 and addr < 0x34) {
         const vector = [_]u32{
             0xe92d500f, // push {r0-r3,r12,lr}
@@ -948,8 +1018,8 @@ fn writeByte(self: *Self, addr: u32, v: u8) void {
                 else => self.io[i] = v,
             }
             // Any IE/IF/IME write restarts propagation for a request not yet
-            // latched into the CPU pipeline; in-flight requests keep their
-            // deadline so later acknowledgements or mask clears do not cancel.
+            // latched into the pipeline; in-flight requests keep their deadline,
+            // so later acks or mask clears don't cancel them.
             if (((i >= registers.ie and i <= registers.iflag + 1) or i == registers.ime) and !self.irq_inflight) self.irq_delay = 7;
         },
         5 => self.video_cache.paletteWrite(&self.palette, addr & 0x3ff, v),
