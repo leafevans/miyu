@@ -269,10 +269,42 @@ pub fn View(comptime Bus: type) type {
             if (comptime @hasField(@TypeOf(self.bus.*), "idle")) self.bus.idle.noteWrite();
         }
 
+        /// Sequential ARM fetch from IWRAM via the cached two-slot pipe.
+        /// Mirrors the hot path of `beginFetch`/`beginPipe`/timing.fetch:
+        /// one direct RAM load, no region/pipeable checks, no timing lookup.
+        inline fn fastIwramArm(self: *Self, addr: u32) ?u32 {
+            if (addr >> 24 != 3) return null;
+            const bus = self.bus;
+            const pipe = &bus.fetch_pipe;
+            if (!pipe.valid or pipe.addr != addr or pipe.width != 4) return null;
+            if (bus.dma.takeover_valid) return null;
+            const timing = &bus.timing;
+            if (!timing.pipeline_active or timing.prefetch_credit != 0) return null;
+            const ahead = addr +% 8;
+            if (timing.next_fetch == null or timing.next_fetch.? != ahead) return null;
+            const raw_addr = (ahead & ~@as(u32, 3)) & 0x7fff;
+            const raw = std.mem.readInt(u32, bus.iwram[raw_addr..][0..4], .little);
+            const value = pipe.current;
+            pipe.current = pipe.following;
+            pipe.following = raw;
+            pipe.addr = addr +% 4;
+            self.fallthrough = addr +% 4;
+            bus.cpu_fallthrough = self.fallthrough;
+            self.thumb = false;
+            bus.cpu_thumb = false;
+            timing.next_fetch = ahead +% 4;
+            self.extra = 0;
+            self.branch = isBranch(value, false);
+            return value;
+        }
+
         /// Fetches `T` from `addr` and charges bus cost. A `Batch` mapping
         /// serves most fetches; IO returns the register value (even for
         /// write-only lanes) because DMA needs it.
         pub inline fn fetch(self: *Self, comptime T: type, addr: u32) T {
+            if (T == u32 and comptime @hasField(@TypeOf(self.bus.*), "fetch_pipe")) {
+                if (self.fastIwramArm(addr)) |value| return value;
+            }
             self.beginFetch(addr, @sizeOf(T));
             const value: T = if (self.has_fetched)
                 (if (T == u16) @truncate(self.fetched) else self.fetched)
