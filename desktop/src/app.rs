@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use gpui::prelude::*;
 use gpui::{
     Context, FocusHandle, IntoElement, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent,
-    ParentElement, Render, RenderImage, Styled, Task, Window, div, px, rgb,
+    ParentElement, Render, RenderImage, Styled, Window, div, px, rgb,
 };
 use image::{Frame, ImageBuffer, Rgba};
 
@@ -205,7 +205,6 @@ pub struct AppView {
     scratch_scaled: Vec<u8>,
     scratch_xmap: Vec<u32>,
     pcm_scratch: Vec<i16>,
-    _tick_task: Task<()>,
 }
 
 impl AppView {
@@ -275,18 +274,6 @@ impl AppView {
         let path = dll_path();
         let page = options.page.unwrap_or(Page::Play);
 
-        let tick_task = cx.spawn_in(window, async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(8))
-                    .await;
-                let alive = this.update_in(cx, |this, window, cx| this.on_tick(window, cx));
-                if alive.is_err() {
-                    break;
-                }
-            }
-        });
-
         let mut view = Self {
             focus_handle: focus_handle.clone(),
             settings,
@@ -321,13 +308,27 @@ impl AppView {
             scratch_scaled: Vec::new(),
             scratch_xmap: Vec::new(),
             pcm_scratch: Vec::with_capacity(8192),
-            _tick_task: tick_task,
         };
         if let Some(rom) = options.rom {
             view.open_rom(rom, window, cx);
         }
         focus_handle.focus(window, cx);
         view
+    }
+
+    /// Start emulation from the window's frame loop: every callback runs just
+    /// after a frame has been presented and schedules the next one. Driving the
+    /// game clock from display vsync avoids racing an independent 8 ms timer,
+    /// which can make camera motion look uneven.
+    pub fn start_frame_loop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.on_next_frame(window, |this, window, cx| this.frame_tick(window, cx));
+    }
+
+    fn frame_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.on_tick(window, cx);
+        // Keep one callback in flight; a minimized window simply stops receiving
+        // vsync callbacks and resumes when it becomes presentable again.
+        cx.on_next_frame(window, |this, window, cx| this.frame_tick(window, cx));
     }
 
     pub fn theme(&self) -> Theme {

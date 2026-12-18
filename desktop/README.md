@@ -98,7 +98,7 @@ desktop/
   assets/icons/*.svg           vendored Lucide v1.94.0 icons (ISC) + LICENSE/README (AssetSource)
   assets/fonts/                bundled HarmonyOS Sans SC + Maple Mono NF CN faces, licences and provenance
   src/main.rs                  application entry, window options, native close hook
-  src/app.rs                   AppView state, key handling, ~59.73 Hz tick loop, frame scaling, motion keys, screenshot
+  src/app.rs                   AppView state, key handling, vsync-driven ~59.73 Hz tick loop, frame scaling, motion keys, screenshot
   src/runtime.rs               dynamic miyu.dll loader + safe Session wrapper over C ABI v1
   src/audio.rs                 WinMM waveOut output thread, 48 kHz stereo i16 queue, fast-forward resampler
   src/library.rs               ROM header parsing, scanning, formatting, path keys
@@ -112,7 +112,7 @@ desktop/
   src/views/                   titlebar, sidebar, home, player, library, settings, file browser
 ```
 
-**Runtime loop.** `AppView` owns a `Session` and a `gpui::Task` that wakes every 8 ms on the GPUI foreground executor, steps frames against the 1/59.7275 s clock, drains PCM into the audio queue, converts the latest borrowed BGR555 frame to BGRA and asks GPUI to repaint. The core itself runs on the UI thread (≈0.3–1.7 ms per frame on the tested workloads). The emulator is paused whenever a modal/settings/library page is in front, and resumes where it left off.
+**Runtime loop.** `AppView` owns a `Session` and is driven by GPUI's frame loop: `start_frame_loop` schedules a callback just after every presented frame, `on_tick` steps frames against the 1/59.7275 s clock, drains PCM into the audio queue, converts the latest borrowed BGR555 frame to BGRA, asks GPUI to repaint, and chains the next callback. Driving the clock from display vsync instead of an independent 8 ms background timer keeps camera motion in step with the display and avoids timer/vsync phase jitter; a minimized window simply stops receiving callbacks until it is presentable again. The core itself runs on the UI thread (≈0.3–1.7 ms per frame on the tested workloads). The emulator is paused whenever a modal/settings/library page is in front, and resumes where it left off.
 
 **Fast-forward audio.** During fast-forward the tick sets the audio thread's playback speed to the selected 2×/3×/4×/6×. `render_into` then consumes source frames that many times faster than the 48 kHz output rate with linear interpolation between adjacent stereo frames and a carried fractional phase — the standard resampler model between an emulated audio buffer and a fixed-rate device. Music and effects therefore rise in pitch and tempo with the game instead of piling up in the queue. Normal-speed playback stays bit-exact; `clear()` resets the phase, speeds clamp to 1.0..=8.0, and volume/mute still apply to the resampled output.
 

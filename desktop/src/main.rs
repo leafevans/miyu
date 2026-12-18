@@ -74,6 +74,7 @@ fn main() {
             },
             move |window, cx| {
                 let view = cx.new(|cx| AppView::new(window, cx, options));
+                view.update(cx, |view, cx| view.start_frame_loop(window, cx));
                 let weak = view.downgrade();
                 window.on_window_should_close(cx, move |_window, cx| {
                     let _ = weak.update(cx, |view, _| view.shutdown());
