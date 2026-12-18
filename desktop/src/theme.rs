@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! Design tokens for the Codex-inspired Miyu desktop interface.
 
 use gpui::{BoxShadow, Hsla, px, rgb, rgba};

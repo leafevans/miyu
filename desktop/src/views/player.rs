@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! Game view: pixel-perfect stage, session stats, save states and controls.
 
 use gpui::prelude::*;

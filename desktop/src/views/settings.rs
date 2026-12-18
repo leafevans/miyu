@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! Settings page: appearance, audio, controls, library folders and about.
 
 use gpui::prelude::*;

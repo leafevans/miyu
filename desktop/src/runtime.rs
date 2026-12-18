@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! Safe wrapper around the Miyu C ABI (`include/miyu.h`) for the desktop frontend.
 //!
 //! The shared library (`miyu.dll`) is loaded at runtime with raw Win32 FFI

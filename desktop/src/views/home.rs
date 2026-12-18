@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! Home / empty-state view shown on Play when no game is loaded.
 
 use gpui::prelude::*;

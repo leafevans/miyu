@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MPL-2.0
 """Paired CPU-time benchmark for installed Miyu C ABI libraries.
 
 Loads one or two shared libraries (`miyu.dll` / `libmiyu.so` / `libmiyu.dylib`)

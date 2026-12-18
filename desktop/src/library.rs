@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! ROM discovery and metadata helpers for the Miyu desktop frontend.
 //!
 //! This module is UI-independent: it inspects ROM headers on disk, builds the

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! Miyu desktop frontend library modules.
 
 pub mod app;

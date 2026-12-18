@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! View rendering for the Miyu desktop app.
 
 mod file_browser;

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! In-app file and folder browser state (no native dialog dependency).
 
 use std::fs;

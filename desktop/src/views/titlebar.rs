@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! Custom titlebar with brand, theme toggle and window controls.
 
 use gpui::FontWeight;

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! Library page: scanned ROM folders as a clean card grid.
 
 use gpui::prelude::*;

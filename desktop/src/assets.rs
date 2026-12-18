@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! Embedded SVG icon assets for the Miyu desktop UI.
 
 use std::borrow::Cow;

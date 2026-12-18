@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! Stereo 16-bit audio output for the desktop frontend using WinMM `waveOut`.
 //!
 //! [`AudioOutput`] is a small, non-blocking sink: the UI pushes interleaved stereo

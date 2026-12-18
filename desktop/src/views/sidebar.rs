@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! Left navigation sidebar with Open ROM, nav items, recents and core status.
 
 use gpui::prelude::*;

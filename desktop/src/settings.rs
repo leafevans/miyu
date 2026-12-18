@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! Persistent user settings, key bindings and data-directory helpers.
 //!
 //! Settings live in a single pretty-printed JSON file (`settings.json`) inside

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! SVG icon constants and a small helper for consistent icon sizing.
 
 use gpui::prelude::*;

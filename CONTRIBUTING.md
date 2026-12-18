@@ -16,7 +16,7 @@ zig build test-libretro
 zig build bench -Doptimize=ReleaseFast
 ```
 
-CI runs the syntax, C-format (clang-format 18.1.8) and Ruff (`ruff.toml`, 0.17.7) checks on Ubuntu, plus build, the encoder-free tool scripts, `test-core`, Debug and ReleaseFast `test`, `test-libretro` and `zig build bench` on Ubuntu, Windows and macOS. Optional MP4/WebM checks and fixture-based tools (`suite.py`, `stability.py`, `compatibility.py`, `cinema.py`) need an external encoder or local ROMs and are not in CI; `tools/benchmark.py` is manual paired A/B tooling, separate from the CI benchmark. [tools/README.md](tools/README.md) indexes scripts and flags.
+CI runs the syntax, C-format (clang-format 18.1.8), Ruff (`ruff.toml`, 0.17.7) and Rust (`cargo fmt --check` with the root `rustfmt.toml`) checks on Ubuntu, plus build, the encoder-free tool scripts, `test-core`, Debug and ReleaseFast `test`, `test-libretro` and `zig build bench` on Ubuntu, Windows and macOS. Optional MP4/WebM checks and fixture-based tools (`suite.py`, `stability.py`, `compatibility.py`, `cinema.py`) need an external encoder or local ROMs and are not in CI; `tools/benchmark.py` is manual paired A/B tooling, separate from the CI benchmark. [tools/README.md](tools/README.md) indexes scripts and flags.
 
 ## Architecture and module boundaries
 
@@ -31,7 +31,7 @@ Read [docs/architecture.md](docs/architecture.md) for the directory map, ownersh
 
 ## Desktop frontend (Rust + GPUI)
 
-`desktop/` is a standalone Cargo crate and is not built by `zig build` or included in the CI matrix. Build the core first so `zig-out/bin/miyu.dll` exists, then:
+`desktop/` is a standalone Cargo crate and is not built by `zig build`. CI runs its `cargo fmt --check` step, but does not build or test the GUI. Build the core first so `zig-out/bin/miyu.dll` exists, then:
 
 ```sh
 cd desktop
@@ -40,7 +40,7 @@ cargo check --offline
 cargo test --lib --offline
 ```
 
-The app is currently Windows-only: `runtime.rs` loads `miyu.dll` with Win32 `LoadLibraryW`/`GetProcAddress`, and `audio.rs` uses WinMM `waveOut`. Keep the UI accessible from the keyboard and preserve focus/key handling when changing views. See [desktop/README.md](desktop/README.md) for architecture, data locations and shortcuts.
+Rust formatting follows the root `rustfmt.toml` (edition 2024, 100 columns, 4-space indentation, LF); run `cargo fmt` from `desktop/` and check with `cargo fmt --check`. Every Rust source, the Cargo manifest and the SVG icons carry `SPDX-License-Identifier: MPL-2.0` headers like the Zig/C sources; `.editorconfig` and `.gitattributes` cover `.rs` indentation and LF endings. The app is currently Windows-only: `runtime.rs` loads `miyu.dll` with Win32 `LoadLibraryW`/`GetProcAddress`, and `audio.rs` uses WinMM `waveOut`. Keep the UI accessible from the keyboard and preserve focus/key handling when changing views. See [desktop/README.md](desktop/README.md) for architecture, data locations and shortcuts.
 
 ## C style
 

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! Root application state, input handling and the 60 Hz emulation loop.
 
 use std::path::{Path, PathBuf};

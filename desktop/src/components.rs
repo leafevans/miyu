@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! Small display primitives shared across views.
 
 use gpui::{
