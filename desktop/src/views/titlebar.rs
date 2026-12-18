@@ -21,6 +21,7 @@ impl AppView {
     ) -> impl IntoElement {
         let theme = self.theme();
         let theme_icon = if theme.dark { icons::SUN } else { icons::MOON };
+        let desktop_label = self.lang.t("DESKTOP");
         let brand = div()
             .flex()
             .items_center()
@@ -60,7 +61,7 @@ impl AppView {
                     .text_color(rgb(theme.text_faint))
                     .font_family(FONT_MONO)
                     .text_size(px(8.5))
-                    .child("DESKTOP"),
+                    .child(desktop_label),
             );
 
         let control_button =

@@ -11,6 +11,7 @@ use super::rel_time;
 use crate::app::{AppView, Page};
 use crate::browser::BrowserMode;
 use crate::components::{platform_badge, section_label, status_dot};
+use crate::i18n;
 use crate::icons::{self, icon_c};
 use crate::theme::{FONT_MONO, FONT_SANS};
 
@@ -21,6 +22,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = self.theme();
+        let lang = self.lang;
         let recent = self.recent.clone();
         let library_count = self.library.len();
         let error = self.error.clone();
@@ -82,7 +84,7 @@ impl AppView {
                     .items_center()
                     .gap(px(7.0))
                     .child(status_dot(rgb(theme.accent), 5.0))
-                    .child(section_label(&theme, "READY WHEN YOU ARE")),
+                    .child(section_label(&theme, lang.t("READY WHEN YOU ARE"))),
             )
             .child(
                 div()
@@ -92,7 +94,7 @@ impl AppView {
                     .font_family(FONT_SANS)
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(theme.text))
-                    .child("What are we playing?"),
+                    .child(lang.t("What are we playing?")),
             )
             .child(
                 div()
@@ -102,7 +104,7 @@ impl AppView {
                     .line_height(relative(1.55))
                     .font_family(FONT_SANS)
                     .text_color(rgb(theme.text_muted))
-                    .child("Pick up a Game Boy, Game Boy Color or Game Boy Advance ROM. Saves and save states stay on this computer."),
+                    .child(lang.t("Pick up a Game Boy, Game Boy Color or Game Boy Advance ROM. Saves and save states stay on this computer.")),
             );
 
         // Hero panel
@@ -146,7 +148,7 @@ impl AppView {
                                         .font_family(FONT_MONO)
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(theme.accent))
-                                        .child("NEW SESSION"),
+                                        .child(lang.t("NEW SESSION")),
                                 ),
                         )
                         .child(
@@ -155,7 +157,7 @@ impl AppView {
                                 .font_family(FONT_SANS)
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(theme.text))
-                                .child("Choose a ROM and press start"),
+                                .child(lang.t("Choose a ROM and press start")),
                         )
                         .child(
                             div()
@@ -163,7 +165,7 @@ impl AppView {
                                 .line_height(relative(1.5))
                                 .font_family(FONT_SANS)
                                 .text_color(rgb(theme.text_muted))
-                                .child("Open a .gba, .gb or .gbc file from your computer. Your first session is one click away."),
+                                .child(lang.t("Open a .gba, .gb or .gbc file from your computer. Your first session is one click away.")),
                         )
                         .child(
                             div()
@@ -191,7 +193,7 @@ impl AppView {
                                         .active(|style| style.opacity(0.88))
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_browser(BrowserMode::OpenRom, cx)))
                                         .child(icon_c(icons::PLUS, 14.0, rgb(theme.primary_text)))
-                                        .child("Open ROM"),
+                                        .child(lang.t("Open ROM")),
                                 )
                                 .child(
                                     div()
@@ -213,7 +215,7 @@ impl AppView {
                                         .hover(|style| style.bg(rgb(theme.surface_hover)))
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_browser(BrowserMode::AddFolder, cx)))
                                         .child(icon_c(icons::FOLDER, 14.0, rgb(theme.text)))
-                                        .child("Add a folder"),
+                                        .child(lang.t("Add a folder")),
                                 ),
                         ),
                 )
@@ -270,7 +272,7 @@ impl AppView {
                                 .font_family(FONT_SANS)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(theme.text))
-                                .child("Continue playing"),
+                                .child(lang.t("Continue playing")),
                         )
                         .child(
                             div()
@@ -302,9 +304,9 @@ impl AppView {
                             this.go_page(Page::Library, window, cx)
                         }))
                         .child(if library_count > 0 {
-                            format!("Library · {library_count}")
+                            i18n::tf(lang, "Library · {0}", &[&library_count.to_string()])
                         } else {
-                            "Library".to_string()
+                            lang.t("Library").to_string()
                         })
                         .child(icon_c(icons::CHEVRON_RIGHT, 12.0, rgb(theme.text_muted))),
                 ),
@@ -349,7 +351,7 @@ impl AppView {
                                     .font_family(FONT_SANS)
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(theme.text))
-                                    .child("Your recent games will appear here"),
+                                    .child(lang.t("Your recent games will appear here")),
                             )
                             .child(
                                 div()
@@ -357,7 +359,7 @@ impl AppView {
                                     .line_height(relative(1.5))
                                     .font_family(FONT_SANS)
                                     .text_color(rgb(theme.text_muted))
-                                    .child("Open a ROM to start your first session. Miyu remembers the last few games you played."),
+                                    .child(lang.t("Open a ROM to start your first session. Miyu remembers the last few games you played.")),
                             ),
                     ),
             );
@@ -382,7 +384,7 @@ impl AppView {
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 let platform = entry.platform;
-                let when = rel_time(entry.last_played);
+                let when = rel_time(lang, entry.last_played);
                 let hover_bg = theme.surface_hover;
                 let mut row = div()
                     .id(("home-recent", index))
@@ -508,18 +510,18 @@ impl AppView {
                 .gap(px(18.0))
                 .child(feature(
                     icons::MONITOR,
-                    "Pixel-perfect scaling",
-                    "Crisp nearest-neighbour pixels",
+                    lang.t("Pixel-perfect scaling"),
+                    lang.t("Crisp nearest-neighbour pixels"),
                 ))
                 .child(feature(
                     icons::SAVE,
-                    "Three save slots",
-                    "F5 saves · F9 loads instantly",
+                    lang.t("Three save slots"),
+                    lang.t("F5 saves · F9 loads instantly"),
                 ))
                 .child(feature(
                     icons::KEYBOARD,
-                    "Full keyboard control",
-                    "Remap every game button in Settings",
+                    lang.t("Full keyboard control"),
+                    lang.t("Remap every game button in Settings"),
                 )),
         );
 

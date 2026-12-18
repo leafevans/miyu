@@ -14,6 +14,7 @@ use image::{Frame, ImageBuffer, Rgba};
 
 use crate::audio::AudioOutput;
 use crate::browser::{BrowserMode, BrowserState, default_open_dir};
+use crate::i18n::{self, Lang, Language};
 use crate::library::{GameInfo, inspect_rom, scan_library};
 use crate::runtime::{CoreInfo, Session, core_info, dll_path};
 use crate::settings::{APP_NAME, GameButton, KeyMap, RecentEntry, Settings, ThemeMode, pretty_key};
@@ -179,6 +180,8 @@ pub fn now_unix() -> u64 {
 pub struct AppView {
     pub(crate) focus_handle: FocusHandle,
     pub(crate) settings: Settings,
+    /// Resolved UI language for the current frame (derived from `settings.language`).
+    pub(crate) lang: Lang,
     pub(crate) theme: Theme,
     pub(crate) page: Page,
     pub(crate) overlay: Option<Overlay>,
@@ -271,6 +274,7 @@ impl AppView {
         audio.set_muted(settings.muted || !settings.audio_enabled);
         let library = scan_library(&settings.library_dirs);
         let recent = settings.recent.clone();
+        let lang = settings.language.resolve();
         let theme = Theme::from_mode(settings.theme);
         let focus_handle = cx.focus_handle();
         let core = core_info();
@@ -292,6 +296,7 @@ impl AppView {
         let mut view = Self {
             focus_handle: focus_handle.clone(),
             settings,
+            lang,
             theme,
             page,
             overlay: None,
@@ -332,6 +337,16 @@ impl AppView {
         self.theme
     }
 
+    /// Switch the interface language and persist the preference.
+    pub fn set_language(&mut self, language: Language, cx: &mut Context<Self>) {
+        if self.settings.language != language {
+            self.settings.language = language;
+            self.lang = language.resolve();
+            let _ = self.settings.save();
+            cx.notify();
+        }
+    }
+
     pub fn current_game(&self) -> Option<&GameInfo> {
         self.session.as_ref().map(|session| session.info())
     }
@@ -358,7 +373,12 @@ impl AppView {
         let (width, height) = match session.frame_bgra(&mut self.scratch_bgra) {
             Ok(dims) => dims,
             Err(err) => {
-                self.push_toast(format!("Screenshot failed: {err}"), ToastKind::Error, cx);
+                let err = err.to_string();
+                self.push_toast(
+                    i18n::tf(self.lang, "Screenshot failed: {0}", &[&err]),
+                    ToastKind::Error,
+                    cx,
+                );
                 return;
             }
         };
@@ -368,7 +388,7 @@ impl AppView {
         }
         let Some(buffer) = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(width, height, rgba) else {
             self.push_toast(
-                "Screenshot failed: invalid frame".to_string(),
+                self.lang.t("Screenshot failed: invalid frame").to_string(),
                 ToastKind::Error,
                 cx,
             );
@@ -394,10 +414,19 @@ impl AppView {
                     .file_name()
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_else(|| target.display().to_string());
-                self.push_toast(format!("Screenshot saved · {name}"), ToastKind::Success, cx);
+                self.push_toast(
+                    i18n::tf(self.lang, "Screenshot saved · {0}", &[&name]),
+                    ToastKind::Success,
+                    cx,
+                );
             }
             Err(err) => {
-                self.push_toast(format!("Screenshot failed: {err}"), ToastKind::Error, cx);
+                let err = err.to_string();
+                self.push_toast(
+                    i18n::tf(self.lang, "Screenshot failed: {0}", &[&err]),
+                    ToastKind::Error,
+                    cx,
+                );
             }
         }
     }
@@ -456,7 +485,8 @@ impl AppView {
         let info = match inspect_rom(&path) {
             Some(info) => info,
             None => {
-                let msg = format!("Not a supported ROM: {}", path.display());
+                let path_text = path.display().to_string();
+                let msg = i18n::tf(self.lang, "Not a supported ROM: {0}", &[&path_text]);
                 self.error = Some(msg.clone());
                 self.push_toast(msg, ToastKind::Error, cx);
                 return;
@@ -491,7 +521,11 @@ impl AppView {
                 self.error = None;
                 self.audio.clear();
                 window.focus(&self.focus_handle, cx);
-                self.push_toast(format!("Loaded {}", info.title), ToastKind::Success, cx);
+                self.push_toast(
+                    i18n::tf(self.lang, "Loaded {0}", &[&info.title]),
+                    ToastKind::Success,
+                    cx,
+                );
             }
             Err(err) => {
                 self.error = Some(err.clone());
@@ -530,7 +564,7 @@ impl AppView {
                 self.stats = RuntimeStats::default();
                 self.accumulator = 0.0;
                 self.last_tick = Instant::now();
-                self.push_toast("Console reset", ToastKind::Info, cx);
+                self.push_toast(self.lang.t("Console reset"), ToastKind::Info, cx);
             }
             Err(err) => {
                 self.push_toast(err, ToastKind::Error, cx);
@@ -547,10 +581,19 @@ impl AppView {
                 if (1..=3).contains(&slot) {
                     self.slots[slot - 1] = Some(saved_at);
                 }
-                self.push_toast(format!("Saved state · slot {slot}"), ToastKind::Success, cx);
+                self.push_toast(
+                    i18n::tf(self.lang, "Saved state · slot {0}", &[&slot.to_string()]),
+                    ToastKind::Success,
+                    cx,
+                );
             }
             Err(err) => {
-                self.push_toast(format!("Save failed: {err}"), ToastKind::Error, cx);
+                let err = err.to_string();
+                self.push_toast(
+                    i18n::tf(self.lang, "Save failed: {0}", &[&err]),
+                    ToastKind::Error,
+                    cx,
+                );
             }
         }
     }
@@ -571,7 +614,7 @@ impl AppView {
                     Err(_) => {}
                 }
                 self.push_toast(
-                    format!("Loaded state · slot {slot}"),
+                    i18n::tf(self.lang, "Loaded state · slot {0}", &[&slot.to_string()]),
                     ToastKind::Success,
                     cx,
                 );
@@ -646,7 +689,7 @@ impl AppView {
         self.settings.recent.clear();
         let _ = self.settings.save();
         self.recent.clear();
-        self.push_toast("Recent games cleared", ToastKind::Info, cx);
+        self.push_toast(self.lang.t("Recent games cleared"), ToastKind::Info, cx);
     }
 
     pub fn rescan_library(&mut self, cx: &mut Context<Self>) {
@@ -655,7 +698,7 @@ impl AppView {
         self.recent = self.settings.recent.clone();
         self.library = scan_library(&self.settings.library_dirs);
         self.push_toast(
-            format!("Library refreshed · {} games", self.library.len()),
+            i18n::library_refreshed(self.lang, self.library.len()),
             ToastKind::Info,
             cx,
         );
@@ -665,7 +708,11 @@ impl AppView {
         self.settings.library_dirs.retain(|d| d != dir);
         let _ = self.settings.save();
         self.library = scan_library(&self.settings.library_dirs);
-        self.push_toast("Folder removed from library", ToastKind::Info, cx);
+        self.push_toast(
+            self.lang.t("Folder removed from library"),
+            ToastKind::Info,
+            cx,
+        );
     }
 
     pub fn open_browser(&mut self, mode: BrowserMode, cx: &mut Context<Self>) {
@@ -756,7 +803,7 @@ impl AppView {
         self.accumulator = 0.0;
         window.focus(&self.focus_handle, cx);
         self.push_toast(
-            format!("Added folder to library · {} games", self.library.len()),
+            i18n::library_folder_added(self.lang, self.library.len()),
             ToastKind::Success,
             cx,
         );
@@ -776,7 +823,11 @@ impl AppView {
         self.settings.keymap = KeyMap::default();
         self.rebind = None;
         let _ = self.settings.save();
-        self.push_toast("Controls reset to defaults", ToastKind::Info, cx);
+        self.push_toast(
+            self.lang.t("Controls reset to defaults"),
+            ToastKind::Info,
+            cx,
+        );
     }
 
     pub fn shutdown(&mut self) {
@@ -820,7 +871,11 @@ impl AppView {
             self.rebind = None;
             let _ = self.settings.save();
             self.push_toast(
-                format!("{} is now bound to {}", button.label(), pretty_key(&key)),
+                i18n::tf(
+                    self.lang,
+                    "{0} is now bound to {1}",
+                    &[i18n::button_label(self.lang, button), &pretty_key(&key)],
+                ),
                 ToastKind::Info,
                 cx,
             );

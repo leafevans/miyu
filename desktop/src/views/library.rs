@@ -9,6 +9,7 @@ use gpui::{
 
 use crate::app::{AppView, MAIN_PAD_X, SIDEBAR_WIDTH};
 use crate::browser::BrowserMode;
+use crate::i18n::{self, Lang};
 use crate::icons::{self, icon_c};
 use crate::library::{GameInfo, format_size};
 use crate::theme::{FONT_MONO, FONT_SANS};
@@ -20,6 +21,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = self.theme();
+        let lang = self.lang;
         let library = self.library.clone();
         let folder_count = self.settings.library_dirs.len();
         let recent = self.recent.clone();
@@ -58,7 +60,7 @@ impl AppView {
                 this.open_browser(BrowserMode::AddFolder, cx)
             }))
             .child(icon_c(icons::PLUS, 13.0, rgb(theme.primary_text)))
-            .child("Add folder");
+            .child(lang.t("Add folder"));
         let rescan_button = div()
             .id("library-rescan")
             .flex()
@@ -83,7 +85,7 @@ impl AppView {
             })
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.rescan_library(cx)))
             .child(icon_c(icons::REFRESH, 13.0, rgb(theme.text)))
-            .child("Rescan");
+            .child(lang.t("Rescan"));
 
         let header = div()
             .flex()
@@ -108,7 +110,7 @@ impl AppView {
                             .font_family(FONT_SANS)
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(theme.text))
-                            .child("Library"),
+                            .child(lang.t("Library")),
                     )
                     .child(
                         div()
@@ -116,19 +118,10 @@ impl AppView {
                             .font_family(FONT_SANS)
                             .text_color(rgb(theme.text_muted))
                             .child(if library.is_empty() {
-                                "Add a folder of ROMs to build your collection.".to_string()
+                                lang.t("Add a folder of ROMs to build your collection.")
+                                    .to_string()
                             } else {
-                                format!(
-                                    "{} {} across {} {}",
-                                    library.len(),
-                                    if library.len() == 1 { "game" } else { "games" },
-                                    folder_count,
-                                    if folder_count == 1 {
-                                        "folder"
-                                    } else {
-                                        "folders"
-                                    }
-                                )
+                                i18n::library_summary(lang, library.len(), folder_count)
                             }),
                     ),
             )
@@ -189,7 +182,7 @@ impl AppView {
                             .font_family(FONT_SANS)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(theme.text))
-                            .child("Your library is empty"),
+                            .child(lang.t("Your library is empty")),
                     )
                     .child(
                         div()
@@ -199,7 +192,7 @@ impl AppView {
                             .font_family(FONT_SANS)
                             .text_color(rgb(theme.text_muted))
                             .text_center()
-                            .child("Add a folder and Miyu will scan it for .gb, .gbc and .gba files. Folders are remembered for the next launch."),
+                            .child(lang.t("Add a folder and Miyu will scan it for .gb, .gbc and .gba files. Folders are remembered for the next launch.")),
                     )
                     .child(
                         div()
@@ -225,7 +218,7 @@ impl AppView {
                                     .hover(|style| style.bg(rgb(theme.primary_hover)))
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_browser(BrowserMode::AddFolder, cx)))
                                     .child(icon_c(icons::FOLDER_OPEN, 14.0, rgb(theme.primary_text)))
-                                    .child("Add folder"),
+                                    .child(lang.t("Add folder")),
                             )
                             .child(
                                 div()
@@ -247,14 +240,14 @@ impl AppView {
                                     .hover(|style| style.bg(rgb(theme.surface_hover)))
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_browser(BrowserMode::OpenRom, cx)))
                                     .child(icon_c(icons::PLUS, 13.0, rgb(theme.text)))
-                                    .child("Open a ROM"),
+                                    .child(lang.t("Open a ROM")),
                             ),
                     ),
             );
         } else {
             let mut grid = div().flex().flex_wrap().gap(px(gap)).w_full();
             for (index, game) in library.iter().enumerate() {
-                grid = grid.child(library_card(&theme, index, game, card_w, &recent, cx));
+                grid = grid.child(library_card(&theme, lang, index, game, card_w, &recent, cx));
             }
             body = body.child(grid);
             body = body.child(
@@ -267,7 +260,7 @@ impl AppView {
                     .font_family(FONT_MONO)
                     .text_color(rgb(theme.text_faint))
                     .child(icon_c(icons::INFO, 12.0, rgb(theme.text_faint)))
-                    .child("Folders can be added or removed in Settings. Titles come from the ROM header."),
+                    .child(lang.t("Folders can be added or removed in Settings. Titles come from the ROM header.")),
             );
         }
         body
@@ -276,6 +269,7 @@ impl AppView {
 
 fn library_card(
     theme: &crate::theme::Theme,
+    lang: Lang,
     index: usize,
     game: &GameInfo,
     width: f32,
@@ -441,7 +435,7 @@ fn library_card(
                                                     .rounded_full()
                                                     .bg(rgb(theme.text_faint)),
                                             )
-                                            .child(super::rel_time(ts)),
+                                            .child(super::rel_time(lang, ts)),
                                     )
                                 }),
                         )

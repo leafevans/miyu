@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::Language;
 use crate::library::{GameInfo, Platform, state_key};
 
 /// Application name used for the per-user data directory.
@@ -464,6 +465,8 @@ impl RecentEntry {
 pub struct Settings {
     /// Colour theme.
     pub theme: ThemeMode,
+    /// Interface language preference; `System` follows the display language.
+    pub language: Language,
     /// Output volume in `0.0..=1.0`.
     pub volume: f32,
     /// Output muted (volume is kept).
@@ -492,6 +495,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: ThemeMode::Dark,
+            language: Language::System,
             volume: DEFAULT_VOLUME,
             muted: false,
             audio_enabled: true,
@@ -646,6 +650,7 @@ mod tests {
         assert_eq!(CONFIG_FILE_NAME, "settings.json");
         let settings = Settings::default();
         assert_eq!(settings.theme, ThemeMode::Dark);
+        assert_eq!(settings.language, Language::System);
         assert_eq!(settings.volume, 0.8);
         assert!(!settings.muted);
         assert!(settings.audio_enabled);

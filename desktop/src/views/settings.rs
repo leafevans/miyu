@@ -10,6 +10,7 @@ use gpui::{
 use crate::app::{AppView, MAIN_PAD_X};
 use crate::browser::BrowserMode;
 use crate::components::keycap;
+use crate::i18n::{self, Language};
 use crate::icons::{self, icon_c};
 use crate::settings::{GameButton, ThemeMode, pretty_key};
 use crate::theme::{FONT_MONO, FONT_SANS, Theme};
@@ -201,6 +202,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = self.theme();
+        let lang = self.lang;
         let settings = self.settings.clone();
         let core_info = self.core_info.clone();
         let dll_path = self.dll_path.clone();
@@ -226,14 +228,14 @@ impl AppView {
                     .font_family(FONT_SANS)
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(theme.text))
-                    .child("Settings"),
+                    .child(lang.t("Settings")),
             )
             .child(
                 div()
                     .text_size(px(12.0))
                     .font_family(FONT_SANS)
                     .text_color(rgb(theme.text_muted))
-                    .child("Make Miyu feel like yours. Changes save automatically."),
+                    .child(lang.t("Make Miyu feel like yours. Changes save automatically.")),
             );
 
         // Appearance
@@ -249,7 +251,7 @@ impl AppView {
             .child(
                 segment(
                     "theme-dark",
-                    "Dark",
+                    lang.t("Dark"),
                     settings.theme == ThemeMode::Dark,
                     &theme,
                 )
@@ -260,7 +262,7 @@ impl AppView {
             .child(
                 segment(
                     "theme-light",
-                    "Light",
+                    lang.t("Light"),
                     settings.theme == ThemeMode::Light,
                     &theme,
                 )
@@ -268,6 +270,79 @@ impl AppView {
                     cx.listener(|this, _: &ClickEvent, _, cx| this.set_theme(ThemeMode::Light, cx)),
                 ),
             );
+        let mut language_options = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .w_full();
+        for language in Language::ALL {
+            let active = settings.language == language;
+            let hover_bg = theme.surface_hover;
+            language_options = language_options.child(
+                div()
+                    .id(("language", language as usize))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .h(px(28.0))
+                    .px(px(11.0))
+                    .rounded(px(8.0))
+                    .bg(rgb(if active {
+                        theme.surface_active
+                    } else {
+                        theme.bg
+                    }))
+                    .border_1()
+                    .border_color(rgb(if active {
+                        theme.border_strong
+                    } else {
+                        theme.border
+                    }))
+                    .text_color(rgb(if active { theme.text } else { theme.text_muted }))
+                    .text_size(px(11.0))
+                    .font_family(FONT_SANS)
+                    .font_weight(if active {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(rgb(hover_bg)).text_color(rgb(theme.text)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.set_language(language, cx)
+                    }))
+                    .child(language.label(lang)),
+            );
+        }
+        let language_row = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .w_full()
+            .px(px(14.0))
+            .py(px(10.0))
+            .border_b_1()
+            .border_color(rgb(theme.border))
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .font_family(FONT_SANS)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(theme.text))
+                    .child(lang.t("Language")),
+            )
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .line_height(relative(1.45))
+                    .font_family(FONT_SANS)
+                    .text_color(rgb(theme.text_muted))
+                    .child(lang.t(
+                        "Interface language. Follow the Windows display language, or set it explicitly.",
+                    )),
+            )
+            .child(div().mt(px(3.0)).w_full().child(language_options));
         let scale_toggle = toggle("toggle-scale", settings.integer_scale, &theme)
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_pixel_scale(cx)));
         let ff_options = [2u32, 3, 4, 6];
@@ -303,10 +378,11 @@ impl AppView {
             );
         }
         let appearance = settings_card(&theme)
-            .child(card_header(&theme, icons::SUN, "Appearance", "Theme, pixels and fast-forward"))
-            .child(setting_row(&theme, "Theme", "Dark is tuned for low-light sessions; Light keeps things airy.", theme_control, false))
-            .child(setting_row(&theme, "Pixel-perfect scaling", "Integer-scale the game canvas with nearest-neighbour pixels. Turn off to fill the stage.", scale_toggle, false))
-            .child(setting_row(&theme, "Fast-forward speed", "How fast holding Tab runs the game above normal speed.", ff_control, true));
+            .child(card_header(&theme, icons::SUN, lang.t("Appearance"), lang.t("Theme, pixels and fast-forward")))
+            .child(setting_row(&theme, lang.t("Theme"), lang.t("Dark is tuned for low-light sessions; Light keeps things airy."), theme_control, false))
+            .child(language_row)
+            .child(setting_row(&theme, lang.t("Pixel-perfect scaling"), lang.t("Integer-scale the game canvas with nearest-neighbour pixels. Turn off to fill the stage."), scale_toggle, false))
+            .child(setting_row(&theme, lang.t("Fast-forward speed"), lang.t("How fast holding Tab runs the game above normal speed."), ff_control, true));
 
         // Audio
         let audio_toggle = toggle("toggle-audio", settings.audio_enabled, &theme)
@@ -379,40 +455,46 @@ impl AppView {
             )
             .child(volume_plus);
         let audio_status = if let Some(err) = &audio_error {
-            format!("Audio device unavailable ({err}). The game still runs silently.")
+            i18n::tf(
+                lang,
+                "Audio device unavailable ({0}). The game still runs silently.",
+                &[err],
+            )
         } else if !audio_available {
-            "No audio device found. The game still runs silently.".to_string()
+            lang.t("No audio device found. The game still runs silently.")
+                .to_string()
         } else {
-            format!(
-                "Output device is ready at {} Hz stereo.",
-                self.audio.sample_rate()
+            i18n::tf(
+                lang,
+                "Output device is ready at {0} Hz stereo.",
+                &[&self.audio.sample_rate().to_string()],
             )
         };
         let audio = settings_card(&theme)
             .child(card_header(
                 &theme,
                 icons::VOLUME,
-                "Audio",
-                "Playback and volume",
+                lang.t("Audio"),
+                lang.t("Playback and volume"),
             ))
             .child(setting_row(
                 &theme,
-                "Audio output",
+                lang.t("Audio output"),
                 audio_status,
                 audio_toggle,
                 false,
             ))
             .child(setting_row(
                 &theme,
-                "Mute",
-                "Silence audio without changing the volume level.",
+                lang.t("Mute"),
+                lang.t("Silence audio without changing the volume level."),
                 mute_toggle,
                 false,
             ))
             .child(setting_row(
                 &theme,
-                "Volume",
-                "Master volume for emulated sound. You can also use the − and + buttons.",
+                lang.t("Volume"),
+                lang.t("Master volume for emulated sound. You can also use the − and + buttons."),
                 volume_control,
                 true,
             ));
@@ -421,8 +503,8 @@ impl AppView {
         let mut controls_card = settings_card(&theme).child(card_header(
             &theme,
             icons::KEYBOARD,
-            "Controls",
-            "Click a binding, then press a key · Esc cancels",
+            lang.t("Controls"),
+            lang.t("Click a binding, then press a key · Esc cancels"),
         ));
         controls_card = controls_card.child(
             div()
@@ -440,7 +522,7 @@ impl AppView {
                         .flex_wrap()
                         .gap(px(10.0))
                         .w_full()
-                        .children(binding_rows(&theme, &settings.keymap, rebind, bind_w, cx)),
+                        .children(binding_rows(&theme, lang, &settings.keymap, rebind, bind_w, cx)),
                 )
                 .child(
                     div()
@@ -454,7 +536,7 @@ impl AppView {
                                 .text_size(px(10.5))
                                 .font_family(FONT_SANS)
                                 .text_color(rgb(theme.text_faint))
-                                .child("Bindings are stored in settings.json. Keys already in use are swapped automatically."),
+                                .child(lang.t("Bindings are stored in settings.json. Keys already in use are swapped automatically.")),
                         )
                         .child(
                             div()
@@ -475,7 +557,7 @@ impl AppView {
                                 .hover(|style| style.bg(rgb(theme.surface_hover)).text_color(rgb(theme.text)))
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.reset_keymap(cx)))
                                 .child(icon_c(icons::REFRESH, 12.0, rgb(theme.text_muted)))
-                                .child("Reset to defaults"),
+                                .child(lang.t("Reset to defaults")),
                         ),
                 ),
         );
@@ -499,8 +581,8 @@ impl AppView {
             .child(card_header(
                 &theme,
                 icons::SPARKLES,
-                "App shortcuts",
-                "Fixed for now",
+                lang.t("App shortcuts"),
+                lang.t("Fixed for now"),
             ))
             .child(
                 div()
@@ -513,15 +595,15 @@ impl AppView {
                     .pb(px(14.0))
                     .pt(px(2.0))
                     .w_full()
-                    .child(shortcut("Ctrl O", "Open ROM"))
-                    .child(shortcut("Space", "Pause / resume"))
-                    .child(shortcut("F12", "Screenshot to PNG"))
-                    .child(shortcut("Tab", "Fast-forward while held"))
-                    .child(shortcut("F5", "Save slot 1"))
-                    .child(shortcut("F9", "Load slot 1"))
-                    .child(shortcut("Ctrl R", "Reset console"))
-                    .child(shortcut("F11", "Fullscreen"))
-                    .child(shortcut("Ctrl ,", "Open settings")),
+                    .child(shortcut("Ctrl O", lang.t("Open ROM")))
+                    .child(shortcut("Space", lang.t("Pause / resume")))
+                    .child(shortcut("F12", lang.t("Screenshot to PNG")))
+                    .child(shortcut("Tab", lang.t("Fast-forward while held")))
+                    .child(shortcut("F5", lang.t("Save slot 1")))
+                    .child(shortcut("F9", lang.t("Load slot 1")))
+                    .child(shortcut("Ctrl R", lang.t("Reset console")))
+                    .child(shortcut("F11", lang.t("Fullscreen")))
+                    .child(shortcut("Ctrl ,", lang.t("Open settings"))),
             );
 
         // Library folders
@@ -534,8 +616,8 @@ impl AppView {
                 .child(card_header(
                     &theme,
                     icons::FOLDER,
-                    "Library folders",
-                    "Scanned for .gb, .gbc and .gba files",
+                    lang.t("Library folders"),
+                    lang.t("Scanned for .gb, .gbc and .gba files"),
                 )),
         );
         if library_dirs.is_empty() {
@@ -547,7 +629,7 @@ impl AppView {
                     .text_size(px(11.0))
                     .font_family(FONT_SANS)
                     .text_color(rgb(theme.text_faint))
-                    .child("No folders yet. Add one to build your library."),
+                    .child(lang.t("No folders yet. Add one to build your library.")),
             );
         } else {
             let mut list = div().flex().flex_col().w_full().px(px(14.0)).pb(px(10.0));
@@ -628,7 +710,7 @@ impl AppView {
                             this.open_browser(BrowserMode::AddFolder, cx)
                         }))
                         .child(icon_c(icons::PLUS, 12.0, rgb(theme.primary_text)))
-                        .child("Add folder"),
+                        .child(lang.t("Add folder")),
                 )
                 .child(
                     div()
@@ -651,14 +733,14 @@ impl AppView {
                             cx.listener(|this, _: &ClickEvent, _, cx| this.rescan_library(cx)),
                         )
                         .child(icon_c(icons::REFRESH, 12.0, rgb(theme.text)))
-                        .child("Rescan library"),
+                        .child(lang.t("Rescan library")),
                 ),
         );
 
         // About
         let core_label = match &core_info {
             Ok(info) => format!("Miyu {} · C ABI {}", info.version, info.abi),
-            Err(err) => format!("Unavailable · {err}"),
+            Err(err) => i18n::tf(lang, "Unavailable · {0}", &[err]),
         };
         let core_color = if core_info.is_ok() {
             theme.text_muted
@@ -668,13 +750,13 @@ impl AppView {
         let dll_label = dll_path
             .as_ref()
             .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "miyu.dll not found".to_string());
+            .unwrap_or_else(|| lang.t("miyu.dll not found").to_string());
         let about = settings_card(&theme)
-            .child(card_header(&theme, icons::INFO, "About", ""))
+            .child(card_header(&theme, icons::INFO, lang.t("About"), ""))
             .child(setting_row(
                 &theme,
-                "Miyu Desktop",
-                "A native, calm frontend for the Miyu emulator.",
+                lang.t("Miyu Desktop"),
+                lang.t("A native, calm frontend for the Miyu emulator."),
                 div()
                     .text_size(px(10.5))
                     .font_family(FONT_MONO)
@@ -684,8 +766,8 @@ impl AppView {
             ))
             .child(setting_row(
                 &theme,
-                "Emulation core",
-                "Loaded at runtime through the versioned C ABI.",
+                lang.t("Emulation core"),
+                lang.t("Loaded at runtime through the versioned C ABI."),
                 div()
                     .text_size(px(10.5))
                     .font_family(FONT_MONO)
@@ -695,8 +777,8 @@ impl AppView {
             ))
             .child(setting_row(
                 &theme,
-                "Core library",
-                "Override with the MIYU_DLL environment variable if needed.",
+                lang.t("Core library"),
+                lang.t("Override with the MIYU_DLL environment variable if needed."),
                 div()
                     .max_w(px(360.0))
                     .overflow_hidden()
@@ -709,13 +791,20 @@ impl AppView {
             ))
             .child(setting_row(
                 &theme,
-                "Interface",
-                "GPUI 0.3 on Windows · dark and light themes.",
+                lang.t("Interface"),
+                lang.t("GPUI 0.3 on Windows · dark and light themes."),
                 div()
                     .text_size(px(10.5))
                     .font_family(FONT_MONO)
                     .text_color(rgb(theme.text_faint))
                     .child("GPUI 0.3"),
+                false,
+            ))
+            .child(setting_row(
+                &theme,
+                lang.t("Fonts"),
+                lang.t("HarmonyOS Sans Fonts are used in this application (© Huawei Device Co., Ltd., HarmonyOS Sans Fonts License Agreement). Maple Mono © 2022 The Maple Mono Project Authors (SIL OFL 1.1)."),
+                div(),
                 true,
             ));
 
@@ -752,6 +841,7 @@ impl AppView {
 
 fn binding_rows(
     theme: &Theme,
+    lang: crate::i18n::Lang,
     keymap: &crate::settings::KeyMap,
     rebind: Option<GameButton>,
     width: f32,
@@ -781,7 +871,7 @@ fn binding_rows(
                 .text_size(px(10.0))
                 .font_family(FONT_MONO)
                 .text_color(rgb(theme.accent))
-                .child("Press a key…")
+                .child(lang.t("Press a key…"))
                 .into_any_element()
         } else {
             keycap(theme, key).into_any_element()
@@ -811,7 +901,7 @@ fn binding_rows(
                         .font_family(FONT_SANS)
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(fg))
-                        .child(button.label()),
+                        .child(i18n::button_label(lang, button)),
                 )
                 .child(right)
                 .into_any_element(),

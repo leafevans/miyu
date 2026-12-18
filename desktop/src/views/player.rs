@@ -13,6 +13,7 @@ use crate::app::{
     TITLEBAR_HEIGHT,
 };
 use crate::components::{keycap, platform_badge, section_label, status_dot};
+use crate::i18n;
 use crate::icons::{self, icon_c};
 use crate::library::GameInfo;
 use crate::settings::{GameButton, pretty_key};
@@ -67,6 +68,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = self.theme();
+        let lang = self.lang;
         let vp = window.viewport_size();
         let avail_w = (f32::from(vp.width)
             - SIDEBAR_WIDTH
@@ -159,7 +161,11 @@ impl AppView {
             });
 
         let pause_icon = if playing { icons::PAUSE } else { icons::PLAY };
-        let pause_label = if playing { "Pause" } else { "Resume" };
+        let pause_label = if playing {
+            lang.t("Pause")
+        } else {
+            lang.t("Resume")
+        };
         let pause_button = div()
             .id("player-pause")
             .flex()
@@ -204,7 +210,7 @@ impl AppView {
             .active(|style| style.opacity(0.8))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.reset_game(cx)))
             .child(icon_c(icons::RESET, 13.0, rgb(theme.text)))
-            .child("Reset");
+            .child(lang.t("Reset"));
 
         let mut header_right = div().flex().items_center().gap(px(8.0)).flex_none();
         if fast_forward && playing {
@@ -220,7 +226,7 @@ impl AppView {
                     .text_color(rgb(theme.accent))
                     .font_family(FONT_MONO)
                     .text_size(px(10.0))
-                    .child(format!("FF {speed}×")),
+                    .child(i18n::tf(lang, "FF {0}", &[&format!("{speed}×")])),
             );
         }
         header_right = header_right.child(pause_button).child(reset_button);
@@ -271,7 +277,7 @@ impl AppView {
                     div()
                         .text_size(px(11.5))
                         .font_family(FONT_MONO)
-                        .child("Preparing frame…"),
+                        .child(lang.t("Preparing frame…")),
                 )
                 .into_any_element(),
         };
@@ -319,7 +325,7 @@ impl AppView {
                             .font_family(FONT_SANS)
                             .font_weight(FontWeight::MEDIUM)
                             .child(icon_c(icons::PAUSE, 11.0, rgb(0xF4F4F5)))
-                            .child("Paused · Space to resume"),
+                            .child(lang.t("Paused · Space to resume")),
                     ),
             );
         }
@@ -331,7 +337,11 @@ impl AppView {
         } else {
             theme.surface_hover
         };
-        let status_text = if playing { "Running" } else { "Paused" };
+        let status_text = if playing {
+            lang.t("Running")
+        } else {
+            lang.t("Paused")
+        };
         let fps_text = if playing {
             format!("{fps:.1}")
         } else {
@@ -353,11 +363,11 @@ impl AppView {
             "—".to_string()
         };
         let audio_text = if !self.settings.audio_enabled || self.settings.muted {
-            "Muted".to_string()
+            lang.t("Muted").to_string()
         } else if self.audio.available() {
             format!("WaveOut · {} kHz", self.audio.sample_rate() / 1000)
         } else {
-            "Audio unavailable".to_string()
+            lang.t("Audio unavailable").to_string()
         };
         let audio_color =
             if self.settings.audio_enabled && !self.settings.muted && self.audio.available() {
@@ -373,7 +383,7 @@ impl AppView {
                     .items_center()
                     .justify_between()
                     .w_full()
-                    .child(section_label(&theme, "SESSION"))
+                    .child(section_label(&theme, lang.t("SESSION")))
                     .child(
                         div()
                             .flex()
@@ -399,10 +409,10 @@ impl AppView {
                     .flex()
                     .flex_wrap()
                     .gap(px(7.0))
-                    .child(stat_cell(&theme, "FPS", fps_text))
-                    .child(stat_cell(&theme, "FRAME MS", ms_text))
-                    .child(stat_cell(&theme, "FRAMES", frames_text))
-                    .child(stat_cell(&theme, "SPEED", speed_text)),
+                    .child(stat_cell(&theme, lang.t("FPS"), fps_text))
+                    .child(stat_cell(&theme, lang.t("FRAME MS"), ms_text))
+                    .child(stat_cell(&theme, lang.t("FRAMES"), frames_text))
+                    .child(stat_cell(&theme, lang.t("SPEED"), speed_text)),
             )
             .child(
                 div()
@@ -436,7 +446,7 @@ impl AppView {
                 .items_center()
                 .justify_between()
                 .w_full()
-                .child(section_label(&theme, "SAVE STATES"))
+                .child(section_label(&theme, lang.t("SAVE STATES")))
                 .child(
                     div()
                         .text_size(px(9.0))
@@ -449,8 +459,8 @@ impl AppView {
             let slot = idx + 1;
             let saved = slots[idx];
             let time_label = match saved {
-                Some(ts) => super::rel_time(ts),
-                None => "Empty".to_string(),
+                Some(ts) => super::rel_time(lang, ts),
+                None => lang.t("Empty").to_string(),
             };
             let save_btn = div()
                 .id(("save-slot", idx))
@@ -532,7 +542,7 @@ impl AppView {
                                     .font_family(FONT_SANS)
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(theme.text))
-                                    .child(format!("Slot {slot}")),
+                                    .child(i18n::tf(lang, "Slot {0}", &[&slot.to_string()])),
                             )
                             .child(
                                 div()
@@ -561,7 +571,7 @@ impl AppView {
                 .items_center()
                 .justify_between()
                 .w_full()
-                .child(section_label(&theme, "CONTROLS"))
+                .child(section_label(&theme, lang.t("CONTROLS")))
                 .child(
                     div()
                         .id("player-edit-controls")
@@ -583,7 +593,7 @@ impl AppView {
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.go_page(Page::Settings, window, cx)
                         }))
-                        .child("Edit")
+                        .child(lang.t("Edit"))
                         .child(icon_c(icons::CHEVRON_RIGHT, 10.0, rgb(theme.text_faint))),
                 ),
         );
@@ -592,8 +602,14 @@ impl AppView {
             ("B", pretty_key(keymap.get(GameButton::B))),
             ("L", pretty_key(keymap.get(GameButton::L))),
             ("R", pretty_key(keymap.get(GameButton::R))),
-            ("Start", pretty_key(keymap.get(GameButton::Start))),
-            ("Select", pretty_key(keymap.get(GameButton::Select))),
+            (
+                i18n::button_label(lang, GameButton::Start),
+                pretty_key(keymap.get(GameButton::Start)),
+            ),
+            (
+                i18n::button_label(lang, GameButton::Select),
+                pretty_key(keymap.get(GameButton::Select)),
+            ),
         ];
         let dpad = format!(
             "{} {} {} {}",
@@ -610,13 +626,18 @@ impl AppView {
             .gap_y(px(6.0))
             .w_full();
         for (label, key) in rows {
+            let label = if label == "D-pad" {
+                lang.t("D-pad")
+            } else {
+                label
+            };
             grid = grid.child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap(px(4.0))
-                    .w(px(116.0))
+                    .w(px(120.0))
                     .h(px(20.0))
                     .child(
                         div()

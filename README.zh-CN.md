@@ -71,7 +71,7 @@ CLI 共 **38 个选项**：
 
 ## 桌面应用
 
-`desktop/` 是面向 Windows 的原生 GPUI 0.3 前端，采用深/浅色、Codex 风格的现代简洁界面。它通过 C ABI 在运行时加载 `miyu.dll`，提供主页/最近游玩、扫描式 ROM 库、像素级清晰的游戏舞台与实时 FPS/帧耗时、三个存档槽、暂停/重置/快进、音频、PNG 截图、应用内文件/文件夹浏览器以及可重映射按键。先构建 Zig 核心，再在 `desktop/` 中运行 `cargo run --release`。安装、快捷键、数据位置、架构与截图见 [desktop/README.md](desktop/README.md)。
+`desktop/` 是面向 Windows 的原生 GPUI 0.3 前端，采用深/浅色、Codex 风格的现代简洁界面。它通过 C ABI 在运行时加载 `miyu.dll`，提供主页/最近游玩、扫描式 ROM 库、像素级清晰的游戏舞台与实时 FPS/帧耗时、三个存档槽、暂停/重置/快进、音频、PNG 截图、应用内文件/文件夹浏览器以及可重映射按键。先构建 Zig 核心，再在 `desktop/` 中运行 `cargo run --release`。界面文案支持十种语言（English、简体中文、繁體中文、日本語、Español、Français、Deutsch、Italiano、Português、Русский），默认跟随 Windows 显示语言，可在设置中即时切换。应用内打包 HarmonyOS Sans SC 与 Maple Mono NF CN 字体，图标来自 Lucide。安装、快捷键、数据位置、架构与截图见 [desktop/README.md](desktop/README.md)。
 
 ## 集成方式
 

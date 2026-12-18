@@ -9,6 +9,7 @@ use gpui::{
 use super::rel_time;
 use crate::app::{AppView, Page, SIDEBAR_WIDTH};
 use crate::components::{platform_badge, section_label, status_dot};
+use crate::i18n;
 use crate::icons::{self, icon_c};
 use crate::theme::{FONT_MONO, FONT_SANS};
 
@@ -19,6 +20,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = self.theme();
+        let lang = self.lang;
         let page = self.page;
         let session_path = self.session.as_ref().map(|s| s.info().path.clone());
         let recent = self.recent.clone();
@@ -51,7 +53,7 @@ impl AppView {
                             .text_size(px(12.5))
                             .font_family(FONT_SANS)
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Open ROM"),
+                            .child(lang.t("Open ROM")),
                     ),
             )
             .child(
@@ -131,7 +133,7 @@ impl AppView {
                     .py(px(8.0))
                     .text_size(px(11.5))
                     .text_color(rgb(theme.text_faint))
-                    .child("No recent games yet"),
+                    .child(lang.t("No recent games yet")),
             );
         } else {
             for (index, entry) in recent.iter().take(6).enumerate() {
@@ -177,7 +179,7 @@ impl AppView {
                                     .text_color(rgb(theme.text_faint))
                                     .overflow_hidden()
                                     .text_ellipsis()
-                                    .child(rel_time(entry.last_played)),
+                                    .child(rel_time(lang, entry.last_played)),
                             ),
                     )
                     .when(is_current, |this| {
@@ -192,7 +194,7 @@ impl AppView {
                         .pt(px(4.0))
                         .text_size(px(10.5))
                         .text_color(rgb(theme.text_faint))
-                        .child(format!("+ {} more in Library", recent.len() - 6)),
+                        .child(i18n::more_in_library(lang, recent.len() - 6)),
                 );
             }
         }
@@ -202,13 +204,13 @@ impl AppView {
                 let version = info.version.clone();
                 (
                     theme.success,
-                    "Core ready".to_string(),
+                    lang.t("Core ready").to_string(),
                     format!("Miyu {version} · ABI {}", info.abi),
                 )
             }
             Err(err) => (
                 theme.warning,
-                "Core unavailable".to_string(),
+                lang.t("Core unavailable").to_string(),
                 truncate(err, 42),
             ),
         };
@@ -233,19 +235,19 @@ impl AppView {
                     .flex_col()
                     .gap(px(2.0))
                     .w_full()
-                    .child(section_label(&theme, "WORKSPACE"))
+                    .child(section_label(&theme, lang.t("WORKSPACE")))
                     .child(div().h(px(4.0)))
-                    .child(nav_item(Page::Play, "Play", None))
+                    .child(nav_item(Page::Play, lang.t("Play"), None))
                     .child(nav_item(
                         Page::Library,
-                        "Library",
+                        lang.t("Library"),
                         if self.library.is_empty() {
                             None
                         } else {
                             Some(self.library.len())
                         },
                     ))
-                    .child(nav_item(Page::Settings, "Settings", None)),
+                    .child(nav_item(Page::Settings, lang.t("Settings"), None)),
             )
             .child(
                 div()
@@ -261,7 +263,7 @@ impl AppView {
                             .items_center()
                             .justify_between()
                             .px(px(2.0))
-                            .child(section_label(&theme, "RECENT")),
+                            .child(section_label(&theme, lang.t("RECENT"))),
                     )
                     .child(recent_list),
             )

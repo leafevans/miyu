@@ -11,6 +11,7 @@ use super::icon_button;
 use crate::app::{AppView, Overlay};
 use crate::browser::{BrowserMode, quick_locations};
 use crate::components::platform_badge;
+use crate::i18n::{self, Lang};
 use crate::icons::{self, icon_c};
 use crate::library::{Platform, format_size};
 use crate::theme::{FONT_MONO, FONT_SANS};
@@ -22,6 +23,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = self.theme();
+        let lang = self.lang;
         let Some(Overlay::FileBrowser(browser)) = &self.overlay else {
             return div().into_any_element();
         };
@@ -31,14 +33,14 @@ impl AppView {
         let error = browser.error.clone();
         let spots = quick_locations();
         let title = if mode == BrowserMode::OpenRom {
-            "Open ROM"
+            lang.t("Open ROM")
         } else {
-            "Add a folder"
+            lang.t("Add a folder")
         };
         let subtitle = if mode == BrowserMode::OpenRom {
-            "Choose a Game Boy, Game Boy Color or Game Boy Advance ROM."
+            lang.t("Choose a Game Boy, Game Boy Color or Game Boy Advance ROM.")
         } else {
-            "Choose a folder to scan for ROMs and add to your library."
+            lang.t("Choose a folder to scan for ROMs and add to your library.")
         };
 
         let header = div()
@@ -123,7 +125,7 @@ impl AppView {
                     .font_family(FONT_MONO)
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(theme.text_faint))
-                    .child("QUICK ACCESS"),
+                    .child(lang.t("QUICK ACCESS")),
             );
         for (index, (label, path)) in spots.iter().enumerate() {
             let target = path.clone();
@@ -160,7 +162,7 @@ impl AppView {
                         this.browser_navigate(target.clone(), cx)
                     }))
                     .child(icon_c(quick_icon, 13.0, rgb(theme.text_muted)))
-                    .child(label.to_string()),
+                    .child(lang.t(label)),
             );
         }
 
@@ -264,7 +266,7 @@ impl AppView {
                     .text_color(rgb(theme.danger))
                     .text_size(px(11.5))
                     .font_family(FONT_SANS)
-                    .child(err.clone()),
+                    .child(localize_browser_error(lang, err)),
             );
         }
         if entries.is_empty() && error.is_none() {
@@ -295,7 +297,11 @@ impl AppView {
                             .font_family(FONT_SANS)
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(theme.text))
-                            .child(if mode == BrowserMode::OpenRom { "No ROMs in this folder" } else { "No subfolders" }),
+                            .child(if mode == BrowserMode::OpenRom {
+                                lang.t("No ROMs in this folder")
+                            } else {
+                                lang.t("No subfolders")
+                            }),
                     )
                     .child(
                         div()
@@ -303,9 +309,9 @@ impl AppView {
                             .font_family(FONT_SANS)
                             .text_color(rgb(theme.text_muted))
                             .child(if mode == BrowserMode::OpenRom {
-                                "Look in another folder for .gb, .gbc or .gba files."
+                                lang.t("Look in another folder for .gb, .gbc or .gba files.")
                             } else {
-                                "You can still choose this folder for your library, or navigate to another one."
+                                lang.t("You can still choose this folder for your library, or navigate to another one.")
                             }),
                     ),
             );
@@ -426,7 +432,7 @@ impl AppView {
             .on_click(
                 cx.listener(|this, _: &ClickEvent, window, cx| this.close_overlay(window, cx)),
             )
-            .child("Cancel");
+            .child(lang.t("Cancel"));
         let mut footer_right = div().flex().items_center().gap(px(8.0)).child(cancel);
         if mode == BrowserMode::AddFolder {
             footer_right = footer_right.child(
@@ -449,7 +455,7 @@ impl AppView {
                         this.browser_select_folder(window, cx)
                     }))
                     .child(icon_c(icons::CHECK, 13.0, rgb(theme.primary_text)))
-                    .child("Use this folder"),
+                    .child(lang.t("Use this folder")),
             );
         }
         let footer = div()
@@ -474,9 +480,9 @@ impl AppView {
                     .text_color(rgb(theme.text_faint))
                     .child(icon_c(icons::INFO, 11.0, rgb(theme.text_faint)))
                     .child(if mode == BrowserMode::OpenRom {
-                        "Single click opens a ROM · Esc closes"
+                        lang.t("Single click opens a ROM · Esc closes")
                     } else {
-                        "Browse into a folder, then choose Use this folder"
+                        lang.t("Browse into a folder, then choose Use this folder")
                     }),
             )
             .child(footer_right);
@@ -534,4 +540,17 @@ impl AppView {
             .child(panel)
             .into_any_element()
     }
+}
+
+/// Translate the small set of browser errors whose text is built in `browser.rs`.
+fn localize_browser_error(lang: Lang, error: &str) -> String {
+    if let Some(rest) = error.strip_prefix("Not a folder: ") {
+        return i18n::tf(lang, "Not a folder: {0}", &[rest]);
+    }
+    if let Some(rest) = error.strip_prefix("Cannot open ") {
+        if let Some((path, detail)) = rest.split_once(": ") {
+            return i18n::tf(lang, "Cannot open {0}: {1}", &[path, detail]);
+        }
+    }
+    error.to_string()
 }

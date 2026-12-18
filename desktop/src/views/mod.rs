@@ -15,6 +15,7 @@ use gpui::{
 };
 
 use crate::app::{AppView, Page, ToastKind};
+use crate::i18n::{self, Lang};
 use crate::icons::{self, icon_c};
 use crate::theme::{FONT_SANS, Theme};
 
@@ -125,19 +126,8 @@ pub(crate) fn icon_button(
         .child(icon_c(path, 15.0, rgb(base_fg)))
 }
 
-pub(crate) fn rel_time(timestamp: u64) -> String {
+pub(crate) fn rel_time(lang: Lang, timestamp: u64) -> String {
     let now = crate::app::now_unix();
     let diff = now.saturating_sub(timestamp);
-    if diff < 60 {
-        "Just now".to_string()
-    } else if diff < 3600 {
-        format!("{}m ago", diff / 60)
-    } else if diff < 86_400 {
-        format!("{}h ago", diff / 3600)
-    } else if diff < 86_400 * 7 {
-        format!("{}d ago", diff / 86_400)
-    } else {
-        let days = diff / 86_400;
-        format!("{}w ago", days / 7)
-    }
+    i18n::relative_time(lang, diff)
 }

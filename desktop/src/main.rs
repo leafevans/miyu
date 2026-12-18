@@ -4,6 +4,7 @@ use gpui::{App, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions
 use gpui_platform::application;
 use miyu_desktop::app::{AppView, StartOptions, usage};
 use miyu_desktop::assets::Assets;
+use miyu_desktop::fonts;
 use miyu_desktop::settings::{DATA_DIR_ENV, data_dir};
 
 /// Prefer the per-user data directory, but fall back to a local folder when a
@@ -47,6 +48,7 @@ fn main() {
     };
 
     application().with_assets(Assets).run(move |cx: &mut App| {
+        fonts::load(cx);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
