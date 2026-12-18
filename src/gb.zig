@@ -955,7 +955,13 @@ pub fn write(self: *Self, addr: u16, v: u8) void {
             // Powering the APU on with DIV bit 4 (bit 5 in double speed) set
             // swallows the first frame-sequencer step.
             if (addr == 0xff26 and !was_powered and self.audio.powered and
-                self.timer.divider & (@as(u16, 0x1000) << self.speed()) != 0) self.audio.frame_skip = true;
+                self.timer.divider & (@as(u16, 0x1000) << self.speed()) != 0)
+            {
+                // First DIV event is skipped; the divider keeps its offset
+                // parity, recorded for length/sweep edge checks.
+                self.audio.frame_skip = true;
+                self.audio.frame_cycles |= 1;
+            }
         },
         0xff01, 0xff0f, 0xff80...0xffff => reg.* = v,
         else => {},
@@ -1109,24 +1115,31 @@ fn updateSgbPcm(self: *Self, dots: u8) void {
 
 fn tickBase(self: *Self, dots: u8, old_div: u16, advance: u16) void {
     self.updateSgbPcm(dots);
-    // The PSG reads the speed mode for its 1 MHz trigger phase and noise
-    // alignment; carry it in the unused noise duty-index bits.
-    self.audio.voices[3].index = @intFromBool(self.speed() == 1);
-    // Split the audio tick at a DIV falling edge so the frame sequencer clocks
-    // on the exact half-dot. Edges are 8192 dots apart (16384 in double speed),
-    // so ≤1 per bus tick.
+    // Split the audio tick at DIV edges so the frame sequencer and envelope
+    // clock inputs see them on the exact half-dot. Both edges are 8192 dots
+    // apart (16384 at double speed), so at most one edge per bus tick.
     const speed_bit = self.speed();
     const period: u16 = @as(u16, 0x2000) << speed_bit;
     const total_units: u32 = @as(u32, dots) * 2;
     if (self.audio_edge_pending) {
-        // Edge was reached after the previous tick's last whole dot. Consume
-        // the carried half-dot, fire the frame edge, then clock the rest.
+        // Falling edge landed after the previous tick's last whole dot: consume
+        // the carried half-dot, fire the frame edge, clock the rest.
         if (total_units >= 1) {
             self.audio.tickUnitsGb(1);
             self.audio.frameEdge();
             self.audio.tickUnitsGb(@intCast(total_units - 1));
             self.audio_edge_pending = false;
         }
+    } else if (advance != 0 and (old_div & (period - 1)) < (period >> 1) and
+        (old_div & (period - 1)) + advance >= (period >> 1))
+    {
+        // Rising edge of the APU divider bit (half a DIV-APU period before the
+        // falling edge): sets pending envelope clocks.
+        const distance: u32 = @as(u32, period >> 1) - @as(u32, old_div & (period - 1));
+        const edge_units: u32 = distance * (@as(u32, 2) >> speed_bit);
+        self.audio.tickUnitsGb(@intCast(edge_units));
+        self.audio.divSecondaryEdge();
+        self.audio.tickUnitsGb(@intCast(total_units - edge_units));
     } else if (advance != 0 and (old_div & (period - 1)) + advance >= period) {
         const distance: u32 = @as(u32, period) - @as(u32, old_div & (period - 1));
         const edge_units: u32 = distance * (@as(u32, 2) >> speed_bit);

@@ -233,8 +233,10 @@ fn writeNR52(self: *Self, v: u8) void {
         self.frame_skip = false;
         self.noise_sum = 0;
         self.noise_count = 0;
-        // CGB bus path: remember power-on time for LF divider and noise alignment.
-        if (self.external_frame and self.style() == .cgb) self.frame_cycles = self.now;
+        // CGB bus path: remember power-on time for LF divider and noise alignment
+        // (bit 0 carries the skipped-first-DIV-event parity, see divOdd).
+        if (self.external_frame and self.style() == .cgb) self.frame_cycles = self.now & ~@as(u32, 3);
+        if (self.external_frame) self.frame_cycles &= ~@as(u32, 1);
     }
 }
 
@@ -299,6 +301,18 @@ pub fn write(self: *Self, addr: u16, v: u8) void {
             self.regs[r] = v;
             if (i == 2) {
                 if (voice.active and (self.style() != .cgb or voice.high)) self.updateWaveSample();
+            } else if (self.cgbEnvelope()) {
+                if (v & 0xf8 == 0) {
+                    // Writing NRx2 with DAC bits clear disables the DAC.
+                    voice.active = false;
+                    voice.sample = 0;
+                    voice.high = false;
+                } else if (voice.active) {
+                    self.nrx2GlitchCgb(i, v, old);
+                    if (i == 3) {
+                        voice.sample = if (voice.high) voice.volume else 0;
+                    } else self.updateSquareVolume(i);
+                }
             } else {
                 // Envelope zombie: writing NRx2 while playing can nudge the
                 // current volume, with different rules on DMG and CGB.
@@ -321,21 +335,23 @@ pub fn write(self: *Self, addr: u16, v: u8) void {
             }
         },
         3 => {
+            const just_reloaded = i < 2 and self.external_frame and self.squareStepAtNow(i);
             self.run(channel_mask, null);
             const old_freq = self.frequency(i);
             self.regs[r] = v;
-            if (i < 2 and voice.active and self.external_frame) self.rescheduleSquare(i, old_freq);
+            if (i < 2 and voice.active and self.external_frame) self.rescheduleSquare(i, old_freq, just_reloaded);
         },
         4 => {
             // NRx4: settle under the old stop/length state, apply the stop-bit
             // edge, then trigger. Bit 7 latches freq upper bits before triggering.
+            const just_reloaded = i < 2 and self.external_frame and self.squareStepAtNow(i);
             self.run(channel_mask, null);
             const old_freq = self.frequency(i);
             self.regs[r] = v;
-            if (i < 2 and voice.active and self.external_frame and v & 0x80 == 0) self.rescheduleSquare(i, old_freq);
+            if (i < 2 and voice.active and self.external_frame and v & 0x80 == 0) self.rescheduleSquare(i, old_freq, just_reloaded);
             const was_stop = old & 0x40 != 0;
             const stop = v & 0x40 != 0;
-            if (!was_stop and stop and voice.length != 0 and self.frame & 1 == 0) {
+            if (!was_stop and stop and voice.length != 0 and self.divOdd()) {
                 voice.length -= 1;
                 if (voice.length == 0) voice.active = false;
             }
@@ -389,6 +405,126 @@ fn updateSquareVolume(self: *Self, i: usize) void {
     voice.sample = if (voice.high) voice.volume else 0;
 }
 
+/// True when the CGB-E DIV-clocked envelope model applies (real GB bus, CGB).
+inline fn cgbEnvelope(self: *const Self) bool {
+    return self.external_frame and self.style() == .cgb;
+}
+
+/// Envelope clock state: `clock` = pending FOSY clock, `locked` = latched FYNO
+/// lock, `should_lock` = its input, `countdown` = 64 Hz period counter. Packed
+/// into per-voice fields to keep snapshot v1 wire unchanged: square uses phase
+/// bits 0-2 (countdown), 3 (clock), 4 (locked), dead bit 0 (should_lock);
+/// noise uses index bits 0-2, phase bits 2-4.
+const EnvState = struct { countdown: u3, clock: bool, locked: bool, should_lock: bool };
+
+fn envGet(self: *const Self, i: usize) EnvState {
+    const voice = &self.voices[i];
+    if (i == 3) return .{
+        .countdown = @truncate(voice.phase >> 2),
+        .clock = voice.index & 2 != 0,
+        .locked = voice.index & 1 != 0,
+        .should_lock = voice.index & 4 != 0,
+    };
+    return .{
+        .countdown = @truncate(voice.phase & 7),
+        .clock = voice.phase & 8 != 0,
+        .locked = voice.phase & 16 != 0,
+        .should_lock = voice.dead & 1 != 0,
+    };
+}
+
+fn envSet(self: *Self, i: usize, e: EnvState) void {
+    const voice = &self.voices[i];
+    if (i == 3) {
+        voice.phase = (voice.phase & 3) | (@as(u5, e.countdown) << 2);
+        voice.index = @as(u3, @intFromBool(e.locked)) | (@as(u3, @intFromBool(e.clock)) << 1) | (@as(u3, @intFromBool(e.should_lock)) << 2);
+    } else {
+        voice.phase = @as(u5, e.countdown) | (@as(u5, @intFromBool(e.clock)) << 3) | (@as(u5, @intFromBool(e.locked)) << 4);
+        voice.dead = (voice.dead & 2) | @as(u2, @intFromBool(e.should_lock));
+    }
+}
+
+/// CGB-E NRx2 write glitch ("zombie mode"): pending clocks reload the period
+/// counter; period/direction changes nudge or invert live volume; pending
+/// clocks can be cancelled.
+fn nrx2GlitchCgb(self: *Self, i: usize, value: u8, old_value: u8) void {
+    var e = self.envGet(i);
+    var volume: u8 = self.voices[i].volume;
+    if (e.clock) e.countdown = @truncate(value & 7);
+    var should_tick = (value & 7) != 0 and (old_value & 7) == 0 and !e.locked;
+    const should_invert = ((value & 8) != 0) != ((old_value & 8) != 0);
+    if ((value & 0x0f) == 8 and (old_value & 0x0f) == 8 and !e.locked) should_tick = true;
+    if (should_invert) {
+        if (value & 8 != 0) {
+            if ((old_value & 7) == 0 and !e.locked) {
+                volume ^= 0x0f;
+            } else {
+                volume = (0x0e -% volume) & 0x0f;
+            }
+            should_tick = false;
+        } else {
+            volume = (0x10 -% volume) & 0x0f;
+        }
+    }
+    if (should_tick) {
+        if (value & 8 != 0) volume +%= 1 else volume -%= 1;
+        volume &= 0x0f;
+    } else if ((value & 7) == 0 and e.clock) {
+        // set_envelope_clock(lock, false, 0, 0)
+        e.clock = false;
+        e.locked = e.locked or e.should_lock;
+    }
+    self.voices[i].volume = volume;
+    self.envSet(i, e);
+}
+
+/// Sets a pending envelope clock when the 64 Hz countdown reached zero; the
+/// period counter reloads from NRx2 and the lock input samples the volume.
+fn clockEnvelope(self: *Self, i: usize) void {
+    var e = self.envGet(i);
+    if (e.clock) return;
+    const env = self.regs[i * 5 + 2];
+    const direction = env & 8 != 0;
+    e.clock = true;
+    e.countdown = @truncate(env & 7);
+    e.should_lock = (self.voices[i].volume == 0x0f and direction) or (self.voices[i].volume == 0 and !direction);
+    self.envSet(i, e);
+}
+
+/// Ticks one pending envelope clock: clears the clock, latches the lock, then
+/// steps the volume unless locked or the period field is zero.
+fn tickEnvelopeCgb(self: *Self, i: usize) void {
+    var e = self.envGet(i);
+    if (!e.clock) return;
+    e.clock = false;
+    e.locked = e.locked or e.should_lock;
+    if (e.locked) {
+        self.envSet(i, e);
+        return;
+    }
+    const env = self.regs[i * 5 + 2];
+    if (env & 7 == 0) {
+        self.envSet(i, e);
+        return;
+    }
+    const voice = &self.voices[i];
+    const old_volume = voice.volume;
+    if (env & 8 != 0) voice.volume +%= 1 else voice.volume -%= 1;
+    if (i == 3) {
+        if (self.noise_count != 0) {
+            const was_positive = voice.sample != 0;
+            const old_signed: i32 = if (was_positive) @as(i32, old_volume) else -@as(i32, old_volume);
+            const new_signed: i32 = if (was_positive) @as(i32, voice.volume) else -@as(i32, voice.volume);
+            self.noise_sum -= old_signed;
+            self.noise_sum += new_signed;
+        }
+        voice.sample = if (voice.high) voice.volume else 0;
+    } else if (voice.active) {
+        self.updateSquareVolume(i);
+    }
+    self.envSet(i, e);
+}
+
 // Envelope dead-state bookkeeping shared by trigger and NRx2 writes: `dead` is
 // 1 when pinned at 15 and 2 when pinned at 0; only a live envelope clocks on
 // step 7 of the frame sequencer.
@@ -414,7 +550,15 @@ fn resetEnvelope(self: *Self, env: u8, i: usize) bool {
     const voice = &self.voices[i];
     voice.volume = env >> 4;
     voice.envelope = env & 7;
-    self.updateEnvelopeDead(env, i);
+    if (self.cgbEnvelope()) {
+        if (i != 2) {
+            var e = self.envGet(i);
+            e.countdown = @truncate(env & 7);
+            e.clock = false;
+            e.locked = false;
+            self.envSet(i, e);
+        }
+    } else self.updateEnvelopeDead(env, i);
     return env >> 4 != 0 or env & 8 != 0;
 }
 
@@ -573,10 +717,22 @@ fn triggerSquare(self: *Self, i: usize) void {
 /// A square frequency write only affects the timer after the current duty
 /// step completes: keep the pending step on its old schedule and let later
 /// steps use the new period by rebasing last_update.
-fn rescheduleSquare(self: *Self, i: usize, old_freq: u16) void {
+fn squareStepAtNow(self: *const Self, i: usize) bool {
+    const voice = &self.voices[i];
+    const period: i32 = 8 * (2048 - @as(i32, self.frequency(i)));
+    const diff: i32 = @bitCast(self.now -% voice.last_update);
+    if (diff < period) return false;
+    return @rem(diff, period) == 0;
+}
+
+fn rescheduleSquare(self: *Self, i: usize, old_freq: u16, just_reloaded: bool) void {
     const voice = &self.voices[i];
     const new_freq = self.frequency(i);
     if (new_freq == old_freq) return;
+    // If the last duty step happened at exactly this instant the reference
+    // reloads the timer from the new length, so the next step is one full new
+    // period away instead of staying on the old schedule.
+    if (just_reloaded) return;
     const old_period: i32 = 8 * (2048 - @as(i32, old_freq));
     const new_period: i32 = 8 * (2048 - @as(i32, new_freq));
     const next_old: i32 = @as(i32, @bitCast(voice.last_update)) +% old_period;
@@ -589,7 +745,15 @@ fn rescheduleSquare(self: *Self, i: usize, old_freq: u16) void {
 /// (auto-clock modes use it for the frame sequencer).
 inline fn lfDiv(self: *const Self) u8 {
     if (self.style() != .cgb or !self.external_frame) return 1;
-    return @intCast(1 ^ (((self.now -% self.frame_cycles) >> 2) & 1));
+    return @intCast(1 ^ (((self.now -% (self.frame_cycles & ~@as(u32, 3))) >> 2) & 1));
+}
+
+/// DIV-divider phase parity (true when div_divider would be odd). Normally the
+/// frame step is div_divider - 1; when the first DIV event was skipped after a
+/// power-on with the APU bit set, the divider keeps its offset parity.
+inline fn divOdd(self: *const Self) bool {
+    const offset: u32 = if (self.external_frame and self.frame_skip) self.frame_cycles & 1 else 0;
+    return ((@as(u32, self.frame) + 1 + offset) & 1) == 1;
 }
 
 fn triggerWave(self: *Self) void {
@@ -674,7 +838,7 @@ fn triggerNoiseCgb(self: *Self) void {
     const ctrl = self.regs[19];
     const divisor: u8 = nr43 & 7;
     const shift: u4 = @truncate(nr43 >> 4);
-    const ticks: u32 = (self.now -% self.frame_cycles) >> 2;
+    const ticks: u32 = (self.now -% (self.frame_cycles & ~@as(u32, 3))) >> 2;
     const alignment: u3 = @truncate(ticks);
     const flags = voice.phase;
     const was_bg = flags & 1 != 0;
@@ -760,8 +924,77 @@ fn setSweepFrequency(self: *Self, freq: u16) void {
     self.regs[4] = (self.regs[4] & 0xf8) | @as(u8, @intCast(freq >> 8));
 }
 
-/// Clocked by a DIV falling edge or the automatic GBA clock: advance the frame
-/// sequencer one step (length on steps 0/2/4/6, sweep on 2/6, envelope on 7).
+/// DIV falling edge or the auto GBA clock advances the frame sequencer a step
+/// (length on 0/2/4/6, sweep on 2/6, envelope on 7). Length counters clock on
+/// even steps (div_divider odd in the reference).
+fn clockLengths(self: *Self) void {
+    inline for (0..4) |i| {
+        const voice = &self.voices[i];
+        if (voice.length != 0 and self.regs[i * 5 + 4] & 0x40 != 0) {
+            voice.length -= 1;
+            if (voice.length == 0) {
+                voice.active = false;
+                if (i == 3 and self.cgbEnvelope()) {
+                    voice.sample = 0;
+                    voice.high = false;
+                }
+            }
+        }
+    }
+}
+
+/// Channel 1 sweep clocks on steps 2 and 6 (div_divider & 3 == 3).
+fn clockSweep(self: *Self) void {
+    if (self.sweep_enabled and self.voices[0].active) {
+        self.sweep_step -|= 1;
+        if (self.sweep_step == 0) {
+            if (!self.updateSweep(false)) self.voices[0].active = false;
+        }
+    }
+}
+
+/// DMG/GBA envelope sequencer: period steps on step 7 with immediate volume
+/// changes and pinned dead states. CGB uses the DIV-clocked clock model.
+fn tickEnvelopeLegacy(self: *Self) void {
+    for ([_]usize{ 0, 1, 3 }) |i| {
+        const voice = &self.voices[i];
+        if (!voice.active or voice.dead != 0 or voice.envelope == 0) continue;
+        voice.envelope -= 1;
+        if (voice.envelope != 0) continue;
+        const env = self.regs[i * 5 + 2];
+        const direction = env & 8 != 0;
+        const next_step = env & 7;
+        const old_volume = voice.volume;
+        const was_positive = voice.sample != 0;
+        var volume: i32 = voice.volume;
+        if (direction) volume += 1 else volume -= 1;
+        if (volume >= 15) {
+            voice.volume = 15;
+            voice.dead = 1;
+        } else if (volume <= 0) {
+            voice.volume = 0;
+            voice.dead = 2;
+        } else {
+            voice.volume = @intCast(volume);
+            voice.envelope = next_step;
+        }
+        if (i == 3) {
+            // Like the reference: when the noise envelope clocks mid-window,
+            // swap one accumulated sample's level for the new envelope volume.
+            if (self.noise_count != 0) {
+                const old_signed: i32 = if (was_positive) @as(i32, old_volume) else -@as(i32, old_volume);
+                const new_signed: i32 = if (was_positive) @as(i32, voice.volume) else -@as(i32, voice.volume);
+                self.noise_sum -= old_signed;
+                self.noise_sum += new_signed;
+            }
+            voice.sample = if (was_positive) voice.volume else 0;
+            voice.high = voice.sample != 0;
+        } else {
+            self.updateSquareVolume(i);
+        }
+    }
+}
+
 fn frameEdgeGba(self: *Self, gba: ?*Gba) void {
     if (!self.powered) return;
     if (self.frame_skip) {
@@ -771,82 +1004,60 @@ fn frameEdgeGba(self: *Self, gba: ?*Gba) void {
     self.run(0x7, gba);
     const step: u3 = self.frame +% 1;
     self.frame = step;
-    if (step == 2 or step == 6) {
-        if (self.sweep_enabled and self.voices[0].active) {
-            self.sweep_step -|= 1;
-            if (self.sweep_step == 0) {
-                if (!self.updateSweep(false)) self.voices[0].active = false;
-            }
-        }
-    }
-    if (step & 1 == 0) {
-        inline for (0..4) |i| {
-            const voice = &self.voices[i];
-            if (voice.length != 0 and self.regs[i * 5 + 4] & 0x40 != 0) {
-                voice.length -= 1;
-                if (voice.length == 0) voice.active = false;
-            }
-        }
-    }
-    if (step == 7) {
-        for ([_]usize{ 0, 1, 3 }) |i| {
-            const voice = &self.voices[i];
-            if (!voice.active or voice.dead != 0 or voice.envelope == 0) continue;
-            voice.envelope -= 1;
-            if (voice.envelope != 0) continue;
-            const env = self.regs[i * 5 + 2];
-            const direction = env & 8 != 0;
-            const next_step = env & 7;
-            const old_volume = voice.volume;
-            const was_positive = voice.sample != 0;
-            var volume: i32 = voice.volume;
-            if (direction) volume += 1 else volume -= 1;
-            if (volume >= 15) {
-                voice.volume = 15;
-                voice.dead = 1;
-            } else if (volume <= 0) {
-                voice.volume = 0;
-                voice.dead = 2;
-            } else {
-                voice.volume = @intCast(volume);
-                voice.envelope = next_step;
-            }
-            if (i == 3) {
-                // Like the reference: when the noise envelope clocks mid-window,
-                // swap one accumulated sample's level for the new envelope volume.
-                if (self.noise_count != 0) {
-                    const old_signed: i32 = if (was_positive) @as(i32, old_volume) else -@as(i32, old_volume);
-                    const new_signed: i32 = if (was_positive) @as(i32, voice.volume) else -@as(i32, voice.volume);
-                    self.noise_sum -= old_signed;
-                    self.noise_sum += new_signed;
+    if (self.cgbEnvelope()) {
+        // Same order as the reference DIV event: 64 Hz counter decrement, pending
+        // envelope clocks, length, sweep. The decrement lands on
+        // div_divider & 7 == 7 (frame step 6); the clock is set on the rising
+        // DIV edge in divSecondaryEdge.
+        if (step == 6) {
+            for ([_]usize{ 0, 1, 3 }) |i| {
+                var e = self.envGet(i);
+                if (!e.clock) {
+                    e.countdown -%= 1;
+                    self.envSet(i, e);
                 }
-                voice.sample = if (was_positive) voice.volume else 0;
-                voice.high = voice.sample != 0;
-            } else {
-                self.updateSquareVolume(i);
             }
         }
+        for ([_]usize{ 0, 1, 3 }) |i| self.tickEnvelopeCgb(i);
+        if (step & 1 == 0) self.clockLengths();
+        if (step == 2 or step == 6) self.clockSweep();
+        return;
     }
+    if (step == 2 or step == 6) self.clockSweep();
+    if (step & 1 == 0) self.clockLengths();
+    if (step == 7) self.tickEnvelopeLegacy();
 }
 
-/// Public GB bus hook: clock the frame sequencer at the current time.
+/// GB bus hook: clocks the frame sequencer at the current time.
 pub fn frameEdge(self: *Self) void {
     self.frameEdgeGba(null);
 }
 
-/// Public GB DIV hook: a reset with bit 4 (bit 5 at double speed) set produces
-/// the falling edge that clocks the frame sequencer once.
+/// GB DIV hook: reset with bit 4 set (bit 5 at double speed) produces the
+/// falling edge that clocks the frame sequencer once.
 pub fn divReset(self: *Self, old_div: u16, speed_bit: u1) void {
     if (old_div & (@as(u16, 0x1000) << speed_bit) != 0) self.frameEdge();
 }
 
-/// CGB PCM12/PCM34 readback: settles the selected channels and returns their
+/// GB DIV hook: the rising edge of the APU divider bit (half a DIV-APU period
+/// after the falling edge) sets pending envelope clocks for active channels
+/// whose 64 Hz counter is zero.
+pub fn divSecondaryEdge(self: *Self) void {
+    if (!self.powered or !self.cgbEnvelope()) return;
+    for ([_]usize{ 0, 1, 3 }) |i| {
+        if (!self.voices[i].active) continue;
+        const e = self.envGet(i);
+        if (e.countdown == 0) self.clockEnvelope(i);
+    }
+}
+
+/// CGB PCM12/PCM34 readback: settles the selected channels, returning their
 /// 4-bit outputs; `second` selects channels 3/4.
 pub fn pcm(self: *Self, second: bool) u8 {
     if (!self.powered) return 0;
     self.run(if (second) 0xC else 0x3, null);
-    // A channel that is not active reads as zero, matching the reference PCM
-    // readback (stale latched samples are masked out).
+    // Inactive channels read as zero, matching the reference PCM readback
+    // (stale latched samples are masked out).
     const s0: u8 = if (self.voices[0].active) self.voices[0].sample else 0;
     const s1: u8 = if (self.voices[1].active) self.voices[1].sample else 0;
     const s2: u8 = if (self.voices[2].active) self.voices[2].sample else 0;
