@@ -369,7 +369,13 @@ pub fn hasGpio(self: *const Self) bool {
 // Decode aligned linear accesses once. Cartridge peripherals and partial
 // reads at the end of a ROM still use the byte/halfword bus below.
 inline fn linear(self: *const Self, comptime T: type, addr: u32) ?T {
-    if (self.reader != null and addr >> 19 == 0x1bf) return null;
+    // Capture the payload by pointer instead of testing `self.reader != null`:
+    // that comparison materializes the whole ~84 KiB optional, and inlining it
+    // into runStraight's Debug frame once per access site overflows the stack.
+    if (self.reader) |*reader| {
+        _ = reader;
+        if (addr >> 19 == 0x1bf) return null;
+    }
     const width = @sizeOf(T);
     const a = addr & ~@as(u32, width - 1);
     const data: *const [width]u8 = switch (a >> 24) {
