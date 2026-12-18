@@ -490,10 +490,10 @@ fn writeExwaitcnt(self: *Self, value: u16) void {
     if (wait != 0) self.timing.ewram_wait = @intCast(wait);
 }
 
-/// CPU-aware SWI entry. SoftReset (0x00) clears low regs, sets up BIOS
-/// System/IRQ/Supervisor stacks with LR at the restart target, clears the
-/// 512 mirrored IWRAM bytes, then restarts at ROM unless the BIOS flag at
-/// 0x03fffffa selects an EWRAM entry.
+/// CPU-aware SWI entry. SoftReset (0x00) clears the low regs, sets up the BIOS
+/// System/IRQ/Supervisor stacks (LR at the restart target), clears the 512
+/// mirrored IWRAM bytes, then restarts at ROM unless the BIOS flag at
+/// 0x03fffffa picks an EWRAM entry.
 pub fn swiWithCpu(self: *Self, cpu: anytype, id: u8) !u32 {
     if (id != 0x00) return self.swi(id, cpu.r[0..4]);
     const target: u32 = if (self.iwram[0x7ffa] == 0) 0x08000000 else 0x02000000;
@@ -521,16 +521,16 @@ inline fn dmaOverlapEligible(self: *const Self, cpu: anytype) bool {
         !self.irqPending() and thumb_prefetch;
 }
 
-/// Run `cpu` for up to `budget` cycles, advancing `cycles` by charged time
+/// Runs `cpu` for up to `budget` cycles, advancing `cycles` by the charged time
 /// and servicing pending waits between instructions. Always stops at an
-/// instruction boundary, so the last instruction may overshoot `budget`.
+/// instruction boundary, so the final instruction may overshoot `budget`.
 pub fn runUntil(self: *Self, cpu: anytype, cycles: *u64, budget: u64) !void {
     var batch: Timing.Batch = .{};
     const start = cycles.*;
     while (cycles.* -% start < budget) {
-        // A stalled CPU with a single plain DMA channel active would otherwise
-        // take one servicePending+tick round per middle beat. Run those beats
-        // in one go up to the next peripheral event; the exact `Dma.step` path
+        // A stalled CPU with one plain DMA channel active would otherwise spend
+        // a servicePending+tick round on every middle beat. Run those beats in
+        // one shot until the next peripheral event; the exact `Dma.step` path
         // still handles the first beat, startup delays, final beats, IO/ROM/
         // glitch endpoints and any overlapping-IWRAM prefetch case.
         if (self.dma.ready != 0 and !self.dma.overlap and self.timing.timing_debt == 0 and
@@ -637,10 +637,10 @@ fn runInstructions(self: *Self, cpu: anytype, cycles: *u64, batch: *Timing.Batch
     }
 }
 
-/// Straight-line segment for ARM or Thumb code in RAM/ROM: keeps cycle and
-/// span accumulation in locals, skips idle gates while the loop detector is
-/// quiescent, and falls back to the regular loop on any branch, ISA/PC change,
-/// MMIO barrier or event. Returns true when `runInstructions` must return.
+/// Straight-line segment for ARM or Thumb code in RAM/ROM: accumulates cycles
+/// and span in locals, skips idle gates while the loop detector is quiescent,
+/// and falls back to the regular loop on any branch, ISA/PC change, MMIO
+/// barrier or event. Returns true when `runInstructions` must return.
 fn runStraight(self: *Self, cpu: anytype, cycles: *u64, batch: *Timing.Batch, deadline: u16, view: *Timing.View(Self), comptime thumb: bool) !bool {
     var cyc = cycles.*;
     const pc_step: u32 = if (thumb) 2 else 4;
@@ -679,7 +679,11 @@ fn runStraight(self: *Self, cpu: anytype, cycles: *u64, batch: *Timing.Batch, de
             return true;
         }
         // A control-flow change, IO barrier, timing debt or IRQ gather ends the
-        // straight-line segment; mirror the regular loop's tail exactly.
+        // block. Branches/calls/returns with no MMIO/IRQ/debt side effect stay
+        // in the block loop, accumulating real cycles locally; the next pass
+        // re-checks the target region and idle-loop guards. This is the coarse
+        // block executor: events settle only at the deadline or when an
+        // instruction actually touches bus/IRQ state.
         self.idle.afterFast(pc, next);
         const irq_committed = self.irq_gather != 0;
         self.commitIrqGather();
@@ -700,6 +704,12 @@ fn runStraight(self: *Self, cpu: anytype, cycles: *u64, batch: *Timing.Batch, de
             batch.pending = 0;
             cycles.* = cyc;
             return true;
+        }
+        if (!batch.barrier and !irq_committed and view.synced == 0 and !view.swi_return and
+            !self.idle.probe_active and self.idle.override_addr == Idle.none)
+        {
+            batch.pending = @intCast(span);
+            continue;
         }
         batch.pending = @intCast(span);
         cycles.* = cyc;
@@ -756,7 +766,7 @@ pub fn servicePending(self: *Self, cpu: anytype) !?u8 {
         return @intCast(span);
     }
     // An MSR that re-enables interrupts (libgba's dispatcher does this before
-    // acknowledging IF) reschedules the pending request after the seven-cycle
+    // acking IF) reschedules the pending request after a seven-cycle
     // propagation delay; otherwise a second IRQ fires before the ack store.
     if (cpu.irq_unmasked) {
         cpu.irq_unmasked = false;
@@ -768,19 +778,19 @@ pub fn servicePending(self: *Self, cpu: anytype) !?u8 {
         self.stopped = false;
     }
     if (self.dma.ready != 0) {
-        // A DMA master stalls the CPU — including IWRAM code — until its final
-        // beat and completion tail finish; startup delay, beats and tail are
-        // charged as wait cycles. The only exception: Thumb code with prefetch
-        // credit, where an already-buffered instruction may finish while DMA
-        // owns the cartridge bus. Without credit the CPU waits.
+        // A DMA master stalls the CPU (IWRAM code included) until its final
+        // beat and completion tail finish; startup delay, beats and tail all
+        // count as wait cycles. The sole exception: Thumb code with prefetch
+        // credit, where an already-buffered instruction may retire while DMA
+        // owns the cartridge bus. Without credit, the CPU waits.
         if (self.dmaOverlapEligible(cpu)) {
             self.dma.overlap = true;
             return null;
         }
         self.dma.overlap = false;
         const cycles = self.dma.step(self);
-        // DMA completion is an external memory update. Idle-parked polling loops
-        // (not guest HALT) must re-run to observe the new flag bytes, even with no
+        // DMA completion is an external memory update. Idle-parked poll loops
+        // (not guest HALT) must re-run to see the new flag bytes, even with no
         // interrupt enabled.
         if (self.dma.ready == 0 and self.idle.waiting) {
             self.halted = false;
@@ -801,9 +811,9 @@ pub fn servicePending(self: *Self, cpu: anytype) !?u8 {
     }
     if (self.wait_mask) |mask| {
         // Let the handler finish before resuming the suspended call. Handlers
-        // that switch to System mode (e.g. the TonC dispatcher) keep CPSR.I
-        // clear and clear IME while running, so only re-halt once interrupts
-        // are actually unmasked again after the handler returns.
+        // that switch to System mode (e.g. the TonC dispatcher) keep CPSR.I and
+        // IME clear while running, so re-halt only after interrupts are
+        // actually unmasked again post-return.
         if (!self.halted and cpu.cpsr & 31 != 0x12 and cpu.cpsr & 0x80 == 0 and self.io[registers.ime] != 0) {
             self.io[registers.ime] = 1;
             if (self.consumeFlags(mask)) {
@@ -821,8 +831,8 @@ pub fn servicePending(self: *Self, cpu: anytype) !?u8 {
     // HALT keep the full propagation delay.
     if (self.irq_delay != 0 and self.halted) {
         // The BIOS does IntrWait bookkeeping after the handler; HLE resumes
-        // directly, so keep the wake aligned with the hardware path. A Halt
-        // woken by SIO only pays IRQ propagation + the pipeline tail; the
+        // directly, so keep the wake aligned with the hardware path. A HALT
+        // woken by SIO pays only IRQ propagation + the pipeline tail; the
         // serial start/stop clocks already cover the rest.
         return self.irq_delay + (if (self.wait_mask != null) hle_intr_wait_wake else 0) +
             (if (self.wait_mask == null and flags & 0x80 != 0) hle_halt_sio_wake else 0);
@@ -866,8 +876,8 @@ inline fn irqPending(self: *const Self) bool {
 const shifts = [_]u5{ 0, 6, 8, 10 };
 /// IntrWait return-path clocks that the HLE wake has to account for.
 const hle_intr_wait_wake: u8 = 43;
-/// Extra SIO IRQ clocks beyond propagation when a Halt wakes: the SIO line
-/// only overlaps the pipeline tail, so the BIOS frame is mostly paid by the
+/// Extra SIO IRQ clocks past propagation when a HALT wakes: the SIO line only
+/// overlaps the pipeline tail, so the BIOS frame is mostly covered by the
 /// serial transfer's own start/stop overhead.
 const hle_halt_sio_wake: u8 = 3;
 
@@ -1169,9 +1179,9 @@ pub inline fn write16(self: *Self, addr: u32, v: u16) void {
     self.writeByte(a + 1, @truncate(v >> 8));
 }
 
-/// Handles the debug console's 16-bit window. Text-buffer writes land at
-/// any offset; the flags register flushes+clears the buffer when bit 8 (send)
-/// is set; 0xC0DE at the enable register unlocks the console.
+/// Handles the debug console's 16-bit window. Text-buffer writes land at any
+/// offset; setting bit 8 (send) in the flags register flushes and clears the
+/// buffer; writing 0xC0DE to the enable register unlocks the console.
 fn debugWrite16(self: *Self, addr: u32, v: u16) void {
     if (addr == 0x04fff780) {
         self.debug_enabled = v == 0xc0de;
