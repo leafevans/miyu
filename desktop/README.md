@@ -2,7 +2,7 @@
 
 A native desktop frontend for Miyu, built with [GPUI 0.3](https://gpui.rs) (the standalone Rust UI framework from the Zed team). It talks to the emulator only through the versioned [C ABI](../include/miyu.h); no Zig code is linked into the app.
 
-The interface is deliberately calm and Codex-inspired: near-black neutral surfaces, thin 1px borders, one soft mint accent, Segoe UI / Cascadia Mono typography and a narrow navigation sidebar. A light theme mirrors the same layout.
+The interface is deliberately calm and Codex-inspired: near-black neutral surfaces, thin 1px borders, one soft mint accent, HarmonyOS Sans / JetBrains Mono typography and a narrow navigation sidebar. A light theme mirrors the same layout.
 
 ![Miyu Desktop home](docs/screenshots/home-dark.png)
 
@@ -11,6 +11,7 @@ The interface is deliberately calm and Codex-inspired: near-black neutral surfac
 - **Platform:** Windows 10/11 (x86_64). The DLL loader and audio backend use Win32 directly; Linux and macOS are not wired up yet.
 - **Built and verified with:** Zig 0.17.1 (`miyu.dll` ReleaseFast build), Rust 1.100.1, GPUI 0.3.0 / gpui_platform 0.3.0, Windows 11 at 125% DPI.
 - **Validated:** live GBA and GBC gameplay at 59–60 fps, keyboard input/remapping, pause and fast-forward, three save slots, PNG screenshots, file browser, library scanning, dark/light themes and settings persistence. `cargo test --lib` passes 53/53 unit tests.
+- **Typography:** HarmonyOS Sans for UI text and JetBrains Mono for monospace labels/counters/keycaps, resolved from installed Windows font families. HarmonyOS Sans SC (the CJK family) should be installed alongside for Chinese ROM filenames. The fonts are not bundled with this repository (each stays under its own upstream license; JetBrains Mono is OFL 1.1) — install [HarmonyOS Sans](https://developer.huawei.com/consumer/cn/doc/design-guides/font-0000001157868583) and [JetBrains Mono](https://www.jetbrains.com/lp/mono/). The verified Windows 11 machine has both installed.
 - **Not yet:** gamepads, BIOS picker, rewind, cheats/debugger UI, packaging/installer, macOS/Linux support, localization. The app is not built by `zig build`; it is a separate Cargo crate.
 
 ## Run it
@@ -101,7 +102,7 @@ desktop/
   src/library.rs               ROM header parsing, scanning, formatting, path keys
   src/settings.rs              settings schema, key map, recent list, data directory
   src/browser.rs               file/folder browser state (read_dir + filtering)
-  src/theme.rs                 dark/light design tokens
+  src/theme.rs                 dark/light design tokens and font families
   src/components.rs, icons.rs, assets.rs
   src/views/                   titlebar, sidebar, home, player, library, settings, file browser
 ```

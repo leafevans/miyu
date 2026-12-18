@@ -5,8 +5,10 @@ use gpui::{BoxShadow, Hsla, px, rgb, rgba};
 
 use crate::settings::ThemeMode;
 
-pub const FONT_SANS: &str = "Segoe UI";
-pub const FONT_MONO: &str = "Cascadia Mono";
+/// Primary UI typeface (installed system font; SC subfamily covers Latin + CJK).
+pub const FONT_SANS: &str = "HarmonyOS Sans";
+/// Monospace typeface for labels, counters and keycaps.
+pub const FONT_MONO: &str = "JetBrains Mono";
 
 /// Semantic color palette. Colors are stored as 0xRRGGBB (or 0xRRGGBBAA).
 #[derive(Clone, Copy, Debug)]
