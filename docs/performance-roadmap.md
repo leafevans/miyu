@@ -2,17 +2,19 @@
 
 [Miyu](../README.md) · [Roadmap](roadmap.md) · [Verification](verification.md) · [Architecture](architecture.md)
 
-**Baseline:** `main` at `e131019` (clean). Accuracy work is paused. The next session should work **directly on `main`**, commit small verified steps, and leave no extra worktrees or branches when done (the user works in Zed on the main checkout).
+**Baseline:** `main` at `3c9041a` (clean; includes the `fee0514` Debug stack fix and the `3c9041a` action bump; performance behaviour matches `e131019`). Accuracy work is paused. Work **directly on `main`**, commit small verified steps, and leave no extra worktrees or branches when done (the user works in Zed on the main checkout).
 
-**Goal:** close part of the remaining gap to mGBA on the GBA workload without regressing the existing suites. Two candidate structural tracks are deliberately separated so either can be dropped independently if its benchmark gate fails.
+**Goal:** close part of the remaining gap to the reference emulator on the GBA workload without regressing the existing suites. Two candidate structural tracks are deliberately separated so either can be dropped independently if its benchmark gate fails.
+
+> **2026-12-18 session outcome.** Track A's 1024-slice Thumb dispatch prototype was implemented, verified and **rejected on the benchmark gate** (+8.2% slower paired on Mercury; reverted). Fresh profiling on the `3c9041a` baseline puts the remaining per-frame cost in per-event `tick`/`advance` and DMA/HALT `servicePending` work plus mode-0 text composition and audio, not in Thumb dispatch or fetch bookkeeping; Track B's coalesced-fetch premise was therefore not pursued. Detailed A/B numbers, call counts and ablations are in [verification.md](verification.md); the original plan below is kept as the experiment log. Next levers: multi-layer `composeText`, `tick`/`advance`/DMA/HALT event overhead, then the GB phase.
 
 ## Current numbers and environment
 
-- Quiet-host anchor: Miyu **~1.13–1.25 ms/frame** (`宝可梦水银.gba`, HLE boot, 48 kHz audio drained, CPU time, 1200–1500 frames); mGBA libretro reference **~0.41 ms/frame** on the same quiet-host conditions (shared-host-load runs have been much noisier: Miyu ~3.3 ms vs mGBA ~0.9 ms; always use paired A/B on the same run).
+- Quiet-host anchor: Miyu **~1.13–1.25 ms/frame** (`宝可梦水银.gba`, HLE boot, 48 kHz audio drained, CPU time, 1200–1500 frames); reference libretro core **~0.41 ms/frame** on the same quiet-host conditions (shared-host-load runs have been much noisier: Miyu ~3.3 ms vs the reference core ~0.9 ms; always use paired A/B on the same run).
 - Miyu executes roughly **46k instructions/frame** (about 27k ARM + 19k Thumb before recent fast paths). Earlier region/profile split: CPU/interpreter ~75%, audio+PPU tick ~20%, `servicePending` ~5%; treat these as starting hypotheses, re-profile on the new baseline.
 - ROMs now live under **`.zig-cache/Game/`**: `宝可梦水银.gba` (32 MiB benchmark ROM), `balatro-gba-v0.3.1.gba`, `koro.gbc`. Benchmark scripts are in the ignored `.cache/root-notes/` (`ab_dll.py`, `bench_dll.py`, `bench_mercury.py`); pass `--rom '.zig-cache\Game\宝可梦水银.gba'` (or update their local default; do not commit scripts unless useful as a documented tool).
-- Useful baseline DLLs in `.cache/root-notes/`: `miyu-e131019.dll` (current main), `miyu-a930e06.dll` (before the straight-line refactor), `miyu-before-iwramfetch.dll`/`miyu-with-iwram.dll` (earlier anchors). All are ignored and local; rebuild one if missing.
-- mGBA reference source is cached under `.zig-cache/mgba/` (read it to understand the design; implement independently, do not copy code). Start with `src/arm/arm.c` (`ThumbStep`), `src/arm/isa-thumb.c` (`_thumbTable[0x400]`), `src/arm/decoder-thumb.c`, and `src/gba/memory.c`/`gba.c`.
+- Useful baseline DLLs in `.cache/root-notes/`: `miyu-3c9041a.dll` (current main; built after `fee0514`), `miyu-e131019.dll` (pre-fix anchor), `miyu-a930e06.dll` (before the straight-line refactor), `miyu-before-iwramfetch.dll`/`miyu-with-iwram.dll` (earlier anchors), plus the rejected Track A build (`miyu-A1-v2.dll`). All are ignored and local; rebuild one if missing.
+- The cached reference emulator source is under `.zig-cache/` (read it to understand the design; implement independently, do not copy code). Start with `src/arm/arm.c` (`ThumbStep`), `src/arm/isa-thumb.c` (`_thumbTable[0x400]`), `src/arm/decoder-thumb.c`, and `src/gba/memory.c`/`gba.c`.
 
 ## Invariants and gates (both tracks)
 
@@ -32,7 +34,7 @@
 
 ### Why
 
-Miyu's `thumb()` in `src/cpu/arm7tdmi.zig` is a large `switch (group)` (`group = opcode >> 11`) plus inner switches. mGBA uses `_thumbTable[opcode >> 6]` (1024 entries) with one generated handler per high-10-bit slice; each handler receives the raw opcode and decodes only the low 6 bits/fields it needs, avoiding a common decode prologue and the big switch. Previous attempts that added a **per-PC decoded-field cache** (operands cached in a direct-mapped array) did not show a repeatable gain and were reverted: cache lookup/TLS/memory traffic cancelled the saved bit extraction, and the ARM ALU fast path is already lean. Do **not** retry that operand cache; implement real dispatch/handler specialization instead.
+Miyu's `thumb()` in `src/cpu/arm7tdmi.zig` is a large `switch (group)` (`group = opcode >> 11`) plus inner switches. The reference emulator uses `_thumbTable[opcode >> 6]` (1024 entries) with one generated handler per high-10-bit slice; each handler receives the raw opcode and decodes only the low 6 bits/fields it needs, avoiding a common decode prologue and the big switch. Previous attempts that added a **per-PC decoded-field cache** (operands cached in a direct-mapped array) did not show a repeatable gain and were reverted: cache lookup/TLS/memory traffic cancelled the saved bit extraction, and the ARM ALU fast path is already lean. Do **not** retry that operand cache; implement real dispatch/handler specialization instead.
 
 ### Current code map
 
@@ -76,7 +78,7 @@ Miyu's `thumb()` in `src/cpu/arm7tdmi.zig` is a large `switch (group)` (`group =
 
 ### Why and what is already done
 
-Miyu's `Timing.View` charges exact fetch/data timing per instruction (pipeline/prefetch credit/WAITCNT/access/internal cycles). That precision is the main structural difference from mGBA's fixed handler cycles plus coarse event scheduling. Already landed optimizations on `main`: IWRAM/EWRAM combined billing RAM helpers; IWRAM sequential ARM fetch fast path (direct pipe advance, ~3–5%); straight-line ARM/Thumb batch keeping cycles/pending local and skipping idle gates; inline idle/service gates; RAM fetch timing; ARM AL/S=0 fast paths. Do not redo these.
+Miyu's `Timing.View` charges exact fetch/data timing per instruction (pipeline/prefetch credit/WAITCNT/access/internal cycles). That precision is the main structural difference from the reference emulator's fixed handler cycles plus coarse event scheduling. Already landed optimizations on `main`: IWRAM/EWRAM combined billing RAM helpers; IWRAM sequential ARM fetch fast path (direct pipe advance, ~3–5%); straight-line ARM/Thumb batch keeping cycles/pending local and skipping idle gates; inline idle/service gates; RAM fetch timing; ARM AL/S=0 fast paths. Do not redo these.
 
 ### Candidate approaches (profile first; keep exact semantics)
 
@@ -121,7 +123,7 @@ Miyu's `Timing.View` charges exact fetch/data timing per instruction (pipeline/p
 The user explicitly wants the GB test suite and GB performance work next, after GBA:
 
 - Inventory local GB/GBC tests and ROMs in `.cache/` and `.zig-cache/Game/` (`koro.gbc` is present); record a fresh **pass/fail baseline** and runner command before any changes (existing roadmap baseline: 153 pass / 61 fail / 22 unsupported across GB suites; do not assume it is current). Use core/CLI suite harness and preserve per-ROM config/model routing; run headless and record exact commands.
-- Build a paired GB performance benchmark (CPU time/frame, audio drained, same host conditions) using the same A/B methodology (`ab_dll.py --rom ...` or a GB-specific harness). Compare against the same mGBA libretro DLL if it exposes GB core; otherwise record baseline numbers and ratios later. Profile GB CPU/PPU/audio shares before optimizing; apply only structural changes that keep the GB baseline and tests green. Accuracy remains paused unless a concrete regression/compat issue is chosen.
+- Build a paired GB performance benchmark (CPU time/frame, audio drained, same host conditions) using the same A/B methodology (`ab_dll.py --rom ...` or a GB-specific harness). Compare against the same reference libretro DLL if it exposes GB core; otherwise record baseline numbers and ratios later. Profile GB CPU/PPU/audio shares before optimizing; apply only structural changes that keep the GB baseline and tests green. Accuracy remains paused unless a concrete regression/compat issue is chosen.
 
 ## Quick reference
 
