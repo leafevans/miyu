@@ -93,7 +93,7 @@ Frontend shortcuts are fixed for now:
 ```
 desktop/
   Cargo.toml / Cargo.lock      standalone crate (not part of zig build)
-  assets/icons/*.svg           embedded monochrome icon set (AssetSource)
+  assets/icons/*.svg           vendored Lucide v1.94.0 icons (ISC) + LICENSE/README (AssetSource)
   src/main.rs                  application entry, window options, native close hook
   src/app.rs                   AppView state, key handling, 60 Hz tick loop, screenshot
   src/runtime.rs               dynamic miyu.dll loader + safe Session wrapper over C ABI v1
@@ -112,7 +112,7 @@ desktop/
 
 **Core bridge.** `runtime.rs` resolves `miyu.dll` at runtime with `LoadLibraryW`/`GetProcAddress`; no import library is linked. `Session` covers ROM load (GBA selected by extension, everything else auto-detected), 48 kHz audio, RTC host clock, SGB border, save/RTC images, three snapshot slots and reset, and returns `miyu_last_error` text on failure. `audio.rs` feeds four 20 ms stereo buffers to the default waveOut device and zero-fills underruns; if no device exists the game still runs silently and Settings says so.
 
-**GPUI notes.** Built on the standalone GPUI 0.3 crate (`gpui` + `gpui_platform`, not the older Zed-internal copy). SVG icons are embedded through an `AssetSource` and tinted explicitly; the title bar is a custom-drawn bar with native `WindowControlArea` hit testing for drag/minimise/maximise/close and double-click snap.
+**GPUI notes.** Built on the standalone GPUI 0.3 crate (`gpui` + `gpui_platform`, not the older Zed-internal copy). The interface icons are unmodified [Lucide](https://lucide.dev) `lucide-static` v1.94.0 SVGs (ISC; Feather-derived subset MIT), vendored under `assets/icons/` with their license and mapping README and embedded through an `AssetSource`; `src/icons.rs` keeps logical names stable and tints each icon explicitly. The title bar is a custom-drawn bar with native `WindowControlArea` hit testing for drag/minimise/maximise/close and double-click snap.
 
 ### Reference: mGBA
 
@@ -127,7 +127,7 @@ cargo fmt --check
 cargo test --lib --offline
 ```
 
-Rust formatting follows the repository-root `rustfmt.toml` (edition 2024, 100 columns, four spaces, LF line endings); run `cargo fmt` from `desktop/`. All Rust sources, the Cargo manifest and the SVG icons carry `SPDX-License-Identifier: MPL-2.0` headers, and `.editorconfig`/`.gitattributes` cover Rust indentation and LF endings. CI runs only `cargo fmt --check` for the desktop crate; the GUI build and tests stay local.
+Rust formatting follows the repository-root `rustfmt.toml` (edition 2024, 100 columns, four spaces, LF line endings); run `cargo fmt` from `desktop/`. All Rust sources and the Cargo manifest carry `SPDX-License-Identifier: MPL-2.0` headers; the vendored Lucide icons keep their upstream license comments and are listed in [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md). `.editorconfig`/`.gitattributes` cover Rust indentation and LF endings. CI runs only `cargo fmt --check` for the desktop crate; the GUI build and tests stay local.
 
 The library tests (53) cover the runtime against the real `miyu.dll` (when present), synthetic GB/GBA save/RTC round trips, BGRA conversion, waveOut queue/mute/volume behavior, ROM header parsing, library scanning, key mapping and settings serialization. They do not require a GPU or a window. Tests use the workspace `target/` for temporary fixtures, so they also work where the OS temp directory is restricted. The app was visually verified on Windows 11 (125% DPI) against the real GBA/GBC workloads; there is no automated UI test harness yet.
 

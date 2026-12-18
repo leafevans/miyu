@@ -40,7 +40,7 @@ cargo check --offline
 cargo test --lib --offline
 ```
 
-Rust formatting follows the root `rustfmt.toml` (edition 2024, 100 columns, 4-space indentation, LF); run `cargo fmt` from `desktop/` and check with `cargo fmt --check`. Every Rust source, the Cargo manifest and the SVG icons carry `SPDX-License-Identifier: MPL-2.0` headers like the Zig/C sources; `.editorconfig` and `.gitattributes` cover `.rs` indentation and LF endings. The app is currently Windows-only: `runtime.rs` loads `miyu.dll` with Win32 `LoadLibraryW`/`GetProcAddress`, and `audio.rs` uses WinMM `waveOut`. Keep the UI accessible from the keyboard and preserve focus/key handling when changing views. See [desktop/README.md](desktop/README.md) for architecture, data locations and shortcuts.
+Rust formatting follows the root `rustfmt.toml` (edition 2024, 100 columns, 4-space indentation, LF); run `cargo fmt` from `desktop/` and check with `cargo fmt --check`. Every Rust source and the Cargo manifest carry `SPDX-License-Identifier: MPL-2.0` headers like the Zig/C sources; third-party assets such as the Lucide SVG icons under `desktop/assets/icons/` keep their upstream license comments and are recorded in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). `.editorconfig` and `.gitattributes` cover `.rs` indentation and LF endings. The app is currently Windows-only: `runtime.rs` loads `miyu.dll` with Win32 `LoadLibraryW`/`GetProcAddress`, and `audio.rs` uses WinMM `waveOut`. Keep the UI accessible from the keyboard and preserve focus/key handling when changing views. See [desktop/README.md](desktop/README.md) for architecture, data locations and shortcuts.
 
 ## C style
 

@@ -203,7 +203,7 @@ impl AppView {
             })
             .active(|style| style.opacity(0.8))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.reset_game(cx)))
-            .child(icon_c(icons::REFRESH, 13.0, rgb(theme.text)))
+            .child(icon_c(icons::RESET, 13.0, rgb(theme.text)))
             .child("Reset");
 
         let mut header_right = div().flex().items_center().gap(px(8.0)).flex_none();

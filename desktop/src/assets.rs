@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Embedded SVG icon assets for the Miyu desktop UI.
+//!
+//! The icons are unmodified Lucide v1.94.0 SVGs (ISC; Feather-derived subset MIT);
+//! see `assets/icons/LICENSE` and `THIRD_PARTY_NOTICES.md`.
 
 use std::borrow::Cow;
 
@@ -9,49 +12,36 @@ pub struct Assets;
 
 const ICONS: &[(&str, &[u8])] = &[
     (
-        "icons/alert.svg",
-        include_bytes!("../assets/icons/alert.svg"),
-    ),
-    (
-        "icons/arrow_up.svg",
-        include_bytes!("../assets/icons/arrow_up.svg"),
+        "icons/arrow-up.svg",
+        include_bytes!("../assets/icons/arrow-up.svg"),
     ),
     (
         "icons/check.svg",
         include_bytes!("../assets/icons/check.svg"),
     ),
     (
-        "icons/chevron_down.svg",
-        include_bytes!("../assets/icons/chevron_down.svg"),
-    ),
-    (
-        "icons/chevron_left.svg",
-        include_bytes!("../assets/icons/chevron_left.svg"),
-    ),
-    (
-        "icons/chevron_right.svg",
-        include_bytes!("../assets/icons/chevron_right.svg"),
-    ),
-    (
-        "icons/chevron_up.svg",
-        include_bytes!("../assets/icons/chevron_up.svg"),
+        "icons/chevron-right.svg",
+        include_bytes!("../assets/icons/chevron-right.svg"),
     ),
     (
         "icons/clock.svg",
         include_bytes!("../assets/icons/clock.svg"),
     ),
-    ("icons/flag.svg", include_bytes!("../assets/icons/flag.svg")),
+    (
+        "icons/folder-open.svg",
+        include_bytes!("../assets/icons/folder-open.svg"),
+    ),
     (
         "icons/folder.svg",
         include_bytes!("../assets/icons/folder.svg"),
     ),
     (
-        "icons/folder_open.svg",
-        include_bytes!("../assets/icons/folder_open.svg"),
+        "icons/gamepad-2.svg",
+        include_bytes!("../assets/icons/gamepad-2.svg"),
     ),
     (
-        "icons/gamepad.svg",
-        include_bytes!("../assets/icons/gamepad.svg"),
+        "icons/house.svg",
+        include_bytes!("../assets/icons/house.svg"),
     ),
     ("icons/info.svg", include_bytes!("../assets/icons/info.svg")),
     (
@@ -62,12 +52,6 @@ const ICONS: &[(&str, &[u8])] = &[
         "icons/library.svg",
         include_bytes!("../assets/icons/library.svg"),
     ),
-    ("icons/load.svg", include_bytes!("../assets/icons/load.svg")),
-    ("icons/logo.svg", include_bytes!("../assets/icons/logo.svg")),
-    (
-        "icons/maximize.svg",
-        include_bytes!("../assets/icons/maximize.svg"),
-    ),
     (
         "icons/minus.svg",
         include_bytes!("../assets/icons/minus.svg"),
@@ -77,7 +61,6 @@ const ICONS: &[(&str, &[u8])] = &[
         include_bytes!("../assets/icons/monitor.svg"),
     ),
     ("icons/moon.svg", include_bytes!("../assets/icons/moon.svg")),
-    ("icons/more.svg", include_bytes!("../assets/icons/more.svg")),
     (
         "icons/pause.svg",
         include_bytes!("../assets/icons/pause.svg"),
@@ -85,34 +68,46 @@ const ICONS: &[(&str, &[u8])] = &[
     ("icons/play.svg", include_bytes!("../assets/icons/play.svg")),
     ("icons/plus.svg", include_bytes!("../assets/icons/plus.svg")),
     (
-        "icons/refresh.svg",
-        include_bytes!("../assets/icons/refresh.svg"),
+        "icons/refresh-cw.svg",
+        include_bytes!("../assets/icons/refresh-cw.svg"),
     ),
     (
-        "icons/restore.svg",
-        include_bytes!("../assets/icons/restore.svg"),
+        "icons/rotate-ccw.svg",
+        include_bytes!("../assets/icons/rotate-ccw.svg"),
     ),
     ("icons/save.svg", include_bytes!("../assets/icons/save.svg")),
     (
-        "icons/settings.svg",
-        include_bytes!("../assets/icons/settings.svg"),
+        "icons/sliders-horizontal.svg",
+        include_bytes!("../assets/icons/sliders-horizontal.svg"),
+    ),
+    (
+        "icons/sparkle.svg",
+        include_bytes!("../assets/icons/sparkle.svg"),
     ),
     (
         "icons/sparkles.svg",
         include_bytes!("../assets/icons/sparkles.svg"),
     ),
+    (
+        "icons/square.svg",
+        include_bytes!("../assets/icons/square.svg"),
+    ),
     ("icons/sun.svg", include_bytes!("../assets/icons/sun.svg")),
     (
-        "icons/trash.svg",
-        include_bytes!("../assets/icons/trash.svg"),
+        "icons/trash-2.svg",
+        include_bytes!("../assets/icons/trash-2.svg"),
     ),
     (
-        "icons/volume.svg",
-        include_bytes!("../assets/icons/volume.svg"),
+        "icons/triangle-alert.svg",
+        include_bytes!("../assets/icons/triangle-alert.svg"),
     ),
     (
-        "icons/volume_off.svg",
-        include_bytes!("../assets/icons/volume_off.svg"),
+        "icons/volume-2.svg",
+        include_bytes!("../assets/icons/volume-2.svg"),
+    ),
+    (
+        "icons/volume-x.svg",
+        include_bytes!("../assets/icons/volume-x.svg"),
     ),
     ("icons/x.svg", include_bytes!("../assets/icons/x.svg")),
 ];
@@ -125,9 +120,11 @@ impl AssetSource for Assets {
             .map(|(_, bytes)| Cow::Borrowed(*bytes)))
     }
 
-    fn list(&self, _path: &str) -> Result<Vec<SharedString>> {
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        let prefix = format!("{path}/");
         Ok(ICONS
             .iter()
+            .filter(|(name, _)| name.starts_with(&prefix))
             .map(|(name, _)| SharedString::from(*name))
             .collect())
     }
