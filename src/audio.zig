@@ -350,6 +350,16 @@ pub fn write(self: *Self, addr: u16, v: u8) void {
             const just_reloaded = i < 2 and self.external_frame and self.squareStepAtNow(i);
             self.run(channel_mask, null);
             const old_freq = self.frequency(i);
+            // Reference timing hack: lowering the frequency upper bits from 7 on
+            // CGB-D/E while active steps the sample index back one when the write
+            // lands within the first APU tick of a freshly reloaded countdown.
+            if (i < 2 and self.cgbEnvelope() and v & 0x80 == 0 and voice.active and
+                old & 7 == 7 and v & 7 != 7 and voice.dead & 2 != 0)
+            {
+                const d: i32 = 2047 - @as(i32, old_freq);
+                const elapsed = @divTrunc(@as(i32, @bitCast(self.now -% voice.last_update)), 4);
+                if (elapsed >= 0 and ((2 * d + 1 - elapsed) >> 1) == d) voice.index -%= 1;
+            }
             self.regs[r] = v;
             if (i < 2 and voice.active and self.external_frame and v & 0x80 == 0) self.rescheduleSquare(i, old_freq, just_reloaded);
             const was_stop = old & 0x40 != 0;
@@ -594,6 +604,7 @@ fn runSquare(self: *Self, i: usize, now: u32, mask: u8) void {
     const steps: u32 = @intCast(@divTrunc(diff, period));
     voice.index = @truncate(@as(u32, voice.index) + steps);
     voice.last_update +%= steps * @as(u32, @intCast(period));
+    if (steps != 0 and self.cgbEnvelope()) voice.dead |= 2; // did_tick for CGB square
     self.updateSquareSample(i);
 }
 
@@ -714,6 +725,7 @@ fn triggerSquare(self: *Self, i: usize) void {
     // already running (CGB-E, 1 MHz phase). In half-dot units the countdown
     // starts 4*(delay-1) after the trigger; runSquare then waits one full duty
     // period before advancing the index.
+    if (self.cgbEnvelope()) voice.dead &= ~@as(u2, 2); // did_tick = false
     if (self.external_frame and voice.active) {
         const delay: u32 = if (was_active) 4 - self.lfDiv() else 6 - self.lfDiv();
         voice.last_update = self.now +% 4 * (delay - 1);
