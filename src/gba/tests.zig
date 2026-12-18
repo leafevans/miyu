@@ -49,6 +49,29 @@ test "HALT follows prescaler phase, LCD boundaries and IRQ propagation" {
     try expect(0x18, cpu.r[15]);
 }
 
+test "IntrWait re-halt waits for a System-mode IRQ handler to finish" {
+    var b = try init(&.{ 0, 0, 0, 0 });
+    var cpu: Cpu = .{};
+    cpu.cpsr = 0x1f; // System mode, as the TonC dispatcher uses while calling a handler
+    b.wait_mask = 1; // VBlankIntrWait suspended
+    // A handler running with IME clear but CPU IRQs unmasked must continue,
+    // not halt mid-handler.
+    b.io[0x208] = 0;
+    try expect(@as(?u8, null), try b.servicePending(&cpu));
+    try expect(false, b.halted);
+    try expect(0, b.io[0x208]);
+    // A handler that stays in IRQ mode (CPSR.I set) is likewise left alone.
+    cpu.cpsr = 0x92;
+    b.io[0x208] = 1;
+    try expect(@as(?u8, null), try b.servicePending(&cpu));
+    try expect(false, b.halted);
+    // Once the handler returns with interrupts unmasked, the wait re-halts.
+    cpu.cpsr = 0x1f;
+    try expect(@as(?u8, 255), try b.servicePending(&cpu));
+    try expect(true, b.halted);
+    try expect(1, b.io[0x208]);
+}
+
 test "DMA startup counts from HBlank and completion tail delays IRQ" {
     var b = try init(&.{ 0, 0, 0, 0 });
     var cpu: Cpu = .{};

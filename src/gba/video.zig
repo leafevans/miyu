@@ -8,9 +8,13 @@
 //! and affine-tile scenes (modes 2-4 with BG layers only) are instead captured
 //! pixel by pixel in `capture.zig` when their fetch dot arrives, so HBlank DMA
 //! and mid-line enable writes only reach the pixels fetched after them, as on
-//! hardware. The affine origin and PB/PD step are latched at dot 0, and the
-//! STEREOCNT green-swap bit is sampled per output pixel, so mid-line writes to
-//! either register only affect the pixels fetched after the change. Layer
+//! hardware. For affine tile layers the sampled reference is refreshed when
+//! the line is composed (so mid-line BGxX/BGxY writes affect that line, while
+//! mosaic keeps holding the group's first origin), and the PB/PD step is
+//! applied after drawing; HBlank writes therefore replace the stepped
+//! reference for the next line instead of being stepped again. The STEREOCNT
+//! green-swap bit is sampled per output pixel, so mid-line writes only affect
+//! the pixels fetched after the change. Layer
 //! enables written mid-frame go through the enable pipeline in `Affine`, so a
 //! layer switched on while the display runs appears one to three lines later,
 //! as on hardware.
@@ -63,6 +67,14 @@ pub fn draw(bus: anytype, y: usize) void {
     const row: *[240]u16 = bus.pixels[y * 240 ..][0..240];
     const io = &bus.io;
     const mode = io[dispcnt] & 7;
+    // A BGxX/BGxY write during the visible line changes the reference used
+    // for this scanline's HBlank composition. Mosaic keeps holding the group's
+    // first origin instead.
+    if (mode != 0 and io[dispcnt] & 0x80 == 0) {
+        const affine_layers = background.layers_by_mode[mode];
+        if (affine_layers & 4 != 0 and io[bg_control + 4] & 0x40 == 0) bus.affine.origin[0] = bus.affine.next[0];
+        if (affine_layers & 8 != 0 and io[bg_control + 6] & 0x40 == 0) bus.affine.origin[1] = bus.affine.next[1];
+    }
     bus.affine.prepareLine(y);
     const active = bus.affine.visibleLayers(io[dispcnt_hi] & background.layers_by_mode[mode]);
     // Usually latched at the dot-0 line boundary; the first line after reset
@@ -321,7 +333,7 @@ fn insertLayer(layers: *[4]BgLayer, count: *usize, layer: BgLayer) void {
     count.* += 1;
 }
 
-test "HBlank affine step and reference writes apply from the next visible line" {
+test "HBlank affine writes replace the stepped reference on the next line" {
     const std = @import("std");
     const Gba = @import("../gba.zig");
     const b = try std.testing.allocator.create(Gba);
@@ -333,9 +345,11 @@ test "HBlank affine step and reference writes apply from the next visible line" 
     b.write16(0x060003c0, 33);
     b.write16(0x060005a0, 44);
     b.write16(0x06000780, 55);
-    // PD=2.0 written in HBlank 0 doubles the step from line 1 on; BG2Y=0
-    // written in HBlank 2 reloads Y for line 3 before that line's PD step.
-    for ([_]u16{ 11, 33, 55, 33, 55, 0 }, 0..) |color, y| {
+    // Reset PD is 1.0, so line 1 uses row 1 (22). PD=2.0 written in HBlank 0
+    // makes line 2 step to row 3 (44). BG2Y=0 written in HBlank 2 replaces
+    // the stepped reference directly: line 3 uses row 0 (11), then steps by
+    // 2.0 to row 2 (33) and row 4 (55).
+    for ([_]u16{ 11, 22, 44, 11, 33, 55 }, 0..) |color, y| {
         for (0..4) |_| b.tick(252);
         try std.testing.expectEqual(color, b.pixels[y * 240]);
         if (y == 0) b.write16(0x04000026, 512);

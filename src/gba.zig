@@ -754,8 +754,11 @@ pub fn servicePending(self: *Self, cpu: anytype) !?u8 {
         return cycles;
     }
     if (self.wait_mask) |mask| {
-        // Let the handler finish before resuming the suspended call.
-        if (!self.halted and cpu.cpsr & 31 != 0x12) {
+        // Let the handler finish before resuming the suspended call. Handlers
+        // that switch to System mode (e.g. the TonC dispatcher) keep CPSR.I
+        // clear and clear IME while running, so only re-halt once interrupts
+        // are actually unmasked again after the handler returns.
+        if (!self.halted and cpu.cpsr & 31 != 0x12 and cpu.cpsr & 0x80 == 0 and self.io[registers.ime] != 0) {
             self.io[registers.ime] = 1;
             if (self.consumeFlags(mask)) {
                 self.wait_mask = null;
@@ -1301,6 +1304,7 @@ inline fn advance(self: *Self, cycles: u8) void {
         if (self.io[registers.dispstat] & 0x10 != 0) self.raiseIrq(2);
         if (self.io[registers.vcount] < registers.visible_lines) {
             Video.draw(self, self.io[registers.vcount]);
+            self.affine.stepLine(&self.io);
             self.dma.trigger(self, .hblank);
         }
     }

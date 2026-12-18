@@ -42,12 +42,14 @@ pub const layers_by_mode = [8]u8{ 15, 7, 12, 4, 4, 4, 0, 0 };
 /// Per-line video state: affine references for BG2 and BG3 in 20.8 fixed point
 /// plus the enable pipeline for all four background layers.
 ///
-/// The internal references (`next`) are the CPU-visible BGxX/BGxY values plus
-/// the per-line PB/PD steps. Hardware latches both the per-line step and the
-/// reference for sampling at the start of the visible line: HBlank DMA writes
-/// to BGxX/BGxY and BGxPB/BGxPD that have arrived by dot 0 count for that
-/// line, while later writes only reach the next one. `origin` is the snapshot
-/// taken at line start and stays fixed for the whole line.
+/// `next` tracks the internal reference the next drawn line samples. It is
+/// reloaded from BGxX/BGxY at line 0, then `stepLine` adds the per-line PB/PD
+/// steps after the PPU draws a visible line. A BGxX/BGxY write replaces that
+/// axis immediately, so a write during HBlank overrides the stepped value for
+/// the next line (the PPU calls `stepLine` before HBlank register writes).
+/// `origin` is the reference the current scanline samples: the renderer
+/// refreshes it from `next` when composing, while mosaic keeps holding the
+/// group's first origin.
 pub const Affine = struct {
     const Point = [2]i28;
     /// Pipeline level at which a layer is on and drawn. Levels 1-3 are still
@@ -132,9 +134,10 @@ pub const Affine = struct {
 
     /// Latches the BG2 and BG3 references when visible line `y` begins (dot 0).
     ///
-    /// `y == 0` reloads `next` from BGxX/BGxY; later lines first apply the
-    /// PB/PD step as read at dot 0, so HBlank DMA writes that have arrived by
-    /// then determine both the step and the reference this line samples.
+    /// `y == 0` reloads `next` from BGxX/BGxY; later lines use `next` as left
+    /// by the previous line's `stepLine` and any HBlank BGxX/BGxY writes. The
+    /// PPU refreshes `origin` again when composing the line; mosaic keeps the
+    /// group's first origin.
     pub fn beginVisible(self: *Affine, io: []const u8, y: usize) void {
         const active = io[dispcnt_hi] & layers_by_mode[io[dispcnt] & 7];
         inline for (0..2) |n| {
@@ -142,10 +145,6 @@ pub const Affine = struct {
             if (y == 0) self.next[n] = .{ reference(io, r + 8), reference(io, r + 12) };
             const affine_bg = io[dispcnt] & 7 != 0 and io[dispcnt] & 0x80 == 0 and active & (4 << n) != 0;
             if (affine_bg) {
-                if (y != 0) {
-                    self.next[n][0] +%= @intCast(signed(io, r + 2));
-                    self.next[n][1] +%= @intCast(signed(io, r + 6));
-                }
                 // Mosaic holds the group's first origin while `next` advances
                 // every line.
                 if (io[bg_control + 4 + n * 2] & 0x40 == 0 or y % ((io[mosaic] >> 4) + 1) == 0) {
@@ -154,6 +153,22 @@ pub const Affine = struct {
             }
         }
         self.latched_line = @intCast(y);
+    }
+
+    /// Advances the internal affine references by one scanline's PB/PD step.
+    /// The PPU calls this after drawing a visible line and before HBlank
+    /// register writes, so a BGxX/BGxY write during HBlank replaces the stepped
+    /// reference for the next line instead of being stepped a second time.
+    pub fn stepLine(self: *Affine, io: []const u8) void {
+        const active = io[dispcnt_hi] & layers_by_mode[io[dispcnt] & 7];
+        inline for (0..2) |n| {
+            const r = affine_base + 16 * n;
+            const affine_bg = io[dispcnt] & 7 != 0 and io[dispcnt] & 0x80 == 0 and active & (4 << n) != 0;
+            if (affine_bg) {
+                self.next[n][0] +%= @intCast(signed(io, r + 2));
+                self.next[n][1] +%= @intCast(signed(io, r + 6));
+            }
+        }
     }
 };
 
@@ -433,27 +448,42 @@ const Bus = struct {
 
 const expect = std.testing.expectEqual;
 
-test "PB/PD changes affect future steps, partial writes reload only one axis" {
+test "PB/PD changes affect future steps, writes replace the stepped reference" {
     var b: Bus = .{};
     b.io[0] = 2;
     b.io[1] = 12;
-    b.io[0x23] = 1;
-    b.io[0x27] = 0xff;
-    b.io[0x37] = 2;
+    b.io[0x23] = 1; // BG2PB = 256
+    b.io[0x27] = 0xff; // BG2PD = -256
+    b.io[0x33] = 2; // BG3PB = 512
     b.affine.beginVisible(&b.io, 0);
     try expect([2]i28{ 0, 0 }, b.affine.origin[0]);
-    // Line 1 latches the PB/PD values present at dot 0 and steps by them.
+    try expect([2]i28{ 0, 0 }, b.affine.origin[1]);
+    // After line 0 is drawn the references step by PB/PD for line 1.
+    b.affine.stepLine(&b.io);
     b.affine.beginVisible(&b.io, 1);
     try expect([2]i28{ 256, -256 }, b.affine.origin[0]);
-    try expect([2]i28{ 0, 512 }, b.affine.origin[1]);
+    try expect([2]i28{ 512, 0 }, b.affine.origin[1]);
+    // Line 1's step uses the updated PB (768) and keeps accumulating Y.
     b.io[0x23] = 3;
-    // A partial BG2X write reloads only X; Y keeps accumulating its step.
-    b.affine.write(&b.io, 0x2b);
+    b.affine.stepLine(&b.io);
     b.affine.beginVisible(&b.io, 2);
-    try expect([2]i28{ 768, -512 }, b.affine.origin[0]);
-    try expect([2]i28{ 0, 1024 }, b.affine.origin[1]);
+    try expect([2]i28{ 1024, -512 }, b.affine.origin[0]);
+    try expect([2]i28{ 1024, 0 }, b.affine.origin[1]);
+    // A partial BG2X write reloads only X; Y keeps the stepped value, and the
+    // written value is used directly by line 3 without another PB/PD step.
+    b.io[0x28..0x2c].* = .{ 0, 0, 0, 0 };
+    b.affine.write(&b.io, 0x2b);
+    b.affine.beginVisible(&b.io, 3);
+    try expect([2]i28{ 0, -512 }, b.affine.origin[0]);
+    // After line 3 is drawn, X steps from the written value with the new PB.
+    b.affine.stepLine(&b.io);
+    b.affine.beginVisible(&b.io, 4);
+    try expect([2]i28{ 768, -768 }, b.affine.origin[0]);
+    try expect([2]i28{ 1536, 0 }, b.affine.origin[1]);
+    // A new frame reloads the written BGxX/BGxY registers at line 0.
+    b.io[0x28..0x30].* = .{ 0x34, 0x12, 0, 0, 0, 0, 0, 0 };
     b.affine.beginVisible(&b.io, 0);
-    try expect([2]i28{ 0, 0 }, b.affine.origin[0]);
+    try expect([2]i28{ 0x1234, 0 }, b.affine.origin[0]);
     try expect([2]i28{ 0, 0 }, b.affine.origin[1]);
 }
 
@@ -466,8 +496,10 @@ test "mosaic repeats the latched row while internal references keep advancing" {
     b.io[0x27] = 1;
     b.affine.beginVisible(&b.io, 0);
     b.io[0x27] = 2;
+    b.affine.stepLine(&b.io);
     b.affine.beginVisible(&b.io, 1);
     try expect(0, b.affine.origin[0][1]);
+    b.affine.stepLine(&b.io);
     b.affine.beginVisible(&b.io, 2);
     try expect(1024, b.affine.origin[0][1]);
 }
