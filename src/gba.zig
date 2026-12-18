@@ -511,6 +511,16 @@ inline fn needsService(self: *const Self, cpu: anytype) bool {
         self.irq_delay != 7 or self.irq_inflight or self.halted or self.irqPending();
 }
 
+/// True when the CPU keeps running from an already-fetched Thumb ROM
+/// instruction while DMA uses the bus (the only non-stalling DMA case).
+inline fn dmaOverlapEligible(self: *const Self, cpu: anytype) bool {
+    const region = cpu.r[15] >> 24;
+    const thumb_prefetch = cpu.cpsr & 0x20 != 0 and self.timing.prefetch_enabled and
+        self.timing.prefetch_credit != 0 and self.timing.seq_wait[0] == 2 and region >= 8 and region <= 13;
+    return !self.halted and !self.stopped and self.pending == null and self.irq_delay == 7 and
+        !self.irqPending() and thumb_prefetch;
+}
+
 /// Run `cpu` for up to `budget` cycles, advancing `cycles` by charged time
 /// and servicing pending waits between instructions. Always stops at an
 /// instruction boundary, so the last instruction may overshoot `budget`.
@@ -518,6 +528,45 @@ pub fn runUntil(self: *Self, cpu: anytype, cycles: *u64, budget: u64) !void {
     var batch: Timing.Batch = .{};
     const start = cycles.*;
     while (cycles.* -% start < budget) {
+        // A stalled CPU with a single plain DMA channel active would otherwise
+        // take one servicePending+tick round per middle beat. Run those beats
+        // in one go up to the next peripheral event; the exact `Dma.step` path
+        // still handles the first beat, startup delays, final beats, IO/ROM/
+        // glitch endpoints and any overlapping-IWRAM prefetch case.
+        if (self.dma.ready != 0 and !self.dma.overlap and self.timing.timing_debt == 0 and
+            !cpu.irq_unmasked and !self.stopped and self.pending == null and self.wait_mask == null and
+            self.dma.completion_irq == 0 and self.reader == null and self.multicart == null and
+            !self.dmaOverlapEligible(cpu))
+        {
+            const ch: u2 = @intCast(@ctz(self.dma.ready));
+            const c = &self.dma.channels[ch];
+            const remaining = budget - (cycles.* -% start);
+            if (self.dma.ready == (@as(u4, 1) << ch) and self.dma.owner == ch and c.delay == 0 and
+                c.left > 1 and !c.glitch and remaining >= 255)
+            {
+                const limit = self.nextEvent(255);
+                const total = self.dma.burstPlain(self, ch, limit);
+                if (total != 0) {
+                    self.tick(total);
+                    cycles.* +%= total;
+                    continue;
+                }
+            }
+        }
+        // Quiet guest HALT or idle park: servicePending would just return the distance to the next event in <=255-cycle chunks. Advance straight to that event with a wide tick instead; any wake/IRQ/peripheral event at the endpoint is handled by the normal path on the next loop iteration.
+        if (self.halted and self.dma.ready == 0 and !self.dma.overlap and self.pending == null and !self.stopped and
+            self.timing.timing_debt == 0 and !cpu.irq_unmasked and self.irq_delay == 7 and !self.irq_inflight and
+            !self.irqPending() and self.reader == null and self.multicart == null and self.sio.remaining == 0 and
+            self.dma.completion_irq == 0)
+        {
+            const remaining = budget - (cycles.* -% start);
+            const dist = self.nextEventWide(0xffff);
+            if (dist != 0 and @as(u64, dist) <= remaining) {
+                self.tickWide(dist);
+                cycles.* +%= dist;
+                continue;
+            }
+        }
         if (self.needsService(cpu)) {
             if (try self.servicePending(cpu)) |elapsed| {
                 self.tick(elapsed);
@@ -722,12 +771,7 @@ pub fn servicePending(self: *Self, cpu: anytype) !?u8 {
         // charged as wait cycles. The only exception: Thumb code with prefetch
         // credit, where an already-buffered instruction may finish while DMA
         // owns the cartridge bus. Without credit the CPU waits.
-        const region = cpu.r[15] >> 24;
-        const thumb_prefetch = cpu.cpsr & 0x20 != 0 and self.timing.prefetch_enabled and
-            self.timing.prefetch_credit != 0 and self.timing.seq_wait[0] == 2 and region >= 8 and region <= 13;
-        if (!self.halted and !self.stopped and self.pending == null and self.irq_delay == 7 and
-            !self.irqPending() and thumb_prefetch)
-        {
+        if (self.dmaOverlapEligible(cpu)) {
             self.dma.overlap = true;
             return null;
         }
@@ -826,8 +870,12 @@ const hle_intr_wait_wake: u8 = 43;
 const hle_halt_sio_wake: u8 = 3;
 
 inline fn nextEvent(self: *const Self, limit: u8) u8 {
+    return @intCast(self.nextEventWide(limit));
+}
+
+inline fn nextEventWide(self: *const Self, limit: u16) u16 {
     const edge: u16 = if (self.dot < registers.hblank_start) registers.hblank_start else registers.cycles_per_line;
-    var left: u32 = @min(limit, edge - self.dot);
+    var left: u32 = @min(@as(u32, limit), edge - self.dot);
     // Stop the halted wait at a scheduled idle VCOUNT wake before its boundary.
     if (self.idle.poll_pending != 0) left = @min(left, self.idle.poll_pending);
     if (self.sio.remaining != 0) left = @min(left, self.sio.remaining);
@@ -1187,10 +1235,10 @@ fn compareLine(self: *Self) void {
     } else self.io[registers.dispstat] &= ~@as(u8, 4);
 }
 
-inline fn tickTimers(self: *Self, cycles: u8) void {
+inline fn tickTimers(self: *Self, cycles: u16) void {
     // The prescalers share a free-running clock, even while disabled.
     const start: u32 = self.timer_phase;
-    const end = start + cycles;
+    const end = start + @as(u32, cycles);
     self.timer_phase = @truncate(end);
     if (self.timers_enabled == 0) return;
     self.timer_reloaded = 0;
@@ -1240,9 +1288,13 @@ inline fn tickTimers(self: *Self, cycles: u8) void {
 /// at each peripheral edge. A DMA completion IRQ from the last beat becomes
 /// visible only after that beat finishes.
 pub fn tick(self: *Self, cycles: u8) void {
+    self.tickWide(cycles);
+}
+
+fn tickWide(self: *Self, cycles: u16) void {
     if (self.stopped) {
         if (self.rtc.enabled) self.rtc.tick(cycles);
-        if (self.multicart) |*mc| mc.tick(cycles);
+        if (self.multicart) |*mc| mc.tick(@intCast(cycles));
         self.save.tick(cycles);
         return;
     }
@@ -1251,20 +1303,20 @@ pub fn tick(self: *Self, cycles: u8) void {
         self.io[registers.iflag + 1] |= @truncate(self.irq_gather >> 8);
         self.irq_gather = 0;
     }
-    if (self.dma.overlap and self.dma.ready != 0) self.dma.background(self, cycles);
+    if (self.dma.overlap and self.dma.ready != 0) self.dma.background(self, @intCast(cycles));
     var left = cycles;
     while (left != 0) {
-        const span = self.nextEvent(left);
+        const span = self.nextEventWide(left);
         const pending = self.irqPending();
         if (self.irq_delay != 7 or pending or self.irq_inflight) {
             const before = self.irq_delay;
-            self.irq_delay -|= span;
+            self.irq_delay -|= @as(u8, @intCast(@min(span, 255)));
             if (!self.irq_inflight and before == 7 and pending and self.io[registers.ime] != 0) {
                 self.irq_inflight = true;
                 self.irq_inflight_timer = half(&self.io, registers.ie) & (half(&self.io, registers.iflag) | self.irq_gather) & 0x78 != 0;
             }
         }
-        if (self.dma.ready != 0 and !self.dma.overlap) self.dma.tick(span);
+        if (self.dma.ready != 0 and !self.dma.overlap) self.dma.tick(@intCast(@min(span, 255)));
         self.advance(span);
         left -= span;
     }
@@ -1277,7 +1329,7 @@ pub fn tick(self: *Self, cycles: u8) void {
     }
 }
 
-inline fn advance(self: *Self, cycles: u8) void {
+inline fn advance(self: *Self, cycles: u16) void {
     // A parked VCOUNT poll wakes at its natural phase, a few cycles after the
     // scanline boundary (see Idle.park); complete that delayed wake here.
     if (self.idle.poll_pending != 0) {
@@ -1287,11 +1339,11 @@ inline fn advance(self: *Self, cycles: u8) void {
             self.idle.wake();
         }
     }
-    if (self.multicart) |*mc| mc.tick(cycles);
+    if (self.multicart) |*mc| mc.tick(@intCast(cycles));
     if (self.reader) |*reader| {
-        if (reader.tick(cycles)) self.raiseIrq(0x2000);
+        if (reader.tick(@intCast(cycles))) self.raiseIrq(0x2000);
     }
-    if (self.sio.remaining != 0 and self.sio.tick(cycles)) self.raiseIrq(0x80);
+    if (self.sio.remaining != 0 and self.sio.tick(@intCast(cycles))) self.raiseIrq(0x80);
     self.audio.tick(cycles);
     if (self.rtc.enabled) self.rtc.tick(cycles);
     self.save.tick(cycles);

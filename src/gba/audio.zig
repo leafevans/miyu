@@ -256,8 +256,8 @@ inline fn mix(self: *const Self) [2]i32 {
 
 /// Advances the audio clock by `cycles` CPU cycles, emitting one stereo frame
 /// per sample boundary. 4 CPU cycles = 1 PSG dot; the sub-4 remainder carries in `phase`.
-pub inline fn tick(self: *Self, cycles: u8) void {
-    const total = @as(u16, cycles) + self.phase;
+pub inline fn tick(self: *Self, cycles: u16) void {
+    const total = cycles + self.phase;
     self.phase = @truncate(total);
     if (total < 4) return;
     const dots = total >> 2;

@@ -249,6 +249,34 @@ fn beatCost(self: *const Dma, bus: anytype, ch: u2, sequential: bool) u8 {
     return bus.timing.cost(read_addr, width, seq) + bus.timing.cost(write_addr, width, seq or (cart_src and cart_dst));
 }
 
+fn plainBurstAddr(addr: u32) bool {
+    return switch (addr >> 24) {
+        2, 3, 5, 6, 7 => true,
+        else => false,
+    };
+}
+
+/// Runs the non-final middle beats of one DMA channel while the span stays
+/// before the next scheduled event and every endpoint is plain
+/// RAM/VRAM/OAM/palette. The caller guarantees a single ready channel owned by
+/// `ch`, zero startup delay, and a `limit` that doesn't cross an event.
+/// First/final beats, ROM or IO endpoints, and boundary-glitch beats stay on
+/// the exact `step` path.
+pub fn burstPlain(self: *Dma, bus: anytype, ch: u2, limit: u8) u8 {
+    const c = &self.channels[ch];
+    var total: u16 = 0;
+    while (total < limit) {
+        if (self.ready != bit(ch) or self.owner != ch or c.delay != 0 or c.left <= 1 or c.glitch) break;
+        if (!plainBurstAddr(c.src) or !plainBurstAddr(c.dst)) break;
+        const cost = self.beatCost(bus, ch, true);
+        if (@as(u16, total) + cost > limit) break;
+        const got = self.beat(bus, ch, true, false);
+        std.debug.assert(got == cost);
+        total += got;
+    }
+    return @intCast(total);
+}
+
 /// Advances an overlapping DMA by `cycles` wall clocks while the CPU keeps
 /// running from IWRAM. Startup delays and beats are paid from this budget, so
 /// they don't extend the CPU's timeline; a partial beat carries over.
