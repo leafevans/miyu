@@ -20,6 +20,7 @@ Run scripts from the repository root as `python tools/<script>.py`. Paths in `to
 | --- | --- | --- |
 | `format_c.py` | Check or apply `clang-format` to tracked C/C++/header files (`vendor/` and build output excluded); `--check` prints a unified diff and fails when unformatted; optional explicit files. | LLVM `clang-format` on `PATH` or `CLANG_FORMAT`; `.clang-format` (LLVM base; 4 spaces, 100 cols, manual comment wrapping, multiline functions); skips `vendor/` itself and `vendor/.clang-format` disables editor formatting there; CI runs `--check` with clang-format 18.1.8 on Ubuntu. |
 | `common.py` | Shared `ROOT`, `BIN`, `MIYU`, `executable(name)` paths and `workspace_tempdir(prefix)`; not runnable. | `workspace_tempdir` keeps synthetic fixtures under `.cache/` and cleans them up, avoiding restricted OS temp dirs. |
+| `benchmark.py` | Paired CPU-time benchmark of one or two installed C ABI libraries on a ROM: warmup, alternating order, per-run `ms cpu/frame` and median B/A ratio. | Built shared `miyu` (`zig build`); `--a PATH`, optional `--b PATH`, `--rom PATH`, `--frames`/`--warmup`/`--repeats`; standard library only; not in CI (host-noise sensitive, use paired runs and record results in `docs/verification.md`). |
 | `test_save.py` | Raw battery saves across one-frame CLI runs: GB/GBC MBC1 SRAM, GBA 32 KiB SRAM, import/persist, ambiguous 64 KiB and inferred-width cases. | Built `miyu`; `--miyu PATH`; synthetic, no ROMs. |
 | `test_battery.py` | GBA Flash 64/128 KiB, EEPROM 512 B/8 KiB and GB MBC3 RTC battery protocols; restart, protection and invalid-size rejection. | Built `miyu`; `--miyu PATH`; synthetic. |
 | `test_exchange.py` | Round-trips six GBA save kinds through SPS, GSV and the `.xps` alias (encoded as SPS); checks the raw save is untouched. | Built `miyu`; no arguments; synthetic. |
@@ -54,6 +55,7 @@ python tools/cinema.py path/to/cinema/gba --bgr555
 python tools/suite.py path/to/gb-suite/cpu_instrs --output report.json
 python tools/stability.py path/to/cinema
 python tools/compatibility.py --frames 600 game.gb game.gba > report.json
+python tools/benchmark.py --a old.dll --b zig-out/bin/miyu.dll --rom path/to/game.gba
 ```
 
 Expected results and fixture notes live in [docs/verification.md](../docs/verification.md). The scripts use no network access and never modify ROMs; exchange/import tools write only to temporary directories.
