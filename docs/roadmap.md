@@ -1,8 +1,8 @@
 # Roadmap
 
-[Miyu](../README.md) · [Verification and formats](verification.md) · [Architecture](architecture.md)
+[Miyu](../README.md) · [Verification and formats](verification.md) · [Architecture](architecture.md) · [Performance roadmap](performance-roadmap.md)
 
-**Focus:** Accuracy work is paused as of 2026-12-17 with the GBA and GB baselines below recorded; the desktop app (M4) is next. The external suites are diagnostic, not a full-pass target. **Baseline also lacks / not compared** marks items that are not capability gaps.
+**Focus:** Accuracy work is paused as of 2026-12-17 with the GBA and GB baselines below recorded. The next workstream is structural GBA performance (Thumb table-driven handler prototype and moving fetch/timing bookkeeping toward event boundaries) per the [performance roadmap](performance-roadmap.md); the GB test suite and GB performance follow, then the desktop app (M4). The external suites are diagnostic, not a full-pass target. **Baseline also lacks / not compared** marks items that are not capability gaps.
 
 ## Milestones
 
