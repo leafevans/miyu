@@ -38,7 +38,7 @@ impl AppView {
         }
         let playing = self.playing;
         let fast_forward = self.fast_forward.is_active();
-        let speed = self.settings.fast_forward_speed.clamp(2, 8);
+        let speed = effective_speed(true, self.settings.fast_forward_speed);
         let frame_image = self.frame_image.clone();
         let display_size = self.frame_display_size;
         let panel_open = self.player_panel_open;
@@ -619,7 +619,7 @@ impl AppView {
         let lang = self.lang;
         let playing = self.playing;
         let fast_forward = self.fast_forward.is_active();
-        let speed = self.settings.fast_forward_speed.clamp(2, 8);
+        let speed = effective_speed(true, self.settings.fast_forward_speed);
         let slots = self.slots;
 
         let fps_text = if playing {

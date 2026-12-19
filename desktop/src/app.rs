@@ -41,14 +41,18 @@ pub const FRAME_DURATION: f32 = 1.0 / 59.7275;
 /// long enough to read as a transition rather than a flash.
 const THEME_TRANSITION: Duration = Duration::from_millis(320);
 
-/// Fast-forward multipliers offered by the player's speed selector.
-pub const FAST_FORWARD_SPEEDS: [u32; 4] = [2, 3, 4, 6];
+/// Fast-forward multipliers offered by the player's speed selector. 2x..10x
+/// mirrors RetroArch's fixed fast-forward menu; 9x/10x are included so the
+/// audio path is exercised at the same top rates users compare against mGBA.
+pub const FAST_FORWARD_SPEEDS: [u32; 9] = [2, 3, 4, 5, 6, 7, 8, 9, 10];
 /// Most frames simulated in one display tick at normal speed.
 const NORMAL_MAX_STEPS: u32 = 4;
-/// Most frames simulated in one display tick while fast-forwarding.
-const FAST_FORWARD_MAX_STEPS: u32 = 12;
+/// Most frames simulated in one display tick while fast-forwarding. At 10x a
+/// half-rate (unfocused) 60 Hz callback still needs 20 frames per tick, so the
+/// budget leaves headroom above that instead of silently slowing the game down.
+const FAST_FORWARD_MAX_STEPS: u32 = 24;
 /// Largest fast-forward multiplier accepted from the UI or a settings file.
-const MAX_FAST_FORWARD_SPEED: u32 = 8;
+const MAX_FAST_FORWARD_SPEED: u32 = 10;
 
 /// Effective fast-forward is driven by two independent sources: the latched
 /// toolbar toggle (click once to turn on, click again to turn off) and the
@@ -120,6 +124,43 @@ pub fn max_frames_per_tick(fast_forward: bool) -> u32 {
     } else {
         NORMAL_MAX_STEPS
     }
+}
+
+/// Snap accumulated wall time to whole emulated frames at the pacing interval.
+///
+/// A threshold accumulator (`accumulator >= interval`) lets a 0.45% mismatch
+/// between the 59.7275 Hz handheld clock and a 60 Hz panel build up until two
+/// frames run in one tick and one image is skipped; that is a visible hitch
+/// every ~3.7 s. Rounding to the nearest whole frame instead keeps one frame
+/// per vsync, absorbs sub-millisecond callback jitter without shifting the
+/// long-term cadence, and still catches up two frames after a missed vsync.
+/// The residual is clamped to half an interval so a long stall cannot bank a
+/// burst of catch-up frames.
+/// Audio source frames consumed per output frame.
+///
+/// Once a stats window has measured the real emulated frame rate, follow it:
+/// the audio thread then consumes exactly as many source frames as the core
+/// produces, regardless of sub-percent drift between the panel refresh, the
+/// callback cadence and the nominal fast-forward multiplier. Before the first
+/// measurement, use the nominal speed × panel-lock ratio.
+pub fn playback_ratio(measured_fps: f32, nominal_ratio: f32) -> f32 {
+    if measured_fps.is_finite() && measured_fps > 1.0 {
+        measured_fps * FRAME_DURATION
+    } else {
+        nominal_ratio
+    }
+}
+
+pub fn steps_for_tick(accumulator: &mut f32, interval: f32, max_steps: u32) -> u32 {
+    if !interval.is_finite() || interval <= 0.0 {
+        return 0;
+    }
+    let wanted = (*accumulator / interval + 0.5).floor();
+    let steps = wanted.clamp(0.0, max_steps as f32) as u32;
+    *accumulator -= steps as f32 * interval;
+    let half = interval * 0.5;
+    *accumulator = accumulator.clamp(-half, half);
+    steps
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -295,6 +336,9 @@ pub struct AppView {
     pub(crate) dll_path: Option<PathBuf>,
     pub(crate) viewport_avail: (f32, f32),
     accumulator: f32,
+    /// Emulated frames per second measured over the last stats window; drives
+    /// the audio resampling ratio so callback-rate drift cannot drain the queue.
+    measured_fps: f32,
     last_tick: Instant,
     scratch_bgra: Vec<u8>,
     scratch_scaled: Vec<u8>,
@@ -402,6 +446,7 @@ impl AppView {
             dll_path: path,
             viewport_avail: (560.0, 360.0),
             accumulator: 0.0,
+            measured_fps: 0.0,
             last_tick: Instant::now(),
             scratch_bgra: Vec::new(),
             scratch_scaled: Vec::new(),
@@ -604,7 +649,7 @@ impl AppView {
     }
 
     pub fn set_ff_speed(&mut self, speed: u32, cx: &mut Context<Self>) {
-        let speed = speed.clamp(2, 8);
+        let speed = speed.clamp(2, MAX_FAST_FORWARD_SPEED);
         if self.settings.fast_forward_speed != speed {
             self.settings.fast_forward_speed = speed;
             let _ = self.settings.save();
@@ -621,6 +666,9 @@ impl AppView {
     fn reset_emulation_clock(&mut self) {
         self.last_tick = Instant::now();
         self.accumulator = 0.0;
+        // Use the nominal speed × panel-lock ratio until a fresh stats window
+        // measures the new emulation rate.
+        self.measured_fps = 0.0;
     }
 
     pub fn open_rom(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -1197,10 +1245,28 @@ impl AppView {
             && self.session.is_some();
         let fast_forward = self.fast_forward.is_active();
         let speed = effective_speed(fast_forward, self.settings.fast_forward_speed) as f32;
-        // The audio thread consumes source frames `speed` times faster during
-        // fast-forward, so music and effects follow the emulation speed.
+        // A 60 Hz panel refreshes at 60.000 Hz while the handheld runs at
+        // 59.7275 Hz. Pacing the emulator to the panel's real interval avoids
+        // the 0.45% drift that used to force a two-frame tick (and therefore a
+        // skipped image) every ~3.7 seconds. The audio thread consumes source
+        // frames by the same tiny extra factor so its queue stays balanced.
+        // Displays far from 60 Hz keep the native handheld interval; their
+        // presentation cadence is handled by the rounded accumulator below.
+        let display_interval = window
+            .refresh_interval(cx)
+            .map(|interval| interval.as_secs_f32())
+            .filter(|seconds| *seconds > 0.0)
+            .map(|seconds| 1.0 / seconds)
+            .filter(|hz| (58.0..=61.0).contains(hz))
+            .map(|hz| 1.0 / hz);
+        let frame_interval = display_interval.unwrap_or(FRAME_DURATION);
+        let nominal_ratio = speed * FRAME_DURATION / frame_interval;
+        let audio_ratio = playback_ratio(self.measured_fps, nominal_ratio);
+        // The audio thread consumes source frames by the emulation-speed factor
+        // (including the small panel-lock correction), so music and effects
+        // follow the actual frame rate instead of accumulating in the queue.
         self.audio
-            .set_playback_speed(if should_run { speed } else { 1.0 });
+            .set_playback_speed(if should_run { audio_ratio } else { 1.0 });
         if !should_run {
             self.last_tick = now;
             self.accumulator = 0.0;
@@ -1214,12 +1280,13 @@ impl AppView {
         self.last_tick = now;
         self.accumulator += dt * speed;
         let max_steps = max_frames_per_tick(fast_forward);
+        let steps_requested = steps_for_tick(&mut self.accumulator, frame_interval, max_steps);
         let mut steps = 0u32;
         let mut error: Option<String> = None;
         let mut pcm = std::mem::take(&mut self.pcm_scratch);
         pcm.clear();
 
-        while self.accumulator >= FRAME_DURATION && steps < max_steps {
+        while steps < steps_requested {
             let Some(session) = self.session.as_mut() else {
                 break;
             };
@@ -1231,7 +1298,6 @@ impl AppView {
                     break;
                 }
             }
-            self.accumulator -= FRAME_DURATION;
             steps += 1;
             session.drain_audio(&mut pcm);
             let ms = started.elapsed().as_secs_f32() * 1000.0;
@@ -1262,6 +1328,7 @@ impl AppView {
             let elapsed = now.duration_since(self.stats.window_start).as_secs_f32();
             if elapsed >= 0.5 {
                 self.stats.fps = self.stats.window_frames as f32 / elapsed;
+                self.measured_fps = self.stats.fps;
                 self.stats.window_start = now;
                 self.stats.window_frames = 0;
             }
@@ -1516,11 +1583,102 @@ mod tests {
         assert_eq!(effective_speed(true, 3), 3);
         assert_eq!(effective_speed(true, 4), 4);
         assert_eq!(effective_speed(true, 6), 6);
+        assert_eq!(effective_speed(true, 8), 8);
+        assert_eq!(effective_speed(true, 9), 9);
+        assert_eq!(effective_speed(true, 10), 10);
         assert_eq!(effective_speed(true, 1), 2);
         assert_eq!(effective_speed(true, 99), MAX_FAST_FORWARD_SPEED);
         assert_eq!(max_frames_per_tick(false), NORMAL_MAX_STEPS);
         assert_eq!(max_frames_per_tick(true), FAST_FORWARD_MAX_STEPS);
         assert!(max_frames_per_tick(true) > max_frames_per_tick(false));
-        assert_eq!(FAST_FORWARD_SPEEDS, [2, 3, 4, 6]);
+        assert_eq!(FAST_FORWARD_SPEEDS, [2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        // Half-rate (unfocused/background) callbacks at 10x still fit the budget.
+        assert!(FAST_FORWARD_MAX_STEPS >= 20);
+    }
+
+    #[test]
+    fn steps_for_tick_locks_one_frame_per_vsync_and_absorbs_jitter() {
+        let interval = 1.0 / 60.0;
+        // 60 Hz panel with sub-millisecond callback jitter: exactly one frame
+        // every tick, instead of one tick accumulating a two-frame skip.
+        let mut accumulator = 0.0f32;
+        let mut steps = Vec::new();
+        for tick in 0..600 {
+            let jitter = match tick % 3 {
+                0 => 0.0004,
+                1 => -0.0003,
+                _ => -0.0001,
+            };
+            accumulator += interval + jitter;
+            steps.push(steps_for_tick(&mut accumulator, interval, NORMAL_MAX_STEPS));
+        }
+        assert!(steps.iter().all(|&step| step == 1), "{steps:?}");
+        assert!(accumulator.abs() <= interval * 0.5 + 0.001);
+
+        // A missed vsync at normal speed catches up two frames; the leftover
+        // phase stays bounded so a long stall cannot bank a catch-up burst.
+        let mut accumulator = interval;
+        assert_eq!(
+            steps_for_tick(&mut accumulator, interval, NORMAL_MAX_STEPS),
+            1
+        );
+        accumulator += interval * 2.0;
+        assert_eq!(
+            steps_for_tick(&mut accumulator, interval, NORMAL_MAX_STEPS),
+            2
+        );
+        assert!(accumulator.abs() <= interval * 0.5);
+        let mut stalled = 0.5f32;
+        assert_eq!(steps_for_tick(&mut stalled, interval, NORMAL_MAX_STEPS), 4);
+        assert!(stalled.abs() <= interval * 0.5);
+
+        // Fast-forward scales the rounded budget: 10x on a 60 Hz callback is
+        // ten emulated frames, and a half-rate 30 Hz callback is twenty.
+        let mut accumulator = interval * 10.0;
+        assert_eq!(
+            steps_for_tick(&mut accumulator, interval, FAST_FORWARD_MAX_STEPS),
+            10
+        );
+        accumulator += interval * 2.0 * 10.0;
+        assert_eq!(
+            steps_for_tick(&mut accumulator, interval, FAST_FORWARD_MAX_STEPS),
+            20
+        );
+
+        // Without a 60 Hz display lock the native handheld interval is used:
+        // 60 Hz callbacks occasionally hold a frame (zero steps) rather than
+        // running two frames in one tick, so the image never advances by two.
+        let mut accumulator = 0.0f32;
+        let (mut held, mut single, mut doubled) = (0, 0, 0);
+        for _ in 0..600 {
+            accumulator += 1.0 / 60.0;
+            match steps_for_tick(&mut accumulator, FRAME_DURATION, NORMAL_MAX_STEPS) {
+                0 => held += 1,
+                1 => single += 1,
+                2 => doubled += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(doubled, 0);
+        assert!(single >= 590, "single {single}");
+        assert!(held >= 1, "held {held}");
+    }
+
+    #[test]
+    fn playback_ratio_follows_the_measured_emulation_rate() {
+        let nominal_60 = 60.0 * FRAME_DURATION;
+        // A 60 Hz panel locked to one frame per refresh consumes at 60 Hz.
+        assert!((playback_ratio(60.0, nominal_60) - nominal_60).abs() < 1.0e-6);
+        // Drift between the reported refresh and the actual callback cadence is
+        // absorbed by following the measured rate instead of the nominal one.
+        let drift = playback_ratio(59.94, nominal_60);
+        assert!(drift < nominal_60);
+        assert!((drift - 59.94 * FRAME_DURATION).abs() < 1.0e-6);
+        // Fast-forward follows measured emulated frames/s (e.g. 3 × 60).
+        let fast = playback_ratio(180.0, 3.0 * nominal_60);
+        assert!((fast - 180.0 * FRAME_DURATION).abs() < 1.0e-6);
+        // Before the first stats window, keep the nominal speed × lock ratio.
+        assert_eq!(playback_ratio(0.0, 1.25), 1.25);
+        assert_eq!(playback_ratio(f32::NAN, 1.25), 1.25);
     }
 }

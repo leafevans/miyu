@@ -15,7 +15,9 @@ use gpui::{
     ease_out_quint, point, px, relative, rgb, rgba, size,
 };
 
-use crate::app::{AppView, MAIN_PAD_BOTTOM, MAIN_PAD_X, SIDEBAR_WIDTH, TITLEBAR_HEIGHT};
+use crate::app::{
+    AppView, FAST_FORWARD_SPEEDS, MAIN_PAD_BOTTOM, MAIN_PAD_X, SIDEBAR_WIDTH, TITLEBAR_HEIGHT,
+};
 use crate::browser::BrowserMode;
 use crate::components::{
     Segment, anchor_bounds, anchor_probe, animated_segments, animated_toggle, keycap,
@@ -786,27 +788,20 @@ impl AppView {
         let scale_toggle = animated_toggle("toggle-scale", settings.integer_scale, &theme)
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_pixel_scale(cx)));
 
-        let ff_options = [2u32, 3, 4, 6];
-        let ff_active = ff_options
+        let ff_active = FAST_FORWARD_SPEEDS
             .iter()
             .position(|&speed| speed == settings.fast_forward_speed)
             .unwrap_or(0);
-        let mut ff_segments = Vec::with_capacity(ff_options.len());
-        for speed in ff_options {
-            let label: &'static str = match speed {
-                2 => "2×",
-                3 => "3×",
-                4 => "4×",
-                _ => "6×",
-            };
+        let mut ff_segments = Vec::with_capacity(FAST_FORWARD_SPEEDS.len());
+        for speed in FAST_FORWARD_SPEEDS {
             ff_segments.push(Segment::new(
                 ("ff-speed", speed as usize),
-                label,
+                format!("{speed}×"),
                 cx.listener(move |this, _: &ClickEvent, _, cx| this.set_ff_speed(speed, cx)),
             ));
         }
         let ff_control =
-            animated_segments("ff-speed-segments", ff_segments, ff_active, 46.0, &theme);
+            animated_segments("ff-speed-segments", ff_segments, ff_active, 40.0, &theme);
 
         let appearance = section(&theme, true)
             .child(section_header(
