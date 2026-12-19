@@ -50,8 +50,12 @@ fn pushImage(vm: *lua.lua_State, width: u32, height: u32, pixels: []u8) c_int {
 fn argsSize(vm: *lua.lua_State, width_arg: c_int, height_arg: c_int) ?struct { width: u32, height: u32, count: usize } {
     const w = lua.luaL_checkinteger(vm, width_arg);
     const h = lua.luaL_checkinteger(vm, height_arg);
-    if (w <= 0 or h <= 0 or @as(u64, @intCast(w)) * @as(u64, @intCast(h)) > png.max_pixels) return null;
-    return .{ .width = @intCast(w), .height = @intCast(h), .count = @as(usize, @intCast(w)) * @as(usize, @intCast(h)) };
+    const limit: i64 = @intCast(png.max_pixels);
+    if (w <= 0 or h <= 0 or w > limit or h > limit) return null;
+    // Both factors are below max_pixels, so the product cannot overflow u64.
+    const count: u64 = @as(u64, @intCast(w)) * @as(u64, @intCast(h));
+    if (count > png.max_pixels) return null;
+    return .{ .width = @intCast(w), .height = @intCast(h), .count = @intCast(count) };
 }
 
 fn colorArg(vm: *lua.lua_State, arg: c_int, default: i64) ?u8 {
@@ -258,10 +262,14 @@ fn luaCrop(vm_state: ?*lua.lua_State) callconv(.c) c_int {
     const w = lua.luaL_checkinteger(vm, 4);
     const h = lua.luaL_checkinteger(vm, 5);
     if (x < 0 or y < 0 or w <= 0 or h <= 0) return raise(vm, "image: invalid crop rectangle");
-    if (x + w > @as(i64, data.width) or y + h > @as(i64, data.height)) return raise(vm, "image: crop out of bounds");
+    // Compare against the image bounds before adding so huge Lua integers
+    // cannot overflow the rectangle check.
+    if (w > @as(i64, data.width) or h > @as(i64, data.height) or
+        x > @as(i64, data.width) - w or y > @as(i64, data.height) - h)
+        return raise(vm, "image: crop out of bounds");
     const out_w: usize = @intCast(w);
     const out_h: usize = @intCast(h);
-    const count = out_w * out_h;
+    const count = std.math.mul(usize, out_w, out_h) catch return raise(vm, "image: crop too large");
     if (count > png.max_pixels) return raise(vm, "image: crop too large");
     const pixels = c_alloc.alloc(u8, count * 4) catch return raise(vm, "out of memory");
     for (0..out_h) |row| {

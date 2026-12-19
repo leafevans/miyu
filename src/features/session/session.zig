@@ -100,7 +100,10 @@ fn seekTo(self: *Self, frame: u64) void {
 /// `error.RewindEmpty` when the history has no checkpoint.
 pub fn back(self: *Self) !void {
     if (self.rewind) |*rw| try rw.pop(self.core) else return error.RewindDisabled;
-    self.seekTo(self.frame - 1);
+    // A failed step() can leave a checkpoint pushed while the frame counter is
+    // still zero (rewind is pushed before recording/running the frame); stay at
+    // frame zero instead of underflowing the u64 cursor.
+    self.seekTo(self.frame -| 1);
 }
 
 /// Saves the current core state to a slot and records its frame number.
@@ -143,4 +146,21 @@ test "session speed, rewind branch and automatic slot" {
     try s.restore(0);
     try std.testing.expectEqual(2, s.frame);
     try std.testing.expectError(error.RewindEmpty, s.back());
+}
+
+test "rewind after a failed step at frame zero stays at frame zero" {
+    const a = std.testing.allocator;
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    core.* = try .init(.gba, &.{ 0xfe, 0xff, 0xff, 0xea });
+    var s = try Self.init(a, core, 1024 * 1024);
+    defer s.deinit();
+    s.mode = .record;
+    // step() pushes the pre-frame snapshot before recording input and running
+    // the frame; a failure there leaves one checkpoint with frame still zero.
+    try s.rewind.?.push(core);
+    try s.movie.record(0, 1);
+    try s.back();
+    try std.testing.expectEqual(@as(u64, 0), s.frame);
+    try std.testing.expectEqual(@as(u16, 0), s.movie.keysAt(0));
 }

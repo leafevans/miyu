@@ -17,6 +17,9 @@ const AgbPrint = @import("gba/cartridge/agbprint.zig");
 const GbaRtc = @import("gba/rtc.zig");
 const GbaDma = @import("gba/dma.zig");
 const GbaVideo = @import("gba/video.zig");
+const GbaTiming = @import("gba/timing.zig");
+const GbaMulticart = @import("gba/cartridge/multicart.zig").Multicart;
+const GbMappers = @import("cartridge/mappers.zig");
 const registers = @import("gba/register_map.zig");
 
 // Layout: MIYU | version (LE16) | model | ROM/fw digests (0 if absent) |
@@ -58,7 +61,33 @@ pub fn encode(allocator: std.mem.Allocator, core: *const Core) ![]u8 {
     return encodeVersion(allocator, core, version);
 }
 
+/// Exact byte length of the snapshot `encode` would produce for `core`. Used
+/// by hosts for size queries without serializing or hashing the state.
+pub fn encodedLen(core: *const Core) !usize {
+    return encodedLenVersion(core, version);
+}
+
+fn encodedLenVersion(core: *const Core, format_version: u16) !usize {
+    var sizer: Sizer = .{ .version = format_version };
+    switch (core.*) {
+        inline else => |*m| try fields(&sizer, m),
+    }
+    return header + sizer.total + @sizeOf(Digest);
+}
+
+/// Writes the current snapshot into caller-provided storage without
+/// allocating and returns the encoded prefix. `out.len` must be at least
+/// `encodedLen(core)` (a larger buffer is fine; only the prefix is used).
+pub fn encodeInto(core: *const Core, out: []u8) ![]u8 {
+    const len = try encodedLen(core);
+    if (out.len < len) return error.BufferTooSmall;
+    return encodeIntoVersion(core, out[0..len], version);
+}
+
 /// Encodes using an explicit wire version (tests exercise reading legacy v1).
+/// One pass: a growable list sized by the struct upper bound lets every field
+/// append directly, then `toOwnedSlice` trims it. This beats two traversals
+/// (Sizer + slice Writer) for the hot `Core.saveState` path on GB.
 fn encodeVersion(allocator: std.mem.Allocator, core: *const Core, format_version: u16) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
@@ -71,7 +100,7 @@ fn encodeVersion(allocator: std.mem.Allocator, core: *const Core, format_version
     std.mem.writeInt(u16, h[4..6], format_version, .little);
     h[6] = modelTag(core);
     h[7..71].* = imageDigests(core);
-    var writer: Writer = .{ .out = &out, .allocator = allocator, .version = format_version };
+    var writer: ListWriter = .{ .out = &out, .allocator = allocator, .version = format_version };
     switch (core.*) {
         inline else => |*m| try fields(&writer, m),
     }
@@ -89,6 +118,89 @@ fn capacityHint(core: *const Core) usize {
         .gb => @sizeOf(GB) + 256,
         .gba => @sizeOf(GBA) + @as(usize, AgbPrint.size) + 256,
     };
+}
+
+fn encodeIntoVersion(core: *const Core, out: []u8, format_version: u16) ![]u8 {
+    std.debug.assert(out.len >= header + @sizeOf(Digest));
+    const body_end = out.len - @sizeOf(Digest);
+    out[0..4].* = "MIYU".*;
+    std.mem.writeInt(u16, out[4..6], format_version, .little);
+    out[6] = modelTag(core);
+    out[7..71].* = imageDigests(core);
+    var writer: Writer = .{ .out = out[header..body_end], .version = format_version };
+    switch (core.*) {
+        inline else => |*m| try fields(&writer, m),
+    }
+    if (writer.pos != writer.out.len) return error.InvalidState;
+    out[body_end..][0..@sizeOf(Digest)].* = digest(out[0..body_end]);
+    return out;
+}
+
+/// PSG state shared by both machines: the host sample rate stays in the
+/// public 8-192 kHz range, the resampler phase stays inside one half-dot
+/// period, and the high-pass charge stays small enough that 16.16 capacitor
+/// arithmetic cannot overflow i32 for any i32 capacitor value. The noise
+/// accumulator bounds keep `noiseLevel`'s i32 cast/divide well-defined.
+fn validPsg(psg: *const Audio) bool {
+    return psg.sample_rate >= Audio.min_sample_rate and psg.sample_rate <= Audio.max_sample_rate and
+        psg.sample_phase < 2 * 4194304 and psg.dmg_charge >= 0 and psg.dmg_charge <= 32768 and
+        psg.noise_count <= 4096 and
+        @as(i64, psg.noise_sum) <= 15 * @as(i64, psg.noise_count) and
+        @as(i64, psg.noise_sum) >= -15 * @as(i64, psg.noise_count);
+}
+
+/// GBA SIO queue and UART protocol bounds. Queues hold at most the active
+/// 1/4-byte FIFO; an in-flight UART frame always has a queued TX byte with TX
+/// enabled (`tick` pops it on completion), and the gate state machine only
+/// visits -1..8. Violations would index past the FIFO or overflow `state`.
+fn validSio(sio: *const GbaSio) bool {
+    if (sio.rx.len > sio.rx.bytes.len or sio.tx.len > sio.tx.bytes.len or
+        sio.output.len > sio.output.bytes.len or sio.remaining > GbaSio.max_remaining) return false;
+    if (sio.gbp) |gbp| if (gbp.inputs_posted > 2) return false;
+    if (sio.battlechip) |chip| if (chip.state < -1 or chip.state > 8) return false;
+    const uart_active = sio.rcnt & 0x80 == 0 and (sio.config >> 4) & 3 == 3;
+    if (uart_active) {
+        const capacity: u8 = if (sio.config & 1 != 0) 4 else 1;
+        if (sio.rx.len > capacity or sio.tx.len > capacity) return false;
+        if (sio.remaining != 0 and (sio.tx.len == 0 or sio.config & 0x04 == 0)) return false;
+    }
+    return true;
+}
+
+/// DMA channels parked in `ready` always have beats left, and counts stay
+/// within the hardware 14/16-bit limits. `beat` decrements `left` without a
+/// zero check, so an empty ready channel would underflow.
+fn validDma(dma: *const GbaDma) bool {
+    for (dma.channels, 0..) |ch, i| {
+        if (ch.left > 65536 or ch.start_count > 65536) return false;
+        if (dma.ready & (@as(u4, 1) << @intCast(i)) != 0 and ch.left == 0) return false;
+    }
+    return true;
+}
+
+fn allowedWait(value: u8, comptime allowed: []const u8) bool {
+    for (allowed) |v| if (value == v) return true;
+    return false;
+}
+
+/// WAITCNT decoding only produces these wait tuples; arbitrary bytes could
+/// make `refill` underflow `first + second - 2` or charge nonsense.
+fn validTiming(t: *const GbaTiming) bool {
+    if (t.ewram_wait == 0 or t.ewram_wait > 15) return false;
+    if (!allowedWait(t.sram_wait, &.{ 3, 4, 5, 9 })) return false;
+    for (0..3) |i| {
+        if (!allowedWait(t.first_wait[i], &.{ 3, 4, 5, 9 })) return false;
+        if (!allowedWait(t.seq_wait[i], &.{ 2, 3, 5, 9 })) return false;
+    }
+    return true;
+}
+
+/// Multicart remap windows must stay inside the borrowed ROM; otherwise
+/// `activeRom` and the memory fast path slice out of bounds.
+fn validMulticart(mc: *const GbaMulticart, rom_len: usize) bool {
+    if (@as(usize, mc.full_size) != rom_len or mc.bank > 15 or mc.size > 64 or mc.settle > 300) return false;
+    if (@as(usize, mc.active_offset) > rom_len) return false;
+    return @as(usize, mc.active_size) <= rom_len - @as(usize, mc.active_offset);
 }
 
 /// Restores a snapshot from `encode` (same version/model/ROM/firmware). Decodes
@@ -132,9 +244,8 @@ pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void
                 m.bus.cgb_hw != orig_cgb_hw or v.bank > 1 or v.count > v.sprites.len or
                 v.line >= 154 or v.dot >= 456 or v.mode > 3 or
                 m.bus.cart_bus_decay == 0 or m.bus.cart_bus_decay > 4 or
-                m.bus.audio.noise_count > 4096 or
-                @as(i64, m.bus.audio.noise_sum) > 15 * @as(i64, m.bus.audio.noise_count) or
-                @as(i64, m.bus.audio.noise_sum) < -15 * @as(i64, m.bus.audio.noise_count)) return error.InvalidState;
+                !validPsg(&m.bus.audio) or !m.bus.audio.external_frame or
+                m.bus.flash_target >= GbMappers.flash_size or m.bus.io[0x70] > 7) return error.InvalidState;
             const serial = &m.bus.serial;
             if (serial.bits_left > 8) return error.InvalidState;
             if (serial.role == .master) {
@@ -181,14 +292,17 @@ pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void
                 b.save.input_bits > 2 + 14 + 64 or b.save.output_bits > 68 or
                 b.save.settle_cycles > GbaSave.eeprom_settle_cycles or
                 (b.save.settling_sector > 15 and b.save.settling_sector != 0xff) or
-                b.exwaitcnt_hi & 0x00ff != 0 or b.timing.ewram_wait == 0 or b.timing.ewram_wait > 15 or
+                b.exwaitcnt_hi & 0x00ff != 0 or !validTiming(&b.timing) or
                 b.rtc.direction > 15 or b.rtc.write_latch > 15 or b.rtc.pin_state > 15 or
                 (b.rtc.sio != 0 and b.rtc.sio != 2) or
                 b.rtc.index > b.rtc.length or b.rtc.length > b.rtc.buffer.len) return error.InvalidState;
-            if (b.sio.rx.len > b.sio.rx.bytes.len or b.sio.tx.len > b.sio.tx.bytes.len or
-                b.sio.output.len > b.sio.output.bytes.len or b.sio.remaining > GbaSio.max_remaining)
+            if (!validSio(&b.sio) or !validDma(&b.dma) or
+                b.timers_enabled & 0xf0 != 0 or b.timer_reloaded & 0xf0 != 0) return error.InvalidState;
+            // The GBA PSG uses the internal sequencer, not GB DIV edges, and keeps
+            // its auto-clock frame counter below one 8192-dot sequencer period.
+            if (b.audio.psg.external_frame or b.audio.psg.frame_cycles >= 16384 or !validPsg(&b.audio.psg))
                 return error.InvalidState;
-            if (b.sio.gbp) |gbp| if (gbp.inputs_posted > 2) return error.InvalidState;
+            if (b.multicart) |mc| if (!validMulticart(&mc, b.rom.len)) return error.InvalidState;
             if (b.matrix) |mx| if ((mx.vaddr & 0xffffe1ff) != 0 or (mx.size & 0xffffe1ff) != 0 or mx.paddr > 0x03ffffff) return error.InvalidState;
             for (b.audio.fifo) |fifo| if (fifo.remaining > 4) return error.InvalidState;
             if (@as(u32, b.audio.dac.dac_phase) >= @as(u32, b.audio.dac.sampleInterval())) return error.InvalidState;
@@ -216,17 +330,44 @@ pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void
     @memcpy(std.mem.asBytes(core), std.mem.asBytes(next));
 }
 
-// Wire helpers. `fields` takes either Writer or Reader, sharing one definition
-// between encode and decode.
-const Writer = struct {
+// Wire helpers. `fields` takes a Writer, a Reader or a Sizer, sharing one
+// definition of the wire layout between encode, decode and length queries.
+/// Single-pass writer for `encode`: appends into a pre-sized growable list.
+/// Shares `fields` with the slice Writer (encodeInto) and Sizer (encodedLen).
+const ListWriter = struct {
     out: *std.ArrayList(u8),
     allocator: std.mem.Allocator,
     version: u16,
 
-    fn integer(self: *Writer, comptime T: type, value: T) !void {
+    fn integer(self: *ListWriter, comptime T: type, value: T) !void {
         const W = wireType(T);
         const dst = try self.out.addManyAsSlice(self.allocator, @sizeOf(W));
         std.mem.writeInt(W, dst[0..@sizeOf(W)], value, .little);
+    }
+
+    fn raw(self: *ListWriter, data: []const u8) !void {
+        try self.out.appendSlice(self.allocator, data);
+    }
+};
+
+/// Zero-copy writer for `encodeInto`: writes directly into caller storage.
+const Writer = struct {
+    out: []u8,
+    pos: usize = 0,
+    version: u16,
+
+    fn integer(self: *Writer, comptime T: type, value: T) !void {
+        const W = wireType(T);
+        const n = @sizeOf(W);
+        if (self.pos + n > self.out.len) return error.InvalidState;
+        std.mem.writeInt(W, self.out[self.pos..][0..n], value, .little);
+        self.pos += n;
+    }
+
+    fn raw(self: *Writer, data: []const u8) !void {
+        if (self.pos + data.len > self.out.len) return error.InvalidState;
+        @memcpy(self.out[self.pos..][0..data.len], data);
+        self.pos += data.len;
     }
 };
 
@@ -245,6 +386,25 @@ const Reader = struct {
         const W = wireType(T);
         const bytes = try self.take(@sizeOf(W));
         return std.math.cast(T, std.mem.readInt(W, bytes[0..@sizeOf(W)], .little)) orelse error.InvalidState;
+    }
+
+    fn raw(self: *Reader, out: []u8) !void {
+        @memcpy(out, try self.take(out.len));
+    }
+};
+
+/// Counts the bytes a Writer would emit for the same state without copying.
+const Sizer = struct {
+    total: usize = 0,
+    version: u16,
+
+    fn integer(self: *Sizer, comptime T: type, value: T) !void {
+        _ = value;
+        self.total += @sizeOf(wireType(T));
+    }
+
+    fn raw(self: *Sizer, data: []const u8) !void {
+        self.total += data.len;
     }
 };
 
@@ -301,7 +461,9 @@ const gba_fields = [_][]const u8{
 
 fn fields(io: anytype, ptr: anytype) !void {
     const T = @TypeOf(ptr.*);
-    const writing = @TypeOf(io) == *Writer;
+    // Sizer walks the same write branches as Writer (computed optionals
+    // included) but only accumulates lengths.
+    const writing = @TypeOf(io) != *Reader;
     switch (@typeInfo(T)) {
         .int => if (writing) {
             try io.integer(T, ptr.*);
@@ -336,8 +498,7 @@ fn fields(io: anytype, ptr: anytype) !void {
                 (a.child == u16 or a.child == i16)))
             {
                 const bytes = std.mem.asBytes(ptr);
-                if (writing) return io.out.appendSlice(io.allocator, bytes);
-                @memcpy(bytes, try io.take(bytes.len));
+                return io.raw(bytes);
             } else for (ptr) |*item| try fields(io, item);
         },
         .@"struct" => |s| {
@@ -1290,25 +1451,42 @@ test "snapshot round trips Matrix Memory and AGB Print state" {
     try std.testing.expectError(error.InvalidState, decode(a, restored, bad));
 }
 
-test "snapshot capacity hint covers the largest encoded machine" {
+test "snapshot encoded length matches encode and encodeInto needs exactly that size" {
     const a = std.testing.allocator;
     const rom: [512]u8 = @splat(0);
     const core = try a.create(Core);
     defer a.destroy(core);
     try core.initInto(.gba, &rom, null);
     try std.testing.expect(core.gba.bus.agb_print.ensureAllocated());
+    const gba_len = try encodedLen(core);
     const gba_bytes = try encode(a, core);
     defer a.free(gba_bytes);
+    try std.testing.expectEqual(gba_len, gba_bytes.len);
+    const into = try a.alloc(u8, gba_len + 9);
+    defer a.free(into);
+    @memset(into, 0xa5);
+    const written = try encodeInto(core, into);
+    try std.testing.expectEqual(gba_len, written.len);
+    try std.testing.expectEqualSlices(u8, gba_bytes, written);
+    try std.testing.expect(std.mem.allEqual(u8, into[gba_len..], 0xa5));
+    try std.testing.expectError(error.BufferTooSmall, encodeInto(core, into[0 .. gba_len - 1]));
     core.gba.bus.agb_print.release();
-    try std.testing.expect(gba_bytes.len <= capacityHint(core));
+    // The length query follows the state: dropping the 64 KiB print ring
+    // shrinks the snapshot by exactly its wire size.
+    try std.testing.expectEqual(gba_len - AgbPrint.size, try encodedLen(core));
     try core.initInto(.sgb, &rom, null);
     const audio = &core.gb.bus.audio;
     @memset(audio.samples[0..], .{ 0, 0 });
-    audio.head = 0;
+    audio.head = audio.samples.len - 1;
     audio.count = audio.samples.len;
+    const gb_len = try encodedLen(core);
     const gb_bytes = try encode(a, core);
     defer a.free(gb_bytes);
-    try std.testing.expect(gb_bytes.len <= capacityHint(core));
+    try std.testing.expectEqual(gb_len, gb_bytes.len);
+    const gb_into = try a.alloc(u8, gb_len);
+    defer a.free(gb_into);
+    try std.testing.expectEqual(gb_len, (try encodeInto(core, gb_into)).len);
+    try std.testing.expectEqualSlices(u8, gb_bytes, gb_into);
 }
 
 test "failed snapshot decode leaves the live AGB Print ring intact" {
@@ -1430,4 +1608,306 @@ test "snapshot round trips EXWAITCNT and EWRAM wait timing" {
     const bad_high = try encode(a, core);
     defer a.free(bad_high);
     try std.testing.expectError(error.InvalidState, decode(a, restored, bad_high));
+}
+test "snapshot rejects UART FIFO overflow and in-flight TX states that would panic" {
+    const a = std.testing.allocator;
+    const rom = [_]u8{ 0, 0, 0, 0 };
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    const restored = try a.create(Core);
+    defer a.destroy(restored);
+    try core.initInto(.gba, &rom, null);
+    try restored.initInto(.gba, &rom, null);
+    const sio = &core.gba.bus.sio;
+    // UART mode with RX enabled and the 1-byte FIFO selected.
+    sio.config = 0x38;
+    sio.rcnt = 0;
+    sio.rx.len = 4; // over the active 1-byte FIFO capacity
+    const bad_rx = try encode(a, core);
+    defer a.free(bad_rx);
+    try std.testing.expectError(error.InvalidState, decode(a, restored, bad_rx));
+    // One byte fits the non-FIFO receive buffer and round-trips.
+    sio.rx.len = 1;
+    sio.rx.bytes[0] = 0x41;
+    const good_rx = try encode(a, core);
+    defer a.free(good_rx);
+    try decode(a, restored, good_rx);
+    try std.testing.expectEqual(@as(u8, 1), restored.gba.bus.sio.rx.len);
+    // Enabling the 4-byte FIFO raises the receive capacity to four.
+    sio.config = 0x39;
+    sio.rx.len = 4;
+    const fifo_rx = try encode(a, core);
+    defer a.free(fifo_rx);
+    try decode(a, restored, fifo_rx);
+    try std.testing.expectEqual(@as(u8, 4), restored.gba.bus.sio.rx.len);
+    // An in-flight UART frame with an empty TX queue would make tick() pop
+    // from an empty queue; reject it even though all byte lengths are in range.
+    sio.rx.len = 0;
+    sio.config = 0x3c; // UART, RX+TX enabled, 1-byte FIFO
+    sio.tx.len = 0;
+    sio.remaining = 10;
+    const bad_tx = try encode(a, core);
+    defer a.free(bad_tx);
+    try std.testing.expectError(error.InvalidState, decode(a, restored, bad_tx));
+    // In-flight data with TX disabled is likewise unreachable.
+    sio.tx.len = 1;
+    sio.tx.bytes[0] = 0x55;
+    sio.config = 0x38;
+    const bad_disabled = try encode(a, core);
+    defer a.free(bad_disabled);
+    try std.testing.expectError(error.InvalidState, decode(a, restored, bad_disabled));
+    // A queued TX byte with TX enabled and remaining inside the frame is valid.
+    sio.config = 0x3c;
+    const good_tx = try encode(a, core);
+    defer a.free(good_tx);
+    try decode(a, restored, good_tx);
+    try std.testing.expectEqual(@as(u16, 10), restored.gba.bus.sio.remaining);
+    try std.testing.expectEqual(@as(u8, 1), restored.gba.bus.sio.tx.len);
+    // With the 1-byte FIFO active, two queued TX bytes exceed capacity.
+    sio.tx.len = 2;
+    const bad_tx_len = try encode(a, core);
+    defer a.free(bad_tx_len);
+    try std.testing.expectError(error.InvalidState, decode(a, restored, bad_tx_len));
+    // Failed decodes left the previously restored machine untouched.
+    try std.testing.expectEqual(@as(u16, 10), restored.gba.bus.sio.remaining);
+    try std.testing.expectEqual(@as(u8, 1), restored.gba.bus.sio.tx.len);
+}
+
+test "snapshot rejects state that would index past timer, DMA, timing, multicart and gate tables" {
+    const a = std.testing.allocator;
+    const rom = [_]u8{ 0, 0, 0, 0 };
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    const restored = try a.create(Core);
+    defer a.destroy(restored);
+    try core.initInto(.gba, &rom, null);
+    try restored.initInto(.gba, &rom, null);
+    const b = &core.gba.bus;
+    // High timer-enable bits would make ctz() index timer_offset[4..7].
+    b.timers_enabled = 0x10;
+    const bad_timer = try encode(a, core);
+    defer a.free(bad_timer);
+    try std.testing.expectError(error.InvalidState, decode(a, restored, bad_timer));
+    b.timers_enabled = 0;
+    b.timer_reloaded = 0x80;
+    const bad_reload = try encode(a, core);
+    defer a.free(bad_reload);
+    try std.testing.expectError(error.InvalidState, decode(a, restored, bad_reload));
+    b.timer_reloaded = 0;
+    // A ready DMA channel with no beats left underflows `left -= 1` in beat().
+    b.dma.ready = 0x2;
+    b.dma.channels[1].left = 0;
+    const bad_dma = try encode(a, core);
+    defer a.free(bad_dma);
+    try std.testing.expectError(error.InvalidState, decode(a, restored, bad_dma));
+    b.dma.channels[1].left = 1;
+    b.dma.channels[1].start_count = 65537;
+    const bad_count = try encode(a, core);
+    defer a.free(bad_count);
+    try std.testing.expectError(error.InvalidState, decode(a, restored, bad_count));
+    b.dma.channels[1].start_count = 65536;
+    b.dma.channels[1].left = 65537;
+    const bad_left = try encode(a, core);
+    defer a.free(bad_left);
+    try std.testing.expectError(error.InvalidState, decode(a, restored, bad_left));
+    // The hardware limit is accepted and round-trips.
+    b.dma.channels[1].left = 65536;
+    const good_dma = try encode(a, core);
+    defer a.free(good_dma);
+    try decode(a, restored, good_dma);
+    try std.testing.expectEqual(@as(u32, 65536), restored.gba.bus.dma.channels[1].left);
+    b.dma.ready = 0;
+    b.dma.channels[1].left = 0;
+    b.dma.channels[1].start_count = 0;
+    // WAITCNT only produces waits from {3,4,5,9} (first/SRAM) and {2,3,5,9}
+    // (sequential); refill() would underflow `first + second - 2` with zeros.
+    b.timing.seq_wait[0] = 0;
+    const bad_seq = try encode(a, core);
+    defer a.free(bad_seq);
+    try std.testing.expectError(error.InvalidState, decode(a, restored, bad_seq));
+    b.timing.seq_wait[0] = 3;
+    b.timing.first_wait[2] = 2;
+    const bad_first = try encode(a, core);
+    defer a.free(bad_first);
+    try std.testing.expectError(error.InvalidState, decode(a, restored, bad_first));
+    b.timing.first_wait[2] = 5;
+    b.timing.sram_wait = 2;
+    const bad_sram = try encode(a, core);
+    defer a.free(bad_sram);
+    try std.testing.expectError(error.InvalidState, decode(a, restored, bad_sram));
+    b.timing.sram_wait = 5;
+    // A multicart window must stay inside the borrowed ROM.
+    b.multicart = .{ .full_size = @intCast(b.rom.len), .active_size = 0 };
+    const good_mc = try encode(a, core);
+    defer a.free(good_mc);
+    try decode(a, restored, good_mc);
+    try std.testing.expect(restored.gba.bus.multicart != null);
+    b.multicart.?.active_offset = 2;
+    b.multicart.?.active_size = 4;
+    const bad_window = try encode(a, core);
+    defer a.free(bad_window);
+    try std.testing.expectError(error.InvalidState, decode(a, restored, bad_window));
+    b.multicart.?.active_offset = 0;
+    b.multicart.?.active_size = 4;
+    b.multicart.?.bank = 16;
+    const bad_bank = try encode(a, core);
+    defer a.free(bad_bank);
+    try std.testing.expectError(error.InvalidState, decode(a, restored, bad_bank));
+    b.multicart = null;
+    // Battle Chip Gate state only visits -1..8; larger values overflow state.
+    b.sio.battlechip = .{};
+    b.sio.battlechip.?.state = 9;
+    const bad_chip = try encode(a, core);
+    defer a.free(bad_chip);
+    try std.testing.expectError(error.InvalidState, decode(a, restored, bad_chip));
+    b.sio.battlechip.?.state = 8;
+    const good_chip = try encode(a, core);
+    defer a.free(good_chip);
+    try decode(a, restored, good_chip);
+    try std.testing.expectEqual(@as(i8, 8), restored.gba.bus.sio.battlechip.?.state);
+}
+
+test "snapshot rejects PSG sample rate, phase, charge, frame and noise values that panic" {
+    const a = std.testing.allocator;
+    const rom = [_]u8{ 0, 0, 0, 0 };
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    const restored = try a.create(Core);
+    defer a.destroy(restored);
+    try core.initInto(.gba, &rom, null);
+    try restored.initInto(.gba, &rom, null);
+    const gba = &core.gba.bus.audio.psg;
+    const saved_rate = gba.sample_rate;
+    const saved_charge = gba.dmg_charge;
+    // Host rates outside 8-192 kHz are rejected by setAudioSampleRate; a
+    // crafted zero rate divides by zero in halfDotsToSample once phase >= 1.
+    gba.sample_rate = 0;
+    gba.sample_phase = 1;
+    const bad_rate = try encode(a, core);
+    defer a.free(bad_rate);
+    try std.testing.expectError(error.InvalidState, decode(a, restored, bad_rate));
+    gba.sample_rate = 192001;
+    gba.sample_phase = 0;
+    const bad_rate_hi = try encode(a, core);
+    defer a.free(bad_rate_hi);
+    try std.testing.expectError(error.InvalidState, decode(a, restored, bad_rate_hi));
+    gba.sample_rate = saved_rate;
+    // The resampler phase always stays below one 8,388,608 half-dot period.
+    gba.sample_phase = 2 * 4194304;
+    const bad_phase = try encode(a, core);
+    defer a.free(bad_phase);
+    try std.testing.expectError(error.InvalidState, decode(a, restored, bad_phase));
+    gba.sample_phase = 0;
+    // The high-pass capacitor overflow guard needs a bounded charge.
+    gba.dmg_charge = 40000;
+    const bad_charge = try encode(a, core);
+    defer a.free(bad_charge);
+    try std.testing.expectError(error.InvalidState, decode(a, restored, bad_charge));
+    gba.dmg_charge = -1;
+    const bad_neg_charge = try encode(a, core);
+    defer a.free(bad_neg_charge);
+    try std.testing.expectError(error.InvalidState, decode(a, restored, bad_neg_charge));
+    gba.dmg_charge = saved_charge;
+    // GBA uses the internal sequencer: a DIV-edge frame timestamp, an external
+    // frame flag or a frame counter beyond 8192 dots would break tick math.
+    gba.frame_cycles = 16384;
+    const bad_frame = try encode(a, core);
+    defer a.free(bad_frame);
+    try std.testing.expectError(error.InvalidState, decode(a, restored, bad_frame));
+    gba.frame_cycles = 0;
+    gba.external_frame = true;
+    const bad_external = try encode(a, core);
+    defer a.free(bad_external);
+    try std.testing.expectError(error.InvalidState, decode(a, restored, bad_external));
+    gba.external_frame = false;
+    // Noise averaging casts noise_count to i32 and divides by it.
+    gba.noise_count = 5000;
+    gba.noise_sum = 0;
+    const bad_noise = try encode(a, core);
+    defer a.free(bad_noise);
+    try std.testing.expectError(error.InvalidState, decode(a, restored, bad_noise));
+    gba.noise_count = 2;
+    gba.noise_sum = 31;
+    const bad_sum = try encode(a, core);
+    defer a.free(bad_sum);
+    try std.testing.expectError(error.InvalidState, decode(a, restored, bad_sum));
+    gba.noise_count = 0;
+    gba.noise_sum = 0;
+    // A normal 44.1 kHz state still round-trips through the same checks.
+    try core.setAudioSampleRate(44100);
+    const good = try encode(a, core);
+    defer a.free(good);
+    try decode(a, restored, good);
+    try std.testing.expectEqual(@as(u32, 44100), restored.gba.bus.audio.psg.sample_rate);
+}
+
+test "snapshot rejects GB SVBK, flash target and PSG fields that would panic on access" {
+    const a = std.testing.allocator;
+    var rom: [0x8000]u8 = @splat(0);
+    rom[0x147] = 0x20; // MBC6 with 1 MiB flash
+    rom[0x149] = 0x03; // 32 KiB RAM
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    const restored = try a.create(Core);
+    defer a.destroy(restored);
+    try core.initInto(.gb, &rom, null);
+    try restored.initInto(.gb, &rom, null);
+    const b = &core.gb.bus;
+    try std.testing.expectEqual(.mbc6, b.mapper);
+    try std.testing.expect(b.flash == null and b.flashSize() != 0);
+    // SVBK is masked to three bits on write; workRam() indexes eight 4 KiB
+    // banks directly with it, so a larger byte would read/write past wram.
+    b.io[0x70] = 8;
+    const bad_svbk = try encode(a, core);
+    defer a.free(bad_svbk);
+    try std.testing.expectError(error.InvalidState, decode(a, restored, bad_svbk));
+    b.io[0x70] = 7;
+    // Sector erase masks flash_target down to a 4 KiB sector inside the 1 MiB
+    // flash; a larger offset would slice past the flash buffer.
+    b.flash_target = 0x100000;
+    const bad_target = try encode(a, core);
+    defer a.free(bad_target);
+    try std.testing.expectError(error.InvalidState, decode(a, restored, bad_target));
+    b.flash_target = 0xfffff;
+    const good_target = try encode(a, core);
+    defer a.free(good_target);
+    try decode(a, restored, good_target);
+    try std.testing.expectEqual(@as(usize, 0xfffff), restored.gb.bus.flash_target);
+    b.flash_target = 0;
+    // GB PSG fields share the GBA bounds, and GB always uses DIV-clocked edges.
+    const psg = &b.audio;
+    const saved_rate = psg.sample_rate;
+    const saved_charge = psg.dmg_charge;
+    psg.sample_rate = 7999;
+    const bad_rate = try encode(a, core);
+    defer a.free(bad_rate);
+    try std.testing.expectError(error.InvalidState, decode(a, restored, bad_rate));
+    psg.sample_rate = saved_rate;
+    psg.sample_phase = 2 * 4194304;
+    const bad_phase = try encode(a, core);
+    defer a.free(bad_phase);
+    try std.testing.expectError(error.InvalidState, decode(a, restored, bad_phase));
+    psg.sample_phase = 0;
+    psg.dmg_charge = 40000;
+    const bad_charge = try encode(a, core);
+    defer a.free(bad_charge);
+    try std.testing.expectError(error.InvalidState, decode(a, restored, bad_charge));
+    psg.dmg_charge = saved_charge;
+    psg.external_frame = false;
+    const bad_external = try encode(a, core);
+    defer a.free(bad_external);
+    try std.testing.expectError(error.InvalidState, decode(a, restored, bad_external));
+    psg.external_frame = true;
+    // The noise accumulator bounds apply to the GB PSG as well.
+    psg.noise_count = 2;
+    psg.noise_sum = -31;
+    const bad_noise = try encode(a, core);
+    defer a.free(bad_noise);
+    try std.testing.expectError(error.InvalidState, decode(a, restored, bad_noise));
+    psg.noise_count = 0;
+    psg.noise_sum = 0;
+    const good = try encode(a, core);
+    defer a.free(good);
+    try decode(a, restored, good);
+    try std.testing.expectEqual(@as(usize, 0xfffff - 0xfffff), restored.gb.bus.flash_target);
 }

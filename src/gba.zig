@@ -1575,11 +1575,13 @@ fn writeByte(self: *Self, addr: u32, v: u8) void {
                 },
                 0x208 => self.io[i] = v & 1,
                 0x209, 0x20a, 0x20b => {},
-                // POSTFLG and HALTCNT are BIOS-only; HLE SWI uses haltControl.
-                0x300 => if (self.cpu_bios_write and self.io[i] == 0) {
+                // POSTFLG/HALTCNT accept BIOS-origin stores: BIOS code or a HLE
+                // transfer, and DMA channels started by those. A DMA channel
+                // started by an external trigger keeps the rule closed.
+                0x300 => if ((self.cpu_bios_write or self.dma.cpu_started) and self.io[i] == 0) {
                     self.io[i] = v;
                 },
-                0x301 => self.haltControl(v, self.cpu_bios_write),
+                0x301 => self.haltControl(v, self.cpu_bios_write or self.dma.cpu_started),
                 registers.iflag, registers.iflag + 1 => {
                     self.io[i] &= ~v;
                     const shift: u4 = @intCast((i - registers.iflag) * 8);

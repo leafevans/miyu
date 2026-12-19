@@ -10,6 +10,7 @@
 //! line starts and `advance` drains pixels as the machine dot reaches each
 //! fetch cycle.
 const std = @import("std");
+const builtin = @import("builtin");
 const background = @import("background.zig");
 const cache = @import("cache.zig");
 
@@ -59,9 +60,16 @@ fn captureStep(bus: anytype) ?u8 {
 /// is abandoned if the scene stops being a simple mode 2-4 screen; the normal
 /// HBlank compose then draws it instead.
 pub fn advance(bus: anytype) void {
-    const video_cache = &bus.video_cache;
-    const y = video_cache.capture_line;
+    // Called on every timing tick; keep the common idle-line check (no
+    // capture armed, e.g. VBlank or non-bitmap scenes) out of line so the
+    // function has no heavy prologue when there is nothing to drain.
+    const y = bus.video_cache.capture_line;
     if (y == 0xff) return;
+    advanceCapture(bus, y);
+}
+
+noinline fn advanceCapture(bus: anytype, y: u8) void {
+    const video_cache = &bus.video_cache;
     const step = captureStep(bus) orelse {
         video_cache.capture_line = 0xff;
         return;
@@ -87,10 +95,26 @@ pub fn advance(bus: anytype) void {
     }
 }
 
+// Copies BGR555 pixels from byte-addressed VRAM (spans may start at an odd
+// byte) and clears the palette bit, 16 bytes per vector iteration.
+inline fn copyBitmapRow(dst: []u16, bytes: []const u8) void {
+    const Lanes = @Vector(8, u16);
+    var i: usize = 0;
+    if (builtin.cpu.arch.endian() == .little) {
+        while (i + 8 <= dst.len) : (i += 8) {
+            const pixels: Lanes = @bitCast(bytes[2 * i ..][0..16].*);
+            dst[i..][0..8].* = pixels & @as(Lanes, @splat(cache.color_mask));
+        }
+    }
+    while (i < dst.len) : (i += 1) {
+        dst[i] = std.mem.readInt(u16, bytes[2 * i ..][0..2], .little) & cache.color_mask;
+    }
+}
+
 /// Samples `count` pixels starting at `start` of a simple mode 2-4 line. The
 /// line-invariant state (mode, backdrop, affine origin and matrix) is read
 /// once; only VRAM and layer enables could have changed since the last tick.
-fn captureSpan(bus: anytype, y: usize, start: usize, count: usize, row: *[240]u16) void {
+noinline fn captureSpan(bus: anytype, y: usize, start: usize, count: usize, row: *[240]u16) void {
     const io = &bus.io;
     const backdrop = cache.backdrop(bus);
     const mode = io[dispcnt] & 7;
@@ -111,20 +135,27 @@ fn captureSpan(bus: anytype, y: usize, start: usize, count: usize, row: *[240]u1
         // pixel x to a fixed destination row and consecutive source columns.
         if (pa == 256 and pc == 0 and origin[0] >= 0) {
             const v = @as(u32, @bitCast(@as(i32, origin[1]))) >> 8;
+            const end = start + count;
             if (v >= 160) {
-                @memset(row[start .. start + count], backdrop);
+                @memset(row[start..end], backdrop);
                 return;
             }
-            const fx0 = @as(i32, origin[0]) + @as(i32, @intCast(start)) * 256;
-            const col0 = @as(u32, @bitCast(fx0)) >> 8;
+            // With a non-negative X reference and PA = 1.0, screen column x
+            // samples bitmap column first_col + x: columns below 240 are read
+            // from VRAM and the rest are the backdrop. Copy the in-bounds run
+            // as bitmap bytes instead of testing each pixel.
+            const first_col = @as(u32, @bitCast(@as(i32, origin[0]))) >> 8;
             const base: usize = @as(usize, @intCast(v)) * 480;
-            for (start..start + count) |x| {
-                const u = col0 + @as(u32, @intCast(x - start));
-                row[x] = if (u < 240)
-                    std.mem.readInt(u16, bus.vram[base + @as(usize, u) * 2 ..][0..2], .little) & cache.color_mask
-                else
-                    backdrop;
+            if (first_col >= end) {
+                @memset(row[start..end], backdrop);
+                return;
             }
+            const in_end = @min(end, 240 - @as(usize, first_col));
+            if (in_end > start) {
+                const first = base + (@as(usize, first_col) + start) * 2;
+                copyBitmapRow(row[start..in_end], bus.vram[first..]);
+            }
+            if (in_end < end) @memset(row[in_end..end], backdrop);
             return;
         }
         // Negative fixed-point references bitcast to huge unsigned coordinates

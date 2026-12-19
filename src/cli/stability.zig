@@ -11,13 +11,7 @@ const Hash = std.crypto.hash.Blake3;
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
-    var buf: [4096]u8 = undefined;
-    var stdout = std.Io.File.stdout().writer(init.io, &buf);
-    const out = &stdout.interface;
-    if (args.len == 2 and std.mem.eql(u8, args[1], "--path")) {
-        try out.print("{s}\n", .{args[0]});
-        return out.flush();
-    }
+    if (try persistence.probePath(init.io, args)) return;
     if (args.len != 6) return error.ExpectedModelRomStartCountState;
     const model = std.meta.stringToEnum(miyu.Model, args[1]) orelse return error.InvalidModel;
     const cwd = std.Io.Dir.cwd();

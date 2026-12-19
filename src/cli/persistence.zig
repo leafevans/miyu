@@ -5,6 +5,18 @@
 const std = @import("std");
 const miyu = @import("miyu");
 
+/// Handles the `--path` probe shared by the CLI tool binaries: prints argv[0]
+/// on stdout and returns true, or returns false when the arguments are not the
+/// probe. Reading the executable path lets scripts locate a sibling `miyu`.
+pub fn probePath(io: std.Io, args: []const []const u8) !bool {
+    if (args.len != 2 or !std.mem.eql(u8, args[1], "--path")) return false;
+    var buffer: [4096]u8 = undefined;
+    var stdout = std.Io.File.stdout().writer(io, &buffer);
+    try stdout.interface.print("{s}\n", .{args[0]});
+    try stdout.interface.flush();
+    return true;
+}
+
 /// Read a battery image into `core`, returning its size. A missing file isn't an error:
 /// the caller gets `null` and may create the image on exit.
 pub fn load(io: std.Io, arena: std.mem.Allocator, core: *miyu.Core, path: []const u8, now: i64) !?usize {

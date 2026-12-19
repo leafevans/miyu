@@ -30,7 +30,7 @@ pub const Timer = struct {
     }
 
     /// Increments TIMA and arms the delayed reload when it wraps through zero.
-    pub fn increment(self: *Timer, io: *[256]u8) void {
+    pub inline fn increment(self: *Timer, io: *[256]u8) void {
         io[5] +%= 1;
         if (io[5] == 0) self.reload = 4;
     }
@@ -65,12 +65,20 @@ pub const Timer = struct {
     /// otherwise every T-cycle is stepped so falling edges, reload ticks and the
     /// OAM DMA byte slots land exactly. OAM DMA itself is clocked by
     /// `bus.dma.tickOam` from inside that loop.
-    pub fn tick(self: *Timer, bus: anytype, cycles: u8) void {
+    pub inline fn tick(self: *Timer, bus: anytype, cycles: u8) void {
         const io = &bus.io;
         if (io[7] & 4 == 0 and self.reload == 0 and bus.dma.remaining == 0 and bus.dma.delay == 0) {
+            @branchHint(.likely);
             self.divider +%= cycles;
             return;
         }
+        self.tickSlow(bus, cycles);
+    }
+
+    /// Cold half of `tick`: TIMA counting, a pending reload or OAM DMA is active,
+    /// so the divider/TIMA/DMA are stepped one T-cycle at a time.
+    noinline fn tickSlow(self: *Timer, bus: anytype, cycles: u8) void {
+        const io = &bus.io;
         const tac = io[7];
         const timer_on = tac & 4 != 0;
         const mask = timer_masks[tac & 3];

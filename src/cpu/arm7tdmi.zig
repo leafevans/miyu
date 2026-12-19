@@ -408,15 +408,63 @@ fn swi(s: *Cpu, bus: anytype, id: u8) !u8 {
 inline fn arm(s: *Cpu, bus: anytype, o: u32, pc: u32) !u8 {
     const condition = o >> 28;
     if (condition != 0xe and !s.cond(@truncate(condition))) return 1;
+    const group = o >> 25 & 7;
+    // Hot lanes for the most common encodings: branches (group 5) and the
+    // S=0 data-processing forms. They mirror the generic paths below exactly;
+    // every other encoding (multiplies, transfers, block moves, flag-setting
+    // operations, exceptions) still goes through the generic decoder.
+    if (group == 5) {
+        if (bit(o, 24)) s.r[14] = s.r[15];
+        s.r[15] = pc +% (sx(24, o) << 2);
+        return 3;
+    }
+    const k: u4 = @truncate(o >> 21);
+    const set = bit(o, 20);
     const n = o >> 16 & 15;
     const d = o >> 12 & 15;
+    if (!set and (k < 8 or k >= 12) and (group == 1 or (group == 0 and (o & 0x90) != 0x90))) {
+        // Group 1 is a plain immediate operand and group 0's multiply, swap,
+        // halfword and status-register encodings all use the 0x90 nibble
+        // pattern or k=8/9, so the remaining forms are plain data processing.
+        const reg = group == 0 and bit(o, 4);
+        const a = if (n == 15) pc else glitchReg(s, n);
+        const lhs = if (reg and n == 15) a +% 4 else a;
+        const x = if (group == 1)
+            ror(o & 255, @truncate((o >> 8 & 15) * 2))
+        else blk: {
+            const m = o & 15;
+            const b = if (m == 15) pc else glitchReg(s, m);
+            const rs = o >> 8 & 15;
+            const amount = if (reg) (if (rs == 15) pc else glitchReg(s, rs)) & 255 else o >> 7 & 31;
+            break :blk s.shift(if (reg and m == 15) b +% 4 else b, @truncate(o >> 5), amount, reg, false);
+        };
+        const carry = @as(u32, @intFromBool(s.cpsr & C != 0));
+        const result = switch (k) {
+            0, 8 => lhs & x,
+            1, 9 => lhs ^ x,
+            2, 10 => lhs -% x,
+            3 => x -% lhs,
+            4, 11 => lhs +% x,
+            5 => lhs +% x +% carry,
+            6 => lhs +% ~x +% carry,
+            7 => x +% ~lhs +% carry,
+            12 => lhs | x,
+            13 => x,
+            14 => lhs & ~x,
+            15 => ~x,
+        };
+        if (d == 15) {
+            s.r[15] = result & (if (s.cpsr & T != 0) @as(u32, 0xfffffffe) else @as(u32, 0xfffffffc));
+            return if (reg) 4 else 3;
+        }
+        s.r[d] = result;
+        return if (reg) 2 else 1;
+    }
     const m = o & 15;
     const rs = o >> 8 & 15;
     const pre = bit(o, 24);
     const up = bit(o, 23);
     const wb = bit(o, 21);
-    const set = bit(o, 20);
-    const group = o >> 25 & 7;
     switch (group) {
         0, 1 => {},
         2, 3 => {
@@ -558,7 +606,6 @@ inline fn arm(s: *Cpu, bus: anytype, o: u32, pc: u32) !u8 {
         try s.status(o, if (group == 1) literal else b);
         return 1;
     }
-    const k: u4 = @truncate(o >> 21);
     // Most compiled ARM code uses S=0 data processing: skip the restore/flag
     // bookkeeping and apply the result directly.
     if (!set) {

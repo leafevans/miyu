@@ -1291,6 +1291,37 @@ test "host and DMA stores to POSTFLG and HALTCNT are ignored" {
     try expect(0, b.read8(0x04000301));
 }
 
+test "BLDCNT reserved bits read back zero" {
+    var b = try init(&.{ 0, 0, 0, 0 });
+    b.write16(0x04000050, 0xffff);
+    try expect(0x3fff, b.read16(0x04000050));
+    // Bits 14-15 live in the high byte and are the only reserved bits.
+    b.write8(0x04000050, 0xc0);
+    try expect(0x3fc0, b.read16(0x04000050));
+    b.write8(0x04000050, 0x3f);
+    try expect(0x3f3f, b.read16(0x04000050));
+}
+
+test "DMA writes to POSTFLG and HALTCNT honor the starter's BIOS origin" {
+    for ([_]bool{ true, false }) |cpu_started| {
+        var b = try init(&.{ 0, 0, 0, 0 });
+        b.io[0x300] = 0; // leave POSTFLG clear so an accepted write is visible
+        b.write32(0x03000000, 1); // halfword source: POSTFLG = 1, HALTCNT = 0
+        b.write32(0x040000d4, 0x03000000); // DMA3 source
+        b.write32(0x040000d8, 0x04000300); // DMA3 destination: POSTFLG/HALTCNT
+        b.dma.cpu_write = cpu_started;
+        b.write32(0x040000dc, 0x84000001); // enable, 16-bit, count 1
+        b.dma.cpu_write = false;
+        var cpu: Cpu = .{};
+        cpu.r[15] = 0x03000000;
+        var i: usize = 0;
+        while (b.dma.ready != 0 and i < 32) : (i += 1) _ = try b.step(&cpu);
+        try std.testing.expect(b.dma.ready == 0);
+        try expect(cpu_started, b.halted);
+        try expect(@intFromBool(cpu_started), b.read8(0x04000300));
+    }
+}
+
 test "EXWAITCNT exposes defaults and scales EWRAM waits" {
     var b = try init(&.{ 0, 0, 0, 0 });
     try expect(0x20, b.read16(0x04000800));

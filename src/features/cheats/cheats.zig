@@ -502,38 +502,63 @@ pub fn patchRom(self: *const Self, rom: []u8) void {
 /// Appends every decoded operation and the cipher state of `other` to this
 /// set. Used by the cheat-file library to merge enabled named sets into one
 /// bounded `Cheats`; both sets must be complete and on the same platform.
-/// Hook-only sets are retained: a distinct hook from another set lands in
-/// `extra_hooks` (up to eight distinct ranges), while a set with neither
-/// operations nor a hook is a no-op.
+/// Hook-only sets carry no platform and are retained: a hook range from another
+/// set lands in `extra_hooks` when it is not already the primary range or an
+/// existing extra range (up to eight distinct ranges), while a set with neither
+/// operations nor a hook is a no-op. On `TooManyCodes`, `TooManyHooks` or
+/// `MixedPlatforms` this set is left untouched.
 pub fn appendSet(self: *Self, other: *const Self) !void {
     if (self.pending != null or self.open_block != null or other.pending != null or other.open_block != null) return error.IncompleteCode;
     if (other.count == 0 and other.hook_pc == null) return;
-    if (self.count != 0 and self.gb != other.gb) return error.MixedPlatforms;
+    // A hook-only set has no decoded operations, so its default GBA flag says
+    // nothing about the platform; only two sets with operations can conflict.
+    if (self.count != 0 and other.count != 0 and self.gb != other.gb) return error.MixedPlatforms;
     if (self.count + other.count > max_operations) return error.TooManyCodes;
+    // Plan the merged hook ranges before touching this set so a hook overflow
+    // leaves its operations, cipher state and ranges unchanged.
+    var primary_pc = self.hook_pc;
+    var primary_end = self.hook_end;
+    var planned: [extra_hook_capacity]HookRange = undefined;
+    for (self.extra_hooks[0..self.extra_hook_len], 0..) |range, i| planned[i] = range;
+    var planned_len = self.extra_hook_len;
+    if (other.hook_pc) |pc| {
+        const end = other.hook_end orelse pc;
+        if (primary_pc == null) {
+            primary_pc = pc;
+            primary_end = other.hook_end;
+        } else if (!hasHookRange(primary_pc.?, primary_end orelse primary_pc.?, pc, end, planned[0..planned_len])) {
+            if (planned_len == planned.len) return error.TooManyHooks;
+            planned[planned_len] = .{ .start = pc, .end = end };
+            planned_len += 1;
+        }
+        for (other.extra_hooks[0..other.extra_hook_len]) |range| {
+            if (hasHookRange(primary_pc.?, primary_end orelse primary_pc.?, range.start, range.end, planned[0..planned_len])) continue;
+            if (planned_len == planned.len) return error.TooManyHooks;
+            planned[planned_len] = range;
+            planned_len += 1;
+        }
+    }
     @memcpy(self.operations[self.count..][0..other.count], other.operations[0..other.count]);
     self.count += other.count;
-    self.gb = other.gb;
+    self.gb = self.gb or other.gb;
     self.gameshark_key = other.gameshark_key;
     self.action_replay_key = other.action_replay_key;
     self.codebreaker_cipher = other.codebreaker_cipher;
     self.auto_format = other.auto_format;
-    if (other.hook_pc) |pc| {
-        const range: HookRange = .{ .start = pc, .end = other.hook_end orelse pc };
-        const same = self.hook_pc != null and self.hook_pc.? == pc and (self.hook_end orelse pc) == range.end;
-        if (self.hook_pc == null) {
-            self.hook_pc = pc;
-            self.hook_end = other.hook_end;
-        } else if (!same) {
-            if (self.extra_hook_len >= self.extra_hooks.len) return error.TooManyHooks;
-            self.extra_hooks[self.extra_hook_len] = range;
-            self.extra_hook_len += 1;
-        }
-        for (other.extra_hooks[0..other.extra_hook_len]) |extra| {
-            if (self.extra_hook_len >= self.extra_hooks.len) return error.TooManyHooks;
-            self.extra_hooks[self.extra_hook_len] = extra;
-            self.extra_hook_len += 1;
-        }
+    self.hook_pc = primary_pc;
+    self.hook_end = primary_end;
+    self.extra_hooks = planned;
+    self.extra_hook_len = planned_len;
+}
+
+// True when the inclusive range has the same bounds as the primary hook range
+// or one of the merged extra ranges.
+fn hasHookRange(primary_start: u32, primary_end: u32, start: u32, end: u32, extras: []const HookRange) bool {
+    if (primary_start == start and primary_end == end) return true;
+    for (extras) |range| {
+        if (range.start == start and range.end == end) return true;
     }
+    return false;
 }
 
 /// Applies every active code to the machine through its bus. Does nothing while
@@ -748,6 +773,59 @@ test "native hook codes reject a second conflicting hook" {
     try std.testing.expectEqual(@as(?u32, 0x08000104), host.hook_end);
     try std.testing.expectError(error.MultipleHooks, host.add(.codebreaker, "10000200 0000"));
     try std.testing.expectError(error.MultipleHooks, host.setHookRange(0x08000100, 0x08000108));
+}
+
+test "appendSet keeps hook-only sets platform-neutral and deduplicates hook ranges" {
+    // A hook-only set has no decoded platform, so appending it to a GB set
+    // must not report MixedPlatforms or clear the GB marker.
+    var gb: Self = .{};
+    try gb.load(.gb_gameshark, "015A34C1");
+    var gb_hook: Self = .{};
+    try gb_hook.setHookRange(0xC134, null);
+    try gb.appendSet(&gb_hook);
+    try std.testing.expect(gb.gb);
+    try std.testing.expectEqual(@as(usize, 1), gb.count);
+    try std.testing.expectEqual(@as(?u32, 0xC134), gb.hook_pc);
+    try gb.appendSet(&gb_hook);
+    try std.testing.expectEqual(@as(usize, 1), gb.count);
+    try std.testing.expectEqual(@as(usize, 0), gb.extra_hook_len);
+
+    // Repeating an extra range from another set reuses the existing range
+    // instead of consuming another slot of the eight-hook budget.
+    var first: Self = .{};
+    try first.load(.codebreaker, "10000100 0000\n82000000 FFFF");
+    var second: Self = .{};
+    try second.load(.codebreaker, "10000200 0000\n82000004 FFFF");
+    try first.appendSet(&second);
+    try first.appendSet(&second);
+    try std.testing.expectEqual(@as(usize, 3), first.count);
+    try std.testing.expectEqual(@as(usize, 1), first.extra_hook_len);
+    try std.testing.expectEqual(@as(u32, 0x08000200), first.extra_hooks[0].start);
+    try std.testing.expectEqual(@as(u32, 0x08000200), first.extra_hooks[0].end);
+}
+
+test "appendSet rejects hook overflow without partially merging" {
+    var target: Self = .{};
+    try target.load(.codebreaker, "10000100 0000\n82000000 FFFF");
+    for (0..extra_hook_capacity) |i| {
+        var extra: Self = .{};
+        try extra.load(.codebreaker, "82000004 FFFF");
+        try extra.setHookRange(0x08000300 + @as(u32, @intCast(i)), null);
+        try target.appendSet(&extra);
+    }
+    try std.testing.expectEqual(@as(usize, extra_hook_capacity), target.extra_hook_len);
+    try std.testing.expectEqual(@as(usize, 1 + extra_hook_capacity), target.count);
+    var overflow: Self = .{};
+    try overflow.load(.codebreaker, "82000008 FFFF");
+    try overflow.setHookRange(0x08000400, null);
+    try std.testing.expectError(error.TooManyHooks, target.appendSet(&overflow));
+    // The failed merge must leave operations, hook ranges and cipher state alone.
+    try std.testing.expectEqual(@as(usize, 1 + extra_hook_capacity), target.count);
+    try std.testing.expectEqual(@as(usize, extra_hook_capacity), target.extra_hook_len);
+    try std.testing.expectEqual(@as(?u32, 0x08000100), target.hook_pc);
+    try std.testing.expectEqual(@as(u32, 0x08000300), target.extra_hooks[0].start);
+    try std.testing.expectEqual(@as(u32, 0x08000306), target.extra_hooks[extra_hook_capacity - 1].start);
+    try std.testing.expectEqual(@as(?Format, null), target.auto_format);
 }
 
 test {

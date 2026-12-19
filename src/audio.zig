@@ -191,6 +191,10 @@ pub fn read(self: *Self, addr: u16) u8 {
     switch (addr) {
         0xff10...0xff25 => return self.regs[addr - 0xff10] | read_masks[addr - 0xff10],
         0xff26 => {
+            // Sweep overflow disables channel 1 asynchronously: settle the
+            // CGB-E sweep timers up to `now` so NR52 reflects it, as the
+            // reference does before a read.
+            if (self.powered) self.sweepAdvance();
             var status: u8 = if (self.powered) 0xf0 else 0x70;
             inline for (self.voices, 0..) |voice, i| {
                 if (voice.active) status |= 1 << i;
@@ -239,6 +243,10 @@ fn writeNR52(self: *Self, v: u8) void {
         // (bit 0 carries the skipped-first-DIV-event parity, see divOdd).
         if (self.external_frame and self.style() == .cgb) self.frame_cycles = self.now & ~@as(u32, 3);
         if (self.external_frame) self.frame_cycles &= ~@as(u32, 1);
+        if (self.external_frame and self.style() == .cgb) {
+            self.sweepSet(.{});
+            self.voices[2].last_update = self.now;
+        }
     }
 }
 
@@ -292,9 +300,13 @@ pub fn write(self: *Self, addr: u16, v: u8) void {
             0 => {
                 // NR10: settle channel 1 under the old sweep, then latch.
                 self.run(0x1, null);
-                self.regs[0] = v;
-                if (self.sweep_occurred and old & 8 != 0 and v & 8 == 0) voice.active = false;
-                self.sweep_occurred = false;
+                if (self.cgbEnvelope()) {
+                    self.writeNR10Cgb(old, v);
+                } else {
+                    self.regs[0] = v;
+                    if (self.sweep_occurred and old & 8 != 0 and v & 8 == 0) voice.active = false;
+                    self.sweep_occurred = false;
+                }
             },
             2 => {
                 // NR30: DAC enable; disabling stops channel 3 immediately.
@@ -582,7 +594,6 @@ fn updateEnvelopeDead(self: *Self, env: u8, i: usize) void {
 fn resetEnvelope(self: *Self, env: u8, i: usize) bool {
     const voice = &self.voices[i];
     voice.volume = env >> 4;
-    voice.envelope = env & 7;
     if (self.cgbEnvelope()) {
         if (i != 2) {
             var e = self.envGet(i);
@@ -591,7 +602,10 @@ fn resetEnvelope(self: *Self, env: u8, i: usize) bool {
             e.locked = false;
             self.envSet(i, e);
         }
-    } else self.updateEnvelopeDead(env, i);
+    } else {
+        voice.envelope = env & 7;
+        self.updateEnvelopeDead(env, i);
+    }
     return env >> 4 != 0 or env & 8 != 0;
 }
 
@@ -709,6 +723,7 @@ fn runNoise(self: *Self, now: u32) void {
 /// 0x1F for sampling.
 fn run(self: *Self, mask: u8, gba: ?*Gba) void {
     if (!self.powered) return;
+    self.sweepAdvance();
     const now = self.now;
     if (mask & 1 != 0) self.runSquare(0, now, mask);
     if (mask & 2 != 0) self.runSquare(1, now, mask);
@@ -722,13 +737,17 @@ fn triggerSquare(self: *Self, i: usize) void {
     const env = self.regs[i * 5 + 2];
     voice.active = self.resetEnvelope(env, i);
     if (i == 0) {
-        self.sweep_real = self.frequency(0);
-        const pace = (self.regs[0] >> 4) & 7;
-        self.sweep_step = if (pace == 0) 8 else pace;
-        self.sweep_enabled = self.sweep_step != 8 or self.regs[0] & 7 != 0;
-        self.sweep_occurred = false;
-        if (voice.active and self.regs[0] & 7 != 0) {
-            if (!self.updateSweep(true)) voice.active = false;
+        if (self.cgbEnvelope()) {
+            self.sweepTriggerCgb(was_active);
+        } else {
+            self.sweep_real = self.frequency(0);
+            const pace = (self.regs[0] >> 4) & 7;
+            self.sweep_step = if (pace == 0) 8 else pace;
+            self.sweep_enabled = self.sweep_step != 8 or self.regs[0] & 7 != 0;
+            self.sweep_occurred = false;
+            if (voice.active and self.regs[0] & 7 != 0) {
+                if (!self.updateSweep(true)) voice.active = false;
+            }
         }
     }
     const ctrl = self.regs[i * 5 + 4];
@@ -966,6 +985,199 @@ fn setSweepFrequency(self: *Self, freq: u16) void {
     self.regs[4] = (self.regs[4] & 0xf8) | @as(u8, @intCast(freq >> 8));
 }
 
+/// CGB-E sweep state (reference model) packed into existing per-voice and
+/// sweep fields to keep snapshot v1 wire unchanged: countdown/calc/reload in
+/// voice0.envelope; addend in voice1.envelope + voice3.envelope bits 0-2;
+/// shadow in voice3.envelope bits 3-7 + sweep_real bits 0-5; completed addend
+/// in sweep_real bits 6-15 + sweep_step bit 0; flags in sweep_step bits 1-5;
+/// voice2.last_update: last advanced half-dot timestamp.
+const SweepCgb = struct {
+    countdown: u3 = 0,
+    calc: u3 = 0,
+    reload: u2 = 0,
+    addend: u11 = 0,
+    shadow: u11 = 0,
+    completed: u11 = 0,
+    unshifted: bool = false,
+    instant: bool = false,
+    hold: u3 = 0,
+};
+
+fn sweepGet(self: *const Self) SweepCgb {
+    const a = self.voices[0].envelope;
+    const b = self.voices[1].envelope;
+    const c = self.voices[3].envelope;
+    const real = self.sweep_real;
+    const st = self.sweep_step;
+    return .{
+        .countdown = @truncate(a),
+        .calc = @truncate(a >> 3),
+        .reload = @truncate(a >> 6),
+        .addend = @truncate(@as(u16, b) | (@as(u16, c & 7) << 8)),
+        .shadow = @truncate(@as(u16, c >> 3) | ((real & 0x3f) << 5)),
+        .completed = @truncate((real >> 6) | (@as(u16, st & 1) << 10)),
+        .unshifted = st & 2 != 0,
+        .instant = st & 4 != 0,
+        .hold = @truncate(st >> 3),
+    };
+}
+
+fn sweepSet(self: *Self, s: SweepCgb) void {
+    self.voices[0].envelope = @as(u8, s.countdown) | (@as(u8, s.calc) << 3) | (@as(u8, s.reload) << 6);
+    self.voices[1].envelope = @truncate(s.addend);
+    self.voices[3].envelope = @as(u8, @truncate(s.addend >> 8)) | (@as(u8, @truncate(s.shadow & 0x1f)) << 3);
+    self.sweep_real = @as(u16, s.shadow >> 5) | (@as(u16, s.completed & 0x3ff) << 6);
+    self.sweep_step = @as(u8, @truncate(s.completed >> 10)) | (@as(u8, @intFromBool(s.unshifted)) << 1) |
+        (@as(u8, @intFromBool(s.instant)) << 2) | (@as(u8, s.hold) << 3);
+}
+
+fn sweepCalcDone(self: *Self) void {
+    var s = self.sweepGet();
+    if (s.hold == 0) s.shadow = @truncate(self.frequency(0));
+    if (self.regs[0] & 8 != 0) s.addend ^= 0x7ff;
+    if (@as(i32, s.shadow) + @as(i32, s.addend) > 0x7ff and self.regs[0] & 8 == 0) {
+        self.voices[0].active = false;
+        self.voices[0].sample = 0;
+        self.voices[0].high = false;
+    }
+    s.completed = s.addend;
+    self.sweepSet(s);
+}
+
+fn sweepSetFrequencyCgb(self: *Self, freq: u16) void {
+    const old = self.frequency(0);
+    if (old == freq) return;
+    self.regs[3] = @truncate(freq);
+    self.regs[4] = (self.regs[4] & 0xf8) | @as(u8, @intCast(freq >> 8));
+    self.rescheduleSquare(0, old, false);
+}
+
+/// Reference trigger-time sweep check (also reached from the sweep clock when
+/// the countdown wraps to 7).
+fn triggerSweepCgb(self: *Self) void {
+    const r10 = self.regs[0];
+    var s = self.sweepGet();
+    if ((r10 & 0x70) != 0 and s.countdown == 7) {
+        if (r10 & 7 != 0) {
+            var len: i32 = @as(i32, s.addend) + @as(i32, s.shadow) + @as(i32, @intFromBool(r10 & 8 != 0));
+            len &= 0x7ff;
+            self.sweepSetFrequencyCgb(@intCast(len));
+        }
+        if (s.hold == 0) s.addend = @truncate(self.frequency(0) >> @intCast(r10 & 7));
+        s.calc = @truncate(r10 & 7);
+        s.reload = @truncate(1 + @as(u32, self.lfDiv()));
+        s.unshifted = r10 & 7 == 0;
+        s.countdown = @truncate(((r10 >> 4) & 7) ^ 7);
+        if (s.calc == 0) s.instant = true;
+    }
+    self.sweepSet(s);
+}
+
+fn sweepTriggerCgb(self: *Self, was_active: bool) void {
+    const r10 = self.regs[0];
+    var s = SweepCgb{};
+    s.instant = false;
+    s.shadow = 0;
+    s.completed = 0;
+    if (r10 & 7 != 0) {
+        s.calc = @truncate(r10 & 7);
+        s.reload = 2;
+        s.unshifted = false;
+        if (!was_active) s.reload += 1;
+        s.addend = @truncate(self.frequency(0) >> @intCast(r10 & 7));
+    } else {
+        s.addend = 0;
+    }
+    // CGB-E keeps the restart hold for two extra 2 MHz ticks (the D revision
+    // drops them); during the hold, sweep calculations keep the old shadow and
+    // addend instead of reloading from the freshly triggered frequency.
+    s.hold = @truncate(4 - @as(u32, self.lfDiv()));
+    s.countdown = @truncate(((r10 >> 4) & 7) ^ 7);
+    self.sweepSet(s);
+}
+
+fn writeNR10Cgb(self: *Self, old: u8, v: u8) void {
+    var s = self.sweepGet();
+    if (s.calc != 0 or s.reload != 0) {
+        if (s.reload == 2) {
+            s.calc = @truncate(v & 7);
+            if (s.calc == 0) s.reload = 0;
+        }
+        if ((v & 7) != 0 and (old & 7) == 0 and self.lfDiv() == 0 and s.calc > 1) {
+            s.calc -= 1;
+            if (s.calc == 0) {
+                self.sweepSet(s);
+                self.sweepCalcDone();
+                s = self.sweepGet();
+            }
+        }
+    }
+    self.sweepSet(s);
+    const old_negate: i32 = @intCast(old & 8);
+    self.regs[0] = v;
+    s = self.sweepGet();
+    if (@as(i32, s.shadow) + @as(i32, s.completed) + old_negate > 0x7ff and (v & 8) == 0) {
+        self.voices[0].active = false;
+        self.voices[0].sample = 0;
+        self.voices[0].high = false;
+    }
+    self.triggerSweepCgb();
+}
+
+fn sweepAdvance(self: *Self) void {
+    if (!self.cgbEnvelope()) return;
+    const now = self.now;
+    const diff: i32 = @bitCast(now -% self.voices[2].last_update);
+    if (diff < 4) return;
+    const cycles: i32 = @divTrunc(diff, 4);
+    self.voices[2].last_update +%= @as(u32, @intCast(cycles)) * 4;
+    var s = self.sweepGet();
+    if (s.reload == 0 and s.calc == 0 and s.hold == 0) return;
+    // Reference model: timers run once per 2 MHz APU tick, with the sweep
+    // calculation timer clocked on 1 MHz ticks (lf_div low). The restart hold
+    // is in 2 MHz ticks and only expires after the tick's calculation, so a
+    // lazy span over many ticks has to be stepped tick by tick to keep the
+    // hold/calculation ordering of the reference.
+    const lf_after = self.lfDiv();
+    var j: i32 = 0;
+    while (j < cycles) : (j += 1) {
+        s = self.sweepGet();
+        if (s.reload == 0 and s.calc == 0 and s.hold == 0) break;
+        const lf_tick: u8 = lf_after ^ @as(u8, @intCast((cycles - j - 1) & 1));
+        var sweep_cycles: i32 = if (lf_tick == 0) 1 else 0;
+        if (s.reload > sweep_cycles) {
+            s.reload = @intCast(@as(i32, s.reload) - sweep_cycles);
+            // The calculation timer is gated by the reload timer: a tick spent
+            // counting reload does not also advance the calculation countdown.
+            sweep_cycles = 0;
+            self.sweepSet(s);
+        } else {
+            const do_done = s.reload != 0 and s.calc == 0 and s.instant;
+            sweep_cycles -= s.reload;
+            s.reload = 0;
+            s.instant = false;
+            self.sweepSet(s);
+            if (do_done) self.sweepCalcDone();
+        }
+        s = self.sweepGet();
+        if (s.calc != 0 and ((self.regs[0] & 7) != 0 or s.unshifted)) {
+            if (s.calc > sweep_cycles) {
+                s.calc = @intCast(@as(i32, s.calc) - sweep_cycles);
+                self.sweepSet(s);
+            } else {
+                s.calc = 0;
+                self.sweepSet(s);
+                self.sweepCalcDone();
+            }
+        }
+        s = self.sweepGet();
+        if (s.hold != 0) {
+            s.hold -= 1;
+            self.sweepSet(s);
+        }
+    }
+}
+
 /// DIV falling edge or the auto GBA clock advances the frame sequencer a step
 /// (length on 0/2/4/6, sweep on 2/6, envelope on 7). Length counters clock on
 /// even steps (div_divider odd in the reference).
@@ -987,6 +1199,13 @@ fn clockLengths(self: *Self) void {
 
 /// Channel 1 sweep clocks on steps 2 and 6 (div_divider & 3 == 3).
 fn clockSweep(self: *Self) void {
+    if (self.cgbEnvelope()) {
+        var s = self.sweepGet();
+        s.countdown +%= 1;
+        self.sweepSet(s);
+        self.triggerSweepCgb();
+        return;
+    }
     if (self.sweep_enabled and self.voices[0].active) {
         self.sweep_step -|= 1;
         if (self.sweep_step == 0) {
@@ -1837,4 +2056,27 @@ test "CGB high-pass uses the same sample-rate charge as DMG" {
     try expectEqual(dmg.capacitor[0], cgb.capacitor[0]);
     const remaining = cgb.highPass(0, 10000);
     try expect(remaining >= 7120 and remaining <= 7170);
+}
+
+test "CGB-E sweep calculation waits for the reload timer and NR52 reflects overflow" {
+    var apu: Self = .{ .cgb = true, .external_frame = true };
+    apu.write(0xff26, 0x80); // power on at now=0, lf phase 1
+    apu.write(0xff10, 0x01); // period 0, shift 1
+    apu.write(0xff11, 0x80);
+    apu.write(0xff13, 0xff);
+    apu.write(0xff12, 0x08); // DAC on, volume 0
+    apu.write(0xff14, 0x87); // trigger frequency 0x7ff
+    try expect(apu.voices[0].active);
+    // Two 2 MHz ticks: the reload timer (3) is still running, so the
+    // calculation timer must not have advanced yet. In particular channel 1
+    // must not have been disabled by an early overflow check.
+    apu.now += 8;
+    try expectEqual(@as(u8, 0xf1), apu.read(0xff26));
+    try expect(apu.voices[0].active);
+    // Reload (3) and calculation (1) 1 MHz ticks later the shadow frequency
+    // 0x7ff plus addend 0x3ff overflows 0x7ff and disables channel 1.
+    apu.now += 24;
+    try expectEqual(@as(u8, 0xf0), apu.read(0xff26));
+    try expect(!apu.voices[0].active);
+    try expectEqual(@as(u16, 0x7ff), apu.sweepGet().shadow);
 }

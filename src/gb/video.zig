@@ -252,7 +252,8 @@ pub fn tick(s: *Self, cycles: u8) u8 {
     var left: u16 = cycles;
     while (left != 0 and s.lcdc & 0x80 != 0) {
         if (s.mode == 3) {
-            const step = s.transfer(@intCast(left));
+            const budget: u8 = @intCast(left);
+            const step = s.transferFast(budget) orelse s.transfer(budget);
             s.dot += step;
             left -= step;
             if (s.x == 160) {
@@ -323,6 +324,43 @@ pub fn tick(s: *Self, cycles: u8) u8 {
         }
         s.updateStat();
     }
+    const irq = s.pending;
+    s.pending = 0;
+    return irq;
+}
+
+/// Fast entry for spans that start in mode 3 with the LCD on (the caller in
+/// `gb.tickVideo` has already checked both). Advances pixel output and the
+/// line-end transition; a span that reaches a line or window boundary or a
+/// fetch wait falls back to the general `tick` state machine for the rest.
+pub fn tickMode3(s: *Self, cycles: u8) u8 {
+    const step = s.transferFast(cycles) orelse s.transfer(cycles);
+    s.dot += step;
+    if (s.x == 160) {
+        if (s.sgb.enabled) s.sgb.noteScanline(s.line);
+        if (s.window) s.window_y += 1;
+        s.mode = 0;
+        s.hblank = s.dot;
+        s.updateStat();
+    }
+    if (step < cycles) return s.tick(cycles - step);
+    const irq = s.pending;
+    s.pending = 0;
+    return irq;
+}
+
+/// Fast entry for OAM-scan spans that stay strictly inside mode 2 after the
+/// four-dot startup boundary and before dot 80. Such a span only scans OAM and
+/// advances the dot counter (no STAT edge fires), so it can skip the general
+/// `tick` loop. Returns null for spans that touch a boundary or startup.
+pub inline fn tickMode2(s: *Self, cycles: u8) ?u8 {
+    if (s.startup or s.dot < 4) return null;
+    const until: u16 = s.dot + @as(u16, cycles);
+    if (until >= 80) return null;
+    var index = s.dot / 2;
+    while (index < until / 2 and s.count < 10) : (index += 1)
+        s.scan(@intCast(index * 4));
+    s.dot = until;
     const irq = s.pending;
     s.pending = 0;
     return irq;
@@ -415,6 +453,16 @@ fn fill(s: *Self) void {
     const attr = if (s.cgb) s.vram[1][map] else 0;
     s.fifo_attr = attr;
     s.fifo_left = 8 - (u & 7);
+    // Zero attribute is the default for every DMG tile and for untouched CGB
+    // map entries: bank 0, no flips, palette 0. Skip the attribute decode and
+    // endian branch in that common case.
+    if (attr == 0) {
+        @branchHint(.likely);
+        const off = tile * 16 + (v & 7) * 2;
+        const row = plane[s.vram[0][off]] | (plane[s.vram[0][off + 1]] << 1);
+        std.mem.writeInt(u64, &s.fifo, row, .little);
+        return;
+    }
     const data = &s.vram[(attr >> 3) & 1];
     const y = if (attr & 0x40 != 0) ~v else v;
     const off = tile * 16 + (y & 7) * 2;
@@ -487,23 +535,85 @@ fn transfer(s: *Self, budget: u8) u8 {
     } else if (s.sgb.enabled and enabled and s.sgb.render_mode == 0 and (s.count == 0 or s.lcdc & 2 == 0)) {
         // SGB fast lane for the same no-sprite/no-window case: resolve the SGB
         // palette and border directly instead of searching sprites in compose().
+        // Work in runs that share one BG/border tile column: the attribute, the
+        // border map entry and the char row are loaded once per run, and a blank
+        // char row is transparent for the whole run without per-pixel selectors.
         const sg = &s.sgb;
         const row: usize = @as(usize, s.line) >> 3;
         const gy: usize = 40 + @as(usize, s.line);
         const top = s.fifo_left - 1;
-        for (0..span) |i| {
+        const bgp = s.bgp;
+        const frame_row = gy * 256;
+        const pal0 = sg.palette[0];
+        const map_row = (gy >> 3) * 32;
+        var i: usize = 0;
+        while (i < span) {
             const win_x = s.x + @as(u8, @intCast(i));
-            const bg = s.fifo[top - i] & 3;
-            const idx: u8 = (s.bgp >> @intCast(bg * 2)) & 3;
+            const gx: usize = 48 + @as(usize, win_x);
+            const run = @min(@as(usize, span) - i, 8 - (gx & 7));
             const tile_col: usize = @as(usize, win_x) >> 3;
             const attr = sg.attributes[(tile_col >> 2) + 5 * row];
             const shift: u3 = @intCast(6 - 2 * (tile_col & 3));
-            const bg_color = sg.paletteColor((attr >> shift) & 3, idx);
-            const gx: usize = 48 + @as(usize, win_x);
-            const out = sg.borderPixelAt(gx, gy) orelse bg_color;
-            sg.screen_indices[start + i] = idx;
-            sg.frame[gy * 256 + gx] = out;
-            s.pixels[start + i] = out;
+            const bg_pal: usize = (attr >> shift) & 3;
+            const bg_base = bg_pal * 4;
+
+            const map_idx = (gx >> 3) + map_row;
+            const entry = std.mem.readInt(u16, sg.map_ram[map_idx * 2 ..][0..2], .little);
+            const tile: usize = entry & 0x3ff;
+            const flip_x = entry & 0x4000 != 0;
+            const flip_y = entry & 0x8000 != 0;
+            var tile_row: usize = gy & 7;
+            if (flip_y) tile_row = 7 - tile_row;
+            const base = tile * 32 + tile_row * 2;
+            var c0: u8 = 0;
+            var c1: u8 = 0;
+            var c2: u8 = 0;
+            var c3: u8 = 0;
+            var transparent = tile >= 0x100;
+            if (!transparent) {
+                c0 = sg.char_ram[base];
+                c1 = sg.char_ram[base + 1];
+                c2 = sg.char_ram[base + 16];
+                c3 = sg.char_ram[base + 17];
+                // A blank char row has no opaque pixel whatever the flips do.
+                if (c0 | c1 | c2 | c3 == 0) transparent = true;
+            }
+            var bcol: [16]u16 = undefined;
+            if (!transparent) {
+                const palette: usize = (entry >> 10) & 7;
+                if (palette >= 4) {
+                    const off: usize = 0x800 + (palette - 4) * 32;
+                    for (&bcol, 0..) |*c, k| c.* = std.mem.readInt(u16, sg.map_ram[off + k * 2 ..][0..2], .little);
+                } else {
+                    bcol[0] = pal0;
+                    for (1..16) |k| {
+                        const s4 = k & 3;
+                        bcol[k] = if (s4 == 0) pal0 else sg.palette[(palette & 3) * 4 + s4];
+                    }
+                }
+            }
+            var j: usize = 0;
+            while (j < run) : (j += 1) {
+                const pos = i + j;
+                const bg = s.fifo[top - pos] & 3;
+                const idx: u8 = (bgp >> @intCast(bg * 2)) & 3;
+                var out: u16 = if (idx == 0) pal0 else sg.palette[bg_base + idx];
+                if (!transparent) {
+                    const col = (gx & 7) + j;
+                    const lx = if (flip_x) 7 - col else col;
+                    const sh: u3 = @intCast(7 - lx);
+                    const sel: u8 = @as(u8, (c0 >> sh) & 1) |
+                        (@as(u8, (c1 >> sh) & 1) << 1) |
+                        (@as(u8, (c2 >> sh) & 1) << 2) |
+                        (@as(u8, (c3 >> sh) & 1) << 3);
+                    if (sel != 0) out = bcol[sel];
+                }
+                const px = start + pos;
+                sg.frame[frame_row + gx + j] = out;
+                sg.screen_indices[px] = idx;
+                s.pixels[px] = out;
+            }
+            i += run;
         }
     } else for (0..span) |i| {
         const bg = if (enabled) s.fifo[s.fifo_left - 1 - i] else 0;
@@ -533,6 +643,96 @@ fn transfer(s: *Self, budget: u8) u8 {
     s.x += span;
     if (s.window) s.window_x += span;
     return span;
+}
+
+/// Batched mode-3 pixel output for spans nothing can interrupt: no SGB side
+/// buffers, no pending sprite fetch, no sprite that can win a pixel, and no
+/// window trigger inside the span. Consumes up to `budget` dots (never past the
+/// end of the line), rendering whole FIFO tiles per iteration with one palette
+/// table per tile instead of one `transfer` call per tile. Returns null when
+/// the general path (fetch waits, window trigger, sprites, SGB) must run.
+fn transferFast(s: *Self, budget: u8) ?u8 {
+    if (s.sgb.enabled or s.fetch_wait != 0) return null;
+    if (s.next_sprite < s.count) return null;
+    if (s.count != 0 and s.lcdc & 2 != 0) return null;
+    var limit: u16 = budget;
+    const wx = s.wx -| 7;
+    if (!s.window and s.windowVisible() and wx >= s.x) {
+        if (wx == s.x) return null;
+        limit = @min(limit, @as(u16, wx - s.x));
+    }
+    if (limit == 0) return null;
+    const enabled = s.cgb or s.lcdc & 1 != 0;
+    const cgb = s.cgb;
+    const line_base = @as(usize, s.line) * 160;
+    var remaining: u16 = limit;
+    if (enabled and !cgb) {
+        if (limit <= 8) {
+            // Short spans (the per-M-cycle CPU ticks) do fewer total ops by
+            // resolving each pixel's shade directly than by building a LUT.
+            const bgp = s.bgp;
+            while (remaining != 0 and s.x < 160) {
+                if (s.fifo_left == 0) s.fill();
+                const n: u16 = @min(remaining, @min(@as(u16, s.fifo_left), @as(u16, 160 - s.x)));
+                const start = line_base + s.x;
+                const top = s.fifo_left - 1;
+                for (0..n) |i| {
+                    const bg = s.fifo[top - i] & 3;
+                    s.pixels[start + i] = s.dmg_palette[(bgp >> @intCast(bg * 2)) & 3];
+                }
+                s.fifo_left -= @intCast(n);
+                s.x += @intCast(n);
+                if (s.window) s.window_x += @intCast(n);
+                remaining -= n;
+            }
+        } else {
+            var lut: [4]u16 = undefined;
+            for (&lut, 0..) |*c, k| c.* = s.dmg_palette[(s.bgp >> @intCast(k * 2)) & 3];
+            while (remaining != 0 and s.x < 160) {
+                if (s.fifo_left == 0) s.fill();
+                const n: u16 = @min(remaining, @min(@as(u16, s.fifo_left), @as(u16, 160 - s.x)));
+                const start = line_base + s.x;
+                const top = s.fifo_left - 1;
+                for (0..n) |i| s.pixels[start + i] = lut[s.fifo[top - i] & 3];
+                s.fifo_left -= @intCast(n);
+                s.x += @intCast(n);
+                if (s.window) s.window_x += @intCast(n);
+                remaining -= n;
+            }
+        }
+    } else if (enabled) {
+        while (remaining != 0 and s.x < 160) {
+            if (s.fifo_left == 0) s.fill();
+            const n: u16 = @min(remaining, @min(@as(u16, s.fifo_left), @as(u16, 160 - s.x)));
+            const start = line_base + s.x;
+            const top = s.fifo_left - 1;
+            var lut: [4]u16 = undefined;
+            const base: usize = @as(usize, s.fifo_attr & 7) * 8;
+            for (&lut, 0..) |*c, k| {
+                c.* = @as(u16, s.pal[0][base + k * 2]) |
+                    (@as(u16, s.pal[0][base + k * 2 + 1] & 0x7f) << 8);
+            }
+            for (0..n) |i| s.pixels[start + i] = lut[s.fifo[top - i] & 3];
+            s.fifo_left -= @intCast(n);
+            s.x += @intCast(n);
+            if (s.window) s.window_x += @intCast(n);
+            remaining -= n;
+        }
+    } else {
+        while (remaining != 0 and s.x < 160) {
+            if (s.fifo_left == 0) s.fill();
+            const n: u16 = @min(remaining, @min(@as(u16, s.fifo_left), @as(u16, 160 - s.x)));
+            const start = line_base + s.x;
+            @memset(s.pixels[start..][0..n], 0x7fff);
+            s.fifo_left -= @intCast(n);
+            s.x += @intCast(n);
+            if (s.window) s.window_x += @intCast(n);
+            remaining -= n;
+        }
+    }
+    const consumed: u8 = @intCast(limit - remaining);
+    if (consumed == 0) return null;
+    return consumed;
 }
 
 const Pixel = struct { color: u16, index: u8 };

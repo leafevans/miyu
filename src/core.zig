@@ -443,8 +443,11 @@ pub const Core = union(enum) {
         switch (self.*) {
             .gb => |*m| {
                 const b = &m.bus;
+                // The MBC6 flash is a caller-owned buffer that may be absent;
+                // reject before touching `out` so a failed save is atomic.
+                if (b.flashSize() != 0 and b.flash == null) return error.MissingFlashBuffer;
                 @memcpy(out[0..b.ram_size], b.sram[0..b.ram_size]);
-                if (b.flashSize() != 0) @memcpy(out[b.ram_size..], b.flash orelse return error.MissingFlashBuffer);
+                if (b.flash) |flash| @memcpy(out[b.ram_size..], flash);
                 if (b.hasClock()) b.writeClock(out[b.ram_size..], now);
             },
             .gba => |*m| {
@@ -471,8 +474,9 @@ pub const Core = union(enum) {
         if (out.len != self.batterySize()) return error.InvalidSaveSize;
         switch (self.*) {
             .gb => |*m| {
+                if (m.bus.flashSize() != 0 and m.bus.flash == null) return error.MissingFlashBuffer;
                 @memcpy(out[0..m.bus.ram_size], m.bus.sram[0..m.bus.ram_size]);
-                if (m.bus.flashSize() != 0) @memcpy(out[m.bus.ram_size..], m.bus.flash orelse return error.MissingFlashBuffer);
+                if (m.bus.flash) |flash| @memcpy(out[m.bus.ram_size..], flash);
             },
             .gba => |*m| @memcpy(out, m.bus.save.bytes()),
         }
@@ -484,8 +488,9 @@ pub const Core = union(enum) {
         if (data.len != self.batterySize()) return error.InvalidSaveSize;
         switch (self.*) {
             .gb => |*m| {
+                if (m.bus.flashSize() != 0 and m.bus.flash == null) return error.MissingFlashBuffer;
                 @memcpy(m.bus.sram[0..m.bus.ram_size], data[0..m.bus.ram_size]);
-                if (m.bus.flashSize() != 0) @memcpy(m.bus.flash orelse return error.MissingFlashBuffer, data[m.bus.ram_size..]);
+                if (m.bus.flash) |flash| @memcpy(flash, data[m.bus.ram_size..]);
             },
             .gba => |*m| @memcpy(m.bus.save.bytes(), data),
         }
@@ -503,6 +508,7 @@ pub const Core = union(enum) {
             .gb => |*m| {
                 const b = &m.bus;
                 const base = b.ram_size + b.flashSize();
+                if (b.flashSize() != 0 and b.flash == null) return error.MissingFlashBuffer;
                 // Legacy Miyu MBC2: 512 bytes, one nibble per byte; accept and
                 // repack into the 256-byte cart layout.
                 if (b.mapper == .mbc2 and b.flashSize() == 0 and !b.hasClock() and base == 0x100 and data.len == 512) {
@@ -515,7 +521,7 @@ pub const Core = union(enum) {
                 } else if (data.len != base) {
                     return error.InvalidSaveSize;
                 }
-                if (b.flashSize() != 0) @memcpy(b.flash orelse return error.MissingFlashBuffer, data[b.ram_size..base]);
+                if (b.flash) |flash| @memcpy(flash, data[b.ram_size..base]);
                 @memcpy(b.sram[0..b.ram_size], data[0..b.ram_size]);
             },
             .gba => |*m| {
@@ -1694,4 +1700,37 @@ test "battery helpers exclude RTC trailers and round trip raw bytes" {
     try std.testing.expectEqual(@as(u8, 0x77), gb.gb.bus.sram[0]);
     try std.testing.expectEqual([5]u8{ 1, 2, 3, 4, 0 }, gb.gb.bus.rtc.regs);
     try std.testing.expectError(error.InvalidSaveSize, gb.readBattery(gb_bytes[0..10]));
+}
+
+test "failed MBC6 battery access leaves SRAM and caller buffers untouched" {
+    const a = std.testing.allocator;
+    var rom: [0x8000]u8 = @splat(0);
+    rom[0x147] = 0x20; // MBC6 with an unattached 1 MiB flash buffer
+    rom[0x149] = 0x03; // 32 KiB cart RAM
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    try core.initInto(.gb, &rom, null);
+    try std.testing.expectEqual(.mbc6, core.gb.bus.mapper);
+    try std.testing.expect(core.gb.bus.flash == null and core.gb.bus.flashSize() != 0);
+    core.gb.bus.sram[0] = 0x55;
+    core.gb.bus.sram[0x7fff] = 0x66;
+    const raw = try a.alloc(u8, core.batterySize());
+    defer a.free(raw);
+    @memset(raw, 0x11);
+    try std.testing.expectError(error.MissingFlashBuffer, core.readBattery(raw));
+    try std.testing.expect(std.mem.allEqual(u8, raw, 0x11));
+    @memset(raw, 0xaa);
+    try std.testing.expectError(error.MissingFlashBuffer, core.writeBattery(raw));
+    try std.testing.expectEqual(@as(u8, 0x55), core.gb.bus.sram[0]);
+    try std.testing.expectEqual(@as(u8, 0x66), core.gb.bus.sram[0x7fff]);
+    try std.testing.expect(std.mem.allEqual(u8, core.gb.bus.sram[0x8000..], 0xff));
+    const save = try a.alloc(u8, core.saveSize());
+    defer a.free(save);
+    @memset(save, 0x22);
+    try std.testing.expectError(error.MissingFlashBuffer, core.writeSave(save, 0));
+    try std.testing.expect(std.mem.allEqual(u8, save, 0x22));
+    @memset(save, 0xaa);
+    try std.testing.expectError(error.MissingFlashBuffer, core.loadSave(save, 0));
+    try std.testing.expectEqual(@as(u8, 0x55), core.gb.bus.sram[0]);
+    try std.testing.expectEqual(@as(u8, 0x66), core.gb.bus.sram[0x7fff]);
 }

@@ -128,7 +128,7 @@ pub const Cache = struct {
     }
 };
 
-pub fn isBranch(tag: Tag) bool {
+pub inline fn isBranch(tag: Tag) bool {
     return switch (tag) {
         .b_cond, .b_uncond, .bl_suffix => true,
         else => false,

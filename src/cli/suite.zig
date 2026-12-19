@@ -6,6 +6,7 @@
 //! the mGBA suite, the scored group totals.
 const std = @import("std");
 const miyu = @import("miyu");
+const persistence = @import("persistence.zig");
 const Suite = enum { blargg, mooneye, mgba };
 const Status = enum { pass, fail, timeout, unsupported };
 const Result = struct {
@@ -177,13 +178,10 @@ fn debugFailSink(_: ?*anyopaque, _: u8, text: []const u8) void {
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (try persistence.probePath(init.io, args)) return;
     var buf: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(init.io, &buf);
     const out = &stdout.interface;
-    if (args.len == 2 and std.mem.eql(u8, args[1], "--path")) {
-        try out.print("{s}\n", .{args[0]});
-        return out.flush();
-    }
     if (args.len < 3 or args.len > 5) return error.ExpectedSuiteRomFramesModel;
     const suite = std.meta.stringToEnum(Suite, args[1]) orelse return error.InvalidSuite;
     const limit = if (args.len >= 4) try std.fmt.parseInt(u32, args[3], 10) else 3600;

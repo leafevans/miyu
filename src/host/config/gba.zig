@@ -25,7 +25,8 @@
 //! Applying `hardware` replaces all cartridge flags: `0` clears every flag,
 //! EREADER creates a fresh reader, calibrates it and defaults the save kind to
 //! 128 KiB flash unless `savetype` was also present, and any other replacement
-//! clears a detected reader. `savetype` must be applied before the first step:
+//! clears a detected reader and detaches an attached Game Boy Player unless
+//! its bit is set. `savetype` must be applied before the first step:
 //! a late call fails with `error.InvalidSaveOverride` before any hardware is
 //! touched. `hardware`-only overrides remain valid after the machine starts.
 const std = @import("std");
@@ -166,7 +167,9 @@ pub fn apply(records: []const GbaOverride, core: *Core) !GbaApplyResult {
         bus.gpio.tilt = hw.tilt;
         bus.gpio.rumble = hw.rumble;
         bus.gbp_detection = hw.gb_player_detection;
-        if (hw.gb_player) bus.sio.gbp = .{ .keys_active = true };
+        // A replacement without the GBP bit detaches an attached player, like
+        // the other cartridge flags it clears (including a detected reader).
+        if (hw.gb_player) try core.attachGameBoyPlayer() else core.detachGameBoyPlayer();
         if (hw.ereader) {
             bus.reader = .{};
             // Default eReader carts to 128 KiB flash unless savetype was set.

@@ -833,6 +833,20 @@ fn readMappedAt(self: *Self, addr: u16, pc: ?u16) u8 {
         if (addr < 0x100 or (addr >= 0x200 and addr < image.len)) return image[addr];
         if (addr == 0xff50) return 0xfe;
     }
+    // Fast path for the fixed low ROM window: every mapper except those that
+    // remap the low bank (MBC1 mode 1, M161, MMM01) or use their own low-window
+    // semantics (unlicensed) maps 0000-3FFF straight onto the image. This is the
+    // common opcode/operand fetch path, so skip the address-range switch and
+    // the cart-bus clear check below.
+    if (addr < 0x4000 and self.rom.len >= 0x4000) {
+        @branchHint(.likely);
+        const low_fixed = switch (self.mapper) {
+            .mbc1, .mbc1m => !self.ram_mode,
+            .m161, .mmm01, .unlicensed => false,
+            else => true,
+        };
+        if (low_fixed) return self.finishCartRead(self.rom[addr], pc);
+    }
     // Reading outside the cart address space moves the active bus region off
     // the cart, dropping the latched cart bus value.
     if (pc != null and ((addr >= 0x8000 and addr < 0xa000) or addr >= 0xc000)) self.cart_bus = 0xff;
@@ -1136,7 +1150,8 @@ fn tickCycles(self: *Self, cycles: u8, hdma_halted: bool) void {
         const total = @as(u16, cycles) + self.half_dot;
         const dots: u8 = @intCast(total >> speed_bit);
         self.half_dot = @truncate(total & speed_bit);
-        self.serial.tick(self, cycles);
+        // An idle serial port's tick is a no-op; skip the call for the common case.
+        if (self.serial.role == .master) self.serial.tick(self, cycles);
         self.timer.tick(self, cycles);
         self.tickBase(dots, old_div, cycles, speed_bit, hdma_halted);
         return;
@@ -1152,7 +1167,7 @@ fn tickCycles(self: *Self, cycles: u8, hdma_halted: bool) void {
         const total = @as(u16, part) + self.half_dot;
         const dots: u8 = @intCast(total >> speed_bit);
         self.half_dot = @truncate(total & speed_bit);
-        self.serial.tick(self, part);
+        if (self.serial.role == .master) self.serial.tick(self, part);
         self.timer.tick(self, part);
         self.tickBase(dots, segment_old_div, part, speed_bit, hdma_halted);
         segment_old_div = self.timer.divider;
@@ -1164,8 +1179,15 @@ fn tickCycles(self: *Self, cycles: u8, hdma_halted: bool) void {
 inline fn updateSgbPcm(self: *Self, dots: u8) void {
     if (self.video.sgb.enabled) {
         self.sgb_phase +%= @as(u32, dots) * 1024;
-        self.audio.sgb_mix = @as(i32, self.video.sgb.sound.pcmSample(self.sgb_phase)) >> 1;
-    } else self.audio.sgb_mix = 0;
+        const snd = &self.video.sgb.sound;
+        // `pcmSample` is a no-op while muted or before the first fade step;
+        // skip the call (and its S-APU voice work) in the common silent case.
+        if (!snd.mute and snd.fade != 0) {
+            self.audio.sgb_mix = @as(i32, snd.pcmSample(self.sgb_phase)) >> 1;
+        } else self.audio.sgb_mix = 0;
+    }
+    // Non-SGB machines never write a nonzero `sgb_mix` (it starts zero and is
+    // excluded from snapshots), so there is nothing to clear per tick.
 }
 
 /// Advances audio, RTC and video for one bus segment. Inlined so the common
@@ -1191,7 +1213,7 @@ inline fn tickBase(self: *Self, dots: u8, old_div: u16, advance: u16, speed_bit:
         self.tickBaseEdges(dots, edge, next, advance, half_period, period, speed_bit);
     }
     self.tickClock(dots);
-    if (self.io[0x55] >= 128 or hdma_halted) {
+    if (hdma_halted or self.io[0x55] >= 128) {
         // HBlank HDMA cannot run while the CPU is halted (or when no armed
         // transfer needs it); the PPU still advances and can raise IRQs.
         self.tickVideo(dots);
@@ -1242,16 +1264,31 @@ noinline fn tickBaseEdges(self: *Self, dots: u8, edge: u16, next: u16, advance: 
 /// here instead of entering the full `video.tick` state machine.
 inline fn tickVideo(self: *Self, dots: u8) void {
     const v = &self.video;
-    if (v.lcdc & 0x80 != 0 and v.mode <= 1 and v.dot >= 4) {
-        const end_dot: u16 = v.dot + @as(u16, dots);
-        if (end_dot < 456 and !(v.cgb_hw and v.line == 143 and end_dot >= 452)) {
-            @branchHint(.likely);
-            v.dot = end_dot;
-            if (v.pending != 0) {
-                self.io[15] |= v.pending;
-                v.pending = 0;
+    if (v.lcdc & 0x80 != 0) {
+        if (v.mode <= 1 and v.dot >= 4) {
+            const end_dot: u16 = v.dot + @as(u16, dots);
+            if (end_dot < 456 and !(v.cgb_hw and v.line == 143 and end_dot >= 452)) {
+                @branchHint(.likely);
+                v.dot = end_dot;
+                if (v.pending != 0) {
+                    self.io[15] |= v.pending;
+                    v.pending = 0;
+                }
+                return;
             }
+        } else if (v.mode == 3 and !v.sgb.enabled) {
+            // Enter mode 3 directly instead of re-checking LCD/mode-0/1 state in
+            // the full `video.tick` entry; `tickMode3` falls back to `tick` for
+            // any span that reaches a line or window boundary. SGB stays on
+            // `tick` so its larger pixel lane is inlined there rather than
+            // paying an out-of-line call per M-cycle tick.
+            self.io[15] |= v.tickMode3(dots);
             return;
+        } else if (v.mode == 2) {
+            if (v.tickMode2(dots)) |irq| {
+                if (irq != 0) self.io[15] |= irq;
+                return;
+            }
         }
     }
     self.io[15] |= v.tick(dots);

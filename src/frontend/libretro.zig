@@ -475,14 +475,18 @@ export fn retro_serialize(data: ?*anyopaque, size: usize) callconv(.c) bool {
     const ptr = data orelse return false;
     if (size == 0) return false;
     syncBeforeRun(core);
-    var needed: usize = 0;
-    if (api.miyu_save_state(core, null, 0, &needed) != MIYU_ERROR_BUFFER_TOO_SMALL) return false;
-    if (needed > size) return false;
+    // One C ABI call writes the snapshot straight into the frontend's buffer;
+    // the size query it used to do first encoded and hashed the state twice.
     var written: usize = 0;
     const out: [*]u8 = @ptrCast(ptr);
-    if (api.miyu_save_state(core, out, size, &written) != MIYU_OK) return false;
-    g.serialize_size = needed;
-    return written == needed;
+    const status = api.miyu_save_state(core, out, size, &written);
+    if (status == MIYU_ERROR_BUFFER_TOO_SMALL) {
+        g.serialize_size = written;
+        return false;
+    }
+    if (status != MIYU_OK) return false;
+    g.serialize_size = written;
+    return true;
 }
 
 export fn retro_unserialize(data: ?*const anyopaque, size: usize) callconv(.c) bool {

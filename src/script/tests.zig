@@ -95,6 +95,10 @@ test "Lua image API constructs, edits, crops, encodes, saves and screenshots" {
         \\assert(not pcall(function() img:crop(2, 1, 2, 1) end))
         \\assert(not pcall(image.fromPng, 'not png'))
         \\assert(not pcall(image.new, 0, 4))
+        \\assert(not pcall(image.new, math.maxinteger, 2))
+        \\assert(not pcall(image.new, 2, math.maxinteger))
+        \\assert(not pcall(function() img:crop(math.maxinteger, 0, 1, 1) end))
+        \\assert(not pcall(function() img:crop(0, 0, math.maxinteger, 1) end))
         \\assert(not pcall(function() img:setPixel(0, 0, 300, 0, 0) end))
         \\assert(not pcall(function() image.fromRgba(1, 1, 'bad') end))
     , .{lua_dir});

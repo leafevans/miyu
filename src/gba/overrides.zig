@@ -37,7 +37,6 @@ pub const entries = [_]Entry{
     .{ .code = .{ 'A', '3', 'A', 'P' }, .save = .eeprom8k },
     .{ .code = .{ 'A', 'A', '2', 'E' }, .save = .eeprom8k },
     .{ .code = .{ 'A', 'A', '2', 'J' }, .save = .eeprom8k },
-    .{ .code = .{ 'A', 'A', '2', 'P' }, .save = .auto },
     .{ .code = .{ 'A', 'C', '8', 'E' }, .save = .eeprom8k },
     .{ .code = .{ 'A', 'C', '8', 'J' }, .save = .eeprom8k },
     .{ .code = .{ 'A', 'C', '8', 'P' }, .save = .eeprom8k },
@@ -161,7 +160,7 @@ const pokemon_crcs = [_]u32{
 /// or Ruby's ``AXVE`` code. These hacks keep the stock save library yet write
 /// past 64 KiB, so Miyu picks 128 KiB Flash + RTC even with no static-table CRC.
 pub fn isPokemonHack(rom: []const u8) bool {
-    if (rom.len < 0xb0 or rom.len < 0x11c) return false;
+    if (rom.len < 0x11c) return false;
     const stock_title = std.mem.eql(u8, rom[0x108..0x11c], "pokemon red version\x00") or
         (rom.len >= 0x120 and std.mem.eql(u8, rom[0x108..0x120], "pokemon emerald version\x00"));
     const ruby_code = std.mem.eql(u8, rom[0xac..0xb0], "AXVE");

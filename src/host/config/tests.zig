@@ -194,6 +194,37 @@ test "applyGba maps Game Boy Player hardware bits to detection and attach" {
     try testing.expect(core.gba.bus.sio.gbp.?.keys_active);
 }
 
+test "applyGba hardware replacement detaches an attached Game Boy Player when its bit is clear" {
+    const a = testing.allocator;
+    const rom = makeRom("BPRE");
+    const core = try newGba(a, &rom);
+    defer a.destroy(core);
+    var attach_config = try Config.parse(a, "[override.BPRE]\nhardware = 0x20\n");
+    defer attach_config.deinit();
+    _ = try attach_config.applyGba(core);
+    try testing.expect(core.gba.bus.sio.gbp != null);
+    // hardware=0 clears every flag, including an attached Game Boy Player.
+    var clear_config = try Config.parse(a, "[override.BPRE]\nhardware = 0\n");
+    defer clear_config.deinit();
+    _ = try clear_config.applyGba(core);
+    try testing.expect(core.gba.bus.sio.gbp == null);
+    try testing.expect(!core.gba.bus.gbp_detection);
+    // Detection-only replacement detaches a player attached earlier while
+    // enabling logo auto-detection; a later attach bit reattaches it.
+    _ = try attach_config.applyGba(core);
+    try testing.expect(core.gba.bus.sio.gbp != null);
+    var detect_config = try Config.parse(a, "[override.BPRE]\nhardware = 0x40\n");
+    defer detect_config.deinit();
+    _ = try detect_config.applyGba(core);
+    try testing.expect(core.gba.bus.sio.gbp == null);
+    try testing.expect(core.gba.bus.gbp_detection);
+    var both_config = try Config.parse(a, "[override.BPRE]\nhardware = 0x60\n");
+    defer both_config.deinit();
+    _ = try both_config.applyGba(core);
+    try testing.expect(core.gba.bus.sio.gbp != null);
+    try testing.expect(core.gba.bus.gbp_detection);
+}
+
 test "applyGba sets savetype and replaces hardware flags before the first step" {
     const a = testing.allocator;
     const rom = makeRom("BPRE");

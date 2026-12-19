@@ -8,6 +8,7 @@
 const std = @import("std");
 const Core = @import("core.zig").Core;
 const Model = @import("core.zig").Model;
+const Snapshot = @import("snapshot.zig");
 const MapperKind = @import("cartridge/unlicensed.zig").Kind;
 const SaveKind = @import("gba/save.zig").Kind;
 const DmgPalette = @import("gb/video.zig").DmgPalette;
@@ -551,14 +552,21 @@ pub export fn miyu_save_state(core: ?*Handle, out: ?[*]u8, out_capacity: usize, 
     h.clearError();
     const len_ptr = out_len orelse return h.fail(STATUS_INVALID_ARGUMENT, "out_len is null", .{});
     const c = h.requireCore() orelse return h.fail(STATUS_NOT_LOADED, "no ROM loaded", .{});
-    const state = c.saveState(allocator) catch |err| {
+    // Size queries and short buffers only need the exact wire length: count
+    // the fields without serializing or hashing (the query used to encode the
+    // whole snapshot, hash it, then discard it).
+    const needed = Snapshot.encodedLen(c) catch |err| {
         if (err == error.OutOfMemory) return h.fail(STATUS_OUT_OF_MEMORY, "save state failed: {s}", .{@errorName(err)});
         return h.fail(STATUS_EMULATION, "save state failed: {s}", .{@errorName(err)});
     };
-    defer allocator.free(state);
-    len_ptr.* = state.len;
-    if (out == null or out_capacity < state.len) return h.fail(STATUS_BUFFER_TOO_SMALL, "state buffer needs {d} bytes", .{state.len});
-    @memcpy(out.?[0..state.len], state);
+    len_ptr.* = needed;
+    if (out == null or out_capacity < needed) return h.fail(STATUS_BUFFER_TOO_SMALL, "state buffer needs {d} bytes", .{needed});
+    // Encode directly into the caller's buffer: no temporary snapshot or copy.
+    const written = Snapshot.encodeInto(c, out.?[0..out_capacity]) catch |err| {
+        if (err == error.OutOfMemory) return h.fail(STATUS_OUT_OF_MEMORY, "save state failed: {s}", .{@errorName(err)});
+        return h.fail(STATUS_EMULATION, "save state failed: {s}", .{@errorName(err)});
+    };
+    len_ptr.* = written.len;
     return STATUS_OK;
 }
 

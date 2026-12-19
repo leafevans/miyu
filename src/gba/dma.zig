@@ -118,7 +118,10 @@ pub fn configure(self: *Dma, bus: anytype, ch: u2, enabled: bool) void {
         .intern = src,
         .glitch = false,
     };
-    if (self.cpu_write) self.cpu_started = true;
+    // A transfer enabled by the CPU or by a HLE BIOS transfer (CpuSet writing
+    // DMAxCNT) has BIOS-origin bus writes: its POSTFLG/HALTCNT stores count.
+    const bios_origin = if (@hasField(@TypeOf(bus.*), "cpu_bios_write")) bus.cpu_bios_write else false;
+    if (self.cpu_write or bios_origin) self.cpu_started = true;
     self.request(bus, ch, .immediate);
 }
 

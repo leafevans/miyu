@@ -133,13 +133,6 @@ pub const Serial = struct {
         self.resetTransfer();
     }
 
-    fn finishPeer(self: *Serial, bus: *GameBoyBus) void {
-        if (bus.printer.enabled) bus.io[1] = bus.printer.transfer(self.outgoing);
-        bus.io[2] &= 0x7f;
-        bus.io[15] |= 8;
-        self.resetTransfer();
-    }
-
     /// One serial clock edge: swap outgoing MSBs into both shift registers,
     /// finishing when each side's 8-bit transfer completes.
     fn shiftBit(self: *Serial, bus: anytype) void {
@@ -173,7 +166,7 @@ pub const Serial = struct {
             ps.outgoing = (ps.outgoing << 1) | @intFromBool(send_a != 0);
             ps.bits_left -= 1;
             self.bits_left -= 1;
-            if (ps.bits_left == 0) ps.finishPeer(peer_bus.?);
+            if (ps.bits_left == 0) ps.finishSelf(peer_bus.?);
         } else {
             self.bits_left -= 1;
         }

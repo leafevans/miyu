@@ -83,8 +83,9 @@ pub fn autoModelForRom(rom: []const u8) Model {
     return .gb;
 }
 
-/// Validate firmware: true if the MD5 matches a known dump; custom images are
-/// accepted at the right size; other lengths give `error.InvalidBiosSize`.
+/// Validate firmware: a matching MD5/CRC32 must identify a known dump in the
+/// requested family; unknown images return false. Other lengths give
+/// `error.InvalidBiosSize`, and `.auto` accepts any known dump size.
 /// For `.auto`, 256, 2304 and 16384 bytes are all valid sizes and the result is
 /// true only when the digest matches a known dump (`firmwareModel(bytes) !=
 /// null`). Concrete models keep their single required size and digest.

@@ -45,7 +45,6 @@ pub fn initPostBoot(bus: anytype, cgb_hw: bool, cgb_mode: bool) void {
     // VRAM bank 0 mapped, and the boot ROM's HRAM image left behind.
     bus.io[0x00] = 0xff;
     bus.io[0x4f] = 0;
-    bus.io[0x50] = 0xff;
     bus.io[0x51] = 0xff;
     bus.io[0x52] = 0xff;
     bus.io[0x53] = 0xff;

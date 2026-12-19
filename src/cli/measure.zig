@@ -6,17 +6,15 @@
 //! strictly increasing. Analysis stays outside the timed section.
 const std = @import("std");
 const miyu = @import("miyu");
+const persistence = @import("persistence.zig");
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
+    if (try persistence.probePath(init.io, args)) return;
     var buffer: [1024]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(init.io, &buffer);
     const out = &stdout.interface;
-    if (args.len == 2 and std.mem.eql(u8, args[1], "--path")) {
-        try out.print("{s}\n", .{args[0]});
-        return out.flush();
-    }
     if (args.len < 5 or args.len > 6) return error.ExpectedModelRomWarmupFrames;
     const model = std.meta.stringToEnum(miyu.Model, args[1]) orelse return error.InvalidModel;
     const rom = try std.Io.Dir.cwd().readFileAlloc(init.io, args[2], arena, .limited(32 * 1024 * 1024 + 1));
