@@ -93,8 +93,11 @@ pub fn draw(bus: anytype, y: usize) void {
     // `finishLine` so the pipeline never completed.
     if (!captured and !timed_swap and !bus.affine.pipelineBusy() and bus.video_cache.reuse(bus, y)) return;
     if (io[dispcnt] & 0x80 != 0) {
-        // Forced blank wins over every layer and over captured pixels.
-        return @memset(row, blank_pixel);
+        // Forced blank wins over every layer and over captured pixels, but the
+        // affine enable pipeline still advances on blanked scanlines.
+        @memset(row, blank_pixel);
+        bus.affine.finishLine();
+        return;
     }
     if (captured) {
         bus.video_cache.invalidateLine(y);

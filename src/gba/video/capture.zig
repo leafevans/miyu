@@ -39,6 +39,10 @@ pub fn begin(bus: anytype, y: usize) void {
 fn captureStep(bus: anytype) ?u8 {
     const io = &bus.io;
     if (io[dispcnt] & 0x80 != 0) return null; // forced blank
+    // While the affine layer-enable pipeline is mid-transition, let the normal
+    // HBlank compose path handle the delay; per-pixel sampling must not re-arm
+    // capture every line while `pipelineBusy` would keep the composed path busy.
+    if (bus.affine.pipelineBusy()) return null;
     const mode = io[dispcnt] & 7;
     if (mode < 2 or mode > 4) return null;
     // Only BG layers may be active: no OBJ or windows, no color-effect mode,
@@ -159,15 +163,18 @@ fn captureSpan(bus: anytype, y: usize, start: usize, count: usize, row: *[240]u1
 /// equal priorities because it is the lower-numbered layer.
 fn sampleMode2(bus: anytype, x: usize, y: usize, backdrop: u16) u16 {
     const io = &bus.io;
+    // Honour the same affine enable pipeline as composed lines: a layer enabled
+    // mid-frame stays hidden for the 1-3 line delay in per-pixel capture too.
+    const active = bus.affine.visibleLayers(io[dispcnt_hi] & background.layers_by_mode[2]);
     var best: ?u16 = null;
     var best_priority: u8 = 4;
-    if (io[dispcnt_hi] & 4 != 0) {
+    if (active & 4 != 0) {
         if (background.sample(bus, 2, 2, x, y)) |color| {
             best = color;
             best_priority = io[8] & 3;
         }
     }
-    if (io[dispcnt_hi] & 8 != 0) {
+    if (active & 8 != 0) {
         if (background.sample(bus, 2, 3, x, y)) |color| {
             const priority = io[10] & 3;
             if (best == null or priority < best_priority) {
@@ -177,4 +184,14 @@ fn sampleMode2(bus: anytype, x: usize, y: usize, backdrop: u16) u16 {
         }
     }
     return best orelse backdrop;
+}
+
+test "captureStep declines while the affine enable pipeline is busy" {
+    const Fake = struct { io: [0x56]u8 = @splat(0), affine: background.Affine = .{} };
+    var fake: Fake = .{};
+    fake.io[dispcnt] = 2; // mode 2, LCD on
+    fake.affine.enabled[2] = 1; // BG2 mid enable delay
+    try std.testing.expect(captureStep(&fake) == null);
+    fake.affine.enabled[2] = background.Affine.drawn_level;
+    try std.testing.expectEqual(@as(?u8, 2), captureStep(&fake));
 }

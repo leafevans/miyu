@@ -92,9 +92,9 @@ pub const Banks = struct {
     pub fn selectMbc6(self: *Banks, addr: u16, value: u8, enabled: *bool) void {
         const half = (addr >> 12) & 1;
         switch (addr) {
-            0...0x3ff => if (value == 0 or value == 10) {
-                enabled.* = value == 10;
-            },
+            // As on MBC1 (Pan Docs: "mostly the same"), RAM enable is a pure
+            // low-nibble decode: 0xA enables and every other value disables.
+            0...0x3ff => enabled.* = value & 0x0f == 0x0a,
             0x400...0x7ff => self.ram[0] = value & 7,
             0x800...0xbff => self.ram[1] = value & 7,
             0x2000...0x27ff, 0x3000...0x37ff => self.rom[half] = value & 127,
@@ -122,6 +122,21 @@ pub const Banks = struct {
         return @as(usize, self.ram[(addr >> 12) & 1]) * 0x1000 + (addr & 0xfff);
     }
 };
+
+test "MBC6 RAM enable decodes the low nibble on every write" {
+    var banks: Banks = .{};
+    var enabled = false;
+    banks.selectMbc6(0, 0x0a, &enabled);
+    try std.testing.expect(enabled);
+    banks.selectMbc6(0, 0x1a, &enabled);
+    try std.testing.expect(enabled);
+    banks.selectMbc6(0, 0x0b, &enabled);
+    try std.testing.expect(!enabled);
+    banks.selectMbc6(0, 0x0a, &enabled);
+    try std.testing.expect(enabled);
+    banks.selectMbc6(0, 0x00, &enabled);
+    try std.testing.expect(!enabled);
+}
 
 test "M161 selects a single 32 KiB pair until reset" {
     var banks: Banks = .{};

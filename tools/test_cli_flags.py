@@ -239,6 +239,44 @@ def main():
         ), rejected.stderr
         print("CLI snapshot v2 round trip and old-version rejection: OK")
 
+        # Explicit save sources suppress competing ROM-adjacent sidecars, so a
+        # stale rom.sav cannot break --state-in and a rom.state cannot override
+        # an explicit --save battery image.
+        bad_save = root / "red.sav"
+        bad_save.write_bytes(b"\x00" * 100)  # wrong battery size if auto-loaded
+        with_sav = run(miyu, ["--state-in", str(state_path), "gba", rom_arg, "1"])
+        assert with_sav.returncode == 0, with_sav.stderr
+        bad_state = root / "red.state"
+        bad_state.write_bytes(b"not a snapshot")
+        explicit_save = run(
+            miyu, ["--save", str(root / "explicit.sav"), "gba", rom_arg, "1"]
+        )
+        assert explicit_save.returncode == 0, explicit_save.stderr
+        assert (root / "explicit.sav").exists()
+        bad_save.unlink()
+        bad_state.unlink()
+        print("CLI sidecars do not override explicit save sources: OK")
+
+        # GBA --input steps to the event's preceding VBlank, but must still
+        # record/callback every earlier full frame (AVI frame count regression).
+        def avi_total_frames(path):
+            data = Path(path).read_bytes()
+            at = data.index(b"avih")
+            return struct.unpack_from("<I", data, at + 8 + 16)[0]
+
+        plain_avi = root / "plain.avi"
+        input_avi = root / "input.avi"
+        plain_result = run(miyu, ["--avi", str(plain_avi), "gba", rom_arg, "5"])
+        assert plain_result.returncode == 0, plain_result.stderr
+        input_result = run(
+            miyu,
+            ["--avi", str(input_avi), "--input", "3:1", "gba", rom_arg, "5"],
+        )
+        assert input_result.returncode == 0, input_result.stderr
+        assert avi_total_frames(plain_avi) == 5, avi_total_frames(plain_avi)
+        assert avi_total_frames(input_avi) == 5, avi_total_frames(input_avi)
+        print("CLI GBA --input keeps all captured frames: OK")
+
 
 if __name__ == "__main__":
     main()

@@ -566,6 +566,18 @@ def main():
     lib.retro_unload_game()
     assert not lib.retro_get_memory_data(0) and lib.retro_get_memory_size(0) == 0
 
+    # ---- GB: MBC6 flash+RAM save image (1 MiB flash + 32 KiB RAM) ----
+    mbc6_rom = bytearray(0x8000)
+    mbc6_rom[0x100] = 0x18
+    mbc6_rom[0x101] = 0xFE
+    mbc6_rom[0x147] = 0x20  # MBC6
+    mbc6_rom[0x149] = 0x03  # 32 KiB RAM
+    front.reset_video_audio()
+    assert front.load(bytes(mbc6_rom), {})
+    assert lib.retro_get_memory_size(0) == 0x108000, lib.retro_get_memory_size(0)
+    assert lib.retro_get_memory_data(0)
+    lib.retro_unload_game()
+
     # ---- GB: RGB565 conversion and audio-sample fallback ----
     front.reset_video_audio()
     front.pressed = {8, 0, 2, 3, 7, 6, 4, 5, 11, 10}

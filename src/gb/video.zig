@@ -182,9 +182,9 @@ pub fn write(s: *Self, addr: u16, value: u8) void {
             const was_high = s.stat_high;
             s.stat = (value & 0x78) | (s.stat & 4);
             // Writing STAT on DMG selects every STAT source for one cycle: with
-            // the line low, LCDSTAT fires when the PPU is in mode 0/1 or the LYC
-            // coincidence flag is set, regardless of the written enable bits.
-            if (s.lcdc & 0x80 != 0 and !s.cgb_hw and !was_high and (s.mode < 2 or s.stat & 4 != 0)) s.pending |= 2;
+            // the line low, LCDSTAT fires when the PPU is in mode 0/1/2 or the
+            // LYC coincidence flag is set, regardless of the written enable bits.
+            if (s.lcdc & 0x80 != 0 and !s.cgb_hw and !was_high and (s.mode <= 2 or s.stat & 4 != 0)) s.pending |= 2;
         },
         0xff42 => s.scy = value,
         0xff43 => s.scx = value,
@@ -740,6 +740,13 @@ test "DMG STAT writes pulse LCDSTAT for one cycle" {
     try expect(mode0.stat_high);
     mode0.write(0xff41, 0x00);
     try expect(mode0.pending == 0 and !mode0.stat_high);
+
+    // Mode 2 (OAM scan) with no LYC match also fires the DMG spurious pulse.
+    var mode2: Self = .{};
+    mode2.write(0xff45, 1);
+    try expect(mode2.mode == 2 and mode2.stat & 4 == 0 and mode2.pending == 0);
+    mode2.write(0xff41, 0x00);
+    try expect(mode2.pending == 2 and mode2.stat_high == false);
 
     // Mode 3 with no LYC match does not fire.
     var mode3: Self = .{};

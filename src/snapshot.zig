@@ -177,6 +177,8 @@ pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void
                     return error.InvalidState;
             }
             if (b.dot >= 1232 or b.save.block >= 1024 or (b.save.bank != 0 and b.save.bank != 65536) or
+                (b.save.address_bits != 6 and b.save.address_bits != 14) or
+                b.save.input_bits > 2 + 14 + 64 or b.save.output_bits > 68 or
                 b.save.settle_cycles > GbaSave.eeprom_settle_cycles or
                 (b.save.settling_sector > 15 and b.save.settling_sector != 0xff) or
                 b.exwaitcnt_hi & 0x00ff != 0 or b.timing.ewram_wait == 0 or b.timing.ewram_wait > 15 or
@@ -373,6 +375,17 @@ fn fields(io: anytype, ptr: anytype) !void {
                     try fields(io, &@field(ptr.*, name));
                 }
                 if (!writing) ptr.latched_line = 0xff;
+                return;
+            }
+            if (T == GbaSio) {
+                // `irq_pending` is a transient handoff from a UART status edge to
+                // the bus raise within the same access; it is not guest state and
+                // stays out of the v1/v2 wire layout.
+                inline for (s.field_names) |name| {
+                    if (comptime std.mem.eql(u8, name, "irq_pending")) continue;
+                    try fields(io, &@field(ptr.*, name));
+                }
+                if (!writing) ptr.irq_pending = false;
                 return;
             }
             if (T == GbaDma.Channel) {
@@ -587,6 +600,25 @@ test "snapshot rejects unsupported, damaged and incomplete payloads atomically" 
     bytes[end..][0..32].* = digest(bytes[0..end]);
     try std.testing.expectError(error.InvalidState, decode(a, core, bytes[0 .. end + 32]));
     try std.testing.expectEqual(123, core.gba.cpu.r[0]);
+}
+
+test "snapshot rejects out-of-range EEPROM protocol fields" {
+    const a = std.testing.allocator;
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    try core.initInto(.gba, &.{ 0, 0, 0, 0 }, null);
+    core.gba.bus.save.kind = .eeprom512;
+    core.gba.bus.save.address_bits = 254;
+    const bytes = try encode(a, core);
+    defer a.free(bytes);
+    // A crafted or buggy state must fail validation before the next EEPROM
+    // access can overflow `2 + address_bits` in writeBit.
+    try std.testing.expectError(error.InvalidState, decode(a, core, bytes));
+    core.gba.bus.save.address_bits = 14;
+    core.gba.bus.save.input_bits = 81;
+    const bytes2 = try encode(a, core);
+    defer a.free(bytes2);
+    try std.testing.expectError(error.InvalidState, decode(a, core, bytes2));
 }
 
 test "snapshot v2 preserves in-flight GBA DMA transient fields" {

@@ -519,15 +519,15 @@ fn advance(self: *Self, seconds: u64) void {
 /// Writes battery-backed state into caller-owned `out` buffer, which must hold
 /// `trailer_size` bytes: seven BCD clock fields, control register and `now` as
 /// last-latch timestamp. Fields match the current read mode: in 12-hour mode
-/// (control bit 6 clear) the hour is 1..12 BCD with bit 7 as the PM flag, so a
-/// trailer written in 12-hour mode loads back correctly. Protocol state not saved.
+/// (control bit 6 clear) the hour is 00..11 BCD with bit 7 as the PM flag
+/// (12 o'clock is 00h, as in the serial register path and SIIRTC hardware).
+/// Protocol state not saved.
 pub fn save(self: *Self, out: []u8, now: i64) void {
     self.syncHost();
     for (self.clock, 0..) |n, i| out[i] = bcd(n);
     if (self.status & 0x40 == 0) {
         const hour = self.clock[4];
-        const h12: u8 = if (hour % 12 == 0) 12 else hour % 12;
-        out[4] = bcd(h12) | @as(u8, if (hour >= 12) 0x80 else 0);
+        out[4] = bcd(hour % 12) | @as(u8, if (hour >= 12) 0x80 else 0);
     }
     out[7] = self.status;
     std.mem.writeInt(u64, out[8..16], @intCast(@max(now, 0)), .little);
@@ -736,9 +736,9 @@ test "RTC trailer writes BCD clock, control and lastLatch" {
 test "RTC 12-hour trailers round-trip and encode the PM flag" {
     var rtc: Self = .{ .enabled = true, .status = 0 };
     const cases = [_]struct { unix: i64, hour_byte: u8 }{
-        .{ .unix = unix_epoch, .hour_byte = 0x12 }, // midnight -> 12 AM
-        .{ .unix = unix_epoch + 43_200, .hour_byte = 0x92 }, // noon -> 12 PM
-        .{ .unix = 1_700_000_000, .hour_byte = 0x90 }, // 22:13:20 -> 10 PM
+        .{ .unix = unix_epoch, .hour_byte = 0x00 }, // midnight -> 00h AM
+        .{ .unix = unix_epoch + 43_200, .hour_byte = 0x80 }, // noon -> 00h PM
+        .{ .unix = 1_700_000_000, .hour_byte = 0x90 }, // 22:13:20 -> 10h PM
     };
     for (cases) |case| {
         try rtc.setUnix(case.unix);

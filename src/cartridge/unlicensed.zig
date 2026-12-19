@@ -348,11 +348,10 @@ pub const Mapper = struct {
                 else => {},
             },
         }
-        // Special-mode writes also reach the MBC5 register decoder.
+        // Special-mode writes also reach the MBC5 register decoder; like MBC5,
+        // RAM enable is a pure low-nibble decode (0xA enables, others disable).
         switch (address >> 12) {
-            0, 1 => if (data == 0 or data == 10) {
-                self.ram_enabled = data == 10;
-            },
+            0, 1 => self.ram_enabled = data & 0x0f == 0x0a,
             2 => self.bank = (self.bank & 0x100) | data,
             3 => self.bank = (self.bank & 0xff) | (@as(u16, data & 1) << 8),
             4, 5 => self.ram_bank = data & 15,
@@ -534,4 +533,19 @@ test "NT multicart switches and independent half banks" {
     m.write(&.{}, 0x2400, 1);
     try eq(5, m.read(&rom, &.{}, 0x4000));
     try eq(2, m.read(&rom, &.{}, 0x6000));
+}
+
+test "unlicensed MBC5 fallback decodes RAM enable from the low nibble on every write" {
+    var m = Mapper.init(.sintax);
+    var ram: [0x2000]u8 = @splat(0);
+    m.write(&ram, 0x0000, 0x1a);
+    try std.testing.expect(m.ram_enabled);
+    m.write(&ram, 0xa000, 0x42);
+    try std.testing.expectEqual(@as(u8, 0x42), ram[0]);
+    m.write(&ram, 0x0000, 0x0b);
+    try std.testing.expect(!m.ram_enabled);
+    m.write(&ram, 0xa000, 0x99);
+    try std.testing.expectEqual(@as(u8, 0x42), ram[0]);
+    m.write(&ram, 0x0000, 0x0a);
+    try std.testing.expect(m.ram_enabled);
 }

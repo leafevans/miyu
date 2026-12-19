@@ -171,6 +171,36 @@ test "KEYCNT recognizes held keys and does not retrigger a held chord" {
     try expect(0x1000, b.read16(0x04000202));
 }
 
+test "forced blank scanlines still advance the affine enable pipeline" {
+    var b = try init(&.{ 0, 0, 0, 0 });
+    b.io[0] = 0x80; // forced blank
+    b.affine.enabled[1] = 1; // BG1 mid enable delay (line 5 avoids prepareLine(0) reset)
+    Video.draw(&b, 5);
+    try std.testing.expect(b.affine.enabled[1] == 2);
+}
+
+test "KEYCNT byte and halfword writes re-evaluate keypad IRQs" {
+    var b = try init(&.{ 0, 0, 0, 0 });
+    b.setKeys(3); // A + B held
+    // AND mode selecting A: fires once, then acknowledge IF bit 12 (0x1000).
+    b.write16(0x04000132, 0xc001);
+    try std.testing.expect(b.read16(0x04000202) & 0x1000 != 0);
+    b.write16(0x04000202, 0x1000);
+    // Expanding the mask with a low-byte store must re-arm and fire.
+    b.write8(0x04000132, 0x03);
+    try std.testing.expect(b.read16(0x04000202) & 0x1000 != 0);
+    // A halfword store that expands the mask while disabling IRQs (high byte
+    // zero) is evaluated atomically after both bytes: no spurious IRQ.
+    b.write16(0x04000202, 0x1000);
+    b.write16(0x04000132, 0x0003);
+    try std.testing.expect(b.read16(0x04000202) & 0x1000 == 0);
+    // Re-enabling with the old mask then expanding via the low byte fires.
+    b.write16(0x04000132, 0xc001);
+    b.write16(0x04000202, 0x1000);
+    b.write8(0x04000132, 0x03);
+    try std.testing.expect(b.read16(0x04000202) & 0x1000 != 0);
+}
+
 test "display masks retain affine wrap only on BG2 and BG3" {
     var b = try init(&.{ 0, 0, 0, 0 });
     b.write32(0x04000008, 0xffffffff);

@@ -218,7 +218,9 @@ fn writeNR52(self: *Self, v: u8) void {
     const enable = v & 0x80 != 0;
     const was = self.powered;
     self.powered = enable;
-    if (was and !enable) {
+    // A cleared master enable clears the PSG on GBA even if it was already off
+    // (matching the reference SOUNDCNT_X handler); DMG/CGB clear on the 1->0 edge.
+    if ((was or self.gba_style) and !enable) {
         @memset(&self.regs, 0);
         for (&self.voices) |*voice| {
             voice.* = .{ .length = if (self.cgb or self.gba_style) 0 else voice.length };
@@ -251,8 +253,9 @@ pub fn write(self: *Self, addr: u16, v: u8) void {
     if (addr < 0xff10 or addr > 0xff25) return;
     const r = addr - 0xff10;
     if (r >= 20) {
-        // NR50/NR51: settle channels under the old routing first.
-        if (!self.powered) return;
+        // NR50/NR51: settle channels under the old routing first. GBA keeps
+        // these registers writable while SOUNDCNT_X is clear; DMG/CGB reject.
+        if (!self.powered and !self.gba_style) return;
         self.run(0xF, null);
         self.regs[r] = v;
         return;
@@ -262,9 +265,15 @@ pub fn write(self: *Self, addr: u16, v: u8) void {
     const voice = &self.voices[i];
     if (pos == 1) {
         // NRx1 reloads length even while powered down on DMG; the register
-        // ignores the write, so readback stays masked.
+        // ignores the write, so readback stays masked. GBA keeps all PSG
+        // registers writable while the master enable is clear.
         if (!self.powered) {
-            if (self.cgb or self.gba_style) return;
+            if (self.gba_style) {
+                self.regs[r] = v;
+                voice.length = if (i == 2) 256 - @as(u16, v) else 64 - @as(u16, v & 63);
+                return;
+            }
+            if (self.cgb) return;
             voice.length = if (i == 2) 256 - @as(u16, v) else 64 - @as(u16, v & 63);
             return;
         }
@@ -275,7 +284,7 @@ pub fn write(self: *Self, addr: u16, v: u8) void {
         voice.length = if (i == 2) 256 - @as(u16, v) else 64 - @as(u16, v & 63);
         return;
     }
-    if (!self.powered) return;
+    if (!self.powered and !self.gba_style) return;
     const old = self.regs[r];
     const channel_mask: u8 = @as(u8, 1) << @intCast(i);
     switch (pos) {

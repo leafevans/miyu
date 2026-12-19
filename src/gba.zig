@@ -331,7 +331,11 @@ pub fn read8(self: *Self, addr: u32) u8 {
         return @truncate(word >> @intCast((addr & 1) * 8));
     }
     switch (addr) {
-        0x04000120...0x0400012b, 0x04000134...0x04000135, 0x04000140...0x04000141, 0x04000150...0x04000159 => return self.sio.read(@truncate(addr)),
+        0x04000120...0x0400012b, 0x04000134...0x04000135, 0x04000140...0x04000141, 0x04000150...0x04000159 => {
+            const value = self.sio.read(@truncate(addr));
+            if (self.sio.takeIrq()) self.raiseIrq(0x80);
+            return value;
+        },
         else => {},
     }
     if (addr >= 0x04000060 and addr <= 0x040000a7) return self.audio.read(@truncate(addr));
@@ -1519,7 +1523,14 @@ fn writeByte(self: *Self, addr: u32, v: u8) void {
                     self.affine.write(&self.io, i);
                 },
                 0x60...0xa7 => self.audio.write(@intCast(i), v),
-                0x120...0x12b, 0x134...0x135, 0x140...0x141, 0x150...0x159 => self.sio.write(@intCast(i), v),
+                0x120...0x12b, 0x134...0x135, 0x140...0x141, 0x150...0x159 => {
+                    self.sio.write(@intCast(i), v);
+                    if (self.sio.takeIrq()) self.raiseIrq(0x80);
+                },
+                0x132 => {
+                    self.io[i] = v;
+                    self.keypad.check(&self.io);
+                },
                 0x133 => {
                     self.io[i] = v & 0xc3;
                     self.keypad.check(&self.io);
@@ -1620,6 +1631,15 @@ pub fn write8(self: *Self, addr: u32, v: u8) void {
 /// so this does not behave like half of a 32-bit write.
 pub inline fn write16(self: *Self, addr: u32, v: u16) void {
     if (!self.dma.cpu_write) self.fetch_pipe.valid = false;
+    if ((addr & ~@as(u32, 1)) == 0x04000132) {
+        // KEYCNT is one halfword register: update both bytes before evaluating
+        // the IRQ condition, so a byte/halfword store re-arms and fires once.
+        self.io[0x132] = @truncate(v);
+        const high: u8 = @truncate(v >> 8);
+        self.io[0x133] = high & 0xc3;
+        self.keypad.check(&self.io);
+        return;
+    }
     if ((addr & ~@as(u32, 1)) == 0x04000802) return self.writeExwaitcnt(v);
     if ((addr & ~@as(u32, 1)) == 0x04000800) {
         self.exwaitcnt_lo = v;

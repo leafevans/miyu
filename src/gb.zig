@@ -713,7 +713,9 @@ fn cartRam(self: *Self, addr: u16, value: ?u8, pc: ?u16) u8 {
         if (value) |v| self.mbc7.write(addr, v, self.sram[0..256]);
         return if (value != null) 0 else self.finishCartRead(self.mbc7.read(addr), pc);
     }
-    if (!self.ram_enabled) return if (value != null) 0xff else self.openBusRam(pc);
+    // Game Boy Camera RAM reads are always enabled; the 0x0A latch only gates
+    // writes (registers with bank >= 16 are handled above and also read freely).
+    if (!self.ram_enabled and !(self.mapper == .camera and value == null)) return if (value != null) 0xff else self.openBusRam(pc);
     if (self.mapper == .mbc2) {
         // MBC2: 512 4-bit cells in 256 bytes; addresses mirror every 512B, and
         // reads return the nibble low with 0xF0 set.
@@ -1093,7 +1095,7 @@ pub fn step(self: *Self, cpu: *Cpu) !u8 {
     if (self.switch_wait != 0) {
         self.switch_wait -= 1;
         const dots = @as(u8, 4) >> (shift ^ 1);
-        self.tickBase(dots, self.timer.divider, 0, shift);
+        self.tickBase(dots, self.timer.divider, 0, shift, false);
         return dots;
     }
     if (self.dma.left != 0) {
@@ -1102,13 +1104,22 @@ pub fn step(self: *Self, cpu: *Cpu) !u8 {
     }
     var bus: Timed = .{ .irq_bus = self, .pc = &cpu.pc };
     const cycles = try cpu.step(&bus);
-    if (cycles > bus.elapsed) self.tick(cycles - bus.elapsed);
+    // A halted wait step (CPU returns 4 without touching the bus) must still
+    // advance the PPU but must not run HBlank HDMA blocks: Pan Docs says HDMA
+    // cannot transfer while the CPU is halted and resumes when it wakes.
+    if (cycles > bus.elapsed) self.tickCycles(cycles - bus.elapsed, cpu.halted);
     return cycles >> shift;
 }
 
 /// Advances timer, serial, DMA and PPU by `cycles` T-cycles. At CGB double
 /// speed dots advance half as fast; remainder is kept in `half_dot`.
 pub fn tick(self: *Self, cycles: u8) void {
+    self.tickCycles(cycles, false);
+}
+
+/// `tick` with a halt-state flag for the HBlank HDMA quirk (CPU halted => HDMA
+/// blocks are frozen while the PPU, timer, serial and audio keep advancing).
+fn tickCycles(self: *Self, cycles: u8, hdma_halted: bool) void {
     // Split the advance at the next DIV falling edge. Otherwise the timer ran
     // the whole instruction before the audio/PPU edge callback, so a reload on
     // that edge was seen out of order. Each segment is <= one instruction with
@@ -1127,7 +1138,7 @@ pub fn tick(self: *Self, cycles: u8) void {
         self.half_dot = @truncate(total & speed_bit);
         self.serial.tick(self, cycles);
         self.timer.tick(self, cycles);
-        self.tickBase(dots, old_div, cycles, speed_bit);
+        self.tickBase(dots, old_div, cycles, speed_bit, hdma_halted);
         return;
     }
     var remaining: u8 = cycles;
@@ -1143,7 +1154,7 @@ pub fn tick(self: *Self, cycles: u8) void {
         self.half_dot = @truncate(total & speed_bit);
         self.serial.tick(self, part);
         self.timer.tick(self, part);
-        self.tickBase(dots, segment_old_div, part, speed_bit);
+        self.tickBase(dots, segment_old_div, part, speed_bit, hdma_halted);
         segment_old_div = self.timer.divider;
         remaining -= part;
     }
@@ -1160,7 +1171,7 @@ inline fn updateSgbPcm(self: *Self, dots: u8) void {
 /// Advances audio, RTC and video for one bus segment. Inlined so the common
 /// no-edge audio path and the mode-0/1 PPU fast lane avoid two call frames per
 /// bus tick; the rare DIV-edge split lives in `tickBaseEdges`.
-inline fn tickBase(self: *Self, dots: u8, old_div: u16, advance: u16, speed_bit: u1) void {
+inline fn tickBase(self: *Self, dots: u8, old_div: u16, advance: u16, speed_bit: u1, hdma_halted: bool) void {
     self.updateSgbPcm(dots);
     // Split the audio tick at DIV edges so the frame sequencer and envelope
     // clock inputs see them on the exact half-dot. Both edges are 8192 dots
@@ -1180,7 +1191,9 @@ inline fn tickBase(self: *Self, dots: u8, old_div: u16, advance: u16, speed_bit:
         self.tickBaseEdges(dots, edge, next, advance, half_period, period, speed_bit);
     }
     self.tickClock(dots);
-    if (self.io[0x55] >= 128) {
+    if (self.io[0x55] >= 128 or hdma_halted) {
+        // HBlank HDMA cannot run while the CPU is halted (or when no armed
+        // transfer needs it); the PPU still advances and can raise IRQs.
         self.tickVideo(dots);
         return;
     }

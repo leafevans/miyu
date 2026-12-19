@@ -80,11 +80,16 @@ pub fn main(init: std.process.Init) !void {
     const replay = input != null;
     const cwd = std.Io.Dir.cwd();
     // ROM-adjacent sidecars: explicit flags always win. Find the first existing
-    // same-stem patch/save/cheats/state beside the ROM.
+    // same-stem patch/save/cheats/state beside the ROM. Explicit save sources
+    // (`--state-in`, `--import-save`, `--save`) suppress the competing auto
+    // sidecar: a stale rom.sav must not conflict with an explicit state/import,
+    // and a rom.state must not override an explicitly chosen battery image.
+    const explicit_save_source = save_path != null or imported != null or state_in != null;
+    const explicit_battery_source = save_path != null or imported != null;
     if (patch_path == null) patch_path = try sidecar.findFirst(init.io, cwd, arena, opts.rom_path, &sidecar.patch_extensions);
-    if (save_path == null) save_path = try sidecar.findFirst(init.io, cwd, arena, opts.rom_path, &sidecar.save_extensions);
+    if (save_path == null and !explicit_save_source) save_path = try sidecar.findFirst(init.io, cwd, arena, opts.rom_path, &sidecar.save_extensions);
     if (cheats_path == null) cheats_path = try sidecar.findFirst(init.io, cwd, arena, opts.rom_path, &sidecar.cheats_extensions);
-    if (state_in == null) state_in = try sidecar.findFirst(init.io, cwd, arena, opts.rom_path, &sidecar.state_extensions);
+    if (state_in == null and !explicit_battery_source) state_in = try sidecar.findFirst(init.io, cwd, arena, opts.rom_path, &sidecar.state_extensions);
     if (symbols_path == null) symbols_path = try sidecar.findFirst(init.io, cwd, arena, opts.rom_path, &sidecar.symbols_extensions);
     const source = try cwd.readFileAlloc(init.io, opts.rom_path, arena, .limited(64 * 1024 * 1024 + 1));
     // GBX images append a 64-byte metadata footer. Strip it before header/model
@@ -329,8 +334,16 @@ pub fn main(init: std.process.Init) !void {
             if (at >= count) break;
             // Cinema samples input at the preceding VBlank, before line zero.
             if (model == .gba and at != 0) {
+                // Record every full frame before the event's preceding frame
+                // instead of skipping straight to its VBlank: AVI/MP4/WebM,
+                // script frame callbacks and frame-indexed cheats must see
+                // those frames just like the non-replay path.
+                const event_frame_start = origin + @as(u64, at - 1) * 280896;
+                while (core.gba.cycles < event_frame_start) {
+                    try stepFrame(core, &cheats, &avi_recorder, &wav_recorder, &movie_recorder, &script);
+                }
                 if (cheats.hook_pc == null) cheats.apply(core);
-                const cycle = origin + @as(u64, at - 1) * 280896 + 160 * 1232;
+                const cycle = event_frame_start + 160 * 1232;
                 while (core.gba.cycles < cycle) _ = try core.step();
                 try captureAudio(core, &wav_recorder, &movie_recorder);
             } else for (next..at) |_| {

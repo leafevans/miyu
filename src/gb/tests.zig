@@ -613,11 +613,42 @@ test "HDMA address masks, readback, VRAM source rejection and LCD-off block" {
     try expect(bus.read(0xff53) == 0x88 and bus.read(0xff54) == 0x10);
     for (0..16) |i| try expect(bus.video.vram[0][0x800 + i] == i + 1);
     try expect(bus.video.vram[0][0x810] == 0);
-    // Cancelling reloads the block count from the written low bits.
+    // Cancelling ignores the written low bits and reports blocks remaining
+    // (3 left after the first block, encoded as remaining-1 = 2, plus bit 7).
     bus.write(0xff55, 0x00);
-    try expect(bus.read(0xff55) == 0x80 and !bus.dma.hblank);
+    try expect(bus.read(0xff55) == 0x82 and !bus.dma.hblank);
     for (0..3) |_| bus.tick(200);
     try expect(bus.video.vram[0][0x810] == 0);
+}
+
+test "HBlank HDMA blocks do not copy while the CPU is halted" {
+    const rom: [0x8000]u8 = @splat(0);
+    var bus = try init(&rom, true);
+    for (0..32) |i| bus.write(0xc000 + @as(u16, @intCast(i)), @intCast(i + 1));
+    bus.write(0xff51, 0xc0);
+    bus.write(0xff52, 0x00);
+    bus.write(0xff53, 0x88);
+    bus.write(0xff54, 0x00);
+    bus.write(0xff40, 0x91); // LCD/BG on
+    while (bus.video.mode != 3) bus.tick(1);
+    bus.write(0xff55, 0x81); // two blocks, HBlank mode; mode 3 so none starts yet
+    try expect(bus.dma.hblank and !bus.dma.on and bus.dma.steps == 2 and bus.dma.left == 0);
+    var cpu: Cpu = .{ .pc = 0x100 };
+    cpu.halted = true;
+    // Advance across at least one HBlank with the CPU halted: PPU/timer keep
+    // running, but HDMA must stay frozen (Pan Docs VDMA HALT quirk).
+    for (0..600) |_| _ = try bus.step(&cpu);
+    try expect(bus.dma.steps == 2 and bus.dma.left == 0 and !bus.dma.on);
+    try expect(bus.video.vram[0][0x800] == 0 and bus.video.vram[0][0x810] == 0);
+    // Resuming the CPU lets later HBlanks copy both blocks normally.
+    cpu.halted = false;
+    var guard: usize = 0;
+    while ((bus.dma.steps != 0 or bus.dma.left != 0 or bus.dma.on) and guard < 20000) : (guard += 1) {
+        _ = try bus.step(&cpu);
+    }
+    try expect(guard < 20000);
+    try expect(bus.dma.steps == 0 and bus.dma.left == 0 and !bus.dma.hblank);
+    try expect(bus.video.vram[0][0x800] == 1 and bus.video.vram[0][0x810] == 17);
 }
 
 test "MBC3 RTC reads visible registers and relatches only on a fresh 0-to-1" {
@@ -1193,6 +1224,17 @@ test "GB header RAM code 1, camera sizing and MBC2 packed layout" {
     rom[0x149] = 3;
     b = try init(&rom, false);
     try expect(b.ram_size == 0x8000);
+
+    // Camera album RAM reads are always enabled; the 0x0A latch gates writes.
+    rom[0x149] = 2;
+    b = try init(&rom, false);
+    try expect(b.mapper == .camera and !b.ram_enabled);
+    b.write(0x0000, 0x0a);
+    b.write(0xa000, 0x42);
+    b.write(0x0000, 0x00);
+    try expect(!b.ram_enabled and b.read(0xa000) == 0x42);
+    b.write(0xa000, 0x99); // disabled write is ignored
+    try expect(b.read(0xa000) == 0x42);
 
     // MBC2 packs two 4-bit cells per byte; header RAM size is ignored and the
     // 512-cell window mirrors every 512 bytes.

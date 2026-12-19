@@ -55,6 +55,8 @@ output: Queue = .{},
 overrun: bool = false,
 /// CPU cycles left in the active transfer, zero when idle.
 remaining: u16 = 0,
+/// UART SIO IRQ latched until the bus raises it (transient, not snapshotted).
+irq_pending: bool = false,
 
 // SIOCNT bits 12..13 select 8-bit, 32-bit, multi-player or UART mode.
 const Mode = enum(u2) { normal8, normal32, multi, uart };
@@ -103,17 +105,37 @@ fn uartByte(self: *const Self, byte: u8) u8 {
     return if (self.control & 0x80 != 0) byte else byte & 0x7f;
 }
 
+/// Latches the SIO IRQ when a UART status bit (send full, receive empty or
+/// error) transitions 0->1 and SIOCNT bit 14 enables it.
+fn uartIrq(self: *Self) void {
+    if (self.config & 0x40 != 0) self.irq_pending = true;
+}
+
+/// Takes the pending UART SIO IRQ (transient; consumed by the bus after the
+/// access that raised it).
+pub fn takeIrq(self: *Self) bool {
+    const pending = self.irq_pending;
+    self.irq_pending = false;
+    return pending;
+}
+
 /// Injects one received UART frame; true means the caller should raise the
-/// serial IRQ (FIFO full and IRQs enabled). A frame hitting a full FIFO sets
-/// the overrun flag; ignored unless UART mode is active with RX enabled.
+/// serial IRQ (an overrun sets the error flag and IRQs when enabled). A frame
+/// hitting a full FIFO sets the overrun flag; ignored unless UART mode is
+/// active with RX enabled. Filling the FIFO only clears the receive-empty flag
+/// (1->0), which does not raise the SIO IRQ. Return value reports a pending
+/// IRQ for this receive (the bus consumes it through `takeIrq`).
 pub fn uartReceive(self: *Self, byte: u8) bool {
     if (!self.uartActive() or self.config & 8 == 0) return false;
     if (self.rx.len == self.capacity()) {
-        self.overrun = true;
+        if (!self.overrun) {
+            self.overrun = true;
+            self.uartIrq();
+        }
     } else {
         self.rx.push(self.uartByte(byte));
     }
-    return self.rx.len == self.capacity() and self.config & 0x40 != 0;
+    return self.takeIrq();
 }
 
 /// Removes and returns one UART frame that has finished shifting out, or null
@@ -204,15 +226,24 @@ pub fn read(self: *Self, offset: u16) u8 {
             .normal8, .normal32 => @as(u8, 0x04), // SI pulled high
             .multi => @as(u8, 0x0c), // No linked master
             // UART status: send FIFO full, receive FIFO empty and the error flag.
-            .uart => @as(u8, if (self.tx.len == self.capacity()) 0x10 else 0) |
-                @as(u8, if (self.rx.len == 0) 0x20 else 0) |
-                @as(u8, if (self.overrun) 0x40 else 0),
+            .uart => blk: {
+                const status: u8 = @as(u8, if (self.tx.len == self.capacity()) 0x10 else 0) |
+                    @as(u8, if (self.rx.len == 0) 0x20 else 0) |
+                    @as(u8, if (self.overrun) 0x40 else 0);
+                // Reading SIOCNT automatically resets the error flag.
+                self.overrun = false;
+                break :blk status;
+            },
         },
         0x129 => self.config,
         0x12a, 0x12b => if (self.mode() != .uart) self.send[offset - 0x12a] else blk: {
             if (offset == 0x12b) return 0;
             self.overrun = false;
-            break :blk self.rx.pop() orelse 0;
+            const byte = self.rx.pop();
+            // The last received byte makes the receive FIFO empty: bit 5
+            // transitions 0->1 and raises the SIO IRQ when enabled.
+            if (byte != null and self.rx.len == 0) self.uartIrq();
+            break :blk byte orelse 0;
         },
         0x134 => (self.gpio & 0xf0) | self.pins(),
         0x135 => self.rcnt,
@@ -267,6 +298,9 @@ pub fn write(self: *Self, offset: u16, v: u8) void {
             self.send[offset - 0x12a] = v;
         } else if (offset == 0x12a and self.uartActive() and self.config & 4 != 0 and self.tx.len < self.capacity()) {
             self.tx.push(self.uartByte(v));
+            // Filling the send buffer sets send-full (bit 4) and raises the
+            // SIO IRQ; draining below capacity only clears it.
+            if (self.tx.len == self.capacity()) self.uartIrq();
             if (self.remaining == 0) self.startFrame();
         },
         0x134 => self.gpio = v,
@@ -361,7 +395,9 @@ pub fn tick(self: *Self, cycles: u8) bool {
         self.output.push(self.tx.pop().?);
         self.startFrame();
         self.remaining -|= cycles - elapsed;
-        return self.tx.len == 0 and self.config & 0x40 != 0;
+        // Frame completion clears send-full (1->0) when the FIFO drains; it
+        // does not raise the SIO IRQ (IRQs are on 0->1 status transitions).
+        return self.takeIrq();
     }
 
     if (self.gateActive()) {
@@ -510,23 +546,61 @@ test "UART timed FIFO transmit and receive interrupts" {
     sio.write(0x135, 0);
     sio.write(0x128, 0x83);
     sio.write(0x129, 0x7d);
+    // Sending raises the IRQ when the fourth byte fills the TX FIFO (bit4 0->1).
     for (0..4) |n| {
         sio.write(0x12a, @intCast(0xf0 + n));
-        try std.testing.expectEqual(n == 3, sio.uartReceive(@intCast(n + 1)));
+        try std.testing.expectEqual(n == 3, sio.takeIrq());
+    }
+    // Receiving into a non-full FIFO only clears receive-empty (1->0): no IRQ.
+    for (0..4) |n| {
+        try std.testing.expect(!sio.uartReceive(@intCast(n + 1)));
+        try std.testing.expect(!sio.takeIrq());
     }
     try std.testing.expectEqual(0x93, sio.read(0x128));
     try std.testing.expectEqual(1457, sio.remaining);
+    // A fifth byte overruns: error flag bit6 0->1 raises the IRQ.
     try std.testing.expect(sio.uartReceive(42));
     try std.testing.expectEqual(0xd3, sio.read(0x128));
+    try std.testing.expect(sio.read(0x128) & 0x40 == 0); // reading SIOCNT clears error
     try std.testing.expectEqual(0, sio.read(0x12b));
     for (0..4) |n| {
         try std.testing.expectEqual(n + 1, sio.read(0x12a));
+        // Reading the last received byte empties the RX FIFO: bit5 0->1 raises IRQ.
+        try std.testing.expectEqual(n == 3, sio.takeIrq());
         for (1..1457) |_| try std.testing.expect(!sio.tick(1));
-        try std.testing.expectEqual(n == 3, sio.tick(1));
+        // Frame completion only clears send-full (1->0), so no IRQ fires.
+        try std.testing.expect(!sio.tick(1));
         try std.testing.expectEqual(0xf0 + n, sio.uartTake().?);
     }
     try std.testing.expectEqual(0xa3, sio.read(0x128));
     try std.testing.expect(sio.uartTake() == null);
+}
+
+test "UART SIO IRQ fires on send-full, receive-empty and error edges" {
+    var sio: Self = .{};
+    sio.write(0x135, 0);
+    sio.write(0x129, 0x7c); // UART, IRQ enabled, RX+TX enabled, FIFO off
+    try std.testing.expect(!sio.takeIrq());
+    // Non-FIFO send buffer capacity is one: the write fills it (bit4 0->1).
+    sio.write(0x12a, 0x41);
+    try std.testing.expect(sio.takeIrq());
+    var ticks: usize = 0;
+    while (sio.remaining != 0) : (ticks += 1) try std.testing.expect(!sio.tick(1));
+    try std.testing.expect(ticks != 0 and !sio.takeIrq());
+    // A first receive clears receive-empty (1->0) and does not raise IRQ.
+    try std.testing.expect(!sio.uartReceive(0x42));
+    try std.testing.expect(!sio.takeIrq());
+    // The next byte sees a full FIFO: error flag bit6 0->1 raises the IRQ.
+    try std.testing.expect(sio.uartReceive(0x43));
+    try std.testing.expect(!sio.takeIrq());
+    // SIOCNT read reports the error once and automatically resets it.
+    try std.testing.expect(sio.read(0x128) & 0x40 != 0);
+    try std.testing.expect(sio.read(0x128) & 0x40 == 0);
+    // Popping the last RX byte sets receive-empty (bit5 0->1): IRQ.
+    try std.testing.expectEqual(@as(u8, 0x42), sio.read(0x12a));
+    try std.testing.expect(sio.takeIrq());
+    try std.testing.expectEqual(@as(u8, 0), sio.read(0x12a));
+    try std.testing.expect(!sio.takeIrq());
 }
 
 test "UART seven bit frames, disabled IRQ and mode cancellation" {

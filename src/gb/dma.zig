@@ -138,10 +138,9 @@ pub const Dma = struct {
     /// VRAM source, mask source/dest, then start GDMA (bit 7 clear) or arm an
     /// HBlank transfer (bit 7 set; first block now if mode 0).
     pub fn writeHdma5(self: *Dma, bus: anytype, v: u8) void {
-        // Bit 7 clear while HBlank is armed cancels it: low 7 bits reload the
-        // remaining count, and HDMA5 bit 7 reads back set.
+        // Bit 7 clear while HBlank is armed cancels it: the written low bits
+        // are ignored, and HDMA5 reports the blocks that remained plus bit 7.
         if (v & 0x80 == 0 and self.hblank) {
-            self.steps = (v & 0x7f) + 1;
             self.hblank = false;
             self.on = false;
             self.left = 0;

@@ -201,7 +201,9 @@ pub fn write(self: *Self, offset: u16, v: u8) void {
             self.writeFifoByte(ch, @truncate(offset & 3), v);
         },
         else => {
-            if (!self.enabled) return;
+            // GBA PSG registers stay writable while SOUNDCNT_X bit 7 is clear;
+            // only output and voice advancement are gated by the master enable.
+            // Power-down clears the PSG state on the 1->0 edge (see 0x84).
             const addr = address(offset);
             if (addr == 0) return;
             self.psg.settleWave(&self.dac);
@@ -303,6 +305,39 @@ pub inline fn tick(self: *Self, cycles: u16) void {
 /// Copies queued stereo frames into `out` (oldest first); returns count.
 pub fn drain(self: *Self, out: [][2]i16) usize {
     return self.psg.drain(out);
+}
+
+test "GBA PSG writes and triggers persist while SOUNDCNT_X is clear" {
+    var a: Self = .{};
+    a.write(0x84, 0); // master enable off
+    a.write(0x80, 0x77);
+    a.write(0x81, 0x11);
+    a.write(0x62, 0x80); // NR11 duty
+    a.write(0x63, 0xf0); // NR12 envelope + DAC on
+    a.write(0x64, 0x00); // NR13 frequency low
+    a.write(0x65, 0x84); // NR14 trigger
+    try std.testing.expectEqual(@as(u8, 0x77), a.read(0x80));
+    try std.testing.expectEqual(@as(u8, 0x11), a.read(0x81));
+    try std.testing.expectEqual(@as(u8, 0x80), a.read(0x62));
+    try std.testing.expectEqual(@as(u8, 0xf0), a.read(0x63));
+    try std.testing.expect(a.psg.voices[0].active);
+    // Enabling preserves the programmed registers and channel state.
+    a.write(0x84, 0x80);
+    try std.testing.expectEqual(@as(u8, 0x77), a.read(0x80));
+    try std.testing.expectEqual(@as(u8, 0x11), a.read(0x81));
+    try std.testing.expectEqual(@as(u8, 0xf0), a.read(0x63));
+    try std.testing.expect(a.psg.voices[0].active);
+    // Writing the master enable clear (even if already off) resets PSG state.
+    a.write(0x84, 0);
+    a.write(0x80, 0x55);
+    a.write(0x84, 0);
+    try std.testing.expectEqual(@as(u8, 0), a.read(0x80));
+    try std.testing.expect(!a.psg.voices[0].active);
+    // SOUND3CNT_L/H and wave bank selection also survive a disabled write.
+    a.write(0x70, 0xc0);
+    a.write(0x73, 0x40);
+    try std.testing.expectEqual(@as(u8, 0xc0), a.read(0x70));
+    try std.testing.expectEqual(@as(u8, 0x40), a.read(0x73));
 }
 
 test "GBA masks PSG readback and swaps wave banks" {

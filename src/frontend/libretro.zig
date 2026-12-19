@@ -28,7 +28,9 @@ const MIYU_ERROR_SAVE_OVERRIDE: c_int = 16;
 const MAX_WIDTH: u32 = 256;
 const MAX_HEIGHT: u32 = 224;
 const MAX_PIXELS: usize = MAX_WIDTH * MAX_HEIGHT;
-const MAX_SAVE: usize = 0x20000 + 64;
+// Largest GBA save image: an MBC6 board can expose 1 MiB flash plus up to
+// 32 KiB of cartridge RAM (0x108000), and an RTC trailer adds a few bytes.
+const MAX_SAVE: usize = 0x108000 + 64;
 const FRAME_RATE: f64 = 59.72750056960583;
 const SAMPLE_RATE: f64 = 48000.0;
 

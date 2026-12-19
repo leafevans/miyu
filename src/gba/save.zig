@@ -2,8 +2,8 @@
 //! GBA save types: 32/64 KiB SRAM, 64/128 KiB flash (unlock/erase state machine),
 //! and bit-serial 512 B/8 KiB EEPROM. Type is detected from ROM marker strings;
 //! unmarked carts stay in `.auto` and promote lazily from bus behaviour: an
-//! SRAM-window access selects SRAM, a write to 0x0E005555 selects 64 KiB flash
-//! (upgraded to 128 KiB when bank 1 is selected), an EEPROM-window access selects
+//! SRAM-window access selects SRAM, an `0xAA` unlock write to 0x5555 selects
+//! 64 KiB flash (upgraded to 128 KiB when bank 1 is selected), an EEPROM-window access selects
 //! EEPROM. Program/erase and EEPROM write-settle windows are modelled: settling
 //! flash reads report DQ7 data# polling, EEPROM reads return zero while settling.
 const std = @import("std");
@@ -147,9 +147,10 @@ pub fn write(self: *Self, addr: u32, v: u8) void {
     const offset = addr & 0xffff;
     switch (self.kind) {
         .auto => {
-            // Flash only on a store to the unlock address (0x5555, including
-            // the 0x0F save-window mirror); any other first store picks 32 KiB SRAM.
-            if ((addr & 0xffff) == 0x5555) {
+            // Flash only when the first store is the 0xAA unlock byte at 0x5555
+            // (including the 0x0F save-window mirror); any other first store,
+            // including other bytes at 0x5555, selects 32 KiB SRAM.
+            if ((addr & 0xffff) == 0x5555 and v == 0xaa) {
                 self.kind = .flash64;
                 self.writeFlash(0x5555, v);
             } else {
@@ -618,11 +619,18 @@ test "flash program polling follows its own sector and chip erase marks all sect
     try expect(save.read(0x0000) == 0xff and save.read(0x1000) == 0xff);
 }
 
-test "unmarked flash detection accepts the 0x0F save-window mirror" {
+test "unmarked flash detection accepts the 0x0F mirror only on the 0xAA unlock byte" {
     var save = init("unmarked flash homebrew");
     try expect(save.kind == .auto);
     save.write(0x0f005555, 0xaa);
     try expect(save.kind == .flash64 and save.flash == .unlock);
+    // A first SRAM store that happens to land at 0x5555 with another value must
+    // select SRAM and keep its byte, not be consumed as a failed flash unlock.
+    var sram = init("unmarked sram homebrew");
+    sram.write(0x0e005555, 0x00);
+    try expect(sram.kind == .sram);
+    sram.write(0x0e000123, 0x5a);
+    try expect(sram.read(0x0e000123) == 0x5a);
 }
 
 test "EEPROM DMA command widths, block order and four dummy bits" {
