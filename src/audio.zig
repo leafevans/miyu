@@ -660,8 +660,10 @@ fn runNoise(self: *Self, now: u32) void {
             voice.high = self.lfsr & 1 != 0;
             voice.sample = if (voice.high) voice.volume else 0;
         }
-        self.noise_sum += signed_sum;
-        self.noise_count += steps;
+        if (!self.gba_style) {
+            self.noise_sum += signed_sum;
+            self.noise_count += steps;
+        }
         return;
     }
     const ratio: u32 = poly & 7;
@@ -682,8 +684,13 @@ fn runNoise(self: *Self, now: u32) void {
         // A zero feedback bit is the high/positive level; one is negative.
         signed_sum += if (bit == 0) volume else -volume;
     }
-    self.noise_sum += signed_sum;
-    self.noise_count += steps;
+    // The GBA mixer reads the instantaneous LFSR level (`level(3, gba)`), not
+    // the GB sample-window average. Accumulating here for gba_style would grow
+    // noise_sum without bound (and eventually overflow i32) with no reader.
+    if (!self.gba_style) {
+        self.noise_sum += signed_sum;
+        self.noise_count += steps;
+    }
     voice.high = bit == 0;
     voice.sample = if (voice.high) voice.volume else 0;
 }
@@ -1231,7 +1238,10 @@ fn highPass(self: *Self, side: usize, input: i32) i32 {
 pub fn applyBias(sample: i32, bias: u16) i16 {
     const b: i32 = @intCast(bias & 0x3ff);
     const dac: i32 = std.math.clamp(sample + b, 0, 0x3ff);
-    return @truncate((dac - b) * 48);
+    // The 10-bit DAC spans 0..1023; removing an arbitrary SOUNDBIAS can push
+    // (dac - b) * 48 beyond i16 (±49,104 at the extremes). Saturate instead of
+    // wrapping: a @truncate here flips a full-scale sample to the opposite sign.
+    return @intCast(std.math.clamp((dac - b) * 48, -32768, 32767));
 }
 
 inline fn mixValue(self: *Self, left: i32, right: i32, gba: ?*const Gba) [2]i16 {
@@ -1288,11 +1298,10 @@ inline fn mix(self: *Self, left: i32, right: i32, gba: ?*const Gba) void {
 }
 
 /// Queues one stereo frame, evicting the oldest when full.
-inline fn pushSample(self: *Self, l: i32, r: i32) void {
-    self.samples[(self.head + self.count) % capacity] = .{
-        @intCast(std.math.clamp(l, -32768, 32767)),
-        @intCast(std.math.clamp(r, -32768, 32767)),
-    };
+inline fn pushSample(self: *Self, l: i16, r: i16) void {
+    // Callers already pass clamped i16 samples (mixValue saturates; the GBA
+    // DAC registers are i16), so there is no second clamp to perform here.
+    self.samples[(self.head + self.count) % capacity] = .{ l, r };
     if (self.count == capacity) {
         self.head = (self.head + 1) % capacity;
     } else self.count += 1;
@@ -1742,6 +1751,22 @@ test "GB noise averages LFSR steps inside one sample window" {
     const first_input = 15 * 512 - 6144;
     const second_input = average * 512 - 6144;
     try expectEqual(@as(i16, @intCast(second_input - ((first_input * charge) >> 16))), apu.samples[1][0]);
+    try expectEqual(@as(u32, 0), apu.noise_count);
+    try expectEqual(@as(i32, 0), apu.noise_sum);
+}
+
+test "GBA noise does not accumulate the unused GB averaging state" {
+    var apu: Self = .{ .gba_style = true };
+    apu.write(0xff21, 0xf0); // volume 15, no envelope clock
+    apu.write(0xff22, 0x00); // fastest rate
+    apu.write(0xff23, 0x80); // trigger at time 0
+    apu.now = 160;
+    apu.run(0x8, null); // would add ~10 LFSR steps on the GB path
+    try expectEqual(@as(u32, 0), apu.noise_count);
+    try expectEqual(@as(i32, 0), apu.noise_sum);
+    // Repeating across a long span must keep both accumulators at zero.
+    apu.now = 1_000_000;
+    apu.run(0x8, null);
     try expectEqual(@as(u32, 0), apu.noise_count);
     try expectEqual(@as(i32, 0), apu.noise_sum);
 }

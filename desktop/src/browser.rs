@@ -27,17 +27,22 @@ pub struct BrowserState {
     pub dir: PathBuf,
     pub entries: Vec<BrowserEntry>,
     pub error: Option<String>,
+    /// Quick-access locations probed once when the sheet opens, not on every
+    /// render/paint (drive-letter probes can block on removable/network drives).
+    pub quick: Vec<(&'static str, PathBuf)>,
 }
 
 impl BrowserState {
     pub fn open(start: Option<PathBuf>, mode: BrowserMode) -> Self {
         let fallback = home_dir();
         let start = start.filter(|path| path.is_dir()).unwrap_or(fallback);
+        let quick = quick_locations();
         let mut state = Self {
             mode,
             dir: start,
             entries: Vec::new(),
             error: None,
+            quick,
         };
         state.reload();
         state

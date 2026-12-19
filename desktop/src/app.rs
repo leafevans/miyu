@@ -17,7 +17,9 @@ use crate::browser::{BrowserMode, BrowserState, default_open_dir};
 use crate::i18n::{self, Lang, Language};
 use crate::library::{GameInfo, inspect_rom, scan_library};
 use crate::runtime::{CoreInfo, Session, core_info, dll_path};
-use crate::settings::{APP_NAME, GameButton, RecentEntry, Settings, ThemeMode, pretty_key};
+use crate::settings::{
+    APP_NAME, GameButton, MAX_FAST_FORWARD_SPEED, RecentEntry, Settings, ThemeMode, pretty_key,
+};
 use crate::theme::Theme;
 
 /// Width of the dark bookshelf spine that replaces the old wide sidebar.
@@ -25,14 +27,7 @@ pub const SIDEBAR_WIDTH: f32 = 84.0;
 /// The titlebar now doubles as each page's top bar (breadcrumb/actions or the
 /// player's now-playing strip).
 pub const TITLEBAR_HEIGHT: f32 = 76.0;
-pub const PLAYER_PANEL_WIDTH: f32 = 312.0;
-pub const PLAYER_GAP: f32 = 20.0;
-pub const PLAYER_STAGE_PAD: f32 = 16.0;
-/// Two-row player header: title/actions on top, fast-forward toolbar below.
-pub const PLAYER_HEADER_HEIGHT: f32 = 96.0;
-pub const PLAYER_HEADER_GAP: f32 = 16.0;
 pub const MAIN_PAD_X: f32 = 40.0;
-pub const MAIN_PAD_TOP: f32 = 0.0;
 pub const MAIN_PAD_BOTTOM: f32 = 16.0;
 
 /// One Game Boy Advance frame: 16.78 MHz / 280,896 dots (59.7275 Hz).
@@ -51,8 +46,6 @@ const NORMAL_MAX_STEPS: u32 = 4;
 /// half-rate (unfocused) 60 Hz callback still needs 20 frames per tick, so the
 /// budget leaves headroom above that instead of silently slowing the game down.
 const FAST_FORWARD_MAX_STEPS: u32 = 24;
-/// Largest fast-forward multiplier accepted from the UI or a settings file.
-const MAX_FAST_FORWARD_SPEED: u32 = 10;
 
 /// Effective fast-forward is driven by two independent sources: the latched
 /// toolbar toggle (click once to turn on, click again to turn off) and the
@@ -126,16 +119,6 @@ pub fn max_frames_per_tick(fast_forward: bool) -> u32 {
     }
 }
 
-/// Snap accumulated wall time to whole emulated frames at the pacing interval.
-///
-/// A threshold accumulator (`accumulator >= interval`) lets a 0.45% mismatch
-/// between the 59.7275 Hz handheld clock and a 60 Hz panel build up until two
-/// frames run in one tick and one image is skipped; that is a visible hitch
-/// every ~3.7 s. Rounding to the nearest whole frame instead keeps one frame
-/// per vsync, absorbs sub-millisecond callback jitter without shifting the
-/// long-term cadence, and still catches up two frames after a missed vsync.
-/// The residual is clamped to half an interval so a long stall cannot bank a
-/// burst of catch-up frames.
 /// Audio source frames consumed per output frame.
 ///
 /// Once a stats window has measured the real emulated frame rate, follow it:
@@ -151,6 +134,16 @@ pub fn playback_ratio(measured_fps: f32, nominal_ratio: f32) -> f32 {
     }
 }
 
+/// Snap accumulated wall time to whole emulated frames at the pacing interval.
+///
+/// A threshold accumulator (`accumulator >= interval`) lets a 0.45% mismatch
+/// between the 59.7275 Hz handheld clock and a 60 Hz panel build up until two
+/// frames run in one tick and one image is skipped; that is a visible hitch
+/// every ~3.7 s. Rounding to the nearest whole frame instead keeps one frame
+/// per vsync, absorbs sub-millisecond callback jitter without shifting the
+/// long-term cadence, and still catches up two frames after a missed vsync.
+/// The residual is clamped to half an interval so a long stall cannot bank a
+/// burst of catch-up frames.
 pub fn steps_for_tick(accumulator: &mut f32, interval: f32, max_steps: u32) -> u32 {
     if !interval.is_finite() || interval <= 0.0 {
         return 0;
@@ -168,16 +161,6 @@ pub enum Page {
     Play,
     Library,
     Settings,
-}
-
-impl Page {
-    pub fn icon(self) -> &'static str {
-        match self {
-            Page::Play => crate::icons::GAMEPAD,
-            Page::Library => crate::icons::LIBRARY,
-            Page::Settings => crate::icons::SETTINGS,
-        }
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -299,6 +282,35 @@ pub fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
+/// Nearest-neighbour upscale of a tightly packed BGRA frame to `dw × dh`.
+///
+/// Each destination pixel copies one whole `BGRA` word; `frame_bgra` already sets
+/// alpha to `0xFF`, so there is no per-channel work. The horizontal source
+/// indices are computed once into `xmap` (reused across frames) instead of
+/// dividing for every destination pixel.
+fn scale_nearest_bgra(
+    src: &[u8],
+    sw: usize,
+    sh: usize,
+    dw: usize,
+    dh: usize,
+    xmap: &mut Vec<u32>,
+) -> Vec<u8> {
+    xmap.clear();
+    xmap.extend((0..dw).map(|x| (x * sw / dw) as u32));
+    let mut out = vec![0u8; dw * dh * 4];
+    let (src_pixels, _) = src[..sw * sh * 4].as_chunks::<4>();
+    let (out_pixels, _) = out.as_chunks_mut::<4>();
+    for (y, dst_row) in out_pixels.chunks_mut(dw).enumerate() {
+        let sy = (y * sh / dh).min(sh - 1);
+        let src_row = &src_pixels[sy * sw..(sy + 1) * sw];
+        for (pixel, &sx) in dst_row.iter_mut().zip(xmap.iter()) {
+            *pixel = src_row[sx as usize];
+        }
+    }
+    out
+}
+
 pub struct AppView {
     pub(crate) focus_handle: FocusHandle,
     pub(crate) settings: Settings,
@@ -341,7 +353,6 @@ pub struct AppView {
     measured_fps: f32,
     last_tick: Instant,
     scratch_bgra: Vec<u8>,
-    scratch_scaled: Vec<u8>,
     scratch_xmap: Vec<u32>,
     pcm_scratch: Vec<i16>,
 }
@@ -449,7 +460,6 @@ impl AppView {
             measured_fps: 0.0,
             last_tick: Instant::now(),
             scratch_bgra: Vec::new(),
-            scratch_scaled: Vec::new(),
             scratch_xmap: Vec::new(),
             pcm_scratch: Vec::with_capacity(8192),
         };
@@ -465,6 +475,29 @@ impl AppView {
     /// game clock from display vsync avoids racing an independent 8 ms timer,
     /// which can make camera motion look uneven.
     pub fn start_frame_loop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // GPUI does not synthesise key-ups when another window takes focus.
+        // Release anything held at that moment: otherwise a D-pad key keeps
+        // walking after Alt-Tab, and a held Tab leaves fast-forward latched on
+        // until its next (possibly never-delivered) key-up. A latched toolbar
+        // toggle intentionally survives focus changes.
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                return;
+            }
+            let had_keys = this.keys_mask != 0;
+            this.keys_mask = 0;
+            if let Some(session) = this.session.as_mut() {
+                session.set_keys(0);
+            }
+            let tab_released = this.fast_forward.set_tab_held(false);
+            if tab_released {
+                this.reset_emulation_clock();
+            }
+            if had_keys || tab_released {
+                cx.notify();
+            }
+        })
+        .detach();
         cx.on_next_frame(window, |this, window, cx| this.frame_tick(window, cx));
     }
 
@@ -624,6 +657,10 @@ impl AppView {
             self.rebind = None;
             self.language_menu_open = false;
             self.player_panel_open = false;
+            // Leaving Play stops emulation; returning resumes from a fresh clock.
+            // Without this the first stats window after returning would reuse the
+            // old fast-forward rate as its audio playback ratio.
+            self.reset_emulation_clock();
         }
         window.focus(&self.focus_handle, cx);
         cx.notify();
@@ -667,8 +704,12 @@ impl AppView {
         self.last_tick = Instant::now();
         self.accumulator = 0.0;
         // Use the nominal speed × panel-lock ratio until a fresh stats window
-        // measures the new emulation rate.
+        // measures the new emulation rate. The partial window must be discarded
+        // too: otherwise the first post-change FPS mixes old-speed/paused time
+        // into its average and feeds a bogus playback ratio to the audio thread.
         self.measured_fps = 0.0;
+        self.stats.window_start = self.last_tick;
+        self.stats.window_frames = 0;
     }
 
     pub fn open_rom(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -690,6 +731,9 @@ impl AppView {
         let rate = self.audio.sample_rate();
         match Session::open(&path, rate) {
             Ok(session) => {
+                // A corrupt/mismatched sidecar is non-fatal, but it must be visible:
+                // otherwise the player silently overwrites it with a fresh save.
+                let save_warning = session.last_error().map(str::to_owned);
                 let saved = [
                     session.saved_at(1),
                     session.saved_at(2),
@@ -707,6 +751,7 @@ impl AppView {
                 self.fast_forward.clear();
                 self.keys_mask = 0;
                 self.stats = RuntimeStats::default();
+                self.stats.last_error = save_warning.clone();
                 self.reset_emulation_clock();
                 self.overlay = None;
                 self.page = Page::Play;
@@ -715,11 +760,15 @@ impl AppView {
                 self.error = None;
                 self.audio.clear();
                 window.focus(&self.focus_handle, cx);
-                self.push_toast(
-                    i18n::tf(self.lang, "Loaded {0}", &[&info.title]),
-                    ToastKind::Success,
-                    cx,
-                );
+                if let Some(warning) = save_warning {
+                    self.push_toast(warning, ToastKind::Error, cx);
+                } else {
+                    self.push_toast(
+                        i18n::tf(self.lang, "Loaded {0}", &[&info.title]),
+                        ToastKind::Success,
+                        cx,
+                    );
+                }
             }
             Err(err) => {
                 self.error = Some(err.clone());
@@ -782,6 +831,7 @@ impl AppView {
                 // not carry over into the fresh session.
                 self.fast_forward.clear();
                 self.stats = RuntimeStats::default();
+                self.error = None;
                 self.reset_emulation_clock();
                 self.push_toast(self.lang.t("Console reset"), ToastKind::Info, cx);
             }
@@ -830,6 +880,8 @@ impl AppView {
                     self.update_frame_image(width, height, window)
                 }
                 self.fast_forward.clear();
+                self.error = None;
+                self.stats.last_error = None;
                 self.reset_emulation_clock();
                 self.push_toast(
                     i18n::tf(self.lang, "Loaded state · slot {0}", &[&slot.to_string()]),
@@ -1000,8 +1052,7 @@ impl AppView {
         let _ = self.settings.save();
         self.overlay = None;
         self.library = scan_library(&self.settings.library_dirs);
-        self.last_tick = Instant::now();
-        self.accumulator = 0.0;
+        self.reset_emulation_clock();
         window.focus(&self.focus_handle, cx);
         self.push_toast(
             i18n::library_folder_added(self.lang, self.library.len()),
@@ -1059,6 +1110,10 @@ impl AppView {
             if key == "escape" {
                 self.rebind = None;
                 cx.notify();
+                return;
+            }
+            if !first {
+                // Auto-repeat while waiting must not bind the held key.
                 return;
             }
             if matches!(
@@ -1120,7 +1175,20 @@ impl AppView {
             }
         }
 
-        if first && key == "f11" && !ctrl && !alt {
+        // A key explicitly bound to a game button wins over the default action
+        // shortcuts while a ROM is running (for example, binding a button to
+        // F5 or Tab must reach the core rather than being swallowed by the
+        // fixed shortcut that normally owns that key). Ctrl shortcuts, Escape
+        // and overlay navigation remain reserved.
+        let bound_game_key = self.page == Page::Play
+            && self.session.is_some()
+            && self.overlay.is_none()
+            && !ctrl
+            && !alt
+            && !platform
+            && self.settings.keymap.mask_for(&key).is_some();
+
+        if first && key == "f11" && !ctrl && !alt && !bound_game_key {
             window.toggle_fullscreen();
             return;
         }
@@ -1144,28 +1212,30 @@ impl AppView {
             return;
         }
 
-        if key == "tab" && !ctrl && !alt && !platform {
+        if key == "tab" && !ctrl && !alt && !platform && !bound_game_key {
             // Hold-Tab is an additional shortcut on top of the latched toolbar
             // toggle. It only records the hold, so releasing Tab can never
             // cancel a latched toggle. Auto-repeat keydowns change nothing and
             // therefore do not reset the frame clock again.
-            if self.page == Page::Play && self.session.is_some() && self.playing {
-                if self.fast_forward.set_tab_held(true) {
-                    self.reset_emulation_clock();
-                    cx.notify();
-                }
+            if self.page == Page::Play
+                && self.session.is_some()
+                && self.playing
+                && self.fast_forward.set_tab_held(true)
+            {
+                self.reset_emulation_clock();
+                cx.notify();
             }
             return;
         }
 
-        if key == "space" && !ctrl && !alt && first {
+        if key == "space" && !ctrl && !alt && first && !bound_game_key {
             if self.page == Page::Play && self.session.is_some() {
                 self.toggle_pause(cx);
             }
             return;
         }
 
-        if first && !ctrl && !alt && !platform {
+        if first && !ctrl && !alt && !platform && !bound_game_key {
             if key == "f5" {
                 self.quick_save(cx);
                 return;
@@ -1197,7 +1267,7 @@ impl AppView {
 
     pub fn on_key_up(&mut self, event: &KeyUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.to_lowercase();
-        if key == "tab" {
+        if key == "tab" && self.settings.keymap.mask_for(&key).is_none() {
             // Only the hold state ends here. When the toolbar toggle is latched
             // the effective state stays active, so Tab keyup never cancels it.
             if self.fast_forward.set_tab_held(false) {
@@ -1206,9 +1276,9 @@ impl AppView {
             }
             return;
         }
-        if self.rebind.is_some() {
-            return;
-        }
+        // Key-ups always release the game mask, even while rebind mode is
+        // waiting or a modal is open: a key held when another control took
+        // focus must not stay pressed after it is released.
         if let Some(mask) = self.settings.keymap.mask_for(&key)
             && self.keys_mask & mask != 0
         {
@@ -1216,8 +1286,8 @@ impl AppView {
             if let Some(session) = self.session.as_mut() {
                 session.set_keys(self.keys_mask);
             }
+            cx.notify();
         }
-        let _ = cx;
     }
 
     fn on_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1270,6 +1340,12 @@ impl AppView {
         if !should_run {
             self.last_tick = now;
             self.accumulator = 0.0;
+            // Paused/covered ticks are not part of any rate measurement: keep
+            // the window empty so resuming starts from the nominal ratio and a
+            // clean 0.5 s measurement of the new rate.
+            self.measured_fps = 0.0;
+            self.stats.window_start = now;
+            self.stats.window_frames = 0;
             if dirty {
                 cx.notify();
             }
@@ -1285,12 +1361,17 @@ impl AppView {
         let mut error: Option<String> = None;
         let mut pcm = std::mem::take(&mut self.pcm_scratch);
         pcm.clear();
+        // Wall clock for the whole CPU-side tick (core, PCM drain, BGRA
+        // conversion, upscale + image handoff and audio enqueue). `frame_ms`
+        // reports this per emulated frame, not just `run_frame`: the upscale and
+        // texture handoff used to be invisible to the drawer stat even though
+        // they dominate the per-tick budget.
+        let work_started = Instant::now();
 
         while steps < steps_requested {
             let Some(session) = self.session.as_mut() else {
                 break;
             };
-            let started = Instant::now();
             match session.run_frame() {
                 Ok(()) => {}
                 Err(err) => {
@@ -1300,16 +1381,13 @@ impl AppView {
             }
             steps += 1;
             session.drain_audio(&mut pcm);
-            let ms = started.elapsed().as_secs_f32() * 1000.0;
-            self.stats.frame_ms = if self.stats.frame_ms <= 0.0 {
-                ms
-            } else {
-                self.stats.frame_ms * 0.9 + ms * 0.1
-            };
         }
 
         if steps > 0 {
-            if self.settings.audio_enabled {
+            // Only enqueue when a real device thread can consume it. A silent
+            // fallback sink or a device that failed mid-session would otherwise
+            // keep filling to the cap and dropping the oldest audio forever.
+            if self.settings.audio_enabled && self.audio.available() {
                 self.audio.push_interleaved(&pcm);
             }
             pcm.clear();
@@ -1324,6 +1402,12 @@ impl AppView {
                     }
                 }
             }
+            let work_ms = work_started.elapsed().as_secs_f32() * 1000.0 / steps.max(1) as f32;
+            self.stats.frame_ms = if self.stats.frame_ms <= 0.0 {
+                work_ms
+            } else {
+                self.stats.frame_ms * 0.9 + work_ms * 0.1
+            };
             self.stats.window_frames += steps;
             let elapsed = now.duration_since(self.stats.window_start).as_secs_f32();
             if elapsed >= 0.5 {
@@ -1335,9 +1419,6 @@ impl AppView {
             dirty = true;
         }
         self.pcm_scratch = pcm;
-        if self.accumulator > 0.25 {
-            self.accumulator = 0.0;
-        }
         if let Some(err) = error {
             self.playing = false;
             self.fast_forward.clear();
@@ -1379,33 +1460,15 @@ impl AppView {
         };
         let target_w = target_w.max(1);
         let target_h = target_h.max(1);
-        let scaled_len = target_w as usize * target_h as usize * 4;
-        let mut out = std::mem::take(&mut self.scratch_scaled);
-        out.resize(scaled_len, 0);
-        let src = &self.scratch_bgra;
         let sw = width as usize;
         let sh = height as usize;
         let dw = target_w as usize;
         let dh = target_h as usize;
-        // Precompute the horizontal nearest-neighbour lookup once per frame: the
-        // inner loop then only performs integer adds and byte copies, not two
-        // divisions per destination pixel.
+        // The scaled RGBA buffer is handed to the `RenderImage` and uploaded as a
+        // new GPU atlas tile, so there is nothing reusable to keep between frames.
+        // Only the small x lookup table is recycled.
         let mut xmap = std::mem::take(&mut self.scratch_xmap);
-        xmap.clear();
-        xmap.extend((0..dw).map(|x| (x * sw / dw) as u32));
-        for y in 0..dh {
-            let sy = y * sh / dh;
-            let src_row = sy * sw * 4;
-            let dst_row = y * dw * 4;
-            for (x, &sx) in xmap.iter().enumerate() {
-                let s = src_row + sx as usize * 4;
-                let d = dst_row + x * 4;
-                out[d] = src[s];
-                out[d + 1] = src[s + 1];
-                out[d + 2] = src[s + 2];
-                out[d + 3] = 0xFF;
-            }
-        }
+        let out = scale_nearest_bgra(&self.scratch_bgra, sw, sh, dw, dh, &mut xmap);
         self.scratch_xmap = xmap;
         let buffer = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(target_w, target_h, out);
         if let Some(buffer) = buffer {
@@ -1444,6 +1507,12 @@ impl Render for AppView {
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseDownEvent, window, cx| {
                     window.focus(&this.focus_handle, cx);
+                    // Clicking anywhere outside a binding row disarms the waiting
+                    // "press a key" state; clicking a row again re-arms it on its
+                    // click handler after this mouse-down bubbles through the root.
+                    if this.rebind.take().is_some() {
+                        cx.notify();
+                    }
                     this.close_language_menu(cx);
                 }),
             );
@@ -1588,12 +1657,11 @@ mod tests {
         assert_eq!(effective_speed(true, 10), 10);
         assert_eq!(effective_speed(true, 1), 2);
         assert_eq!(effective_speed(true, 99), MAX_FAST_FORWARD_SPEED);
-        assert_eq!(max_frames_per_tick(false), NORMAL_MAX_STEPS);
-        assert_eq!(max_frames_per_tick(true), FAST_FORWARD_MAX_STEPS);
-        assert!(max_frames_per_tick(true) > max_frames_per_tick(false));
+        // Half-rate (unfocused/background) callbacks at 10x need 20 frames/tick;
+        // the budget leaves headroom above that, so pin both numbers here.
+        assert_eq!(max_frames_per_tick(false), 4);
+        assert_eq!(max_frames_per_tick(true), 24);
         assert_eq!(FAST_FORWARD_SPEEDS, [2, 3, 4, 5, 6, 7, 8, 9, 10]);
-        // Half-rate (unfocused/background) callbacks at 10x still fit the budget.
-        assert!(FAST_FORWARD_MAX_STEPS >= 20);
     }
 
     #[test]
@@ -1662,6 +1730,32 @@ mod tests {
         assert_eq!(doubled, 0);
         assert!(single >= 590, "single {single}");
         assert!(held >= 1, "held {held}");
+    }
+
+    #[test]
+    fn nearest_upscale_copies_whole_bgra_pixels() {
+        // 2×2 source, 4×4 destination: each source pixel becomes a 2×2 block.
+        let src: Vec<u8> = vec![
+            1, 2, 3, 0x81, 4, 5, 6, 0x82, // top row: A B
+            7, 8, 9, 0x83, 10, 11, 12, 0x84, // bottom row: C D
+        ];
+        let mut xmap = Vec::new();
+        let out = scale_nearest_bgra(&src, 2, 2, 4, 4, &mut xmap);
+        assert_eq!(xmap, [0, 0, 1, 1]);
+        assert_eq!(out.len(), 4 * 4 * 4);
+        let pixel = |x: usize, y: usize| &out[(y * 4 + x) * 4..(y * 4 + x) * 4 + 4];
+        assert_eq!(pixel(0, 0), [1, 2, 3, 0x81]);
+        assert_eq!(pixel(1, 1), [1, 2, 3, 0x81]);
+        assert_eq!(pixel(2, 0), [4, 5, 6, 0x82]);
+        assert_eq!(pixel(3, 1), [4, 5, 6, 0x82]);
+        assert_eq!(pixel(0, 2), [7, 8, 9, 0x83]);
+        assert_eq!(pixel(1, 3), [7, 8, 9, 0x83]);
+        assert_eq!(pixel(2, 2), [10, 11, 12, 0x84]);
+        assert_eq!(pixel(3, 3), [10, 11, 12, 0x84]);
+        // Reusing the lookup table replaces its previous contents.
+        let small = scale_nearest_bgra(&src, 2, 2, 1, 1, &mut xmap);
+        assert_eq!(xmap, [0]);
+        assert_eq!(small, [1, 2, 3, 0x81]);
     }
 
     #[test]

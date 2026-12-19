@@ -7,7 +7,6 @@
 
 /// Simplified Chinese translations.
 pub const ZH_HANS: &[(&str, &str)] = &[
-    ("DESKTOP", "桌面版"),
     ("Open ROM", "打开 ROM"),
     ("Open a ROM", "打开 ROM"),
     ("Add a folder", "添加文件夹"),
@@ -15,11 +14,7 @@ pub const ZH_HANS: &[(&str, &str)] = &[
     ("Play", "开始游戏"),
     ("Library", "游戏库"),
     ("Settings", "设置"),
-    ("WORKSPACE", "工作区"),
-    ("RECENT", "最近游玩"),
     ("Core ready", "核心就绪"),
-    ("Core unavailable", "核心不可用"),
-    ("No recent games yet", "暂无最近游玩"),
     ("Just now", "刚刚"),
     ("{0}m ago", "{0} 分钟前"),
     ("{0}h ago", "{0} 小时前"),
@@ -36,20 +31,9 @@ pub const ZH_HANS: &[(&str, &str)] = &[
         "HarmonyOS Sans Fonts are used in this application (© Huawei Device Co., Ltd., HarmonyOS Sans Fonts License Agreement). Maple Mono © 2022 The Maple Mono Project Authors (SIL OFL 1.1).",
         "本应用使用了 HarmonyOS Sans Fonts（© Huawei Device Co., Ltd.，HarmonyOS Sans Fonts License Agreement）。Maple Mono © 2022 The Maple Mono Project Authors（SIL OFL 1.1）。",
     ),
-    ("READY WHEN YOU ARE", "随时开始"),
-    ("What are we playing?", "今天想玩点什么？"),
-    (
-        "Pick up a Game Boy, Game Boy Color or Game Boy Advance ROM. Saves and save states stay on this computer.",
-        "选择一款 Game Boy、Game Boy Color 或 Game Boy Advance ROM。存档和即时存档都保存在这台电脑上。",
-    ),
     ("NEW SESSION", "新游戏"),
     ("Choose a ROM and press start", "选择 ROM，开始游戏"),
-    (
-        "Open a .gba, .gb or .gbc file from your computer. Your first session is one click away.",
-        "从电脑中选择一个 .gba、.gb 或 .gbc 文件，一键开启你的第一场游戏。",
-    ),
     ("Continue playing", "继续游玩"),
-    ("Library · {0}", "游戏库 · {0}"),
     (
         "Your recent games will appear here",
         "最近玩过的游戏会显示在这里",
@@ -59,14 +43,6 @@ pub const ZH_HANS: &[(&str, &str)] = &[
         "打开一个 ROM 开始第一次游玩，Miyu 会记住你最近玩过的游戏。",
     ),
     ("Pixel-perfect scaling", "像素完美缩放"),
-    ("Crisp nearest-neighbour pixels", "清晰的最近邻像素"),
-    ("Three save slots", "三个存档槽位"),
-    ("F5 saves · F9 loads instantly", "F5 存档 · F9 即时读档"),
-    ("Full keyboard control", "完整键盘操控"),
-    (
-        "Remap every game button in Settings",
-        "可在设置中重映射所有游戏按键",
-    ),
     (
         "Add a folder of ROMs to build your collection.",
         "添加 ROM 文件夹，建立你的游戏收藏。",
@@ -86,8 +62,6 @@ pub const ZH_HANS: &[(&str, &str)] = &[
     ("Resume", "继续"),
     ("Reset", "重置"),
     ("Fast-forward", "快进"),
-    ("Speed", "速度"),
-    ("Click to toggle · Hold Tab", "点击切换 · 按住 Tab"),
     ("FF {0}", "快进 {0}"),
     ("Preparing frame…", "正在准备画面…"),
     ("Paused · Space to resume", "已暂停 · 按空格继续"),
@@ -267,7 +241,6 @@ pub const ZH_HANS: &[(&str, &str)] = &[
 
 /// Traditional Chinese translations.
 pub const ZH_HANT: &[(&str, &str)] = &[
-    ("DESKTOP", "桌面版"),
     ("Open ROM", "開啟 ROM"),
     ("Open a ROM", "開啟 ROM"),
     ("Add a folder", "新增資料夾"),
@@ -275,11 +248,7 @@ pub const ZH_HANT: &[(&str, &str)] = &[
     ("Play", "開始遊玩"),
     ("Library", "遊戲庫"),
     ("Settings", "設定"),
-    ("WORKSPACE", "工作區"),
-    ("RECENT", "最近遊玩"),
     ("Core ready", "核心就緒"),
-    ("Core unavailable", "核心無法使用"),
-    ("No recent games yet", "尚無最近遊玩的遊戲"),
     ("Just now", "剛剛"),
     ("{0}m ago", "{0} 分鐘前"),
     ("{0}h ago", "{0} 小時前"),
@@ -296,20 +265,9 @@ pub const ZH_HANT: &[(&str, &str)] = &[
         "HarmonyOS Sans Fonts are used in this application (© Huawei Device Co., Ltd., HarmonyOS Sans Fonts License Agreement). Maple Mono © 2022 The Maple Mono Project Authors (SIL OFL 1.1).",
         "本應用程式使用了 HarmonyOS Sans Fonts（© Huawei Device Co., Ltd.，HarmonyOS Sans Fonts License Agreement）。Maple Mono © 2022 The Maple Mono Project Authors（SIL OFL 1.1）。",
     ),
-    ("READY WHEN YOU ARE", "隨時開始"),
-    ("What are we playing?", "今天想玩點什麼？"),
-    (
-        "Pick up a Game Boy, Game Boy Color or Game Boy Advance ROM. Saves and save states stay on this computer.",
-        "選擇一款 Game Boy、Game Boy Color 或 Game Boy Advance ROM。存檔與即時存檔都會保存在這台電腦上。",
-    ),
     ("NEW SESSION", "新遊戲"),
     ("Choose a ROM and press start", "選擇 ROM，開始遊戲"),
-    (
-        "Open a .gba, .gb or .gbc file from your computer. Your first session is one click away.",
-        "從電腦中選擇一個 .gba、.gb 或 .gbc 檔案，一鍵開啟你的第一場遊戲。",
-    ),
     ("Continue playing", "繼續遊玩"),
-    ("Library · {0}", "遊戲庫 · {0}"),
     (
         "Your recent games will appear here",
         "最近玩過的遊戲會顯示在這裡",
@@ -319,14 +277,6 @@ pub const ZH_HANT: &[(&str, &str)] = &[
         "開啟一個 ROM 開始第一次遊玩，Miyu 會記住你最近玩過的遊戲。",
     ),
     ("Pixel-perfect scaling", "像素完美縮放"),
-    ("Crisp nearest-neighbour pixels", "清晰的最近鄰像素"),
-    ("Three save slots", "三個存檔槽位"),
-    ("F5 saves · F9 loads instantly", "F5 存檔 · F9 即時讀檔"),
-    ("Full keyboard control", "完整鍵盤操控"),
-    (
-        "Remap every game button in Settings",
-        "可在設定中重新對應所有遊戲按鍵",
-    ),
     (
         "Add a folder of ROMs to build your collection.",
         "新增 ROM 資料夾，建立你的遊戲收藏。",
@@ -346,8 +296,6 @@ pub const ZH_HANT: &[(&str, &str)] = &[
     ("Resume", "繼續"),
     ("Reset", "重設"),
     ("Fast-forward", "快轉"),
-    ("Speed", "速度"),
-    ("Click to toggle · Hold Tab", "點擊切換 · 按住 Tab"),
     ("FF {0}", "快轉 {0}"),
     ("Preparing frame…", "正在準備畫面…"),
     ("Paused · Space to resume", "已暫停 · 按空白鍵繼續"),
@@ -527,7 +475,6 @@ pub const ZH_HANT: &[(&str, &str)] = &[
 
 /// Japanese translations.
 pub const JA: &[(&str, &str)] = &[
-    ("DESKTOP", "デスクトップ版"),
     ("Open ROM", "ROM を開く"),
     ("Open a ROM", "ROM を開く"),
     ("Add a folder", "フォルダーを追加"),
@@ -535,11 +482,7 @@ pub const JA: &[(&str, &str)] = &[
     ("Play", "プレイ"),
     ("Library", "ライブラリ"),
     ("Settings", "設定"),
-    ("WORKSPACE", "ワークスペース"),
-    ("RECENT", "最近プレイ"),
     ("Core ready", "コア準備完了"),
-    ("Core unavailable", "コアを利用できません"),
-    ("No recent games yet", "最近プレイしたゲームはありません"),
     ("Just now", "たった今"),
     ("{0}m ago", "{0} 分前"),
     ("{0}h ago", "{0} 時間前"),
@@ -556,20 +499,9 @@ pub const JA: &[(&str, &str)] = &[
         "HarmonyOS Sans Fonts are used in this application (© Huawei Device Co., Ltd., HarmonyOS Sans Fonts License Agreement). Maple Mono © 2022 The Maple Mono Project Authors (SIL OFL 1.1).",
         "本アプリでは HarmonyOS Sans Fonts を使用しています（© Huawei Device Co., Ltd.、HarmonyOS Sans Fonts License Agreement）。Maple Mono © 2022 The Maple Mono Project Authors（SIL OFL 1.1）。",
     ),
-    ("READY WHEN YOU ARE", "準備はできています"),
-    ("What are we playing?", "今日は何をプレイしますか？"),
-    (
-        "Pick up a Game Boy, Game Boy Color or Game Boy Advance ROM. Saves and save states stay on this computer.",
-        "Game Boy、Game Boy Color、Game Boy Advance の ROM を選んでください。セーブデータとセーブステートはこの PC に保存されます。",
-    ),
     ("NEW SESSION", "新しいセッション"),
     ("Choose a ROM and press start", "ROM を選んでスタート"),
-    (
-        "Open a .gba, .gb or .gbc file from your computer. Your first session is one click away.",
-        "パソコンから .gba、.gb、.gbc ファイルを選び、ワンクリックで最初のプレイを始めましょう。",
-    ),
     ("Continue playing", "続きからプレイ"),
-    ("Library · {0}", "ライブラリ · {0}"),
     (
         "Your recent games will appear here",
         "最近プレイしたゲームがここに表示されます",
@@ -579,20 +511,6 @@ pub const JA: &[(&str, &str)] = &[
         "ROM を開いて最初のプレイを始めましょう。Miyu は最近プレイしたゲームを記憶します。",
     ),
     ("Pixel-perfect scaling", "ピクセルパーフェクト表示"),
-    (
-        "Crisp nearest-neighbour pixels",
-        "くっきりした最近傍ピクセル",
-    ),
-    ("Three save slots", "3 つのセーブスロット"),
-    (
-        "F5 saves · F9 loads instantly",
-        "F5 でセーブ · F9 ですぐにロード",
-    ),
-    ("Full keyboard control", "キーボードで完全操作"),
-    (
-        "Remap every game button in Settings",
-        "設定で全ゲームボタンの割り当てを変更可能",
-    ),
     (
         "Add a folder of ROMs to build your collection.",
         "ROM フォルダーを追加してコレクションを作りましょう。",
@@ -612,8 +530,6 @@ pub const JA: &[(&str, &str)] = &[
     ("Resume", "再開"),
     ("Reset", "リセット"),
     ("Fast-forward", "早送り"),
-    ("Speed", "速度"),
-    ("Click to toggle · Hold Tab", "クリックで切替 · Tab 長押し"),
     ("FF {0}", "早送り {0}"),
     ("Preparing frame…", "フレームを準備中…"),
     (
@@ -811,7 +727,6 @@ pub const JA: &[(&str, &str)] = &[
 
 /// Spanish translations.
 pub const ES: &[(&str, &str)] = &[
-    ("DESKTOP", "ESCRITORIO"),
     ("Open ROM", "Abrir ROM"),
     ("Open a ROM", "Abrir una ROM"),
     ("Add a folder", "Añadir carpeta"),
@@ -819,11 +734,7 @@ pub const ES: &[(&str, &str)] = &[
     ("Play", "Jugar"),
     ("Library", "Biblioteca"),
     ("Settings", "Ajustes"),
-    ("WORKSPACE", "ESPACIO DE TRABAJO"),
-    ("RECENT", "RECIENTES"),
     ("Core ready", "Núcleo listo"),
-    ("Core unavailable", "Núcleo no disponible"),
-    ("No recent games yet", "Aún no hay juegos recientes"),
     ("Just now", "Ahora mismo"),
     ("{0}m ago", "hace {0} min"),
     ("{0}h ago", "hace {0} h"),
@@ -840,20 +751,9 @@ pub const ES: &[(&str, &str)] = &[
         "HarmonyOS Sans Fonts are used in this application (© Huawei Device Co., Ltd., HarmonyOS Sans Fonts License Agreement). Maple Mono © 2022 The Maple Mono Project Authors (SIL OFL 1.1).",
         "Esta aplicación usa HarmonyOS Sans Fonts (© Huawei Device Co., Ltd., HarmonyOS Sans Fonts License Agreement). Maple Mono © 2022 The Maple Mono Project Authors (SIL OFL 1.1).",
     ),
-    ("READY WHEN YOU ARE", "LISTO CUANDO QUIERAS"),
-    ("What are we playing?", "¿Qué jugamos hoy?"),
-    (
-        "Pick up a Game Boy, Game Boy Color or Game Boy Advance ROM. Saves and save states stay on this computer.",
-        "Elige una ROM de Game Boy, Game Boy Color o Game Boy Advance. Las partidas guardadas y los estados se quedan en este equipo.",
-    ),
     ("NEW SESSION", "NUEVA PARTIDA"),
     ("Choose a ROM and press start", "Elige una ROM y empieza"),
-    (
-        "Open a .gba, .gb or .gbc file from your computer. Your first session is one click away.",
-        "Abre un archivo .gba, .gb o .gbc de tu equipo. Tu primera partida está a un clic.",
-    ),
     ("Continue playing", "Seguir jugando"),
-    ("Library · {0}", "Biblioteca · {0}"),
     (
         "Your recent games will appear here",
         "Tus juegos recientes aparecerán aquí",
@@ -863,20 +763,6 @@ pub const ES: &[(&str, &str)] = &[
         "Abre una ROM para empezar tu primera partida. Miyu recuerda los últimos juegos que has jugado.",
     ),
     ("Pixel-perfect scaling", "Escalado pixel-perfect"),
-    (
-        "Crisp nearest-neighbour pixels",
-        "Píxeles nítidos con vecino más cercano",
-    ),
-    ("Three save slots", "Tres ranuras de guardado"),
-    (
-        "F5 saves · F9 loads instantly",
-        "F5 guarda · F9 carga al instante",
-    ),
-    ("Full keyboard control", "Control total por teclado"),
-    (
-        "Remap every game button in Settings",
-        "Reasigna todos los botones en Ajustes",
-    ),
     (
         "Add a folder of ROMs to build your collection.",
         "Añade una carpeta de ROMs para crear tu colección.",
@@ -896,11 +782,6 @@ pub const ES: &[(&str, &str)] = &[
     ("Resume", "Reanudar"),
     ("Reset", "Reiniciar"),
     ("Fast-forward", "Avance rápido"),
-    ("Speed", "Velocidad"),
-    (
-        "Click to toggle · Hold Tab",
-        "Haz clic para alternar · Mantén Tab",
-    ),
     ("FF {0}", "Avance {0}"),
     ("Preparing frame…", "Preparando fotograma…"),
     (
@@ -1092,7 +973,6 @@ pub const ES: &[(&str, &str)] = &[
 
 /// French translations.
 pub const FR: &[(&str, &str)] = &[
-    ("DESKTOP", "BUREAU"),
     ("Open ROM", "Ouvrir une ROM"),
     ("Open a ROM", "Ouvrir une ROM"),
     ("Add a folder", "Ajouter un dossier"),
@@ -1100,11 +980,7 @@ pub const FR: &[(&str, &str)] = &[
     ("Play", "Jouer"),
     ("Library", "Bibliothèque"),
     ("Settings", "Paramètres"),
-    ("WORKSPACE", "ESPACE DE TRAVAIL"),
-    ("RECENT", "RÉCENTS"),
     ("Core ready", "Cœur prêt"),
-    ("Core unavailable", "Cœur indisponible"),
-    ("No recent games yet", "Aucun jeu récent pour l'instant"),
     ("Just now", "À l'instant"),
     ("{0}m ago", "il y a {0} min"),
     ("{0}h ago", "il y a {0} h"),
@@ -1121,23 +997,12 @@ pub const FR: &[(&str, &str)] = &[
         "HarmonyOS Sans Fonts are used in this application (© Huawei Device Co., Ltd., HarmonyOS Sans Fonts License Agreement). Maple Mono © 2022 The Maple Mono Project Authors (SIL OFL 1.1).",
         "Cette application utilise HarmonyOS Sans Fonts (© Huawei Device Co., Ltd., HarmonyOS Sans Fonts License Agreement). Maple Mono © 2022 The Maple Mono Project Authors (SIL OFL 1.1).",
     ),
-    ("READY WHEN YOU ARE", "PRÊT QUAND VOUS L'ÊTES"),
-    ("What are we playing?", "À quoi joue-t-on ?"),
-    (
-        "Pick up a Game Boy, Game Boy Color or Game Boy Advance ROM. Saves and save states stay on this computer.",
-        "Choisissez une ROM Game Boy, Game Boy Color ou Game Boy Advance. Les sauvegardes et les états restent sur cet ordinateur.",
-    ),
     ("NEW SESSION", "NOUVELLE PARTIE"),
     (
         "Choose a ROM and press start",
         "Choisissez une ROM et lancez-vous",
     ),
-    (
-        "Open a .gba, .gb or .gbc file from your computer. Your first session is one click away.",
-        "Ouvrez un fichier .gba, .gb ou .gbc depuis votre ordinateur. Votre première partie est à un clic.",
-    ),
     ("Continue playing", "Continuer à jouer"),
-    ("Library · {0}", "Bibliothèque · {0}"),
     (
         "Your recent games will appear here",
         "Vos jeux récents apparaîtront ici",
@@ -1147,20 +1012,6 @@ pub const FR: &[(&str, &str)] = &[
         "Ouvrez une ROM pour commencer votre première partie. Miyu se souvient des derniers jeux auxquels vous avez joué.",
     ),
     ("Pixel-perfect scaling", "Mise à l'échelle pixel-perfect"),
-    (
-        "Crisp nearest-neighbour pixels",
-        "Pixels nets au plus proche voisin",
-    ),
-    ("Three save slots", "Trois emplacements de sauvegarde"),
-    (
-        "F5 saves · F9 loads instantly",
-        "F5 sauvegarde · F9 charge instantanément",
-    ),
-    ("Full keyboard control", "Contrôle total au clavier"),
-    (
-        "Remap every game button in Settings",
-        "Réassociez tous les boutons dans Paramètres",
-    ),
     (
         "Add a folder of ROMs to build your collection.",
         "Ajoutez un dossier de ROMs pour constituer votre collection.",
@@ -1180,11 +1031,6 @@ pub const FR: &[(&str, &str)] = &[
     ("Resume", "Reprendre"),
     ("Reset", "Réinitialiser"),
     ("Fast-forward", "Avance rapide"),
-    ("Speed", "Vitesse"),
-    (
-        "Click to toggle · Hold Tab",
-        "Cliquer pour basculer · Maintenir Tab",
-    ),
     ("FF {0}", "Avance {0}"),
     ("Preparing frame…", "Préparation de l'image…"),
     (
@@ -1385,7 +1231,6 @@ pub const FR: &[(&str, &str)] = &[
 
 /// German translations.
 pub const DE: &[(&str, &str)] = &[
-    ("DESKTOP", "DESKTOP"),
     ("Open ROM", "ROM öffnen"),
     ("Open a ROM", "ROM öffnen"),
     ("Add a folder", "Ordner hinzufügen"),
@@ -1393,14 +1238,7 @@ pub const DE: &[(&str, &str)] = &[
     ("Play", "Spielen"),
     ("Library", "Bibliothek"),
     ("Settings", "Einstellungen"),
-    ("WORKSPACE", "ARBEITSBEREICH"),
-    ("RECENT", "ZULETZT"),
     ("Core ready", "Kern bereit"),
-    ("Core unavailable", "Kern nicht verfügbar"),
-    (
-        "No recent games yet",
-        "Noch keine zuletzt gespielten Spiele",
-    ),
     ("Just now", "Gerade eben"),
     ("{0}m ago", "vor {0} Min."),
     ("{0}h ago", "vor {0} Std."),
@@ -1417,20 +1255,9 @@ pub const DE: &[(&str, &str)] = &[
         "HarmonyOS Sans Fonts are used in this application (© Huawei Device Co., Ltd., HarmonyOS Sans Fonts License Agreement). Maple Mono © 2022 The Maple Mono Project Authors (SIL OFL 1.1).",
         "Diese Anwendung verwendet HarmonyOS Sans Fonts (© Huawei Device Co., Ltd., HarmonyOS Sans Fonts License Agreement). Maple Mono © 2022 The Maple Mono Project Authors (SIL OFL 1.1).",
     ),
-    ("READY WHEN YOU ARE", "BEREIT, WENN DU ES BIST"),
-    ("What are we playing?", "Was spielen wir heute?"),
-    (
-        "Pick up a Game Boy, Game Boy Color or Game Boy Advance ROM. Saves and save states stay on this computer.",
-        "Wähle eine Game-Boy-, Game-Boy-Color- oder Game-Boy-Advance-ROM. Spielstände und Savestates bleiben auf diesem Computer.",
-    ),
     ("NEW SESSION", "NEUE SITZUNG"),
     ("Choose a ROM and press start", "ROM wählen und starten"),
-    (
-        "Open a .gba, .gb or .gbc file from your computer. Your first session is one click away.",
-        "Öffne eine .gba-, .gb- oder .gbc-Datei von deinem Computer. Dein erstes Spiel ist nur einen Klick entfernt.",
-    ),
     ("Continue playing", "Weiterspielen"),
-    ("Library · {0}", "Bibliothek · {0}"),
     (
         "Your recent games will appear here",
         "Deine zuletzt gespielten Spiele erscheinen hier",
@@ -1440,20 +1267,6 @@ pub const DE: &[(&str, &str)] = &[
         "Öffne eine ROM, um dein erstes Spiel zu starten. Miyu merkt sich die zuletzt gespielten Spiele.",
     ),
     ("Pixel-perfect scaling", "Pixelgenaue Skalierung"),
-    (
-        "Crisp nearest-neighbour pixels",
-        "Scharfe Pixel mit Nächster-Nachbar-Sampling",
-    ),
-    ("Three save slots", "Drei Savestate-Slots"),
-    (
-        "F5 saves · F9 loads instantly",
-        "F5 speichert · F9 lädt sofort",
-    ),
-    ("Full keyboard control", "Volle Tastatursteuerung"),
-    (
-        "Remap every game button in Settings",
-        "Alle Spieltasten in den Einstellungen belegen",
-    ),
     (
         "Add a folder of ROMs to build your collection.",
         "ROM-Ordner hinzufügen und Sammlung aufbauen.",
@@ -1473,11 +1286,6 @@ pub const DE: &[(&str, &str)] = &[
     ("Resume", "Fortsetzen"),
     ("Reset", "Zurücksetzen"),
     ("Fast-forward", "Schnellvorlauf"),
-    ("Speed", "Tempo"),
-    (
-        "Click to toggle · Hold Tab",
-        "Klicken zum Umschalten · Tab halten",
-    ),
     ("FF {0}", "FF {0}"),
     ("Preparing frame…", "Frame wird vorbereitet…"),
     (
@@ -1675,7 +1483,6 @@ pub const DE: &[(&str, &str)] = &[
 
 /// Italian translations.
 pub const IT: &[(&str, &str)] = &[
-    ("DESKTOP", "DESKTOP"),
     ("Open ROM", "Apri ROM"),
     ("Open a ROM", "Apri una ROM"),
     ("Add a folder", "Aggiungi cartella"),
@@ -1683,11 +1490,7 @@ pub const IT: &[(&str, &str)] = &[
     ("Play", "Gioca"),
     ("Library", "Libreria"),
     ("Settings", "Impostazioni"),
-    ("WORKSPACE", "SPAZIO DI LAVORO"),
-    ("RECENT", "RECENTI"),
     ("Core ready", "Core pronto"),
-    ("Core unavailable", "Core non disponibile"),
-    ("No recent games yet", "Nessun gioco recente"),
     ("Just now", "Proprio ora"),
     ("{0}m ago", "{0} min fa"),
     ("{0}h ago", "{0} h fa"),
@@ -1704,20 +1507,9 @@ pub const IT: &[(&str, &str)] = &[
         "HarmonyOS Sans Fonts are used in this application (© Huawei Device Co., Ltd., HarmonyOS Sans Fonts License Agreement). Maple Mono © 2022 The Maple Mono Project Authors (SIL OFL 1.1).",
         "Questa applicazione utilizza HarmonyOS Sans Fonts (© Huawei Device Co., Ltd., HarmonyOS Sans Fonts License Agreement). Maple Mono © 2022 The Maple Mono Project Authors (SIL OFL 1.1).",
     ),
-    ("READY WHEN YOU ARE", "PRONTI QUANDO VUOI"),
-    ("What are we playing?", "A cosa giochiamo oggi?"),
-    (
-        "Pick up a Game Boy, Game Boy Color or Game Boy Advance ROM. Saves and save states stay on this computer.",
-        "Scegli una ROM Game Boy, Game Boy Color o Game Boy Advance. Salvataggi e stati di salvataggio restano su questo computer.",
-    ),
     ("NEW SESSION", "NUOVA SESSIONE"),
     ("Choose a ROM and press start", "Scegli una ROM e inizia"),
-    (
-        "Open a .gba, .gb or .gbc file from your computer. Your first session is one click away.",
-        "Apri un file .gba, .gb o .gbc dal tuo computer. La prima partita è a un clic di distanza.",
-    ),
     ("Continue playing", "Continua a giocare"),
-    ("Library · {0}", "Libreria · {0}"),
     (
         "Your recent games will appear here",
         "I tuoi giochi recenti appariranno qui",
@@ -1727,20 +1519,6 @@ pub const IT: &[(&str, &str)] = &[
         "Apri una ROM per iniziare la prima partita. Miyu ricorda gli ultimi giochi a cui hai giocato.",
     ),
     ("Pixel-perfect scaling", "Scaling pixel-perfect"),
-    (
-        "Crisp nearest-neighbour pixels",
-        "Pixel nitidi con vicino più prossimo",
-    ),
-    ("Three save slots", "Tre slot di salvataggio"),
-    (
-        "F5 saves · F9 loads instantly",
-        "F5 salva · F9 carica all'istante",
-    ),
-    ("Full keyboard control", "Controllo completo da tastiera"),
-    (
-        "Remap every game button in Settings",
-        "Rimappa ogni pulsante nelle Impostazioni",
-    ),
     (
         "Add a folder of ROMs to build your collection.",
         "Aggiungi una cartella di ROM per creare la tua collezione.",
@@ -1760,11 +1538,6 @@ pub const IT: &[(&str, &str)] = &[
     ("Resume", "Riprendi"),
     ("Reset", "Reimposta"),
     ("Fast-forward", "Avanzamento rapido"),
-    ("Speed", "Velocità"),
-    (
-        "Click to toggle · Hold Tab",
-        "Fai clic per attivare · Tieni premuto Tab",
-    ),
     ("FF {0}", "FF {0}"),
     ("Preparing frame…", "Preparazione frame…"),
     (
@@ -1962,7 +1735,6 @@ pub const IT: &[(&str, &str)] = &[
 
 /// Portuguese translations.
 pub const PT: &[(&str, &str)] = &[
-    ("DESKTOP", "DESKTOP"),
     ("Open ROM", "Abrir ROM"),
     ("Open a ROM", "Abrir uma ROM"),
     ("Add a folder", "Adicionar pasta"),
@@ -1970,11 +1742,7 @@ pub const PT: &[(&str, &str)] = &[
     ("Play", "Jogar"),
     ("Library", "Biblioteca"),
     ("Settings", "Configurações"),
-    ("WORKSPACE", "ESPAÇO DE TRABALHO"),
-    ("RECENT", "RECENTES"),
     ("Core ready", "Núcleo pronto"),
-    ("Core unavailable", "Núcleo indisponível"),
-    ("No recent games yet", "Nenhum jogo recente ainda"),
     ("Just now", "Agora mesmo"),
     ("{0}m ago", "há {0} min"),
     ("{0}h ago", "há {0} h"),
@@ -1991,20 +1759,9 @@ pub const PT: &[(&str, &str)] = &[
         "HarmonyOS Sans Fonts are used in this application (© Huawei Device Co., Ltd., HarmonyOS Sans Fonts License Agreement). Maple Mono © 2022 The Maple Mono Project Authors (SIL OFL 1.1).",
         "Este aplicativo usa HarmonyOS Sans Fonts (© Huawei Device Co., Ltd., HarmonyOS Sans Fonts License Agreement). Maple Mono © 2022 The Maple Mono Project Authors (SIL OFL 1.1).",
     ),
-    ("READY WHEN YOU ARE", "PRONTO QUANDO VOCÊ ESTIVER"),
-    ("What are we playing?", "O que vamos jogar hoje?"),
-    (
-        "Pick up a Game Boy, Game Boy Color or Game Boy Advance ROM. Saves and save states stay on this computer.",
-        "Escolha uma ROM de Game Boy, Game Boy Color ou Game Boy Advance. Os saves e savestates ficam neste computador.",
-    ),
     ("NEW SESSION", "NOVA SESSÃO"),
     ("Choose a ROM and press start", "Escolha uma ROM e comece"),
-    (
-        "Open a .gba, .gb or .gbc file from your computer. Your first session is one click away.",
-        "Abra um arquivo .gba, .gb ou .gbc do seu computador. Sua primeira sessão está a um clique.",
-    ),
     ("Continue playing", "Continuar jogando"),
-    ("Library · {0}", "Biblioteca · {0}"),
     (
         "Your recent games will appear here",
         "Seus jogos recentes aparecerão aqui",
@@ -2014,20 +1771,6 @@ pub const PT: &[(&str, &str)] = &[
         "Abra uma ROM para começar sua primeira sessão. O Miyu lembra dos últimos jogos que você jogou.",
     ),
     ("Pixel-perfect scaling", "Escalonamento pixel-perfect"),
-    (
-        "Crisp nearest-neighbour pixels",
-        "Pixels nítidos com vizinho mais próximo",
-    ),
-    ("Three save slots", "Três slots de save"),
-    (
-        "F5 saves · F9 loads instantly",
-        "F5 salva · F9 carrega na hora",
-    ),
-    ("Full keyboard control", "Controle total pelo teclado"),
-    (
-        "Remap every game button in Settings",
-        "Remapeie todos os botões em Configurações",
-    ),
     (
         "Add a folder of ROMs to build your collection.",
         "Adicione uma pasta de ROMs para montar sua coleção.",
@@ -2047,11 +1790,6 @@ pub const PT: &[(&str, &str)] = &[
     ("Resume", "Retomar"),
     ("Reset", "Reiniciar"),
     ("Fast-forward", "Avanço rápido"),
-    ("Speed", "Velocidade"),
-    (
-        "Click to toggle · Hold Tab",
-        "Clique para alternar · Segure Tab",
-    ),
     ("FF {0}", "FF {0}"),
     ("Preparing frame…", "Preparando quadro…"),
     (
@@ -2243,7 +1981,6 @@ pub const PT: &[(&str, &str)] = &[
 
 /// Russian translations.
 pub const RU: &[(&str, &str)] = &[
-    ("DESKTOP", "ПРИЛОЖЕНИЕ"),
     ("Open ROM", "Открыть ROM"),
     ("Open a ROM", "Открыть ROM"),
     ("Add a folder", "Добавить папку"),
@@ -2251,11 +1988,7 @@ pub const RU: &[(&str, &str)] = &[
     ("Play", "Играть"),
     ("Library", "Библиотека"),
     ("Settings", "Настройки"),
-    ("WORKSPACE", "РАБОЧАЯ ОБЛАСТЬ"),
-    ("RECENT", "НЕДАВНИЕ"),
     ("Core ready", "Ядро готово"),
-    ("Core unavailable", "Ядро недоступно"),
-    ("No recent games yet", "Недавних игр пока нет"),
     ("Just now", "Только что"),
     ("{0}m ago", "{0} мин назад"),
     ("{0}h ago", "{0} ч назад"),
@@ -2272,20 +2005,9 @@ pub const RU: &[(&str, &str)] = &[
         "HarmonyOS Sans Fonts are used in this application (© Huawei Device Co., Ltd., HarmonyOS Sans Fonts License Agreement). Maple Mono © 2022 The Maple Mono Project Authors (SIL OFL 1.1).",
         "В этом приложении используются HarmonyOS Sans Fonts (© Huawei Device Co., Ltd., HarmonyOS Sans Fonts License Agreement). Maple Mono © 2022 The Maple Mono Project Authors (SIL OFL 1.1).",
     ),
-    ("READY WHEN YOU ARE", "МОЖНО НАЧИНАТЬ"),
-    ("What are we playing?", "Во что будем играть?"),
-    (
-        "Pick up a Game Boy, Game Boy Color or Game Boy Advance ROM. Saves and save states stay on this computer.",
-        "Выберите ROM для Game Boy, Game Boy Color или Game Boy Advance. Сохранения и сохранённые состояния остаются на этом компьютере.",
-    ),
     ("NEW SESSION", "НОВАЯ СЕССИЯ"),
     ("Choose a ROM and press start", "Выберите ROM и начните"),
-    (
-        "Open a .gba, .gb or .gbc file from your computer. Your first session is one click away.",
-        "Откройте файл .gba, .gb или .gbc на компьютере. Первая игра — в одном клике.",
-    ),
     ("Continue playing", "Продолжить игру"),
-    ("Library · {0}", "Библиотека · {0}"),
     (
         "Your recent games will appear here",
         "Здесь появятся недавние игры",
@@ -2295,20 +2017,6 @@ pub const RU: &[(&str, &str)] = &[
         "Откройте ROM, чтобы начать первую игру. Miyu запоминает последние игры, в которые вы играли.",
     ),
     ("Pixel-perfect scaling", "Пиксельное масштабирование"),
-    (
-        "Crisp nearest-neighbour pixels",
-        "Чёткие пиксели без сглаживания",
-    ),
-    ("Three save slots", "Три слота сохранений"),
-    (
-        "F5 saves · F9 loads instantly",
-        "F5 — сохранить · F9 — загрузить",
-    ),
-    ("Full keyboard control", "Полное управление с клавиатуры"),
-    (
-        "Remap every game button in Settings",
-        "Переназначьте все кнопки в настройках",
-    ),
     (
         "Add a folder of ROMs to build your collection.",
         "Добавьте папку с ROM, чтобы собрать коллекцию.",
@@ -2328,11 +2036,6 @@ pub const RU: &[(&str, &str)] = &[
     ("Resume", "Продолжить"),
     ("Reset", "Сбросить"),
     ("Fast-forward", "Ускорение"),
-    ("Speed", "Скорость"),
-    (
-        "Click to toggle · Hold Tab",
-        "Нажмите для переключения · Удерживайте Tab",
-    ),
     ("FF {0}", "Перемотка {0}"),
     ("Preparing frame…", "Подготовка кадра…"),
     (

@@ -242,13 +242,44 @@ pub fn tr(lang: Lang, en: &'static str) -> &'static str {
     }
 }
 
+/// Latin-script display copy uses Instrument Serif; CJK and Cyrillic copy falls
+/// back to the UI sans so the bundled display face never renders tofu. Shared
+/// by the library and file-browser views.
+pub fn lang_uses_serif(lang: Lang) -> bool {
+    !matches!(lang, Lang::ZhHans | Lang::ZhHant | Lang::Ja | Lang::Ru)
+}
+
 /// Translate a template and substitute `{0}`, `{1}`, … in order.
+///
+/// Substitution is a single pass over the template only; inserted argument text
+/// is never rescanned. Otherwise a path containing `{1}` would be corrupted by
+/// the following argument (for example in `Cannot open {0}: {1}`). Unknown or
+/// out-of-range placeholders are copied through unchanged.
 pub fn tf(lang: Lang, template: &'static str, args: &[&str]) -> String {
     let translated = tr(lang, template);
-    let mut out = translated.to_string();
-    for (index, arg) in args.iter().enumerate() {
-        out = out.replace(&format!("{{{index}}}"), arg);
+    if args.is_empty() || !translated.contains('{') {
+        return translated.to_string();
     }
+    let mut out =
+        String::with_capacity(translated.len() + args.iter().map(|a| a.len()).sum::<usize>());
+    let mut rest = translated;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        if let Some(close) = after.find('}')
+            && !after[..close].is_empty()
+            && after[..close].bytes().all(|byte| byte.is_ascii_digit())
+            && let Ok(index) = after[..close].parse::<usize>()
+            && let Some(arg) = args.get(index)
+        {
+            out.push_str(arg);
+            rest = &after[close + 1..];
+            continue;
+        }
+        out.push('{');
+        rest = after;
+    }
+    out.push_str(rest);
     out
 }
 
@@ -402,22 +433,6 @@ pub fn library_folder_added(lang: Lang, count: usize) -> String {
     }
 }
 
-/// Sidebar overflow hint when there are more than six recent games.
-pub fn more_in_library(lang: Lang, count: usize) -> String {
-    match lang {
-        Lang::En => format!("+ {count} more in Library"),
-        Lang::ZhHans => format!("游戏库中还有 {count} 个"),
-        Lang::ZhHant => format!("遊戲庫中還有 {count} 個"),
-        Lang::Ja => format!("ライブラリに他 {count} タイトル"),
-        Lang::Es => format!("+{count} más en la biblioteca"),
-        Lang::Fr => format!("+{count} de plus dans la bibliothèque"),
-        Lang::De => format!("+{count} weitere in der Bibliothek"),
-        Lang::It => format!("+{count} altri nella libreria"),
-        Lang::Pt => format!("+{count} mais na biblioteca"),
-        Lang::Ru => format!("Ещё {count} в библиотеке"),
-    }
-}
-
 /// Relative "time ago" label for recent games and save slots.
 pub fn relative_time(lang: Lang, diff_secs: u64) -> String {
     if diff_secs < 60 {
@@ -516,6 +531,30 @@ mod tests {
         assert_eq!(tf(Lang::ZhHans, "Slot {0}", &["2"]), "槽位 2");
         assert_eq!(tf(Lang::De, "Slot {0}", &["2"]), "Slot 2");
         assert_eq!(tf(Lang::Ru, "Slot {0}", &["3"]), "Слот 3");
+    }
+
+    #[test]
+    fn tf_does_not_expand_placeholders_inside_argument_text() {
+        // A folder literally named `{1}` is valid on Windows and used to be
+        // rewritten by the second replacement pass.
+        assert_eq!(
+            tf(
+                Lang::En,
+                "Cannot open {0}: {1}",
+                &["C:\\dir\\{1}\\game.gba", "denied"]
+            ),
+            "Cannot open C:\\dir\\{1}\\game.gba: denied"
+        );
+        let zh = tf(
+            Lang::ZhHans,
+            "Cannot open {0}: {1}",
+            &["C:\\{1}\\game.gba", "denied"],
+        );
+        assert!(zh.contains("C:\\{1}\\game.gba"), "{zh}");
+        assert!(zh.ends_with("denied"), "{zh}");
+        // Unknown / out-of-range placeholders and extra args are left alone.
+        assert_eq!(tf(Lang::En, "{0} and {2}", &["a", "b"]), "a and {2}");
+        assert_eq!(tf(Lang::En, "no placeholders", &["a"]), "no placeholders");
     }
 
     #[test]
@@ -682,8 +721,6 @@ mod tests {
             library_folder_added(Lang::De, 1),
             "Ordner zur Bibliothek hinzugefügt · 1 Spiel"
         );
-        assert_eq!(more_in_library(Lang::ZhHans, 3), "游戏库中还有 3 个");
-        assert_eq!(more_in_library(Lang::Ja, 3), "ライブラリに他 3 タイトル");
     }
 
     #[test]

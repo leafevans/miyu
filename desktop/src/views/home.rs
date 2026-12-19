@@ -732,7 +732,7 @@ impl AppView {
                             .text_color(rgb(theme.text_muted))
                             .child(item.platform.short()),
                     );
-                if show_platform_long && shelf_w >= 440.0 {
+                if show_platform_long {
                     meta = meta.child(
                         div()
                             .flex_none()

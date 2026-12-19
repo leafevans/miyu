@@ -452,8 +452,25 @@ pub export fn miyu_drain_audio(core: ?*Handle, out: ?[*]i16, frames: usize) call
         _ = h.setError(STATUS_INVALID_ARGUMENT, "audio buffer is null");
         return 0;
     };
-    const slice: [][2]i16 = @as([*][2]i16, @ptrCast(ptr))[0..frames];
-    return c.drainAudio(slice);
+    // The C contract is only `int16_t *` (2-byte alignment), and callers often
+    // pass a `[][2]i16`-like buffer. Drain through an aligned stack chunk and
+    // copy each stereo frame as two i16 loads/stores instead of casting the
+    // potentially 2-byte-aligned pointer to `[*][2]i16` (which demands 4-byte
+    // alignment and can trap in safe builds).
+    var scratch: [256][2]i16 = undefined;
+    var total: usize = 0;
+    while (total < frames) {
+        const want = @min(frames - total, scratch.len);
+        const got = c.drainAudio(scratch[0..want]);
+        if (got == 0) break;
+        for (0..got) |i| {
+            ptr[(total + i) * 2] = scratch[i][0];
+            ptr[(total + i) * 2 + 1] = scratch[i][1];
+        }
+        total += got;
+        if (got < want) break;
+    }
+    return total;
 }
 
 pub export fn miyu_set_save_kind(core: ?*Handle, kind_raw: c_int) callconv(.c) c_int {
@@ -857,6 +874,11 @@ test "C ABI lifecycle, frames, input and audio" {
     try testing.expectEqual(@as(usize, 0), miyu_drain_audio(h, @ptrCast(&audio), 0));
     try testing.expectEqual(@as(c_int, STATUS_OK), miyu_reset(h, 0));
     try testing.expectEqual(@as(c_int, STATUS_OK), miyu_run_frame(h));
+    // C only promises int16_t alignment. A 2-byte-aligned output buffer must
+    // still drain correctly without a 4-byte-alignment trap.
+    var unaligned: [1027]i16 = undefined;
+    const unaligned_ptr: [*]i16 = @ptrCast(&unaligned[1]);
+    try testing.expect(miyu_drain_audio(h, unaligned_ptr, 64) <= 64);
     // A failed reload must leave the previously loaded machine runnable.
     try testing.expectEqual(@as(c_int, STATUS_INVALID_MODEL), miyu_load_rom(h, &rom, rom.len, 99, 0));
     try testing.expectEqual(@as(c_int, STATUS_OK), miyu_run_frame(h));

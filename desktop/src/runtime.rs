@@ -459,7 +459,17 @@ impl Session {
         setup?;
 
         // Sidecar saves are best effort; a bad save must not prevent booting the ROM.
-        let last_error = load_sidecar_save(lib, core.ptr, &save_path);
+        // Preserve the unreadable file as `<rom>.sav.bak` before anything (in
+        // particular shutdown's auto-save) can overwrite it with a fresh save.
+        let mut last_error = load_sidecar_save(lib, core.ptr, &save_path);
+        if let Some(warning) = last_error.take() {
+            let backup = save_path.with_extension("sav.bak");
+            let note = match std::fs::copy(&save_path, &backup) {
+                Ok(_) => format!("; original kept as {}", backup.display()),
+                Err(err) => format!("; could not back up the original: {err}"),
+            };
+            last_error = Some(format!("{warning}{note}"));
+        }
 
         Ok(Session {
             lib,
@@ -474,16 +484,6 @@ impl Session {
     /// Metadata for the loaded ROM (title, platform, size, path).
     pub fn info(&self) -> &GameInfo {
         &self.info
-    }
-
-    /// The path this session was opened from.
-    pub fn rom_path(&self) -> &Path {
-        &self.rom_path
-    }
-
-    /// The sidecar save path (`<rom>.sav`).
-    pub fn save_path(&self) -> &Path {
-        &self.save_path
     }
 
     /// Current frame width in pixels as reported by the core.
@@ -1407,7 +1407,7 @@ mod tests {
         let rom = dir.0.join("badsav.gb");
         std::fs::write(&rom, synthetic_gb_rom()).expect("write synthetic ROM");
         std::fs::write(rom.with_extension("sav"), [1u8, 2, 3, 4, 5]).expect("write junk sidecar");
-        let session =
+        let mut session =
             Session::open(&rom, DEFAULT_SAMPLE_RATE).expect("junk sidecar must not block open");
         let warning = session
             .last_error()
@@ -1416,6 +1416,18 @@ mod tests {
         assert!(
             warning.contains("could not load save file"),
             "unexpected warning: {warning}"
+        );
+        // The unusable sidecar is preserved before auto-save replaces the live file.
+        let backup = rom.with_extension("sav.bak");
+        assert_eq!(std::fs::read(&backup).unwrap(), [1u8, 2, 3, 4, 5]);
+        assert!(warning.contains("original kept as"), "{warning}");
+        session
+            .save_battery()
+            .expect("fresh save after junk sidecar");
+        assert_eq!(
+            std::fs::read(&backup).unwrap(),
+            [1u8, 2, 3, 4, 5],
+            "the backup must survive the fresh auto-save"
         );
     }
 }

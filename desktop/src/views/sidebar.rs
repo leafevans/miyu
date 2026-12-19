@@ -60,7 +60,6 @@ impl AppView {
         let nav_item = |target: Page, icon_path: &'static str, label: &'static str| {
             let active = page == target;
             let text_color = if active { RAIL_TEXT } else { 0x8F887D };
-            let hover_bg = 0x22FFFFFFu32;
             div()
                 .id(("rail-nav", target as usize))
                 .relative()
@@ -75,7 +74,7 @@ impl AppView {
                 .rounded(px(16.0))
                 .cursor_pointer()
                 .text_color(rgb(text_color))
-                .hover(move |style| style.bg(rgba_hover(hover_bg)))
+                .hover(move |style| style.bg(rgba_hover()))
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.go_page(target, window, cx)
                 }))
@@ -195,6 +194,6 @@ impl AppView {
     }
 }
 
-fn rgba_hover(_color: u32) -> gpui::Hsla {
+fn rgba_hover() -> gpui::Hsla {
     gpui::Hsla::from(gpui::rgba(0xFFFFFF0F))
 }

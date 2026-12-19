@@ -556,10 +556,15 @@ pub const Core = union(enum) {
         const save = try allocator.alloc(u8, save_size);
         defer allocator.free(save);
         try self.writeSave(save, now);
+        // Resetting rebuilds the machine from defaults, which would silently
+        // restore the audio output rate to 48 kHz while the host device stays
+        // at its selected rate. Keep the host choice across a console reset.
+        const audio_rate = self.audioSampleRate();
         switch (self.*) {
             .gb => |*m| try resetGb(m),
             .gba => |*m| try resetGba(m),
         }
+        try self.setAudioSampleRate(audio_rate);
         try self.loadSave(save, now);
     }
 
@@ -1579,6 +1584,23 @@ test "sgb2 model uses SGB frames with the SGB2 boot registers and divider phase"
     try std.testing.expectEqual(@as(u8, 0x30), core.gb.bus.io[0]);
     try std.testing.expectEqual(@as(u16, 0xd84c), core.gb.bus.timer.divider);
     _ = try core.runFrame();
+}
+
+test "host audio sample rate survives a console reset" {
+    const a = std.testing.allocator;
+    var gb_rom: [0x150]u8 = @splat(0);
+    var gb = try Core.init(.gb, &gb_rom);
+    defer gb.deinit();
+    try gb.setAudioSampleRate(24000);
+    try gb.reset(a, 0);
+    try std.testing.expectEqual(@as(u32, 24000), gb.audioSampleRate());
+
+    var gba_rom: [0x200]u8 = @splat(0);
+    var gba = try Core.init(.gba, &gba_rom);
+    defer gba.deinit();
+    try gba.setAudioSampleRate(32000);
+    try gba.reset(a, 0);
+    try std.testing.expectEqual(@as(u32, 32000), gba.audioSampleRate());
 }
 
 test "host audio sample rate is configurable and rejected when out of range" {

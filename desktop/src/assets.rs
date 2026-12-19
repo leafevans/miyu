@@ -48,10 +48,6 @@ const ICONS: &[(&str, &[u8])] = &[
         include_bytes!("../assets/icons/chevron-up.svg"),
     ),
     (
-        "icons/clock.svg",
-        include_bytes!("../assets/icons/clock.svg"),
-    ),
-    (
         "icons/fast-forward.svg",
         include_bytes!("../assets/icons/fast-forward.svg"),
     ),
@@ -62,10 +58,6 @@ const ICONS: &[(&str, &[u8])] = &[
     (
         "icons/folder.svg",
         include_bytes!("../assets/icons/folder.svg"),
-    ),
-    (
-        "icons/gamepad-2.svg",
-        include_bytes!("../assets/icons/gamepad-2.svg"),
     ),
     (
         "icons/house.svg",
@@ -107,10 +99,6 @@ const ICONS: &[(&str, &[u8])] = &[
     (
         "icons/sliders-horizontal.svg",
         include_bytes!("../assets/icons/sliders-horizontal.svg"),
-    ),
-    (
-        "icons/sparkle.svg",
-        include_bytes!("../assets/icons/sparkle.svg"),
     ),
     (
         "icons/sparkles.svg",

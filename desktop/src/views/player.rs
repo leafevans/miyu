@@ -933,8 +933,8 @@ impl AppView {
             );
         }
 
-        // Controls: same order as the old panel, in a compact two-column legend
-        // of seven game buttons plus the d-pad on its own full-width row.
+        // Controls: one compact full-width legend of seven game buttons, with
+        // the four d-pad keys grouped on the final row.
         let keymap = self.settings.keymap.clone();
         let mut controls_section = div().flex().flex_col().w_full().gap(px(7.0)).child(
             div()
@@ -993,12 +993,6 @@ impl AppView {
                 ),
             ),
         ];
-        let mut grid = div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .gap(px(0.0))
-            .child(div().flex().flex_wrap().gap_y(px(3.0)).w_full());
         let mut small_rows = div().flex().flex_col().w_full().gap(px(0.0));
         for (label, key) in rows {
             small_rows = small_rows.child(
@@ -1041,8 +1035,7 @@ impl AppView {
                     ),
             );
         }
-        grid = grid.child(small_rows);
-        controls_section = controls_section.child(grid);
+        controls_section = controls_section.child(small_rows);
 
         let mut scroll_body = div()
             .flex()

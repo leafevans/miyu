@@ -7,7 +7,7 @@
 //! all compile against them); only the values change here. Text/caption
 //! pairings target WCAG AA (>= 4.5:1) at 12 px.
 
-use gpui::{BoxShadow, Hsla, px, rgb, rgba};
+use gpui::{BoxShadow, Hsla, px, rgba};
 
 use crate::settings::ThemeMode;
 
@@ -21,13 +21,12 @@ pub const FONT_SERIF: &str = "Instrument Serif";
 
 /// Semantic color palette. Colors are stored as 0xRRGGBB (or 0xRRGGBBAA).
 ///
-/// Field names are intentionally stable: player, settings and the shared
-/// components all compile against this struct. Do not rename or remove fields.
+/// Field names are shared by the views and components that read these tokens.
+/// Removed tokens must not linger as write-only fields in the palette.
 #[derive(Clone, Copy, Debug)]
 pub struct Theme {
     pub dark: bool,
     pub bg: u32,
-    pub sidebar: u32,
     pub surface: u32,
     pub surface_hover: u32,
     pub surface_active: u32,
@@ -48,9 +47,6 @@ pub struct Theme {
     pub danger: u32,
     pub danger_soft: u32,
     pub overlay: u32,
-    pub viewport: u32,
-    pub viewport_border: u32,
-    pub glow_a: u32,
     pub shadow: u32,
 }
 
@@ -68,7 +64,6 @@ impl Theme {
         Self {
             dark: true,
             bg: 0x13110F,
-            sidebar: 0x090807,
             surface: 0x1B1815,
             surface_hover: 0x27221D,
             surface_active: 0x322B24,
@@ -89,9 +84,6 @@ impl Theme {
             danger: 0xF78A8C,
             danger_soft: 0x2A1719,
             overlay: 0x050406D9,
-            viewport: 0x0B0912,
-            viewport_border: 0x2A2532,
-            glow_a: 0x2D1711,
             shadow: 0x000000AA,
         }
     }
@@ -103,7 +95,6 @@ impl Theme {
         Self {
             dark: false,
             bg: 0xEFE9DE,
-            sidebar: 0x171512,
             surface: 0xF8F4EC,
             surface_hover: 0xE7DFD2,
             surface_active: 0xDCD3C4,
@@ -124,9 +115,6 @@ impl Theme {
             danger: 0xB9383C,
             danger_soft: 0xFBE7E1,
             overlay: 0x1E1812B3,
-            viewport: 0x0B0912,
-            viewport_border: 0xC9BDAA,
-            glow_a: 0xEBD9C9,
             shadow: 0x00000040,
         }
     }
@@ -147,26 +135,20 @@ impl Theme {
     pub fn lerp(self, other: Theme, t: f32) -> Self {
         let t = t.clamp(0.0, 1.0);
         let mix = |a: u32, b: u32| -> u32 {
+            let ch = |shift: u32| -> u32 {
+                let x = ((a >> shift) & 0xFF) as f32;
+                let y = ((b >> shift) & 0xFF) as f32;
+                (x + (y - x) * t).round().clamp(0.0, 255.0) as u32
+            };
             if a <= 0x00FF_FFFF && b <= 0x00FF_FFFF {
-                let ch = |shift: u32| -> u32 {
-                    let x = ((a >> shift) & 0xFF) as f32;
-                    let y = ((b >> shift) & 0xFF) as f32;
-                    (x + (y - x) * t).round().clamp(0.0, 255.0) as u32
-                };
                 (ch(16) << 16) | (ch(8) << 8) | ch(0)
             } else {
-                let ch = |shift: u32| -> u32 {
-                    let x = ((a >> shift) & 0xFF) as f32;
-                    let y = ((b >> shift) & 0xFF) as f32;
-                    (x + (y - x) * t).round().clamp(0.0, 255.0) as u32
-                };
                 (ch(24) << 24) | (ch(16) << 16) | (ch(8) << 8) | ch(0)
             }
         };
         Self {
             dark: if t < 0.5 { self.dark } else { other.dark },
             bg: mix(self.bg, other.bg),
-            sidebar: mix(self.sidebar, other.sidebar),
             surface: mix(self.surface, other.surface),
             surface_hover: mix(self.surface_hover, other.surface_hover),
             surface_active: mix(self.surface_active, other.surface_active),
@@ -187,32 +169,7 @@ impl Theme {
             danger: mix(self.danger, other.danger),
             danger_soft: mix(self.danger_soft, other.danger_soft),
             overlay: mix(self.overlay, other.overlay),
-            viewport: mix(self.viewport, other.viewport),
-            viewport_border: mix(self.viewport_border, other.viewport_border),
-            glow_a: mix(self.glow_a, other.glow_a),
             shadow: mix(self.shadow, other.shadow),
-        }
-    }
-
-    pub fn platform_tint(&self, platform: crate::library::Platform) -> (Hsla, Hsla) {
-        use crate::library::Platform;
-        match platform {
-            Platform::Gba => (
-                Hsla::from(rgb(if self.dark { 0xA8BFFF } else { 0x2850B8 })),
-                Hsla::from(rgb(if self.dark { 0x1B2238 } else { 0xE7ECFC })),
-            ),
-            Platform::Gbc => (
-                Hsla::from(rgb(if self.dark { 0xFFB08C } else { 0xB23C15 })),
-                Hsla::from(rgb(if self.dark { 0x382219 } else { 0xF9E2D5 })),
-            ),
-            Platform::Gb => (
-                Hsla::from(rgb(if self.dark { 0xD6DF9B } else { 0x5F721D })),
-                Hsla::from(rgb(if self.dark { 0x262B1A } else { 0xEEF1D7 })),
-            ),
-            Platform::Sgb => (
-                Hsla::from(rgb(if self.dark { 0xF3B1C8 } else { 0x9E3760 })),
-                Hsla::from(rgb(if self.dark { 0x311E26 } else { 0xFCE8EF })),
-            ),
         }
     }
 }
@@ -247,7 +204,7 @@ mod tests {
         // RGB fields stay six-digit so they can still be passed to rgb().
         for value in [
             mid.bg,
-            mid.sidebar,
+            mid.surface_hover,
             mid.surface,
             mid.text,
             mid.accent,

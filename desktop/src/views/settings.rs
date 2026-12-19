@@ -78,7 +78,7 @@ thread_local! {
     /// target here so the highlight moves at once (the scroll offset is applied
     /// on the next prepaint); the next wheel scroll clears it and the highlight
     /// follows the scroll position again.
-    static SETTINGS_JUMP: Cell<Option<usize>> = Cell::new(None);
+    static SETTINGS_JUMP: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 /// Animated opacity of the popover's drop shadow. GPUI multiplies element

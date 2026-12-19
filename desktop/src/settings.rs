@@ -5,6 +5,7 @@
 //! the per-user [`data_dir`]. Every field has a serde default, so older or
 //! partial files keep loading as new fields are added.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -25,6 +26,9 @@ pub const DATA_DIR_ENV: &str = "MIYU_DESKTOP_DATA_DIR";
 pub const DEFAULT_VOLUME: f32 = 0.8;
 /// Default fast-forward multiplier.
 pub const DEFAULT_FAST_FORWARD_SPEED: u32 = 3;
+/// Fast-forward multipliers accepted by the UI and persisted settings.
+pub const MIN_FAST_FORWARD_SPEED: u32 = 2;
+pub const MAX_FAST_FORWARD_SPEED: u32 = 10;
 /// Maximum number of recent games kept by [`Settings::touch_recent`].
 pub const MAX_RECENT: usize = 8;
 
@@ -117,9 +121,6 @@ pub enum ThemeMode {
 }
 
 impl ThemeMode {
-    /// Both themes in display order.
-    pub const ALL: [ThemeMode; 2] = [ThemeMode::Dark, ThemeMode::Light];
-
     /// The other theme.
     pub const fn toggled(self) -> Self {
         match self {
@@ -537,6 +538,16 @@ impl Settings {
 
     fn normalize(&mut self) {
         self.volume = sanitize_volume(self.volume);
+        // Corrupt/old values must not leave the Settings highlight out of sync
+        // with the speed the player actually runs at (`effective_speed`).
+        self.fast_forward_speed = self
+            .fast_forward_speed
+            .clamp(MIN_FAST_FORWARD_SPEED, MAX_FAST_FORWARD_SPEED);
+        // The docs promise newest-first, unique entries, capped at MAX_RECENT.
+        self.recent.truncate(MAX_RECENT);
+        let mut seen = HashSet::new();
+        self.recent
+            .retain(|entry| seen.insert(state_key(&entry.path)));
     }
 
     fn load_from(path: &Path) -> Self {
@@ -548,11 +559,21 @@ impl Settings {
                 settings.normalize();
                 settings
             }
-            Err(_) => Self::default(),
+            Err(_) => {
+                // Keep the unreadable file instead of letting the next save
+                // overwrite the user's only copy with defaults. The app starts
+                // with defaults and writes a fresh settings.json on next save.
+                let backup = path.with_extension("json.bak");
+                let _ = fs::remove_file(&backup);
+                let _ = fs::rename(path, backup);
+                Self::default()
+            }
         }
     }
 
     fn save_to(&self, path: &Path) -> io::Result<()> {
+        use std::io::Write;
+
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -560,7 +581,23 @@ impl Settings {
         }
         let mut json = serde_json::to_string_pretty(self).map_err(io::Error::other)?;
         json.push('\n');
-        fs::write(path, json)
+        // Write a sibling temp file, flush it to disk, then atomically rename
+        // over the config: a crash mid-write can no longer truncate settings.
+        let mut temp_name = path.as_os_str().to_os_string();
+        temp_name.push(format!(".tmp.{}", std::process::id()));
+        let temp_path = PathBuf::from(temp_name);
+        let result = (|| -> io::Result<()> {
+            let mut file = fs::File::create(&temp_path)?;
+            file.write_all(json.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&temp_path, path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temp_path);
+        }
+        result
     }
 }
 
@@ -1056,6 +1093,11 @@ mod tests {
         let broken = dir.path().join("broken.json");
         std::fs::write(&broken, b"{ this is not json").unwrap();
         assert_eq!(Settings::load_from(&broken), Settings::default());
+        // The unreadable file is preserved as a backup rather than silently
+        // replaced by the defaults the next save writes.
+        assert!(!broken.exists());
+        let backup = broken.with_extension("json.bak");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"{ this is not json");
 
         let empty = dir.path().join("empty.json");
         std::fs::write(&empty, b"").unwrap();
@@ -1096,5 +1138,54 @@ mod tests {
         };
         settings.normalize();
         assert_eq!(settings.volume, 1.0);
+    }
+
+    #[test]
+    fn load_from_normalizes_fast_forward_and_recent_entries() {
+        let dir = TempDir::new("normalize");
+        let path = dir.path().join("settings.json");
+        let duplicate = RecentEntry {
+            path: PathBuf::from("C:/Games/Test.gba"),
+            title: "Test".into(),
+            platform: Platform::Gba,
+            last_played: 1,
+        };
+        let mut raw = Settings {
+            fast_forward_speed: 99,
+            ..Settings::default()
+        };
+        raw.recent = vec![duplicate.clone(), duplicate.clone()];
+        for i in 0..12u64 {
+            raw.recent.push(RecentEntry {
+                path: PathBuf::from(format!("C:/Games/Game{i}.gba")),
+                title: format!("Game {i}"),
+                platform: Platform::Gba,
+                last_played: i,
+            });
+        }
+        std::fs::write(&path, serde_json::to_string(&raw).unwrap()).unwrap();
+        let loaded = Settings::load_from(&path);
+        assert_eq!(loaded.fast_forward_speed, MAX_FAST_FORWARD_SPEED);
+        // The first eight raw entries are Test, Test + six unique games; the
+        // duplicate collapses to seven, still in newest-first order.
+        assert_eq!(loaded.recent.len(), MAX_RECENT - 1);
+        assert_eq!(loaded.recent[0].path, duplicate.path);
+        assert_eq!(
+            loaded
+                .recent
+                .iter()
+                .filter(|entry| entry.path == duplicate.path)
+                .count(),
+            1,
+            "duplicates are removed during normalization"
+        );
+
+        raw.fast_forward_speed = 0;
+        raw.recent.clear();
+        std::fs::write(&path, serde_json::to_string(&raw).unwrap()).unwrap();
+        assert_eq!(
+            Settings::load_from(&path).fast_forward_speed,
+            MIN_FAST_FORWARD_SPEED
+        );
     }
 }

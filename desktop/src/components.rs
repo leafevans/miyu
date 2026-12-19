@@ -12,26 +12,7 @@ use gpui::{
     div, ease_in_out, px, relative, rgb, rgba, svg,
 };
 
-use crate::library::Platform;
 use crate::theme::{FONT_MONO, FONT_SANS, Theme};
-
-pub fn platform_badge(theme: &Theme, platform: Platform) -> impl IntoElement {
-    let (fg, bg) = theme.platform_tint(platform);
-    div()
-        .flex()
-        .items_center()
-        .justify_center()
-        .h(px(22.0))
-        .px(px(8.0))
-        .rounded(px(7.0))
-        .bg(bg)
-        .text_color(fg)
-        .font_family(FONT_MONO)
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_size(px(11.0))
-        .line_height(relative(1.0))
-        .child(platform.short())
-}
 
 pub fn status_dot(color: impl Into<gpui::Hsla>, size: f32) -> Div {
     let color: gpui::Hsla = color.into();
@@ -58,15 +39,6 @@ pub fn keycap(theme: &Theme, label: impl Into<SharedString>) -> impl IntoElement
         .text_size(px(12.5))
         .line_height(relative(1.0))
         .child(label.into())
-}
-
-pub fn section_label(theme: &Theme, label: &'static str) -> impl IntoElement {
-    div()
-        .text_size(px(12.5))
-        .font_family(FONT_SANS)
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(theme.text_faint))
-        .child(label)
 }
 
 // ---------------------------------------------------------------------------
@@ -262,12 +234,15 @@ pub fn animated_toggle(id: impl Into<ElementId>, on: bool, theme: &Theme) -> Sta
 // Animated segmented control
 // ---------------------------------------------------------------------------
 
+/// Click callback stored by a [`Segment`].
+type SegmentClick = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+
 /// One option of an [`animated_segments`] control.
 pub struct Segment {
     id: ElementId,
     label: SharedString,
     icon: Option<&'static str>,
-    on_click: Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
+    on_click: SegmentClick,
 }
 
 impl Segment {

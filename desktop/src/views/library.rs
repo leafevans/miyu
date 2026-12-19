@@ -44,7 +44,7 @@ impl AppView {
         let vp = window.viewport_size();
         let main_w = (f32::from(vp.width) - SIDEBAR_WIDTH - 2.0 * MAIN_PAD_X).max(320.0);
         let (cols, cover_w, cover_h) = shelf_metrics(main_w);
-        let serif_head = lang_uses_serif(lang);
+        let serif_head = i18n::lang_uses_serif(lang);
 
         // ---- actions -----------------------------------------------------
         let rescan_button = div()
@@ -258,7 +258,13 @@ impl AppView {
                 .flex_none();
             for (index, game) in library.iter().enumerate() {
                 grid = grid.child(library_tile(
-                    &theme, lang, index, game, cover_w, cover_h, &recent, cx,
+                    &theme,
+                    lang,
+                    index,
+                    game,
+                    (cover_w, cover_h),
+                    &recent,
+                    cx,
                 ));
             }
             // The shelf ends with an open slot: the same "Add folder" action as
@@ -330,12 +336,12 @@ fn library_tile(
     lang: Lang,
     index: usize,
     game: &GameInfo,
-    cover_w: f32,
-    cover_h: f32,
+    cover: (f32, f32),
     recent: &[crate::settings::RecentEntry],
     cx: &mut Context<AppView>,
 ) -> impl IntoElement {
     let theme = *theme;
+    let (cover_w, cover_h) = cover;
     let group: SharedString = SharedString::from(format!("library-tile-{index}"));
     let spec = CoverSpec::for_game(game, index);
     let path = game.path.clone();
@@ -587,7 +593,7 @@ fn shelf_add_tile(
 
 fn library_empty(theme: &Theme, lang: Lang, cx: &mut Context<AppView>) -> impl IntoElement {
     let theme = *theme;
-    let serif = lang_uses_serif(lang);
+    let serif = i18n::lang_uses_serif(lang);
     let heading_size = if serif { 48.0 } else { 34.0 };
     let add_button =
         div()
@@ -1010,10 +1016,6 @@ fn uses_serif(text: &str) -> bool {
         })
 }
 
-fn lang_uses_serif(lang: Lang) -> bool {
-    !matches!(lang, Lang::ZhHans | Lang::ZhHant | Lang::Ja | Lang::Ru)
-}
-
 /// ROM headers and file stems sometimes arrive as lowercase slugs. Present
 /// them as shelf titles rather than raw filenames (mirrors the home view).
 fn display_title(title: &str) -> String {
@@ -1327,7 +1329,7 @@ fn stars(w: f32, h: f32, color: u32, rng: &mut CoverRng, count: usize) -> Vec<Di
         let x = w * (0.07 + rng.unit() * 0.84);
         let y = h * (0.24 + rng.unit() * 0.42);
         let size = 2.5 + rng.unit() * 3.5;
-        if rng.next() % 3 == 0 {
+        if rng.next().is_multiple_of(3) {
             out.push(pixel_plus(x, y, size * 2.2, color));
         } else {
             out.push(rect(x, y, size, size, color));
@@ -1393,7 +1395,7 @@ fn art_shapes(
             let start_y = h * 0.24;
             for row in 0..4 {
                 for col in 0..5 {
-                    if rng.next() % 5 == 0 {
+                    if rng.next().is_multiple_of(5) {
                         continue;
                     }
                     let color = match rng.next() % 3 {

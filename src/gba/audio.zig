@@ -366,6 +366,13 @@ test "SOUNDBIAS applies bias clamp and 48x scaling" {
     try std.testing.expectEqual(@as(i16, 28800), psg.applyBias(600, 0));
     try std.testing.expectEqual(@as(i16, 0), psg.applyBias(-600, 0));
     try std.testing.expectEqual(@as(i16, 1344), psg.applyBias(28, 0x80));
+    // Full-scale DAC codes with a low/high SOUNDBIAS exceed i16 after *48 and
+    // must saturate, never wrap to the opposite polarity.
+    try std.testing.expectEqual(@as(i16, 32767), psg.applyBias(1023, 0));
+    try std.testing.expectEqual(@as(i16, -32768), psg.applyBias(-1023, 0x3ff));
+    try std.testing.expectEqual(@as(i16, 32767), psg.applyBias(1023, 0x100));
+    // Mid-scale negative values still pass through linearly.
+    try std.testing.expectEqual(@as(i16, -24576), psg.applyBias(-512, 0x3ff));
     var a: Self = .{};
     a.write(0x84, 0x80);
     a.write(0x83, 0x12); // FIFO A feeds the left output, FIFO B the right.

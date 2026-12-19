@@ -16,12 +16,10 @@ The app embeds these files through `src/assets.rs` and tints them explicitly wit
 | `icons::*` constant | Lucide file | Use |
 | --- | --- | --- |
 | `BRAND` | `brand.svg` (project-original) | Rail / player brand mark |
-| `LOGO` | `sparkle.svg` | Legacy brand/placeholder mark |
 | `PLAY` | `play.svg` | Play / resume |
 | `PAUSE` | `pause.svg` | Pause |
 | `FAST_FORWARD` | `fast-forward.svg` | Toggle fast-forward / speed |
 | `PLUS` | `plus.svg` | Open ROM, add folder, increase volume |
-| `GAMEPAD` | `gamepad-2.svg` | Play navigation |
 | `HOME` | `house.svg` | Browser quick access: Home |
 | `LIBRARY` | `library.svg` | Library navigation |
 | `SETTINGS` | `sliders-horizontal.svg` | Settings navigation |
@@ -43,7 +41,6 @@ The app embeds these files through `src/assets.rs` and tints them explicitly wit
 | `SUN` | `sun.svg` | Light theme / appearance |
 | `MOON` | `moon.svg` | Dark theme |
 | `KEYBOARD` | `keyboard.svg` | Controls / shortcuts |
-| `CLOCK` | `clock.svg` | Recent games |
 | `FOLDER` | `folder.svg` | Folder / drive |
 | `FOLDER_OPEN` | `folder-open.svg` | Open ROM / use folder |
 | `CHECK` | `check.svg` | Confirm / success |

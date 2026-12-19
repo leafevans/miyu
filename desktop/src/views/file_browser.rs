@@ -12,7 +12,7 @@ use gpui::{
 };
 
 use crate::app::{AppView, Overlay};
-use crate::browser::{BrowserMode, quick_locations};
+use crate::browser::BrowserMode;
 use crate::i18n::{self, Lang};
 use crate::icons::{self, icon_c};
 use crate::library::{Platform, format_size};
@@ -33,8 +33,8 @@ impl AppView {
         let dir = browser.dir.clone();
         let entries = browser.entries.clone();
         let error = browser.error.clone();
-        let spots = quick_locations();
-        let serif = lang_uses_serif(lang);
+        let spots = browser.quick.clone();
+        let serif = i18n::lang_uses_serif(lang);
         let title = if mode == BrowserMode::OpenRom {
             lang.t("Open ROM")
         } else {
@@ -775,12 +775,6 @@ impl AppView {
             .child(panel)
             .into_any_element()
     }
-}
-
-/// Latin-script copy uses Instrument Serif; CJK and Cyrillic copy falls back to
-/// the UI sans so the bundled display face never renders tofu.
-fn lang_uses_serif(lang: Lang) -> bool {
-    !matches!(lang, Lang::ZhHans | Lang::ZhHant | Lang::Ja | Lang::Ru)
 }
 
 /// Translate the small set of browser errors whose text is built in browser.rs.
