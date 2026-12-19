@@ -967,6 +967,62 @@ test "Lua state flags preserve GB battery and MBC3 RTC independently" {
     if (runner.failure) |err| return err;
 }
 
+test "Lua loadStateBuffer on an MBC6 core without a flash buffer fails safely" {
+    // MBC6 allows the caller-owned flash buffer to be absent (Core.writeSave and
+    // snapshot load report MissingFlashBuffer). The default load flags keep the
+    // current battery, which must surface that error as `false` instead of
+    // dereferencing the missing buffer.
+    const Runner = struct {
+        failure: ?anyerror = null,
+        fn run(self: *@This()) void {
+            self.body() catch |err| {
+                self.failure = err;
+            };
+        }
+        fn body(self: *@This()) !void {
+            _ = self;
+            const allocator = std.testing.allocator;
+            var rom: [0x8000]u8 = @splat(0);
+            rom[0x147] = 0x20; // MBC6 with 1 MiB external flash
+            rom[0x149] = 0x03; // 32 KiB cart RAM
+            const core = try allocator.create(Core);
+            defer allocator.destroy(core);
+            try core.initInto(.gb, &rom, null);
+            try testing.expect(core.gb.bus.flash == null and core.gb.bus.flashSize() != 0);
+            core.gb.bus.sram[0] = 0x11;
+            core.gb.bus.sram[1] = 0x22;
+            core.gb.bus.wram[0] = 0x33;
+            var script = try Script.init(core);
+            defer script.deinit();
+            try expectLua(
+                &script,
+                "snap = emu:saveStateBuffer()\n" ++
+                    "assert(type(snap) == 'string' and #snap > 0)\n" ++
+                    "assert(emu:loadStateBuffer(snap) == false)\n" ++
+                    "assert(emu:getSaveData() == nil)\n",
+                "mbc6_no_flash_state",
+            );
+            // A failed default load leaves the live machine untouched.
+            try testing.expectEqual(@as(u8, 0x11), core.gb.bus.sram[0]);
+            try testing.expectEqual(@as(u8, 0x22), core.gb.bus.sram[1]);
+            try testing.expectEqual(@as(u8, 0x33), core.gb.bus.wram[0]);
+            // SAVEDATA tells the loader to take battery bytes from the snapshot,
+            // so no live flash buffer is captured and the load can succeed.
+            core.gb.bus.wram[0] = 0x44;
+            try expectLua(
+                &script,
+                "assert(emu:loadStateBuffer(snap, C.SAVESTATE.SAVEDATA) == true)\n",
+                "mbc6_no_flash_state_savedata",
+            );
+            try testing.expectEqual(@as(u8, 0x33), core.gb.bus.wram[0]);
+        }
+    };
+    var runner: Runner = .{};
+    const thread = try std.Thread.spawn(.{ .stack_size = 32 * 1024 * 1024 }, Runner.run, .{&runner});
+    thread.join();
+    if (runner.failure) |err| return err;
+}
+
 test "Lua dispatchArgs forwards boolean integer and text callback payloads" {
     var rom: [0x200]u8 = @splat(0);
     var core = try Core.init(.gba, &rom);

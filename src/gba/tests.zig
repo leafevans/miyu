@@ -1485,3 +1485,36 @@ test "scanline cache does not serve layers before a mid-frame enable delay elaps
     // The enable pipeline delays BG1 for three scanlines: line 80 shows BG0 blue.
     try expect(@as(u16, 0x7c00), b.pixels[80 * 240]);
 }
+
+test "Matrix Memory guest-written vaddr/size survive a snapshot round trip" {
+    // The 0x088001xx mirror latches whatever the guest writes: vaddr keeps
+    // misaligned low bits and size is a left-shifted value, both ignored by
+    // remap() until a later aligned command. Such reachable state used to be
+    // rejected as InvalidState on snapshot decode.
+    const Core = @import("../core.zig").Core;
+    const a = std.testing.allocator;
+    const rom = try a.alloc(u8, 0x4000000);
+    defer a.free(rom);
+    @memset(rom, 0);
+    rom[0xac] = 'M';
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    const restored = try a.create(Core);
+    defer a.destroy(restored);
+    try core.initInto(.gba, rom, null);
+    try restored.initInto(.gba, rom, null);
+    const b = &core.gba.bus;
+    try std.testing.expect(b.matrix != null);
+    b.write32(0x08800108, 0x1001); // vaddr
+    b.write32(0x0880010c, 0x10); // size = 0x10 << 9 = 0x2000
+    try expect(@as(u32, 0x1001), b.matrix.?.vaddr);
+    try expect(@as(u32, 0x2000), b.matrix.?.size);
+    b.write32(0x08800100, 0x01); // misaligned commit is ignored
+    try expect(@as(u32, 0x200), b.matrix.?.mappings[8]);
+    const state = try core.saveState(a);
+    defer a.free(state);
+    try restored.loadState(a, state);
+    try expect(@as(u32, 0x1001), restored.gba.bus.matrix.?.vaddr);
+    try expect(@as(u32, 0x2000), restored.gba.bus.matrix.?.size);
+    try expect(@as(u32, 0x200), restored.gba.bus.matrix.?.mappings[8]);
+}

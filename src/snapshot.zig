@@ -13,6 +13,7 @@ const GbaIdle = @import("gba/idle.zig");
 const GbaSio = @import("gba/sio.zig");
 const GbSerial = @import("gb/serial.zig").Serial;
 const GbRtc = @import("gb/rtc.zig").Rtc;
+const GbDma = @import("gb/dma.zig").Dma;
 const AgbPrint = @import("gba/cartridge/agbprint.zig");
 const GbaRtc = @import("gba/rtc.zig");
 const GbaDma = @import("gba/dma.zig");
@@ -261,6 +262,32 @@ fn validGbRtc(rtc: *const GbRtc) bool {
     return true;
 }
 
+/// GB PPU counters that index the FIFO, sprite list, window or pixel row are
+/// all bounded by the scanline geometry. A crafted mode/dot/line combination
+/// would otherwise slip past `line`/`dot`/`mode` alone and panic in `tick` or
+/// `compose` (for example mode 3 on a VBlank line, `x > 160`, a FIFO longer
+/// than 8, `window_x` past 167, or `next_sprite` beyond the selected count).
+fn validGbVideo(v: *const GBVideo) bool {
+    const visible = v.line < 144;
+    if (v.x > 160 or v.fifo_left > 8 or v.window_x > 167 or v.window_y > 144 or
+        v.next_sprite > v.count or v.count > v.sprites.len) return false;
+    if (!visible and v.mode != 1) return false;
+    if (v.mode == 3 and !visible) return false;
+    if (v.mode == 2 and v.dot > 80) return false;
+    return true;
+}
+
+/// GB OAM DMA / HDMA progress counters. `tickOam` computes
+/// `160 - remaining / 4`, `copyByte` subtracts one byte/block and only runs
+/// while a block is active, so these ranges and implications must hold for a
+/// decoded snapshot instead of underflowing or slicing out of bounds.
+fn validGbDma(d: *const GbDma) bool {
+    if (d.remaining > 640 or d.delay > 8 or d.left > 16 or d.steps > 128) return false;
+    if (d.left != 0 and d.steps == 0) return false;
+    if (d.on and d.left == 0) return false;
+    return true;
+}
+
 /// Multicart remap windows must stay inside the borrowed ROM; otherwise
 /// `activeRom` and the memory fast path slice out of bounds.
 fn validMulticart(mc: *const GbaMulticart, rom_len: usize) bool {
@@ -315,7 +342,8 @@ pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void
             if (m.bus.ram_size != orig_ram_size or m.bus.mapper != orig_mapper or
                 v.cgb != orig_video_cgb or v.cgb_hw != orig_video_cgb_hw or
                 m.bus.cgb_hw != orig_cgb_hw or v.bank > 1 or v.count > v.sprites.len or
-                v.line >= 154 or v.dot >= 456 or v.mode > 3 or
+                v.line >= 154 or v.dot >= 456 or v.mode > 3 or !validGbVideo(v) or
+                !validGbDma(&m.bus.dma) or
                 m.bus.cart_bus_decay == 0 or m.bus.cart_bus_decay > 4 or
                 !validPsg(&m.bus.audio) or !m.bus.audio.external_frame or
                 !validGbRtc(&m.bus.rtc) or
@@ -382,7 +410,14 @@ pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void
             if (b.audio.psg.external_frame or b.audio.psg.frame_cycles >= 16384 or !validPsg(&b.audio.psg))
                 return error.InvalidState;
             if (b.multicart) |mc| if (!validMulticart(&mc, b.rom.len)) return error.InvalidState;
-            if (b.matrix) |mx| if ((mx.vaddr & 0xffffe1ff) != 0 or (mx.size & 0xffffe1ff) != 0 or mx.paddr > 0x03ffffff) return error.InvalidState;
+            // Matrix Memory stores the guest-written registers verbatim after
+            // their write masks: vaddr is masked to 23 bits (unaligned values
+            // included), size is `value << 9` (any u32 multiple of 0x200, or
+            // zero) and paddr to 26 bits. remap() validates before using them
+            // and the mapping table is the only state translated() reads, so
+            // misaligned or oversized register values are reachable and must
+            // not be rejected; values outside those write masks are not.
+            if (b.matrix) |mx| if (mx.vaddr & ~@as(u32, 0x7fffff) != 0 or mx.size & 0x1ff != 0 or mx.paddr > 0x03ffffff) return error.InvalidState;
             for (b.audio.fifo) |fifo| if (fifo.remaining > 4) return error.InvalidState;
             if (@as(u32, b.audio.dac.dac_phase) >= @as(u32, b.audio.dac.sampleInterval())) return error.InvalidState;
             if (b.pending) |t| {
@@ -1396,15 +1431,25 @@ test "snapshot round trips idle wake state and rejects malformed idle, SIO and e
     defer a.free(bad_output);
     try std.testing.expectError(error.InvalidState, decode(a, restored, bad_output));
     bus.sio.output.len = 0;
-    bus.sio.remaining = 31977;
-    const bad_remaining = try encode(a, core);
-    defer a.free(bad_remaining);
-    try std.testing.expectError(error.InvalidState, decode(a, restored, bad_remaining));
-    bus.sio.remaining = 31976;
+    // The slowest reachable countdown is a connected-device multiplayer
+    // transfer at the lowest baud (63427, e.g. Battle Chip Gate), not the
+    // faster no-device dummy delay. Track the shared SIO bound and prove the
+    // slowest real transfer and the first value past the bound.
+    try std.testing.expect(GbaSio.max_remaining >= 63427);
+    bus.sio.remaining = 63427;
+    const battlechip_remaining = try encode(a, core);
+    defer a.free(battlechip_remaining);
+    try decode(a, restored, battlechip_remaining);
+    try std.testing.expectEqual(@as(u16, 63427), restored.gba.bus.sio.remaining);
+    bus.sio.remaining = GbaSio.max_remaining;
     const max_remaining = try encode(a, core);
     defer a.free(max_remaining);
     try decode(a, restored, max_remaining);
-    try std.testing.expectEqual(@as(u16, 31976), restored.gba.bus.sio.remaining);
+    try std.testing.expectEqual(GbaSio.max_remaining, restored.gba.bus.sio.remaining);
+    bus.sio.remaining = GbaSio.max_remaining + 1;
+    const bad_remaining = try encode(a, core);
+    defer a.free(bad_remaining);
+    try std.testing.expectError(error.InvalidState, decode(a, restored, bad_remaining));
     bus.sio.remaining = 0;
 
     // e-Reader queue size and scan window position are validated together.
@@ -1597,18 +1642,21 @@ test "snapshot round trips Matrix Memory and AGB Print state" {
     defer a.destroy(core);
     core.* = undefined;
     try core.initInto(.gba, rom, null);
-    core.gba.bus.matrix = .{};
-    core.gba.bus.matrix.?.reset();
-    core.gba.bus.matrix.?.cmd = 0x11;
-    core.gba.bus.matrix.?.paddr = 0x123456;
-    core.gba.bus.matrix.?.vaddr = 0x1200;
-    core.gba.bus.matrix.?.size = 0x400;
-    core.gba.bus.matrix.?.mappings[9] = 0x400;
-    core.gba.bus.agb_print.protect = 0x20;
-    try std.testing.expect(core.gba.bus.agb_print.ensureAllocated());
-    core.gba.bus.agb_print.ctx = .{ 0x1111, 0xfd, 0x10, 0x12 };
-    core.gba.bus.agb_print.buffer.?[0x10] = 'H';
-    core.gba.bus.agb_print.buffer.?[0x11] = 'i';
+    // Bind the bus pointer once: every `core.gba.bus` access copies the whole
+    // ~700 KiB machine in Debug builds and would overflow the test stack.
+    const bus = &core.gba.bus;
+    bus.matrix = .{};
+    bus.matrix.?.reset();
+    bus.matrix.?.cmd = 0x11;
+    bus.matrix.?.paddr = 0x123456;
+    bus.matrix.?.vaddr = 0x1200;
+    bus.matrix.?.size = 0x400;
+    bus.matrix.?.mappings[9] = 0x400;
+    bus.agb_print.protect = 0x20;
+    try std.testing.expect(bus.agb_print.ensureAllocated());
+    bus.agb_print.ctx = .{ 0x1111, 0xfd, 0x10, 0x12 };
+    bus.agb_print.buffer.?[0x10] = 'H';
+    bus.agb_print.buffer.?[0x11] = 'i';
     const bytes = try encode(a, core);
     defer a.free(bytes);
     const restored = try a.create(Core);
@@ -1616,23 +1664,336 @@ test "snapshot round trips Matrix Memory and AGB Print state" {
     restored.* = undefined;
     try restored.initInto(.gba, rom, null);
     try decode(a, restored, bytes);
-    const m = restored.gba.bus.matrix orelse return error.TestUnexpectedResult;
+    const rbus = &restored.gba.bus;
+    const m = rbus.matrix orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u32, 0x11), m.cmd);
     try std.testing.expectEqual(@as(u32, 0x123456), m.paddr);
     try std.testing.expectEqual(@as(u32, 0x1200), m.vaddr);
     try std.testing.expectEqual(@as(u32, 0x400), m.size);
     try std.testing.expectEqual(@as(u32, 0x400), m.mappings[9]);
-    const p = &restored.gba.bus.agb_print;
+    const p = &rbus.agb_print;
     try std.testing.expect(p.allocated and p.protect == 0x20);
     try std.testing.expectEqualSlices(u16, &.{ 0x1111, 0xfd, 0x10, 0x12 }, &p.ctx);
     try std.testing.expect(p.buffer != null);
     try std.testing.expectEqual(@as(u8, 'H'), p.buffer.?[0x10]);
     try std.testing.expectEqual(@as(u8, 'i'), p.buffer.?[0x11]);
-    // A Matrix virtual address with invalid bits is rejected by decode.
-    core.gba.bus.matrix.?.vaddr = 0x1001;
-    const bad = try encode(a, core);
-    defer a.free(bad);
-    try std.testing.expectError(error.InvalidState, decode(a, restored, bad));
+}
+
+test "snapshot Matrix register bounds track guest write masks" {
+    // Matrix guest writes keep the full masked vaddr (low bits included) and
+    // size = value << 9 (any multiple of 0x200); remap() ignores non-window
+    // alignments, so such states are reachable and must round-trip. Values
+    // outside the write masks can never be produced and are rejected.
+    const Runner = struct {
+        failure: ?anyerror = null,
+        fn run(self: *@This()) void {
+            self.body() catch |err| {
+                self.failure = err;
+            };
+        }
+        fn body(self: *@This()) !void {
+            _ = self;
+            const a = std.testing.allocator;
+            const rom = try a.alloc(u8, 0x200);
+            defer a.free(rom);
+            @memset(rom, 0);
+            const core = try a.create(Core);
+            defer a.destroy(core);
+            core.* = undefined;
+            try core.initInto(.gba, rom, null);
+            const bus = &core.gba.bus;
+            bus.matrix = .{};
+            bus.matrix.?.reset();
+            const restored = try a.create(Core);
+            defer a.destroy(restored);
+            restored.* = undefined;
+            try restored.initInto(.gba, rom, null);
+            const rbus = &restored.gba.bus;
+            var state: []u8 = &.{};
+            defer if (state.len != 0) a.free(state);
+
+            bus.matrix.?.vaddr = 0x1001; // unaligned, still guest-reachable
+            if (state.len != 0) a.free(state);
+            state = try encode(a, core);
+            try decode(a, restored, state);
+            try std.testing.expectEqual(@as(u32, 0x1001), rbus.matrix.?.vaddr);
+            bus.matrix.?.vaddr = 0x7fffff;
+            bus.matrix.?.size = 0x2000; // window exceeds 8 KiB, ignored by remap()
+            if (state.len != 0) a.free(state);
+            state = try encode(a, core);
+            try decode(a, restored, state);
+            try std.testing.expectEqual(@as(u32, 0x7fffff), rbus.matrix.?.vaddr);
+            try std.testing.expectEqual(@as(u32, 0x2000), rbus.matrix.?.size);
+
+            // Bits no guest write can set are rejected atomically.
+            bus.matrix.?.vaddr = 0x800000;
+            if (state.len != 0) a.free(state);
+            state = try encode(a, core);
+            try std.testing.expectError(error.InvalidState, decode(a, restored, state));
+            bus.matrix.?.vaddr = 0;
+            bus.matrix.?.size = 0x100;
+            if (state.len != 0) a.free(state);
+            state = try encode(a, core);
+            try std.testing.expectError(error.InvalidState, decode(a, restored, state));
+            bus.matrix.?.size = 0x200;
+            bus.matrix.?.paddr = 0x04000000;
+            if (state.len != 0) a.free(state);
+            state = try encode(a, core);
+            try std.testing.expectError(error.InvalidState, decode(a, restored, state));
+            try std.testing.expectEqual(@as(u32, 0x7fffff), rbus.matrix.?.vaddr);
+        }
+    };
+    var runner: Runner = .{};
+    const thread = try std.Thread.spawn(.{ .stack_size = 32 * 1024 * 1024 }, Runner.run, .{&runner});
+    thread.join();
+    if (runner.failure) |err| return err;
+}
+
+test "snapshot rejects crafted GB video state that would overflow or index out of bounds" {
+    // Every counter validated here feeds an unchecked subtraction or index in
+    // the PPU (x/160, fifo_left-1, window_x/span, sprites[0..next_sprite]).
+    // Reachable boundary values must round-trip; one past each bound must fail
+    // without touching the live machine.
+    const Runner = struct {
+        failure: ?anyerror = null,
+        fn run(self: *@This()) void {
+            self.body() catch |err| {
+                self.failure = err;
+            };
+        }
+        fn body(self: *@This()) !void {
+            _ = self;
+            const a = std.testing.allocator;
+            var rom: [0x8000]u8 = @splat(0);
+            const core = try a.create(Core);
+            defer a.destroy(core);
+            try core.initInto(.gb, &rom, null);
+            const bus = &core.gb.bus;
+            const v = &bus.video;
+            const restored = try a.create(Core);
+            defer a.destroy(restored);
+            try restored.initInto(.gb, &rom, null);
+            const rv = &restored.gb.bus.video;
+            var state: []u8 = &.{};
+            defer if (state.len != 0) a.free(state);
+
+            // Reachable edge: end of a visible line whose window just drew its
+            // 160th pixel (window_x = 7 + 160 = 167, window_y = 144 at line end).
+            v.line = 0;
+            v.mode = 0;
+            v.dot = 300;
+            v.x = 160;
+            v.fifo_left = 8;
+            v.window_x = 167;
+            v.window_y = 144;
+            v.count = 1;
+            v.sprites[0] = 0;
+            v.next_sprite = 1;
+            if (state.len != 0) a.free(state);
+            state = try encode(a, core);
+            try decode(a, restored, state);
+            try std.testing.expectEqual(@as(u8, 160), rv.x);
+            try std.testing.expectEqual(@as(u8, 167), rv.window_x);
+            try std.testing.expectEqual(@as(u8, 144), rv.window_y);
+            try std.testing.expectEqual(@as(u8, 1), rv.next_sprite);
+            try std.testing.expectEqual(@as(u16, 300), rv.dot);
+
+            const Bad = struct {
+                label: []const u8,
+                apply: *const fn (video: *GBVideo) void,
+            };
+            const bads = [_]Bad{
+                .{ .label = "x past the 160-pixel line (160 - x underflow)", .apply = struct {
+                    fn apply(video: *GBVideo) void {
+                        video.x = 161;
+                    }
+                }.apply },
+                .{ .label = "FIFO longer than eight pixels (fifo_left - 1 OOB)", .apply = struct {
+                    fn apply(video: *GBVideo) void {
+                        video.fifo_left = 9;
+                    }
+                }.apply },
+                .{ .label = "window_x past 167 (u8 += span overflow)", .apply = struct {
+                    fn apply(video: *GBVideo) void {
+                        video.window_x = 168;
+                    }
+                }.apply },
+                .{ .label = "window_y past 144 (u8 += 1 overflow)", .apply = struct {
+                    fn apply(video: *GBVideo) void {
+                        video.window_y = 145;
+                    }
+                }.apply },
+                .{ .label = "next_sprite past count (sprites slice OOB)", .apply = struct {
+                    fn apply(video: *GBVideo) void {
+                        video.next_sprite = 2;
+                    }
+                }.apply },
+                .{ .label = "mode 2 at dot 81 (until - dot underflow)", .apply = struct {
+                    fn apply(video: *GBVideo) void {
+                        video.mode = 2;
+                        video.dot = 81;
+                    }
+                }.apply },
+                .{ .label = "mode 3 on a VBlank line", .apply = struct {
+                    fn apply(video: *GBVideo) void {
+                        video.line = 144;
+                        video.mode = 3;
+                        video.dot = 0;
+                        video.x = 0;
+                    }
+                }.apply },
+                .{ .label = "mode 0 on a VBlank line", .apply = struct {
+                    fn apply(video: *GBVideo) void {
+                        video.line = 144;
+                        video.mode = 0;
+                        video.dot = 0;
+                        video.x = 0;
+                    }
+                }.apply },
+            };
+            // Save/restore just the fields the bad cases touch.
+            const saved_line = v.line;
+            const saved_mode = v.mode;
+            const saved_dot = v.dot;
+            const saved_x = v.x;
+            const saved_fifo = v.fifo_left;
+            const saved_wx = v.window_x;
+            const saved_wy = v.window_y;
+            const saved_next = v.next_sprite;
+            for (bads) |bad| {
+                bad.apply(v);
+                if (state.len != 0) a.free(state);
+                state = try encode(a, core);
+                try std.testing.expectError(error.InvalidState, decode(a, restored, state));
+                // The failed decode left the previously restored state intact.
+                try std.testing.expectEqual(@as(u8, 160), rv.x);
+                try std.testing.expectEqual(@as(u8, 167), rv.window_x);
+                try std.testing.expectEqual(@as(u8, 144), rv.window_y);
+                v.line = saved_line;
+                v.mode = saved_mode;
+                v.dot = saved_dot;
+                v.x = saved_x;
+                v.fifo_left = saved_fifo;
+                v.window_x = saved_wx;
+                v.window_y = saved_wy;
+                v.next_sprite = saved_next;
+            }
+            // Mode 2 at exactly dot 80 is still accepted (the tick loop turns it
+            // into mode 3 on the next span); only values past it are rejected.
+            v.line = 0;
+            v.mode = 2;
+            v.dot = 80;
+            v.x = 0;
+            if (state.len != 0) a.free(state);
+            state = try encode(a, core);
+            try decode(a, restored, state);
+            try std.testing.expectEqual(@as(u8, 2), rv.mode);
+            try std.testing.expectEqual(@as(u16, 80), rv.dot);
+        }
+    };
+    var runner: Runner = .{};
+    const thread = try std.Thread.spawn(.{ .stack_size = 32 * 1024 * 1024 }, Runner.run, .{&runner});
+    thread.join();
+    if (runner.failure) |err| return err;
+}
+
+test "snapshot rejects crafted GB DMA counters that would underflow" {
+    // tickOam computes 160 - remaining / 4 and copyByte subtracts one byte and
+    // one block without re-checking zero, so the DMA state ranges and the
+    // left/steps/on implications must hold for decoded snapshots.
+    const Runner = struct {
+        failure: ?anyerror = null,
+        fn run(self: *@This()) void {
+            self.body() catch |err| {
+                self.failure = err;
+            };
+        }
+        fn body(self: *@This()) !void {
+            _ = self;
+            const a = std.testing.allocator;
+            var rom: [0x8000]u8 = @splat(0);
+            const core = try a.create(Core);
+            defer a.destroy(core);
+            try core.initInto(.gb, &rom, null);
+            const dma = &core.gb.bus.dma;
+            const restored = try a.create(Core);
+            defer a.destroy(restored);
+            try restored.initInto(.gb, &rom, null);
+            const rdma = &restored.gb.bus.dma;
+            var state: []u8 = &.{};
+            defer if (state.len != 0) a.free(state);
+
+            // Reachable maxima: slowest OAM transfer, full restart delay, full
+            // HDMA block, all 128 blocks queued and actively copying.
+            dma.remaining = 640;
+            dma.delay = 8;
+            dma.left = 16;
+            dma.steps = 128;
+            dma.on = true;
+            dma.hblank = false;
+            dma.half = true;
+            dma.source = 0xfe00;
+            if (state.len != 0) a.free(state);
+            state = try encode(a, core);
+            try decode(a, restored, state);
+            try std.testing.expectEqual(@as(u16, 640), rdma.remaining);
+            try std.testing.expectEqual(@as(u8, 8), rdma.delay);
+            try std.testing.expectEqual(@as(u8, 16), rdma.left);
+            try std.testing.expectEqual(@as(u8, 128), rdma.steps);
+            try std.testing.expect(rdma.on and rdma.half and !rdma.hblank);
+            try std.testing.expectEqual(@as(u16, 0xfe00), rdma.source);
+
+            // Crafted remaining=65532 reached tickOam's 160 - remaining/4.
+            dma.remaining = 65532;
+            if (state.len != 0) a.free(state);
+            state = try encode(a, core);
+            try std.testing.expectError(error.InvalidState, decode(a, restored, state));
+            dma.remaining = 640;
+            dma.delay = 9;
+            if (state.len != 0) a.free(state);
+            state = try encode(a, core);
+            try std.testing.expectError(error.InvalidState, decode(a, restored, state));
+            dma.delay = 8;
+            dma.left = 17;
+            if (state.len != 0) a.free(state);
+            state = try encode(a, core);
+            try std.testing.expectError(error.InvalidState, decode(a, restored, state));
+            dma.left = 16;
+            dma.steps = 129;
+            if (state.len != 0) a.free(state);
+            state = try encode(a, core);
+            try std.testing.expectError(error.InvalidState, decode(a, restored, state));
+            // A block with bytes left but no queued block would underflow steps.
+            dma.steps = 0;
+            dma.left = 1;
+            if (state.len != 0) a.free(state);
+            state = try encode(a, core);
+            try std.testing.expectError(error.InvalidState, decode(a, restored, state));
+            // An active copy with no bytes left would underflow left in copyByte.
+            dma.steps = 1;
+            dma.left = 0;
+            dma.on = true;
+            if (state.len != 0) a.free(state);
+            state = try encode(a, core);
+            try std.testing.expectError(error.InvalidState, decode(a, restored, state));
+            // Armed HBlank transfers (on=false, left=0, steps>0) stay reachable.
+            dma.steps = 1;
+            dma.left = 0;
+            dma.on = false;
+            dma.hblank = true;
+            if (state.len != 0) a.free(state);
+            state = try encode(a, core);
+            try decode(a, restored, state);
+            try std.testing.expectEqual(@as(u8, 1), rdma.steps);
+            try std.testing.expect(rdma.hblank and !rdma.on);
+            // The earlier failed decodes never modified the live core.
+            try std.testing.expectEqual(@as(u16, 640), dma.remaining);
+        }
+    };
+    var runner: Runner = .{};
+    const thread = try std.Thread.spawn(.{ .stack_size = 32 * 1024 * 1024 }, Runner.run, .{&runner});
+    thread.join();
+    if (runner.failure) |err| return err;
 }
 
 test "snapshot encoded length matches encode and encodeInto needs exactly that size" {

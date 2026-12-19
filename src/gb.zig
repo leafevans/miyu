@@ -1240,9 +1240,18 @@ noinline fn tickBaseEdges(self: *Self, dots: u8, edge: u16, next: u16, advance: 
         // falling edge): sets pending envelope clocks.
         const distance: u32 = @as(u32, half_period) - @as(u32, edge);
         const edge_units: u32 = distance * (@as(u32, 2) >> speed_bit);
-        self.audio.tickUnitsGb(@intCast(edge_units));
-        self.audio.divSecondaryEdge();
-        self.audio.tickUnitsGb(@intCast(total_units - edge_units));
+        if (edge_units <= total_units) {
+            self.audio.tickUnitsGb(@intCast(edge_units));
+            self.audio.divSecondaryEdge();
+            self.audio.tickUnitsGb(@intCast(total_units - edge_units));
+        } else {
+            // Double speed with an odd carry: the rising edge sits in the
+            // half-dot not yet a PPU dot. Emit the units that are whole and
+            // clock the envelope edge at this segment's end instead of
+            // subtracting past the emitted span (which underflowed).
+            self.audio.tickUnitsGb(@intCast(total_units));
+            self.audio.divSecondaryEdge();
+        }
     } else if (advance != 0 and next >= period) {
         const distance: u32 = @as(u32, period) - @as(u32, edge);
         const edge_units: u32 = distance * (@as(u32, 2) >> speed_bit);

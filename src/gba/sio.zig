@@ -14,8 +14,14 @@ const uart_baud = [4]u32{ 9600, 38400, 57600, 115200 };
 const multi_cycles = [4]u16{ 63427, 16241, 10998, 5755 };
 // Multi-mode transfer cycles with no connected device, indexed by baud.
 const multi_dummy_cycles = [4]u16{ 31976, 8378, 5750, 3140 };
-/// Upper bound for an active transfer countdown (slowest no-device multi delay).
-pub const max_remaining: u16 = 31976;
+/// Upper bound for an active transfer countdown: the slowest connected-device
+/// multi transfer (9600 baud via a Battle Chip Gate). A no-device dummy transfer
+/// is shorter, so snapshot validation must admit the gate countdown too.
+pub const max_remaining: u16 = blk: {
+    var bound: u16 = 0;
+    for (multi_cycles ++ multi_dummy_cycles) |cycles| bound = @max(bound, cycles);
+    break :blk bound;
+};
 /// Extra CPU cycles a normal internal-clock transfer spends outside its bit
 /// cells: the start edge arms after the store beat and completion is flagged
 /// after the last cell, so 8-bit/256 kHz occupies 516 cycles rather than 512.
@@ -675,4 +681,29 @@ test "Game Boy Player replies in normal32 mode and handles late rumble commands"
     try std.testing.expect(sio.gbp.?.rumble);
     sio.gbp.?.frame();
     try std.testing.expectEqual(@as(u8, 0), sio.gbp.?.tx_position);
+}
+
+test "9600-baud Battle Chip Gate countdown round-trips through a snapshot" {
+    // A connected gate runs the slowest multi transfer (63427 cycles), above
+    // the no-device dummy bound of 31976. Snapshot validation used to reject
+    // that reachable in-flight state as InvalidState.
+    const Core = @import("../core.zig").Core;
+    const alloc = std.testing.allocator;
+    const core = try alloc.create(Core);
+    defer alloc.destroy(core);
+    const restored = try alloc.create(Core);
+    defer alloc.destroy(restored);
+    const rom = [_]u8{ 0, 0, 0, 0 };
+    try core.initInto(.gba, &rom, null);
+    try restored.initInto(.gba, &rom, null);
+    try core.attachBattleChipGate(.progress);
+    const sio = &core.gba.bus.sio;
+    sio.write(0x129, 0x20); // multi mode, 9600 baud
+    sio.write(0x128, 0x80); // master start: gate arms its transfer
+    try std.testing.expectEqual(@as(u16, 63427), sio.remaining);
+    try std.testing.expectEqual(max_remaining, sio.remaining);
+    const state = try core.saveState(alloc);
+    defer alloc.free(state);
+    try restored.loadState(alloc, state);
+    try std.testing.expectEqual(@as(u16, 63427), restored.gba.bus.sio.remaining);
 }

@@ -1352,3 +1352,35 @@ test "MBC7 access latches, live tilt reads, A/B mirror and masked sample latch" 
     try expect(!bus.ram_enabled and bus.ram_bank == 0);
     try expect(bus.read(0xa020) == 0xff and bus.read(0xb020) == 0xff);
 }
+
+test "double-speed TAC write rising audio edge does not underflow" {
+    const rom: [0x8000]u8 = @splat(0);
+    var bus = try init(&rom, true);
+    var timed: Timed = .{ .irq_bus = &bus };
+    bus.io[0x4d] |= 0x80; // double speed
+    // The timed TAC write advances three T-cycles before the register write;
+    // the APU rising edge sits three units ahead but only two whole units are
+    // emitted (the third is carried in half_dot). It must be clamped to the
+    // emitted span, not subtracted (which underflowed u32 in safe builds).
+    bus.timer.divider = 0x1ffd;
+    timed.write(0xff07, 5);
+    try expect(timed.elapsed == 4);
+    try expect(bus.half_dot == 0);
+    try expect(!bus.audio_edge_pending);
+    try expect(bus.timer.divider == 0x2001);
+    // The rising-edge envelope clock still reaches channel 1 (period 3).
+    try expect(bus.audio.voices[0].phase == 11);
+}
+
+test "OAM DMA clamps an out-of-range restored countdown before indexing OAM" {
+    const rom: [0x8000]u8 = @splat(0);
+    var bus = try init(&rom, false);
+    bus.write(0xff40, 0); // LCD off keeps VRAM/OAM unlocked for the check
+    bus.write(0xc000, 42);
+    bus.write(0xff46, 0xc0); // arm page C0
+    bus.tick(8); // delay expires, transfer starts
+    bus.dma.remaining = 65532; // malformed snapshot countdown (valid range 0..640)
+    bus.tick(4);
+    try expect(bus.dma.remaining == 637);
+    try expect(bus.video.oam[0] == 42);
+}

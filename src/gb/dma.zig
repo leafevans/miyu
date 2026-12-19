@@ -66,6 +66,9 @@ pub const Dma = struct {
     pub fn tickOam(self: *Dma, bus: anytype) void {
         // Old transfer runs until the new page takes over on M2.
         self.remaining -|= 1;
+        // A restored/malformed countdown above the 640-cycle transfer length
+        // would make the byte index below underflow; clamp it to one transfer.
+        if (self.remaining > 640) self.remaining = 640;
         if (self.delay != 0) {
             self.delay -= 1;
             if (self.delay == 0) {

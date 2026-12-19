@@ -131,10 +131,14 @@ noinline fn captureRawBattery(core: *Core, out: *?[]u8) !void {
     const machine = &core.gb;
     const ram_size = machine.bus.ram_size;
     const flash_size = machine.bus.flashSize();
+    // MBC6's flash buffer is caller-owned and may be absent (Core.writeSave,
+    // readBattery and snapshot decode all report MissingFlashBuffer). Surface
+    // that as a failed load instead of dereferencing a null buffer.
+    if (flash_size != 0 and machine.bus.flash == null) return error.MissingFlashBuffer;
     const buffer = try std.heap.c_allocator.alloc(u8, ram_size + flash_size);
     errdefer std.heap.c_allocator.free(buffer);
     @memcpy(buffer[0..ram_size], machine.bus.sram[0..ram_size]);
-    if (flash_size != 0) @memcpy(buffer[ram_size..], machine.bus.flash.?);
+    if (flash_size != 0) @memcpy(buffer[ram_size..], machine.bus.flash.?[0..flash_size]);
     out.* = buffer;
 }
 
