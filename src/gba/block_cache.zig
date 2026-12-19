@@ -87,6 +87,18 @@ pub const Cache = struct {
     /// Set by a write that hit a cached-code line during the current instruction.
     smc_fresh: bool = false,
 
+    /// Drops every cached ROM block. Called when the cartridge read view
+    /// changes in a way `linear()` reflects only at access time (AGB Print
+    /// tail allocation, or serial EEPROM promotion on an `.auto` cart): a
+    /// block compiled from raw ROM in those windows is stale as soon as the
+    /// window stops serving raw ROM. RAM blocks stay valid because their
+    /// freshness is tracked per line generation.
+    pub fn invalidateRom(self: *Cache) void {
+        for (&self.entries) |*b| {
+            if (!b.ram) b.pc = 0xffffffff;
+        }
+    }
+
     pub inline fn lineIndex(addr: u32) ?usize {
         return switch (addr >> 24) {
             2 => @intCast((addr & 0x3ffff) >> 6),
@@ -205,4 +217,16 @@ test "Thumb decode covers the common ALU, memory and branch forms" {
     try eq(null, decodeThumb(0x03000000, 0xb500)); // push
     try eq(null, decodeThumb(0x03000000, 0xdf00)); // swi
     try eq(null, decodeThumb(0x03000000, 0x4770)); // bx lr
+}
+
+test "invalidateRom drops ROM blocks and keeps RAM block generations" {
+    var cache: Cache = .{};
+    cache.entries[3] = .{ .pc = 0x08000000, .ram = false, .thumb = true, .len = 2 };
+    cache.entries[7] = .{ .pc = 0x02000000, .ram = true, .thumb = true, .len = 1, .gen = .{ 5, 0, 0 } };
+    cache.line_gen[0] = 5;
+    cache.invalidateRom();
+    try std.testing.expectEqual(@as(u32, 0xffffffff), cache.entries[3].pc);
+    try std.testing.expectEqual(@as(u32, 0x02000000), cache.entries[7].pc);
+    try std.testing.expectEqual(@as(u32, 5), cache.entries[7].gen[0]);
+    try std.testing.expectEqual(@as(u32, 5), cache.line_gen[0]);
 }

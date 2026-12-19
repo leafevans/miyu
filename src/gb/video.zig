@@ -578,20 +578,11 @@ fn transfer(s: *Self, budget: u8) u8 {
                 // A blank char row has no opaque pixel whatever the flips do.
                 if (c0 | c1 | c2 | c3 == 0) transparent = true;
             }
-            var bcol: [16]u16 = undefined;
-            if (!transparent) {
-                const palette: usize = (entry >> 10) & 7;
-                if (palette >= 4) {
-                    const off: usize = 0x800 + (palette - 4) * 32;
-                    for (&bcol, 0..) |*c, k| c.* = std.mem.readInt(u16, sg.map_ram[off + k * 2 ..][0..2], .little);
-                } else {
-                    bcol[0] = pal0;
-                    for (1..16) |k| {
-                        const s4 = k & 3;
-                        bcol[k] = if (s4 == 0) pal0 else sg.palette[(palette & 3) * 4 + s4];
-                    }
-                }
-            }
+            // Resolve the border palette per opaque pixel instead of building a
+            // 16-entry table per run: a 4-dot CPU span covers half a border tile,
+            // so most runs never touch more than a few selectors.
+            const palette: usize = (entry >> 10) & 7;
+            const pal_off: usize = if (palette >= 4) 0x800 + (palette - 4) * 32 else 0;
             var j: usize = 0;
             while (j < run) : (j += 1) {
                 const pos = i + j;
@@ -606,7 +597,14 @@ fn transfer(s: *Self, budget: u8) u8 {
                         (@as(u8, (c1 >> sh) & 1) << 1) |
                         (@as(u8, (c2 >> sh) & 1) << 2) |
                         (@as(u8, (c3 >> sh) & 1) << 3);
-                    if (sel != 0) out = bcol[sel];
+                    if (sel != 0) {
+                        if (palette >= 4) {
+                            out = std.mem.readInt(u16, sg.map_ram[pal_off + @as(usize, sel) * 2 ..][0..2], .little);
+                        } else {
+                            const s4 = sel & 3;
+                            out = if (s4 == 0) pal0 else sg.palette[(palette & 3) * 4 + s4];
+                        }
+                    }
                 }
                 const px = start + pos;
                 sg.frame[frame_row + gx + j] = out;

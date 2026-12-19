@@ -198,7 +198,12 @@ pub const Batch = struct {
                 // GPIO and EEPROM reads can have side effects.
                 const limit: usize = if (self.base == 0x0c000000) 0x1000000 else 0x2000000;
                 const rom = if (@hasDecl(@TypeOf(bus.*), "activeRom")) bus.activeRom() else bus.rom;
-                self.bytes = rom[0..@min(limit, rom.len)];
+                var end = @min(limit, rom.len);
+                // AGB Print overlays the ROM tail once its ring exists; the raw
+                // slice must not bypass that view (the block cache is dropped
+                // at allocation time, and baseline fetches fall back here too).
+                if (@hasDecl(@TypeOf(bus.*), "batchRomLimit")) end = @min(end, bus.batchRomLimit());
+                self.bytes = rom[0..end];
                 if (self.base == 0x08000000 and bus.hasGpio()) self.bytes = &.{};
             },
             else => self.bytes = &.{},

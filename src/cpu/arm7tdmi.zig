@@ -418,6 +418,34 @@ inline fn arm(s: *Cpu, bus: anytype, o: u32, pc: u32) !u8 {
         s.r[15] = pc +% (sx(24, o) << 2);
         return 3;
     }
+    // Hot lanes for the common pre-indexed, increment, no-writeback transfers
+    // with an immediate offset: `strh/ldrh rd,[rn,#imm]` and `str/ldr
+    // rd,[rn,#imm]`. Both mirror the generic halfword/single-transfer paths
+    // below exactly, including PC base/source handling and load alignment.
+    if ((o & 0x0fe000f0) == 0x01c000b0) {
+        const dn = o >> 12 & 15;
+        const rn = o >> 16 & 15;
+        const a = if (rn == 15) pc else glitchReg(s, rn);
+        const addr = a +% (((o >> 4) & 0xf0) | (o & 15));
+        return s.transfer(bus, if (bit(o, 20)) @as(u3, 5) else @as(u3, 1), dn, addr);
+    }
+    if ((o & 0x0fe00000) == 0x05800000) {
+        const dn = o >> 12 & 15;
+        const rn = o >> 16 & 15;
+        const a = if (rn == 15) pc else glitchReg(s, rn);
+        const addr = a +% (o & 4095);
+        if (bit(o, 20)) {
+            const value = word(bus, addr);
+            if (dn == 15) {
+                s.r[15] = value & 0xfffffffc;
+                return 5;
+            }
+            s.r[dn] = value;
+            return 3;
+        }
+        bus.write32(addr, if (dn == 15) s.r[15] +% 8 else s.r[dn]);
+        return 2;
+    }
     const k: u4 = @truncate(o >> 21);
     const set = bit(o, 20);
     const n = o >> 16 & 15;
@@ -1281,6 +1309,21 @@ test "halfword PC base writeback adds 4 and STRH of PC stores instruction addres
     hbus.write32(0, 0xe1cb20f0); // strsh r2, [r11, #0]
     _ = try h.step(&hbus);
     try std.testing.expectEqual(@as(u32, 0xffff0042), hbus.read32(0x80));
+    // Plain LDRH/LDRSH with an immediate offset take the halfword transfer lanes.
+    var uh: Cpu = .{ .cpsr = 0x1f };
+    var uhbus: TestBus = .{};
+    uh.r[11] = 0x80;
+    uhbus.write16(0x80, 0x8001);
+    uhbus.write32(0, 0xe1db00b0); // ldrh r0, [r11, #0]
+    _ = try uh.step(&uhbus);
+    try std.testing.expectEqual(@as(u32, 0x00008001), uh.r[0]);
+    var sh: Cpu = .{ .cpsr = 0x1f };
+    var shbus: TestBus = .{};
+    sh.r[11] = 0x80;
+    shbus.write16(0x80, 0x8001);
+    shbus.write32(0, 0xe1db00f0); // ldrsh r0, [r11, #0]
+    _ = try sh.step(&shbus);
+    try std.testing.expectEqual(@as(u32, 0xffff8001), sh.r[0]);
     var b: Cpu = .{ .cpsr = 0x1f };
     var bbus: TestBus = .{};
     b.r[11] = 0x80;

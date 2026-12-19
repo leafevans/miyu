@@ -270,7 +270,7 @@ fn validGbRtc(rtc: *const GbRtc) bool {
 fn validGbVideo(v: *const GBVideo) bool {
     const visible = v.line < 144;
     if (v.x > 160 or v.fifo_left > 8 or v.window_x > 167 or v.window_y > 144 or
-        v.next_sprite > v.count or v.count > v.sprites.len) return false;
+        v.next_sprite > v.sprites.len or v.count > v.sprites.len) return false;
     if (!visible and v.mode != 1) return false;
     if (v.mode == 3 and !visible) return false;
     if (v.mode == 2 and v.dot > 80) return false;
@@ -361,7 +361,13 @@ pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void
                 sg.transfer_frames > 5 or sg.buffer_index > 7 or sg.bit < -1 or sg.bit > 129 or
                 sg.controllers > 3 or sg.current_controller > 3 or sg.command_header >> 3 > 25)
                 return error.InvalidState;
-            for (v.sprites[0..v.count]) |offset| if (offset >= v.oam.len or offset % 4 != 0) return error.InvalidState;
+            // At the start of a line's mode 2 the scan resets `count` to 0 but
+            // keeps `next_sprite` from the previous line until mode 3 restarts
+            // the sprite list, so `next_sprite` may exceed `count` (both stay
+            // within the ten-entry list). Mode 3's `compose` walks
+            // `sprites[0..next_sprite]`, so every slot either bound can expose
+            // must be a valid, aligned OAM offset.
+            for (v.sprites[0..@max(v.count, v.next_sprite)]) |offset| if (offset >= v.oam.len or offset % 4 != 0) return error.InvalidState;
             const decoded_model: u8 = m.bus.model.snapshotTag();
             if (reader.rest.len != 0 or decoded_model != expected_model) return error.InvalidState;
             if (decoded_flash != null and (m.bus.flash == null or m.bus.flashSize() != GbMappers.flash_size))
@@ -1823,9 +1829,9 @@ test "snapshot rejects crafted GB video state that would overflow or index out o
                         video.window_y = 145;
                     }
                 }.apply },
-                .{ .label = "next_sprite past count (sprites slice OOB)", .apply = struct {
+                .{ .label = "next_sprite past the ten-entry sprite list (slice OOB)", .apply = struct {
                     fn apply(video: *GBVideo) void {
-                        video.next_sprite = 2;
+                        video.next_sprite = 11;
                     }
                 }.apply },
                 .{ .label = "mode 2 at dot 81 (until - dot underflow)", .apply = struct {
@@ -1878,6 +1884,45 @@ test "snapshot rejects crafted GB video state that would overflow or index out o
                 v.window_y = saved_wy;
                 v.next_sprite = saved_next;
             }
+            // Reachable line-start mode 2: the previous line's next_sprite, x and
+            // FIFO leftovers survive while the new scan has already reset count to
+            // zero. This state was falsely rejected by requiring next_sprite <= count.
+            v.line = 0;
+            v.mode = 2;
+            v.dot = 4;
+            v.x = 160;
+            v.fifo_left = 3;
+            v.window_x = 0;
+            v.window_y = 0;
+            v.count = 0;
+            v.next_sprite = 1;
+            v.sprites[0] = 0;
+            if (state.len != 0) a.free(state);
+            state = try encode(a, core);
+            try decode(a, restored, state);
+            try std.testing.expectEqual(@as(u8, 1), rv.next_sprite);
+            try std.testing.expectEqual(@as(u8, 0), rv.count);
+            try std.testing.expectEqual(@as(u8, 2), rv.mode);
+            // next_sprite may fill the whole ten-entry list while count is still
+            // zero on the new line; valid stale slots round-trip.
+            v.next_sprite = 10;
+            for (&v.sprites) |*slot| slot.* = 0;
+            if (state.len != 0) a.free(state);
+            state = try encode(a, core);
+            try decode(a, restored, state);
+            try std.testing.expectEqual(@as(u8, 10), rv.next_sprite);
+            // Stale slots inside next_sprite are indexed by compose, so they must
+            // still be aligned OAM offsets even when count is zero.
+            v.next_sprite = 1;
+            v.sprites[0] = 0xa0; // one past the 160-byte OAM
+            if (state.len != 0) a.free(state);
+            state = try encode(a, core);
+            try std.testing.expectError(error.InvalidState, decode(a, restored, state));
+            v.sprites[0] = 2; // unaligned OAM entry
+            if (state.len != 0) a.free(state);
+            state = try encode(a, core);
+            try std.testing.expectError(error.InvalidState, decode(a, restored, state));
+            v.sprites[0] = 0;
             // Mode 2 at exactly dot 80 is still accepted (the tick loop turns it
             // into mode 3 on the next span); only values past it are rejected.
             v.line = 0;

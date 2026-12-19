@@ -1290,13 +1290,31 @@ fn frameEdgeGba(self: *Self, gba: ?*Gba) void {
 }
 
 /// GB bus hook: clocks the frame sequencer at the current time.
+///
+/// After a DIV reset the reference's divider re-phases: its next 512 Hz frame
+/// edge lands one 2MHz tick (8 half-dots = 4 T-cycles) earlier than the exact
+/// 8192-dot multiple this bus reports. Settle and clock the step at that
+/// earlier time so sweep calculations, length and envelope clocks line up with
+/// the reference relative to subsequent register writes.
 pub fn frameEdge(self: *Self) void {
+    if (self.cgbEnvelope() and self.sweep_enabled) {
+        const saved = self.now;
+        self.now = saved -% 8;
+        self.frameEdgeGba(null);
+        self.now = saved;
+        return;
+    }
     self.frameEdgeGba(null);
 }
 
 /// GB DIV hook: reset with bit 4 set (bit 5 at double speed) produces the
 /// falling edge that clocks the frame sequencer once.
 pub fn divReset(self: *Self, old_div: u16, speed_bit: u1) void {
+    // Remember that the divider was re-phased so frameEdge can apply the
+    // reference's one-2MHz-tick-early frame edge. On the CGB path
+    // sweep_enabled is otherwise unused (the sweep model keeps its own state),
+    // so it doubles as this flag without changing the snapshot wire.
+    if (self.cgbEnvelope()) self.sweep_enabled = true;
     if (old_div & (@as(u16, 0x1000) << speed_bit) != 0) self.frameEdge();
 }
 

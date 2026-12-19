@@ -227,6 +227,13 @@ pub fn activeRom(self: *const Self) []const u8 {
     return self.rom;
 }
 
+/// Highest ROM offset the timing Batch may serve directly from the raw ROM
+/// slice. Once the AGB Print ring is allocated, its buffer overlays the ROM
+/// tail and those reads must fall back to the byte bus so the print view wins.
+pub fn batchRomLimit(self: *const Self) usize {
+    return if (self.agb_print.allocated) AgbPrint.base else std.math.maxInt(usize);
+}
+
 inline fn romByte(self: *const Self, addr: u32) ?u8 {
     const i = addr & 0x1ffffff;
     if (self.multicart) |mc| {
@@ -551,6 +558,28 @@ pub fn freeBlockCache(self: *Self) void {
         std.heap.page_allocator.destroy(cache);
         self.block_cache = null;
     }
+}
+
+/// Drops cached ROM blocks after a cartridge-view change makes `linear()`
+/// reject ranges it previously served from raw ROM: AGB Print tail allocation
+/// and serial EEPROM promotion on an `.auto` cart. RAM blocks stay valid.
+fn invalidateRomBlockCache(self: *Self) void {
+    if (self.block_cache) |cache| cache.invalidateRom();
+}
+
+/// Requests a DMA trigger, invalidating cached ROM blocks when the request
+/// promotes an unmarked `.auto` cartridge to serial EEPROM.
+inline fn dmaTrigger(self: *Self, event: Dma.Trigger) void {
+    const was_auto = self.save.kind == .auto;
+    self.dma.trigger(self, event);
+    if (was_auto and self.save.isSerial()) self.invalidateRomBlockCache();
+}
+
+/// DMA3 video-capture request; see `dmaTrigger` for the EEPROM promotion hook.
+inline fn dmaTriggerVideo(self: *Self) void {
+    const was_auto = self.save.kind == .auto;
+    self.dma.triggerVideo(self);
+    if (was_auto and self.save.isSerial()) self.invalidateRomBlockCache();
 }
 
 /// Releases the heap-owned transients (Thumb block cache and AGB Print ring).
@@ -1589,7 +1618,11 @@ fn writeByte(self: *Self, addr: u32, v: u8) void {
                 },
                 0xbb, 0xc7, 0xd3, 0xdf => {
                     self.io[i] = v;
-                    if ((old ^ v) & 0x80 != 0) self.dma.configure(self, @intCast((i - 0xbb) / 12), v & 0x80 != 0);
+                    if ((old ^ v) & 0x80 != 0) {
+                        const was_auto = self.save.kind == .auto;
+                        self.dma.configure(self, @intCast((i - 0xbb) / 12), v & 0x80 != 0);
+                        if (was_auto and self.save.isSerial()) self.invalidateRomBlockCache();
+                    }
                 },
                 else => self.io[i] = v,
             }
@@ -1662,13 +1695,23 @@ pub inline fn write16(self: *Self, addr: u32, v: u16) void {
     }
     if (addr >> 24 == 13 and self.save.isEeprom(addr)) {
         @branchHint(.unlikely);
-        return self.save.writeBit(v);
+        const was_serial = self.save.isSerial();
+        self.save.writeBit(v);
+        if (!was_serial and self.save.isSerial()) self.invalidateRomBlockCache();
+        return;
     }
     if (self.matrix != null and (addr & 0x01ffff00) == 0x00800100) {
         self.matrix.?.write16(addr & 0x3c, v);
         return;
     }
-    if (self.agb_print.write16(addr, v)) return;
+    if (addr >= 0x08000000 and addr < 0x0e000000) {
+        @branchHint(.unlikely);
+        const allocated = self.agb_print.allocated;
+        if (self.agb_print.write16(addr, v)) {
+            if (!allocated and self.agb_print.allocated) self.invalidateRomBlockCache();
+            return;
+        }
+    }
     if (addr >= 0x080000c4 and addr <= 0x080000c9 and self.hasGpio()) {
         @branchHint(.unlikely);
         self.rtc.gpioWrite(addr & ~@as(u32, 1), v, self.vba_bug_compat, &self.gpio);
@@ -1824,7 +1867,7 @@ inline fn tickTimers(self: *Self, cycles: u16) void {
 pub fn tick(self: *Self, cycles: u16) void {
     if (self.stopped) {
         if (self.rtc.enabled) self.rtc.tick(cycles);
-        if (self.multicart) |*mc| mc.tick(@intCast(@min(cycles, 255)));
+        if (self.multicart) |*mc| mc.tick(cycles);
         self.save.tick(cycles);
         return;
     }
@@ -1869,11 +1912,11 @@ inline fn advance(self: *Self, cycles: u16) void {
             self.idle.wake();
         }
     }
-    if (self.multicart) |*mc| mc.tick(@intCast(cycles));
+    if (self.multicart) |*mc| mc.tick(cycles);
     if (self.reader) |*reader| {
-        if (reader.tick(@intCast(cycles))) self.raiseIrq(0x2000);
+        if (reader.tick(cycles)) self.raiseIrq(0x2000);
     }
-    if (self.sio.remaining != 0 and self.sio.tick(@intCast(cycles))) self.raiseIrq(0x80);
+    if (self.sio.remaining != 0 and self.sio.tick(cycles)) self.raiseIrq(0x80);
     self.audio.tick(cycles);
     if (self.rtc.enabled) self.rtc.tick(cycles);
     self.save.tick(cycles);
@@ -1887,7 +1930,7 @@ inline fn advance(self: *Self, cycles: u16) void {
         if (self.io[registers.vcount] < registers.visible_lines) {
             Video.draw(self, self.io[registers.vcount]);
             self.affine.stepLine(&self.io);
-            self.dma.trigger(self, .hblank);
+            self.dmaTrigger(.hblank);
         }
     }
     if (self.dot < registers.cycles_per_line) return;
@@ -1932,7 +1975,7 @@ inline fn advance(self: *Self, cycles: u16) void {
     if (self.io[registers.vcount] == registers.vblank_start) {
         self.io[registers.dispstat] |= 1;
         if (self.io[registers.dispstat] & 8 != 0) self.raiseIrq(1);
-        self.dma.trigger(self, .vblank);
+        self.dmaTrigger(.vblank);
     } else if (self.io[registers.vcount] == registers.lines_per_frame - 1) self.io[registers.dispstat] &= 0xfe;
 
     // DMA3 video capture: VCOUNT 2..161 requests one DMA3 transfer per line
@@ -1942,7 +1985,7 @@ inline fn advance(self: *Self, cycles: u16) void {
     if (self.io[registers.vcount] == registers.capture_latch_line) {
         self.dma.endVideo(self);
     } else if (self.io[registers.vcount] >= registers.capture_first_line and self.io[registers.vcount] < registers.capture_latch_line and self.dma.video_active) {
-        self.dma.triggerVideo(self);
+        self.dmaTriggerVideo();
     }
 }
 

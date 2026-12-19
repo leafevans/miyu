@@ -1121,19 +1121,89 @@ pub fn step(self: *Self, cpu: *Cpu) !u8 {
     // A halted wait step (CPU returns 4 without touching the bus) must still
     // advance the PPU but must not run HBlank HDMA blocks: Pan Docs says HDMA
     // cannot transfer while the CPU is halted and resumes when it wakes.
-    if (cycles > bus.elapsed) self.tickCycles(cycles - bus.elapsed, cpu.halted);
+    if (cycles > bus.elapsed) {
+        const rem = cycles - bus.elapsed;
+        if (!self.tickSimple(rem, cpu.halted)) self.tickCycles(rem, cpu.halted);
+    }
     return cycles >> shift;
 }
 
 /// Advances timer, serial, DMA and PPU by `cycles` T-cycles. At CGB double
 /// speed dots advance half as fast; remainder is kept in `half_dot`.
-pub fn tick(self: *Self, cycles: u8) void {
-    self.tickCycles(cycles, false);
+pub inline fn tick(self: *Self, cycles: u8) void {
+    if (!self.tickSimple(cycles, false)) self.tickCycles(cycles, false);
+}
+
+/// Compact fast path for the common bus tick: serial idle, timer off, no
+/// pending reload or OAM DMA, no DIV/APU edge in the span, idle HDMA, no RTC
+/// mapper and an ordinary PPU span. Keeps the hot 4-dot steps in a small
+/// function instead of paying the full tickCycles frame; anything else falls
+/// back to tickCycles unchanged. Returns true when the whole span was
+/// consumed.
+inline fn tickSimple(self: *Self, cycles: u8, hdma_halted: bool) bool {
+    if (cycles == 0 or self.serial.role == .master) return false;
+    const speed_bit = self.speed();
+    const period: u16 = @as(u16, 0x2000) << speed_bit;
+    const old_div = self.timer.divider;
+    const edge: u16 = old_div & (period - 1);
+    const next: u16 = edge + cycles;
+    if (next >= period or (edge ^ next) & (period >> 1) != 0) return false;
+    if (self.audio_edge_pending) return false;
+    if (self.io[7] & 4 != 0 or self.timer.reload != 0 or self.dma.remaining != 0 or self.dma.delay != 0) return false;
+    // HBlank HDMA or an inactive HDMA5 skips the DMA block tick; active HDMA
+    // stays on the general path.
+    if (!hdma_halted and self.io[0x55] < 128) return false;
+    switch (self.mapper) {
+        .mbc3, .mbc3_rtc, .huc3, .tama5 => return false,
+        else => {},
+    }
+    const v = &self.video;
+    if (v.lcdc & 0x80 == 0) return false;
+    const total = @as(u16, cycles) + self.half_dot;
+    const dots: u8 = @intCast(total >> speed_bit);
+    if (dots == 0) return false;
+    const end_dot: u16 = v.dot + @as(u16, dots);
+    const mode = v.mode;
+    if (mode <= 1) {
+        if (v.dot < 4 or end_dot >= 456 or (v.cgb_hw and v.line == 143 and end_dot >= 452)) return false;
+        self.timer.divider = old_div +% cycles;
+        self.half_dot = @truncate(total & speed_bit);
+        self.updateSgbPcm(dots);
+        self.audio.tickUnitsGb(@intCast(@as(u32, dots) * 2));
+        v.dot = end_dot;
+        if (v.pending != 0) {
+            self.io[15] |= v.pending;
+            v.pending = 0;
+        }
+        return true;
+    }
+    if (mode == 3) {
+        self.timer.divider = old_div +% cycles;
+        self.half_dot = @truncate(total & speed_bit);
+        self.updateSgbPcm(dots);
+        self.audio.tickUnitsGb(@intCast(@as(u32, dots) * 2));
+        if (v.sgb.enabled) {
+            self.io[15] |= v.tick(dots);
+        } else self.io[15] |= v.tickMode3(dots);
+        return true;
+    }
+    if (mode == 2) {
+        if (v.startup or v.dot < 4 or end_dot >= 80) return false;
+        self.timer.divider = old_div +% cycles;
+        self.half_dot = @truncate(total & speed_bit);
+        self.updateSgbPcm(dots);
+        self.audio.tickUnitsGb(@intCast(@as(u32, dots) * 2));
+        if (v.tickMode2(dots)) |irq| {
+            if (irq != 0) self.io[15] |= irq;
+        }
+        return true;
+    }
+    return false;
 }
 
 /// `tick` with a halt-state flag for the HBlank HDMA quirk (CPU halted => HDMA
 /// blocks are frozen while the PPU, timer, serial and audio keep advancing).
-fn tickCycles(self: *Self, cycles: u8, hdma_halted: bool) void {
+noinline fn tickCycles(self: *Self, cycles: u8, hdma_halted: bool) void {
     // Split the advance at the next DIV falling edge. Otherwise the timer ran
     // the whole instruction before the audio/PPU edge callback, so a reload on
     // that edge was seen out of order. Each segment is <= one instruction with

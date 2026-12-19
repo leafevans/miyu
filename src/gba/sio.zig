@@ -388,8 +388,11 @@ fn shiftNormalBits(self: *Self, before: u16) void {
 }
 
 /// Advances the serial clock by `cycles`; returns whether the completion IRQ
-/// should fire. Unconnected transfers finish once with zero data.
-pub fn tick(self: *Self, cycles: u8) bool {
+/// should fire. Unconnected transfers finish once with zero data. The span is
+/// a full u16 tick span, not capped at 255: countdowns such as the 63427-cycle
+/// 9600-baud gate transfer or this function's own 2052-cycle normal32 transfer
+/// exceed a byte.
+pub fn tick(self: *Self, cycles: u16) bool {
     if (self.remaining == 0) return false;
     const elapsed = self.remaining;
     const normal_shift = self.shiftsNormal();

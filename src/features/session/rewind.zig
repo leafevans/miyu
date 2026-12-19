@@ -5,6 +5,7 @@
 //! history's allocator.
 const std = @import("std");
 const Core = @import("../../core.zig").Core;
+const GbMappers = @import("../../cartridge/mappers.zig");
 const Self = @This();
 
 const diff_block_size = 32;
@@ -200,4 +201,52 @@ test "byte budget evicts oldest and clear permits reuse" {
     @memset(core.gba.bus.audio.psg.samples[0..32], .{ 0, 0 });
     try std.testing.expectError(error.RewindBudgetTooSmall, history.push(core));
     try history.pop(core);
+}
+
+test "MBC6 flash changes are rewound with the large snapshot" {
+    // A v3 MBC6 snapshot carries the whole 1 MiB flash buffer, so the history
+    // budget must fit a ~1.5 MiB base plus compact reverse deltas. Restoring a
+    // checkpoint must put the old flash bytes back into the caller-owned buffer.
+    const a = std.testing.allocator;
+    var rom: [0x8000]u8 = @splat(0);
+    rom[0x147] = 0x20; // MBC6
+    rom[0x149] = 0x03; // 32 KiB RAM
+    const flash = try a.create([GbMappers.flash_size]u8);
+    defer a.destroy(flash);
+    @memset(flash, 0xff);
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    try core.initInto(.gb, &rom, null);
+    core.gb.bus.flash = flash;
+    const base = try core.saveState(a);
+    defer a.free(base);
+    try std.testing.expect(base.len > GbMappers.flash_size);
+    // Room for one full snapshot plus a few small deltas.
+    var history = try init(a, base.len + @sizeOf(Delta) + 4096);
+    defer history.deinit();
+
+    try history.push(core); // A0: erased flash
+    flash[0x0123] = 0x11;
+    try history.push(core); // A
+    flash[0x0123] = 0x22;
+    flash[flash.len - 1] = 0x33;
+    try history.push(core); // B
+    flash[0x0123] = 0x44;
+    try history.push(core); // C
+    try std.testing.expect(history.delta_bytes > 0 and history.delta_bytes < 4096);
+
+    // pop() restores the newest checkpoint first, then its predecessors.
+    try history.pop(core); // C: 0x44 / last 0x33
+    try std.testing.expectEqual(@as(u8, 0x44), flash[0x0123]);
+    try std.testing.expectEqual(@as(u8, 0x33), flash[flash.len - 1]);
+    try history.pop(core); // B: 0x22 / last 0x33
+    try std.testing.expectEqual(@as(u8, 0x22), flash[0x0123]);
+    try std.testing.expectEqual(@as(u8, 0x33), flash[flash.len - 1]);
+    try history.pop(core); // A: 0x11 / last 0xff
+    try std.testing.expectEqual(@as(u8, 0x11), flash[0x0123]);
+    try std.testing.expectEqual(@as(u8, 0xff), flash[flash.len - 1]);
+    try history.pop(core); // A0: the erased buffer
+    try std.testing.expectEqual(@as(u8, 0xff), flash[0x0123]);
+    try std.testing.expect(std.mem.allEqual(u8, flash, 0xff));
+    try std.testing.expectError(error.RewindEmpty, history.pop(core));
 }

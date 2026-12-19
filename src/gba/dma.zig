@@ -233,7 +233,10 @@ fn readDma(bus: anytype, addr: u32, width: u32) u32 {
     };
     if (open) {
         const value = openBus(bus);
-        return if (width == 4) value else @as(u32, @truncate(value)) * 0x10001;
+        // A halfword open-bus read drives the low 16 bits on both lanes of the
+        // 32-bit latch; mask before widening (multiplying the full 32-bit prefetch
+        // word overflowed u32 in safe builds and corrupted the latch in fast builds).
+        return if (width == 4) value else (value & 0xffff) * 0x10001;
     }
     return if (width == 4) bus.read32(addr) else @as(u32, bus.read16(addr)) * 0x10001;
 }
@@ -439,4 +442,27 @@ test "ROM source next to a 0x20000 boundary forces the next access non-sequentia
     try expect(!boundaryGlitch(0x08020000, 4)); // first unit is handled by the address check
     try expect(!boundaryGlitch(0x08000010, 2));
     try expect(!boundaryGlitch(0x0301fffc, 4)); // internal, not ROM
+}
+
+test "DMA halfword open-bus reads duplicate the low halfword without overflow" {
+    const TestBus = struct {
+        cpu_fallthrough: u32 = 0x08000010,
+        cpu_thumb: bool = false,
+        pub fn read32(self: *@This(), addr: u32) u32 {
+            _ = self;
+            _ = addr;
+            return 0x12345678;
+        }
+        pub fn read16(self: *@This(), addr: u32) u16 {
+            _ = self;
+            _ = addr;
+            return 0x5678;
+        }
+    };
+    var bus: TestBus = .{};
+    // 0x04000010 is a write-only/unmapped IO lane, so a halfword DMA read takes
+    // the prefetch open-bus path instead of bus.read16.
+    try std.testing.expectEqual(@as(u32, 0x56785678), readDma(&bus, 0x04000010, 2));
+    bus.cpu_thumb = true;
+    try std.testing.expectEqual(@as(u32, 0x56785678), readDma(&bus, 0x04000010, 2));
 }

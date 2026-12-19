@@ -1518,3 +1518,167 @@ test "Matrix Memory guest-written vaddr/size survive a snapshot round trip" {
     try expect(@as(u32, 0x2000), restored.gba.bus.matrix.?.size);
     try expect(@as(u32, 0x200), restored.gba.bus.matrix.?.mappings[8]);
 }
+
+fn cacheHasRomBlock(bus: *@import("../gba.zig"), pc: u32) bool {
+    const cache = bus.block_cache orelse return false;
+    for (cache.entries) |b| {
+        if (b.pc == pc and !b.ram and b.len != 0) return true;
+    }
+    return false;
+}
+
+/// Clears idle-loop parking left behind by the spinning Thumb test programs so
+/// the next runUntil executes again from the reset PC.
+fn resumeFromIdle(bus: *@import("../gba.zig")) void {
+    bus.halted = false;
+    bus.idle.afterReset();
+}
+
+test "AGB Print allocation invalidates cached ROM blocks in the print tail" {
+    // >16 MiB: the ROM tail (0xFD0000..0xFEFFFF) is backed by ROM before the
+    // first protect write allocates the print ring; a Thumb block cached there
+    // must not survive the switch to buffer reads.
+    const a = std.testing.allocator;
+    const rom = try a.alloc(u8, 0x1001000);
+    defer a.free(rom);
+    @memset(rom, 0);
+    std.mem.writeInt(u16, rom[0x00fd0000..][0..2], 0x2007, .little); // movs r0,#7
+    std.mem.writeInt(u16, rom[0x00fd0002..][0..2], 0xe7fe, .little); // b .
+    var bus = try init(rom);
+    try expect(save.Kind.auto, bus.save.kind);
+    var cpu: Cpu = .{};
+    cpu.cpsr = 0x20; // Thumb
+    cpu.r[15] = 0x08fd0000;
+    var cycles: u64 = 0;
+    try bus.runUntil(&cpu, &cycles, 300);
+    try expect(7, cpu.r[0]);
+    try std.testing.expect(cacheHasRomBlock(&bus, 0x08fd0000));
+    bus.write16(0x08fe2ffe, 0x20); // first protect write allocates the ring
+    try std.testing.expect(bus.agb_print.allocated);
+    try std.testing.expect(!cacheHasRomBlock(&bus, 0x08fd0000));
+    try std.testing.expect(!cacheHasRomBlock(&bus, 0x08fd0002));
+    bus.write16(0x08fd0000, 0x2009); // movs r0,#9 into the print buffer
+    bus.write16(0x08fd0002, 0xe7fe);
+    cpu.r[0] = 0;
+    cpu.r[15] = 0x08fd0000;
+    resumeFromIdle(&bus);
+    try bus.runUntil(&cpu, &cycles, 300);
+    try expect(9, cpu.r[0]);
+}
+
+test "EEPROM promotion invalidates cached ROM blocks in the 0x0D window" {
+    // >16 MiB .auto cart: 0x0Dffff00 mirrors the last 256 ROM bytes until the
+    // first serial transfer promotes the save device. CPU stores, immediate
+    // DMA3 configuration and a hardware-triggered DMA3 request must each drop
+    // a block cached from that window.
+    const a = std.testing.allocator;
+    const rom = try a.alloc(u8, 0x2000000);
+    defer a.free(rom);
+    @memset(rom, 0);
+    // The 0x0D mirror maps 0x0D000000 to ROM offset 0x01000000.
+    std.mem.writeInt(u16, rom[0x01ffff00..][0..2], 0x2007, .little); // movs r0,#7
+    std.mem.writeInt(u16, rom[0x01ffff02..][0..2], 0xe7fe, .little); // b .
+    const Pc: u32 = 0x0dffff00;
+    var cpu: Cpu = .{ .cpsr = 0x20 };
+
+    // 16-bit CPU store into the EEPROM window.
+    var b = try init(rom);
+    try expect(save.Kind.auto, b.save.kind);
+    try std.testing.expect(b.save.isEeprom(Pc) and !b.save.isSerial());
+    cpu.r[15] = Pc;
+    var cycles: u64 = 0;
+    try b.runUntil(&cpu, &cycles, 300);
+    try expect(7, cpu.r[0]);
+    try std.testing.expect(cacheHasRomBlock(&b, Pc));
+    b.write16(Pc, 1);
+    try expect(save.Kind.eeprom512, b.save.kind);
+    try std.testing.expect(!cacheHasRomBlock(&b, Pc));
+    cpu.r[0] = 0;
+    cpu.r[15] = Pc;
+    resumeFromIdle(&b);
+    try b.runUntil(&cpu, &cycles, 200); // EEPROM bits now, never the cached movs
+    try expect(0, cpu.r[0]);
+
+    // Immediate DMA3 request configured through DMA3CNT_H.
+    var dma = try init(rom);
+    cpu = .{ .cpsr = 0x20, .r = @splat(0) };
+    cpu.r[15] = Pc;
+    cycles = 0;
+    try dma.runUntil(&cpu, &cycles, 300);
+    try expect(7, cpu.r[0]);
+    try std.testing.expect(cacheHasRomBlock(&dma, Pc));
+    dma.write32(0x040000d4, 0x02000000);
+    dma.write32(0x040000d8, Pc);
+    dma.write32(0x040000dc, 0x80510051); // enable, 16-bit, fixed dest, count 81
+    try expect(save.Kind.eeprom8k, dma.save.kind);
+    try std.testing.expect(!cacheHasRomBlock(&dma, Pc));
+    cpu.r[0] = 0;
+    cpu.r[15] = Pc;
+    resumeFromIdle(&dma);
+    try dma.runUntil(&cpu, &cycles, 200);
+    try expect(0, cpu.r[0]);
+
+    // VBlank-triggered DMA3 request: promotion happens inside tick's advance.
+    var vb = try init(rom);
+    cpu = .{ .cpsr = 0x20, .r = @splat(0) };
+    cpu.r[15] = Pc;
+    cycles = 0;
+    try vb.runUntil(&cpu, &cycles, 300);
+    try expect(7, cpu.r[0]);
+    try std.testing.expect(cacheHasRomBlock(&vb, Pc));
+    vb.write32(0x040000d4, 0x02000000);
+    vb.write32(0x040000d8, Pc);
+    vb.write16(0x040000dc, 81);
+    vb.write16(0x040000de, 0x9000); // enable, VBlank timing, 16-bit
+    try expect(save.Kind.auto, vb.save.kind);
+    var guard: u32 = 0;
+    while (!vb.save.isSerial() and guard < 5000) : (guard += 1) vb.tick(100);
+    try expect(save.Kind.eeprom8k, vb.save.kind);
+    try std.testing.expect(!cacheHasRomBlock(&vb, Pc));
+    cpu.r[0] = 0;
+    cpu.r[15] = Pc;
+    resumeFromIdle(&vb);
+    try vb.runUntil(&cpu, &cycles, 200);
+    try expect(0, cpu.r[0]);
+}
+
+test "long tick spans advance SIO and multicart countdowns" {
+    // SIO: a normal32 internal transfer starts at 2052 cycles. A >255-cycle
+    // tick span used to trip a u8 @intCast in tick -> advance; the whole span
+    // must be charged and the completion START bit cleared on the last cycle.
+    var sb = try init(&.{ 0, 0, 0, 0 });
+    sb.write8(0x04000135, 0); // RCNT: normal serial mode
+    sb.write8(0x04000129, 0x50); // 32-bit, IRQ enabled
+    sb.write8(0x04000128, 0x81); // internal clock, start
+    try expect(@as(u16, 2052), sb.sio.remaining);
+    sb.tick(300);
+    try expect(@as(u16, 1752), sb.sio.remaining);
+    try std.testing.expect(sb.read8(0x04000128) & 0x80 != 0);
+    sb.tick(1751);
+    try expect(@as(u16, 1), sb.sio.remaining);
+    sb.tick(1);
+    try expect(@as(u16, 0), sb.sio.remaining);
+    try std.testing.expect(sb.read8(0x04000128) & 0x80 == 0);
+
+    // Multicart: the 300-cycle settle must complete in one >255-cycle span,
+    // both while running (advance) and while stopped (the early-return path).
+    const rom = try std.testing.allocator.alloc(u8, 0x4000000);
+    defer std.testing.allocator.free(rom);
+    @memset(rom, 0);
+    @memcpy(rom[0xac..0xb2], "AXVJ01");
+    rom[0x1000] = 0x22;
+    rom[0x2001000] = 0x11;
+    var mc = try init(rom);
+    mc.write8(0x0e000002, 0x10); // bank 1
+    mc.write8(0x0e000004, 0); // full 32 MiB window
+    try expect(@as(u16, 300), mc.multicart.?.settle);
+    mc.tick(300);
+    try expect(@as(u16, 0), mc.multicart.?.settle);
+    try expect(@as(u8, 0x11), mc.read8(0x08001000));
+    mc.write8(0x0e000002, 0x00); // bank 0 again
+    try expect(@as(u16, 300), mc.multicart.?.settle);
+    mc.stopped = true;
+    mc.tick(300);
+    try expect(@as(u16, 0), mc.multicart.?.settle);
+    try expect(@as(u8, 0x22), mc.read8(0x08001000));
+}

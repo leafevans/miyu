@@ -69,8 +69,9 @@ pub const Multicart = struct {
         }
     }
 
-    /// Advances the pending settle event by emulated CPU cycles.
-    pub fn tick(self: *Multicart, cycles: u8) void {
+    /// Advances the pending settle event by emulated CPU cycles. Takes the full
+    /// u16 tick span (the 300-cycle settle can arrive in one >255-cycle span).
+    pub fn tick(self: *Multicart, cycles: u16) void {
         if (self.settle == 0) return;
         self.settle -|= cycles;
         if (self.settle != 0) return;
