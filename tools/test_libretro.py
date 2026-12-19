@@ -549,7 +549,7 @@ def main():
     state = (ctypes.c_ubyte * state_size)()
     assert lib.retro_serialize(ctypes.cast(state, ctypes.c_void_p), state_size)
     raw_state = bytes(state)
-    assert raw_state[:4] == b"MIYU" and int.from_bytes(raw_state[4:6], "little") == 1
+    assert raw_state[:4] == b"MIYU" and int.from_bytes(raw_state[4:6], "little") == 2
     lib.retro_run()
     next_frame = front.video["data"]
     assert lib.retro_unserialize(ctypes.cast(state, ctypes.c_void_p), state_size)
@@ -645,6 +645,14 @@ def main():
     # ---- Pathless GBA content: Nintendo logo in the header selects GBA ----
     front.reset_video_audio()
     assert front.load(make_gba_logo_rom(), {})
+    check_av(av_info(lib), 240, 160)
+    lib.retro_run()
+    assert front.video["data"][:4] == bytes((0, 0, 255, 255))
+    lib.retro_unload_game()
+
+    # ---- Non-.gba path still uses the GBA header logo (zip/temp/.bin content) ----
+    front.reset_video_audio()
+    assert front.load(make_gba_logo_rom(), {}, path="uploaded.bin")
     check_av(av_info(lib), 240, 160)
     lib.retro_run()
     assert front.video["data"][:4] == bytes((0, 0, 255, 255))

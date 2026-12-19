@@ -101,8 +101,19 @@ pub const Affine = struct {
         self.next_line = if (y == 159) 0 else @intCast(y + 1);
     }
 
-    /// Advances enable pipelines at the end of a drawn line. Cached lines do
-    /// not call this, matching the reference renderer's scanline cache.
+    /// True while any layer is partway through its enable delay (levels 1-3).
+    /// A scanline cached in an earlier frame cannot be reused during that
+    /// window: its pixels assume a different layer visibility, and a hit would
+    /// also skip the `finishLine` tick that advances the pipeline.
+    pub fn pipelineBusy(self: *const Affine) bool {
+        inline for (self.enabled) |level| {
+            if (level > 0 and level < drawn_level) return true;
+        }
+        return false;
+    }
+
+    /// Advances enable pipelines at the end of a drawn line. Cache hits only
+    /// return when `pipelineBusy()` is false, so they never skip a pending tick.
     pub fn finishLine(self: *Affine) void {
         inline for (&self.enabled) |*level| {
             if (level.* > 0 and level.* < drawn_level) level.* += 1;

@@ -11,6 +11,7 @@ const init = @import("../gba.zig").init;
 const Cpu = @import("../cpu/arm7tdmi.zig");
 const save = @import("save.zig");
 const VFame = @import("cartridge/vfame.zig").VFame;
+const Video = @import("video.zig");
 
 test "pipeline refill charges target N+S, then fetches sequentially" {
     var b = try init(&.{ 0xfe, 0xff, 0xff, 0xea }); // b .
@@ -194,6 +195,36 @@ test "DMA retains a private latch across transfers and selects the destination l
         if (i == 1) try expect(0, b.read16(0x03000006));
     }
     try expect(0x1234, b.read16(0x03000006));
+}
+
+test "immediate DMA from or to the SRAM window keeps the prefetch wait index in range" {
+    // 0x0e000000 is SRAM, not a Game Pak ROM region: the prefetch-stop wait
+    // lookup used to index seq_wait[3] out of bounds when the pipeline was hot.
+    var b = try init(&.{ 0, 0, 0, 0 });
+    b.write16(0x04000204, 0x4018); // WAITCNT: prefetch on, fast waits
+    b.timing.pipeline_active = true;
+    b.timing.prefetch_credit = 4;
+    b.timing.next_fetch = 0x08000000;
+    b.write32(0x040000bc, 0x0e000000); // DMA1 SAD: SRAM window
+    b.write32(0x040000c0, 0x03000000); // DMA1 DAD: IWRAM
+    b.write16(0x040000c4, 1);
+    b.write16(0x040000c6, 0x8400); // enable, immediate, 32-bit
+    b.dma.tick(3);
+    _ = b.dma.step(&b);
+    try expect(0, b.dma.ready);
+    // DMA3 EWRAM -> SRAM window, same hot prefetch pipeline.
+    var c = try init(&.{ 0, 0, 0, 0 });
+    c.write16(0x04000204, 0x4018);
+    c.timing.pipeline_active = true;
+    c.timing.prefetch_credit = 4;
+    c.timing.next_fetch = 0x08000000;
+    c.write32(0x040000d4, 0x02000000);
+    c.write32(0x040000d8, 0x0e000000);
+    c.write16(0x040000dc, 1);
+    c.write16(0x040000de, 0x8400);
+    c.dma.tick(3);
+    _ = c.dma.step(&c);
+    try expect(0, c.dma.ready);
 }
 
 test "write-only IO exposes ARM fetch lanes without changing DMA registers" {
@@ -1309,4 +1340,87 @@ test "Gba.deinit releases the Thumb block cache and AGB Print ring" {
     try std.testing.expect(bus.agb_print.buffer == null);
     try std.testing.expect(!bus.agb_print.allocated);
     bus.deinit(); // idempotent
+}
+
+// ---- Video window/cache regressions (audit pass) ----
+fn auditNextLine(bus: anytype) void {
+    for (0..4) |_| {
+        bus.tick(252);
+    }
+    bus.tick(224);
+}
+
+fn auditWindowSetup(b: *@import("../gba.zig")) void {
+    b.* = init(&.{ 0, 0, 0, 0 }) catch unreachable;
+    b.write16(0x04000008, 0x1000);
+    b.write16(0x06008000, 0x0001);
+    b.write32(0x06000020, 0x11111111); // tile 1 row 0: all eight pixels index 1
+    b.write16(0x05000002, 0x001f); // BG palette index 1 = red
+    b.vram[0x10020] = 0x11;
+    b.write16(0x05000202, 0x03e0); // OBJ palette 257 = green
+    for (1..128) |i| {
+        b.oam[i * 8 + 1] = 0x02;
+    }
+    b.oam[0] = 0;
+    b.oam[1] = 0;
+    b.oam[2] = 0;
+    b.oam[3] = 0;
+    b.oam[4] = 1;
+    b.oam[5] = 0;
+    b.write16(0x04000040, 0x00f0);
+    b.write16(0x04000044, 0x00a0);
+    b.write16(0x04000048, 0x000f); // WININ0: BG0-3 allowed, OBJ/effects not
+    b.write16(0x0400004a, 0x003f);
+    b.write16(0x04000000, 0x3100); // mode 0, BG0, OBJ, WIN0
+}
+
+test "uniform window fast paths hide OBJ when WININ masks it off" {
+    const a = std.testing.allocator;
+    const b = try a.create(@import("../gba.zig"));
+    defer a.destroy(b);
+    auditWindowSetup(b);
+    Video.draw(b, 0);
+    try expect(@as(u16, 0x001f), b.pixels[0]);
+    try expect(@as(u16, 0x001f), b.pixels[7]);
+    // BG0 mosaic declines composeText and reaches the generic uniform-mask path.
+    auditWindowSetup(b);
+    b.write16(0x04000008, 0x1040);
+    b.write16(0x0400004c, 0x0000);
+    Video.draw(b, 0);
+    try expect(@as(u16, 0x001f), b.pixels[0]);
+    try expect(@as(u16, 0x001f), b.pixels[7]);
+}
+
+test "scanline cache does not serve layers before a mid-frame enable delay elapses" {
+    const a = std.testing.allocator;
+    const b = try a.create(@import("../gba.zig"));
+    defer a.destroy(b);
+    b.* = try init(&.{ 0, 0, 0, 0 });
+    b.write16(0x05000002, 0x7c00); // palette 1 = blue (BG0)
+    b.write16(0x05000022, 0x001f); // palette bank 1 index 1 = red (BG1)
+    for (0..8) |row| {
+        b.write32(0x06000020 + @as(u32, @intCast(4 * row)), 0x11111111);
+    }
+    for (0..640) |i| {
+        b.write16(0x06008000 + @as(u32, @intCast(2 * i)), 0x0001);
+        b.write16(0x06008800 + @as(u32, @intCast(2 * i)), 0x1001);
+    }
+    b.write16(0x04000008, 0x1001); // BG0: screen base 16, priority 1
+    b.write16(0x0400000a, 0x1100); // BG1: screen base 17, priority 0
+    b.write16(0x04000000, 0x0300); // frame A: both enabled, all lines cached red
+    for (0..160) |_| {
+        auditNextLine(b);
+    }
+    try expect(@as(u16, 0x001f), b.pixels[0]);
+    b.write16(0x04000000, 0x0100); // VBlank: BG1 off for frame B
+    for (0..68) |_| {
+        auditNextLine(b);
+    }
+    for (0..80) |_| {
+        auditNextLine(b);
+    }
+    b.write16(0x04000000, 0x0300); // line 80: enable BG1 mid-frame
+    auditNextLine(b);
+    // The enable pipeline delays BG1 for three scanlines: line 80 shows BG0 blue.
+    try expect(@as(u16, 0x7c00), b.pixels[80 * 240]);
 }

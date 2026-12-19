@@ -526,14 +526,16 @@ export fn retro_load_game(game: ?*const RetroGameInfo) callconv(.c) bool {
         setMessage("Miyu: invalid miyu_model option", 180);
         return false;
     };
-    // Core autoModelForRom covers the GB family only; libretro content is
-    // pathless when data is supplied, so resolve GBA by the game path extension.
+    // Core autoModelForRom covers the GB family only. The GBA logo in the
+    // header is definitive even when a real frontend supplies a non-null path
+    // (zip/temp/.bin content, unusual extensions); the `.gba` path suffix is
+    // only a fallback when the header is not recognisable.
     if (model_id == 0) {
-        if (info.path) |path| {
-            if (hasExtension(std.mem.span(path), ".gba")) model_id = 6;
-        } else if (looksLikeGba(rom_ptr[0..info.size])) {
-            model_id = 6;
-        }
+        const gba_path = if (info.path) |path|
+            hasExtension(std.mem.span(path), ".gba")
+        else
+            false;
+        if (gba_path or looksLikeGba(rom_ptr[0..info.size])) model_id = 6;
     }
     const save_kind = parseSaveKindOption(getOption("miyu_save_kind", "auto", &opt_buf)) orelse {
         setMessage("Miyu: invalid miyu_save_kind option", 180);

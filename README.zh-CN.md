@@ -37,8 +37,8 @@ CLI 共 **38 个选项**：
 | `--export-save FILE` | 导出 GBA 电池字节为 SPS/GSV；`.xps` 名称按 SPS 写出（无 XPS 编解码）。 |
 | `--input FRAME:KEYS,...` | 脚本化按键：逗号分隔的 `frame:hexmask`（位序同 `setKeys`），保持到下一事件。 |
 | `--save FILE` | 载入电池数据，正常退出时原子替换。 |
-| `--state-in FILE` | 恢复可信的 MIYU v1 快照。 |
-| `--state-out FILE` | 退出时保存 MIYU v1 快照。 |
+| `--state-in FILE` | 恢复可信的 MIYU 快照（v2，亦兼容旧版 v1）。 |
+| `--state-out FILE` | 退出时保存 MIYU v2 快照。 |
 | `--save-kind TYPE` | 强制 GBA 存档：`none`、`sram`、`sram64`、`flash64`、`flash128`、`eeprom512`、`eeprom8k` 或 `auto`。 |
 | `--rtc-time UNIX` | 初始化全新 GBA RTC 并作为存档读写宿主时钟（默认宿主墙钟）。 |
 | `--tilt X,Y` | GBA 倾斜原始读数（12 位，中心 `0x3a0`）。 |
@@ -77,7 +77,7 @@ CLI 共 **38 个选项**：
 
 ### C ABI
 
-`zig build` 安装带版本号的 C ABI v1（第一阶段 + 增量第二阶段 API）：`zig-out/include/miyu.h`、共享库 `miyu`（Windows 为 `zig-out/bin/miyu.dll`；其他平台为 `zig-out/lib/libmiyu.so` 或 `libmiyu.dylib`）与静态库 `miyu_static`（`zig-out/lib/miyu_static.lib` 或 `libmiyu_static.a`）。不透明 `miyu_core` 句柄覆盖生命周期、ROM/BIOS 加载、帧输出、按键、PCM 音频、存档类型、电池/存档镜像、RTC、`MIYU` v1 快照、e-Reader 与宿主设备输入及日志回调。句柄为单线程使用；失败的加载、存档与快照加载保留之前的机器/状态。所有权、缓冲区大小与错误契约见 [include/miyu.h](include/miyu.h)。
+`zig build` 安装带版本号的 C ABI v1（第一阶段 + 增量第二阶段 API）：`zig-out/include/miyu.h`、共享库 `miyu`（Windows 为 `zig-out/bin/miyu.dll`；其他平台为 `zig-out/lib/libmiyu.so` 或 `libmiyu.dylib`）与静态库 `miyu_static`（`zig-out/lib/miyu_static.lib` 或 `libmiyu_static.a`）。不透明 `miyu_core` 句柄覆盖生命周期、ROM/BIOS 加载、帧输出、按键、PCM 音频、存档类型、电池/存档镜像、RTC、`MIYU` 快照（v2，兼容读取 v1）、e-Reader 与宿主设备输入及日志回调。句柄为单线程使用；失败的加载、存档与快照加载保留之前的机器/状态。所有权、缓冲区大小与错误契约见 [include/miyu.h](include/miyu.h)。
 
 ```c
 #include "miyu.h"
@@ -93,7 +93,7 @@ miyu_destroy(core);
 
 ### libretro 核心
 
-`zig build` 安装无头 libretro 核心（Windows 为 `miyu_libretro.dll`；其他平台为 `libmiyu_libretro.so`/`libmiyu_libretro.dylib`）及 `zig-out/share/retroarch/info/miyu_libretro.info`。覆盖生命周期与 ROM 加载、XRGB8888/RGB565 视频、48 kHz 立体声音频、端口 0 手柄与震动、电池/RTC 内存、`MIYU` v1 快照、画面几何与旧版 core 选项。RetroArch 安装步骤、ABI 子集、选项表、内存语义与限制见 [前端适配层](docs/frontend.md)。已在 Windows 的 RetroArch 1.22.2 上用 GBA 内容验证；GB/GBC 内容及其他宿主由无头前端覆盖。
+`zig build` 安装无头 libretro 核心（Windows 为 `miyu_libretro.dll`；其他平台为 `libmiyu_libretro.so`/`libmiyu_libretro.dylib`）及 `zig-out/share/retroarch/info/miyu_libretro.info`。覆盖生命周期与 ROM 加载、XRGB8888/RGB565 视频、48 kHz 立体声音频、端口 0 手柄与震动、电池/RTC 内存、`MIYU` 快照（v2，兼容读取 v1）、画面几何与旧版 core 选项。RetroArch 安装步骤、ABI 子集、选项表、内存语义与限制见 [前端适配层](docs/frontend.md)。已在 Windows 的 RetroArch 1.22.2 上用 GBA 内容验证；GB/GBC 内容及其他宿主由无头前端覆盖。
 
 ### Zig 库
 

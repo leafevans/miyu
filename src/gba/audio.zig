@@ -7,8 +7,10 @@ const std = @import("std");
 const Self = @This();
 
 const Fifo = struct {
-    /// Eight 32-bit words written by the CPU or DMA. The ring advances its write
-    /// index on every write, overwriting the oldest word when full.
+    /// Eight 32-bit word slots written by the CPU or DMA. Both indices are 3-bit
+    /// counters and a full ring (write wrapping onto read) is indistinguishable
+    /// from an empty one, leaving seven usable words as on hardware/mGBA; sound
+    /// DMA refills at <=3 unread words so ordinary playback never fills it.
     data: [8]u32 = @splat(0),
     write: u3 = 0,
     read: u3 = 0,
@@ -231,7 +233,9 @@ pub fn overflow(self: *Self, timer: usize, count: u32) u2 {
     if (count == 1) {
         inline for (0..2) |i| {
             const route = self.routing >> @intCast(i * 4);
-            if (route & 3 != 0 and (route >> 2) & 1 == timer) {
+            // Output routing only mutes the mixer; timer overflows always pop a
+            // FIFO byte and request a DMA refill while the FIFO is low.
+            if ((route >> 2) & 1 == timer) {
                 const channel = &self.fifo[i];
                 if (channel.words() < 4) requests |= @as(u2, 1) << @intCast(i);
                 channel.consume(1);
@@ -241,7 +245,7 @@ pub fn overflow(self: *Self, timer: usize, count: u32) u2 {
     }
     for (&self.fifo, 0..) |*channel, i| {
         const route = self.routing >> @intCast(i * 4);
-        if (route & 3 == 0 or (route >> 2) & 1 != timer) continue;
+        if ((route >> 2) & 1 != timer) continue;
         var n = count;
         while (n != 0) : (n -= 1) {
             if (channel.words() < 4) requests |= @as(u2, 1) << @intCast(i);
@@ -492,6 +496,26 @@ test "GBA FIFO word ring requests DMA and overwrites when full" {
     try std.testing.expectEqual(@as(i8, 4), dry.fifo[0].sample);
     _ = dry.overflow(0, 1);
     try std.testing.expectEqual(@as(i8, 0), dry.fifo[0].sample);
+}
+
+test "FIFO byte consumption and DMA requests ignore output mute" {
+    // A mute implemented by clearing the left/right routing bits must not stop
+    // the FIFO from draining or requesting refills; only the mixer is silenced.
+    var a: Self = .{};
+    a.write(0x84, 0x80); // enable SOUNDCNT_X
+    a.write(0x83, 0x40); // FIFO A (nibble 0) timer 0, both outputs off; B on timer 1
+    a.writeFifoWord(0, 0x04030201);
+    try std.testing.expectEqual(@as(u2, 1), a.overflow(0, 1));
+    try std.testing.expectEqual(@as(u8, 0), a.fifo[0].words());
+    try std.testing.expectEqual(@as(i8, 1), a.fifo[0].sample);
+    try std.testing.expectEqual([2]i32{ 0, 0 }, a.mix());
+    // FIFO B, timer 0, outputs off as well; a multi-overflow span drains too.
+    a.write(0x83, 0x04); // B nibble 0 = timer 0, outputs off; A on timer 1
+    a.writeFifoWord(1, 0x08070605);
+    try std.testing.expectEqual(@as(u2, 2), a.overflow(0, 2));
+    try std.testing.expectEqual(@as(u8, 0), a.fifo[1].words());
+    try std.testing.expectEqual(@as(i8, 6), a.fifo[1].sample);
+    try std.testing.expectEqual([2]i32{ 0, 0 }, a.mix());
 }
 
 test "GBA Direct Sound timers, stereo levels and fractional clock" {

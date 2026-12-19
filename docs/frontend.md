@@ -61,7 +61,7 @@ Options are published with legacy `RETRO_ENVIRONMENT_SET_VARIABLES` during `retr
 
 ## Serialization
 
-`retro_serialize_size`, `retro_serialize` and `retro_unserialize` wrap `miyu_save_state`/`miyu_load_state` and therefore use **MIYU snapshot format v1**, independent of the C ABI version. Snapshots are a private Miyu format (not compatible with other cores or old pre-reset snapshots); a failed `retro_unserialize` leaves the previous state intact. `retro_serialize` returns false when the caller buffer is smaller than the current snapshot. Use `retro_serialize_size` immediately before `retro_serialize` as usual.
+`retro_serialize_size`, `retro_serialize` and `retro_unserialize` wrap `miyu_save_state`/`miyu_load_state` and therefore use **MIYU snapshot format v2** (v1 snapshots remain loadable; saving always writes v2), independent of the C ABI version. Snapshots are a private Miyu format (not compatible with other cores or old pre-reset snapshots); a failed `retro_unserialize` leaves the previous state intact. `retro_serialize` returns false when the caller buffer is smaller than the current snapshot. Use `retro_serialize_size` immediately before `retro_serialize` as usual.
 
 ## Environment support
 

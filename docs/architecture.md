@@ -7,7 +7,7 @@ Miyu is layered: hardware models sit at the bottom, host-facing features and too
 | Path | Responsibility |
 | --- | --- |
 | `src/core.zig`, `src/model.zig`, `src/root.zig` | `miyu-core` machine union and lifecycle; model/firmware identity (known BIOS digests and checksums, header detection); public re-export surface. |
-| `src/snapshot.zig` | Versioned machine snapshot wire format (v1), validation and restore; RTC trailer layouts live beside their hardware (`gba/rtc.zig`, `gb/rtc.zig`). |
+| `src/snapshot.zig` | Versioned machine snapshot wire format (v2; v1 readable), validation and restore; RTC trailer layouts live beside their hardware (`gba/rtc.zig`, `gb/rtc.zig`). |
 | `src/gb.zig`, `src/gb/` | GB/GBC bus facade; PPU, timer, serial, DMA, RTC and SGB blocks; 48 built-in colour presets. |
 | `src/gba.zig`, `src/gba/` | GBA bus facade; BIOS HLE, DMA, timers, SIO, saves, audio, RTC, idle policy and video. `register_map.zig` holds MMIO offsets and scanline geometry; `ereader/` and `video/` are submodules. |
 | `src/gba/cartridge/`, `src/cartridge/` | GBA cartridges (VFame, multicart, Matrix Memory, AGB Print); shared mappers and cartridge devices (camera, GPIO sensors, MBC7, printer). |
@@ -48,6 +48,6 @@ Miyu is layered: hardware models sit at the bottom, host-facing features and too
 
 1. Put pure hardware behaviour under the matching machine directory and add a regression test beside it (or in `src/tests/` if it spans machines).
 2. Add host-facing APIs to `root.zig` only after the hardware layer is independent; export one clear name.
-3. Bump `src/snapshot.zig` when a persistent field changes the wire layout, with a round-trip test and explicit old-version rejection. The snapshot format version is independent of `MIYU_ABI_VERSION` and is currently v1 (no migration). Host-local hints and configuration (`Save.inferred`/`ambiguous`, `Rtc.host_clock`, DMG tints, pipeline cache, affine latch and DMA transient tracking) stay out of the wire.
+3. Bump `src/snapshot.zig` when a persistent field changes the wire layout, with a round-trip test and explicit old-version handling. The snapshot format version is independent of `MIYU_ABI_VERSION` and is currently v2: v2 writes in-flight GBA DMA internal state (`Channel.intern`, `glitch`, shared `rom_addr`/`rom_used`), and decode still accepts v1 with the old reconstructed approximation. Host-local hints and configuration (`Save.inferred`/`ambiguous`, `Rtc.host_clock`, DMG tints, pipeline cache and affine latch) stay out of the wire.
 4. Update the docs affected by the change: [README.md](../README.md)/[README.zh-CN.md](../README.zh-CN.md) for the user-facing surface, [CHANGELOG.md](../CHANGELOG.md) under Unreleased, [verification.md](verification.md) for formats, coverage or limits, and [tools/README.md](../tools/README.md) for tools, and [desktop/README.md](../desktop/README.md) for the desktop UI.
 5. Keep third-party code under `vendor/` unchanged and update [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md).

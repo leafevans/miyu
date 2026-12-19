@@ -425,7 +425,7 @@ inline fn cgbEnvelope(self: *const Self) bool {
 
 /// Envelope clock state: `clock` = pending FOSY clock, `locked` = latched FYNO
 /// lock, `should_lock` = its input, `countdown` = 64 Hz period counter. Packed
-/// into per-voice fields to keep snapshot v1 wire unchanged: square uses phase
+/// into per-voice fields to keep the audio snapshot layout unchanged: square uses phase
 /// bits 0-2 (countdown), 3 (clock), 4 (locked), dead bit 0 (should_lock);
 /// noise uses index bits 0-2, phase bits 2-4.
 const EnvState = struct { countdown: u3, clock: bool, locked: bool, should_lock: bool };
@@ -1283,8 +1283,15 @@ inline fn mixValue(self: *Self, left: i32, right: i32, gba: ?*const Gba) [2]i16 
         // keeps running with every DAC disconnected: the −bias input still
         // drifts the capacitors, as on the reference.
         const bias: i32 = 8 * 8 * 12;
-        l = left +| self.sgb_mix +| self.highPass(0, l - bias * (1 + ((gain >> 4) & 7)));
-        r = right +| self.sgb_mix +| self.highPass(1, r - bias * (1 + (gain & 7)));
+        // The mixer gain can drive the filter input below i16 (four channels at
+        // -15 with NR50=0x77 give -30,720 - 6,144 = -36,864). The high-pass
+        // capacitor is a 16.16 i32, so an unclamped input below -32,768 overflows
+        // it after a few hundred sustained samples. Saturate the DAC-scale input
+        // before the filter, as the final output does after it.
+        const left_in = std.math.clamp(l - bias * (1 + ((gain >> 4) & 7)), -32768, 32767);
+        const right_in = std.math.clamp(r - bias * (1 + (gain & 7)), -32768, 32767);
+        l = left +| self.sgb_mix +| self.highPass(0, left_in);
+        r = right +| self.sgb_mix +| self.highPass(1, right_in);
     }
     return .{
         @intCast(std.math.clamp(l, -32768, 32767)),
@@ -1753,6 +1760,29 @@ test "GB noise averages LFSR steps inside one sample window" {
     try expectEqual(@as(i16, @intCast(second_input - ((first_input * charge) >> 16))), apu.samples[1][0]);
     try expectEqual(@as(u32, 0), apu.noise_count);
     try expectEqual(@as(i32, 0), apu.noise_sum);
+}
+
+test "GB high-pass input saturates instead of overflowing the 16.16 capacitor" {
+    var apu: Self = .{};
+    apu.regs[20] = 0x77; // full master gain on both sides
+    apu.regs[21] = 0xff; // all channels on both outputs
+    apu.regs[12] = 0x20; // channel 3 100%, wave nibble zero (low)
+    for (&apu.voices) |*voice| voice.active = true;
+    apu.voices[0].volume = 15;
+    apu.voices[1].volume = 15;
+    apu.voices[2].volume = 1; // 100%
+    apu.voices[3].volume = 15;
+    apu.wave[0] = 0;
+    // All four channels at their negative extreme, sustained: this used to
+    // overflow `capacitor[0]` and panic in Debug/ReleaseSafe within ~400 samples.
+    for (0..1000) |i| {
+        const out = apu.mixValue(0, 0, null);
+        try expect(out[0] >= -32768 and out[0] <= 32767);
+        try expect(out[1] >= -32768 and out[1] <= 32767);
+        if (i == 0) try expectEqual(@as(i16, -32768), out[0]);
+    }
+    try expect(apu.capacitor[0] > std.math.minInt(i32));
+    try expect(apu.capacitor[1] > std.math.minInt(i32));
 }
 
 test "GBA noise does not accumulate the unused GB averaging state" {

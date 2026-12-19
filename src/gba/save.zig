@@ -58,7 +58,8 @@ payload: u64 = 0,
 output_bits: u8 = 0,
 /// Cycles left in the flash/EEPROM settling window (dust); zero when idle.
 settle_cycles: u32 = 0,
-/// Flash sector (`offset >> 12`) whose reads invert bit 7 while settling.
+/// Flash sector (`offset >> 12`) whose reads invert bit 7 while settling;
+/// `0xff` marks a chip-wide erase where every sector reports busy.
 settling_sector: u8 = 0,
 /// Flash DQ6 toggle bit: reads of the settling sector alternate bit 6.
 poll_toggle: bool = false,
@@ -126,7 +127,9 @@ pub fn read(self: *Self, addr: u32) u8 {
             // While a sector is settling, bit 7 reads as its complement (DQ7
             // data# polling) and bit 6 toggles on every read (DQ6 toggle bit)
             // until the erase/program window expires.
-            if (self.settle_cycles != 0 and (offset >> 12) == self.settling_sector) {
+            if (self.settle_cycles != 0 and
+                (self.settling_sector == 0xff or (offset >> 12) == self.settling_sector))
+            {
                 const dq7: u8 = (self.data[self.bank + offset] ^ 0x80) & 0x80;
                 const dq6: u8 = if (self.poll_toggle) 0x40 else 0;
                 self.poll_toggle = !self.poll_toggle;
@@ -144,8 +147,9 @@ pub fn write(self: *Self, addr: u32, v: u8) void {
     const offset = addr & 0xffff;
     switch (self.kind) {
         .auto => {
-            // Flash only on a store to 0x0E005555; any other first store picks 32 KiB SRAM.
-            if (addr == 0x0e005555) {
+            // Flash only on a store to the unlock address (0x5555, including
+            // the 0x0F save-window mirror); any other first store picks 32 KiB SRAM.
+            if ((addr & 0xffff) == 0x5555) {
                 self.kind = .flash64;
                 self.writeFlash(0x5555, v);
             } else {
@@ -181,6 +185,9 @@ fn writeFlash(self: *Self, offset: usize, v: u8) void {
         // Programming can only clear bits; only an erase restores 0xFF.
         self.data[self.bank + offset] &= v;
         self.settle_cycles = flash_program_cycles;
+        // Polling status must appear in the sector actually being programmed,
+        // not whichever sector the previous erase/program happened to use.
+        self.settling_sector = @intCast((offset >> 12) & 15);
         self.poll_toggle = false;
         return;
     }
@@ -208,6 +215,11 @@ fn writeFlash(self: *Self, offset: usize, v: u8) void {
                 // 0x10 erases the whole part, 0x30 one 4 KiB sector.
                 if (v == 0x10 and offset == 0x5555) {
                     @memset(self.bytes(), 0xff);
+                    // Chip erase is the longest flash operation; every sector
+                    // reports DQ7/DQ6 busy until its settle window expires.
+                    self.settling_sector = 0xff;
+                    self.settle_cycles = flash_erase_cycles;
+                    self.poll_toggle = false;
                 } else if (v == 0x30) {
                     const sector = self.bank + (offset & 0xf000);
                     @memset(self.data[sector..][0..4096], 0xff);
@@ -511,6 +523,7 @@ test "flash sector erase is bank local, chip erase covers both banks" {
     try expect(save.bytes().len == 131072);
     save.unlock(0x5555, 0xa0);
     save.write(0x1fff, 0x12);
+    settle(&save); // let the sector-1 program finish before switching banks
     save.unlock(0x5555, 0xb0);
     save.write(0, 1);
     try expect(save.read(0x1fff) == 0xff);
@@ -530,7 +543,11 @@ test "flash sector erase is bank local, chip erase covers both banks" {
     try expect(save.read(0x1fff) == 0x12);
     save.unlock(0x5555, 0x80);
     save.unlock(0x5555, 0x10);
-    try expect(save.read(0x1fff) == 0xff and save.bytes()[0x12000] == 0xff);
+    // Chip erase is busy (all sectors report DQ polling) until it settles.
+    try expect(save.settling_sector == 0xff and save.settle_cycles == flash_erase_cycles);
+    try expect(save.bytes()[0x12000] == 0xff);
+    settle(&save);
+    try expect(save.read(0x1fff) == 0xff and save.read(0x12000) == 0xff);
 }
 
 fn sendBits(save: *Self, value: u64, count: u8) void {
@@ -571,6 +588,41 @@ test "flash program and sector-erase windows gate DQ7 polling" {
     try expect(save.read(0x1000) == 0x80 and save.read(0x2000) == 0xff);
     settle(&save);
     try expect(save.read(0x1000) == 0x7f);
+}
+
+test "flash program polling follows its own sector and chip erase marks all sectors busy" {
+    var save = init("cart FLASH1M_V103");
+    save.data[0] = 0x55; // unrelated sector 0 byte
+    save.unlock(0x5555, 0xa0);
+    save.write(0x1000, 0x7f); // program sector 1
+    try expect(save.settling_sector == 1 and save.settle_cycles == flash_program_cycles);
+    try expect(save.read(0x1000) == 0x80); // sector 1: DQ7 inverted, DQ6 low
+    try expect(save.read(0x0000) == 0x55); // sector 0 is not busy
+    try expect(save.read(0x1000) == 0xc0); // DQ6 toggled on the next busy read
+    settle(&save);
+    try expect(save.read(0x1000) == 0x7f);
+    // A new program in sector 0 must not inherit settling_sector = 1.
+    save.unlock(0x5555, 0xa0);
+    save.write(0x0200, 0x0f);
+    try expect(save.settling_sector == 0);
+    try expect(save.read(0x0200) == 0x80 and save.read(0x1000) == 0x7f);
+    settle(&save);
+    try expect(save.read(0x0200) == 0x0f);
+    // Chip erase reports DQ7/DQ6 busy from every sector until it settles.
+    save.unlock(0x5555, 0x80);
+    save.unlock(0x5555, 0x10);
+    try expect(save.settling_sector == 0xff and save.settle_cycles == flash_erase_cycles);
+    try expect(save.read(0x0000) == 0x00);
+    try expect(save.read(0x1000) == 0x40);
+    settle(&save);
+    try expect(save.read(0x0000) == 0xff and save.read(0x1000) == 0xff);
+}
+
+test "unmarked flash detection accepts the 0x0F save-window mirror" {
+    var save = init("unmarked flash homebrew");
+    try expect(save.kind == .auto);
+    save.write(0x0f005555, 0xaa);
+    try expect(save.kind == .flash64 and save.flash == .unlock);
 }
 
 test "EEPROM DMA command widths, block order and four dummy bits" {

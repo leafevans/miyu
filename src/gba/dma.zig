@@ -49,7 +49,7 @@ ready: u4 = 0,
 owner: ?u2 = null,
 /// IF bits of channels that finished in the current span, applied by `tick`.
 completion_irq: u16 = 0,
-/// Legacy concurrent-CPU flag kept for snapshot v1 wire compatibility; the DMA
+/// Legacy concurrent-CPU flag kept for snapshot wire compatibility; the DMA
 /// master now stalls the CPU, so this stays false.
 overlap: bool = false,
 /// Wall cycles carried below the cost of the next concurrent beat.
@@ -346,10 +346,12 @@ fn beat(self: *Dma, bus: anytype, ch: u2, sequential: bool, exclusive: bool) u8 
     const dst_mode = (control >> 5) & 3;
     const src = c.src & ~(width - 1);
     const dst = c.dst & ~(width - 1);
-    const cart_src = src >= 0x08000000;
-    const cart_dst = dst >= 0x08000000;
+    // Game Pak windows only: 0x0e000000..0x0fffffff is the SRAM/save window,
+    // which has no generic ROM wait entry (and EEPROM at 0x0d is serial save IO).
     const src_rom = isRomAccess(bus, src);
     const dst_rom = isRomAccess(bus, dst);
+    const cart_src = src_rom;
+    const cart_dst = dst_rom;
     // A boundary-adjacent ROM read forces the following access to pay
     // first-access waits; with a fixed/decrementing internal address that is
     // every beat.

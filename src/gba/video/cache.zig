@@ -237,8 +237,9 @@ pub fn backdrop(bus: anytype) u16 {
 /// Reloads `colors` first when palette memory changed. A hit also requires the
 /// stored DISPCNT, STEREOCNT, BG/effect registers and affine origins to match;
 /// DISPSTAT and VCOUNT are excluded because they change even when the output
-/// does not. The layer enable pipeline is driven by DISPCNT and the line
-/// counter, so it does not need a separate cache key.
+/// does not. The layer enable pipeline is *not* derived from DISPCNT alone: a
+/// mid-frame enable advances only as composed lines call `finishLine`, so the
+/// renderer bypasses reuse while `Affine.pipelineBusy()` is true.
 /// On a miss the current state is stored and the line is marked as depending on
 /// general state.
 pub fn reuse(self: *Self, bus: anytype, y: usize) bool {

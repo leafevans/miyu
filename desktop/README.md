@@ -110,7 +110,7 @@ While a ROM is running, a key explicitly bound to a game button takes precedence
 ## Files and data
 
 - **Battery/RTC saves** use Miyu's standard `<rom-stem>.sav` sidecar next to the ROM (full save image including the RTC trailer when present). They load when the ROM opens and are flushed atomically when the session ends (opening another ROM, closing the window or normal exit). A sidecar that cannot be decoded is copied to `<rom>.sav.bak`, shown as a player warning/toast while the ROM still opens, and only then may auto-save replace the live `.sav`.
-- **Save states** are MIYU v1 snapshots stored under `<data-dir>/states/<16-hex-path-key>/slot1.state` … `slot3.state`. `F5`/`F9` use slot 1; every slot has its own save/load buttons and timestamp. Loading a state never rolls back the `.sav` battery file.
+- **Save states** are MIYU v2 snapshots (legacy v1 states still load) stored under `<data-dir>/states/<16-hex-path-key>/slot1.state` … `slot3.state`. `F5`/`F9` use slot 1; every slot has its own save/load buttons and timestamp. Loading a state never rolls back the `.sav` battery file.
 - **Screenshots** (`F12`) write `<rom-stem>-1.png`, `-2.png`, … beside the ROM at the native 240×160 / 160×144 resolution (RGBA PNG, never overwriting an existing file). Only the emulated frame is captured, never the UI chrome.
 - **Settings** live at `%APPDATA%\Miyu\settings.json` (falling back to `./.miyu-desktop/settings.json` when that folder is not writable); nothing is written to the registry or network. Saves are atomic (temp sibling + `sync_all` + rename); an unparseable `settings.json` is preserved as `settings.json.bak`, and saved fast-forward speed / recent entries are normalized on load. The app does not modify ROMs.
 

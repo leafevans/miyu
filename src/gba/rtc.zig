@@ -410,12 +410,14 @@ pub const unix_limit: i64 = 4_102_444_800;
 /// Sub-second fraction reset. Dates outside 2000..2099 rejected.
 pub fn setUnix(self: *Self, unix_seconds: i64) !void {
     if (!self.enabled) return error.RtcUnavailable;
+    // Validate/apply first: a rejected timestamp must not leave host_bias
+    // pointing at an invalid instant (which would freeze every later sync).
+    try self.setCalendar(unix_seconds);
     if (self.host_clock) |host| {
         // Remember the requested instant relative to the live host clock so
         // subsequent latches keep advancing at host pace from the pinned time.
         self.host_bias = unix_seconds -| host.now(host.context);
     }
-    try self.setCalendar(unix_seconds);
 }
 
 /// Calendar conversion from a UTC Unix timestamp, with the configured local
@@ -515,11 +517,18 @@ fn advance(self: *Self, seconds: u64) void {
 }
 
 /// Writes battery-backed state into caller-owned `out` buffer, which must hold
-/// `trailer_size` bytes: seven BCD clock fields (24-hour), control register
-/// and `now` as last-latch timestamp. Protocol state not saved.
+/// `trailer_size` bytes: seven BCD clock fields, control register and `now` as
+/// last-latch timestamp. Fields match the current read mode: in 12-hour mode
+/// (control bit 6 clear) the hour is 1..12 BCD with bit 7 as the PM flag, so a
+/// trailer written in 12-hour mode loads back correctly. Protocol state not saved.
 pub fn save(self: *Self, out: []u8, now: i64) void {
     self.syncHost();
     for (self.clock, 0..) |n, i| out[i] = bcd(n);
+    if (self.status & 0x40 == 0) {
+        const hour = self.clock[4];
+        const h12: u8 = if (hour % 12 == 0) 12 else hour % 12;
+        out[4] = bcd(h12) | @as(u8, if (hour >= 12) 0x80 else 0);
+    }
     out[7] = self.status;
     std.mem.writeInt(u64, out[8..16], @intCast(@max(now, 0)), .little);
 }
@@ -722,6 +731,38 @@ test "RTC trailer writes BCD clock, control and lastLatch" {
     // Only the 16-byte trailer is accepted; any other length is rejected.
     try std.testing.expectError(error.InvalidRtc, rtc.load(data[0..15], 1_700_000_000));
     try std.testing.expectError(error.InvalidRtc, rtc.load(data[0..8], 1_700_000_000));
+}
+
+test "RTC 12-hour trailers round-trip and encode the PM flag" {
+    var rtc: Self = .{ .enabled = true, .status = 0 };
+    const cases = [_]struct { unix: i64, hour_byte: u8 }{
+        .{ .unix = unix_epoch, .hour_byte = 0x12 }, // midnight -> 12 AM
+        .{ .unix = unix_epoch + 43_200, .hour_byte = 0x92 }, // noon -> 12 PM
+        .{ .unix = 1_700_000_000, .hour_byte = 0x90 }, // 22:13:20 -> 10 PM
+    };
+    for (cases) |case| {
+        try rtc.setUnix(case.unix);
+        var data: [save_size]u8 = undefined;
+        rtc.save(&data, case.unix);
+        try std.testing.expectEqual(case.hour_byte, data[4]);
+        try std.testing.expectEqual(@as(u8, 0), data[7]);
+        var restored: Self = .{ .enabled = true };
+        try restored.load(&data, case.unix);
+        try std.testing.expectEqual(rtc.clock, restored.clock);
+        try std.testing.expectEqual(@as(u8, 0), restored.status);
+    }
+}
+
+test "failed setUnix leaves host bias and the live clock intact" {
+    var now: i64 = 1_700_000_000;
+    var rtc = init("SIIRTC_V");
+    rtc.setHostClock(.{ .context = &now, .now = &testHostNow });
+    const bias = rtc.host_bias;
+    try std.testing.expectError(error.InvalidRtcTime, rtc.setUnix(0));
+    try std.testing.expectEqual(bias, rtc.host_bias);
+    now += 3600;
+    rtc.syncHost();
+    try std.testing.expectEqual([7]u8{ 23, 11, 14, 2, 23, 13, 20 }, rtc.clock);
 }
 
 fn testHostNow(context: ?*anyopaque) i64 {

@@ -22,10 +22,13 @@ const registers = @import("gba/register_map.zig");
 // Layout: MIYU | version (LE16) | model | ROM/fw digests (0 if absent) |
 // machine fields | BLAKE3 over all prior bytes. Only live audio slots are
 // hashed, not borrowed images. Bump `version` on any change to field order,
-// width, enum tag or meaning. Format is v1 (independent of MIYU_ABI_VERSION);
-// it was reset to v1 when the C ABI exposed snapshots, so older files are
-// rejected. See docs/verification.md and CHANGELOG.md.
-const version = 1;
+// width, enum tag or meaning. Current format is v2 (adds in-flight GBA DMA
+// internal source/glitch/ROM-latch state); v1 remains readable with the old
+// reconstructed DMA fields. Independent of MIYU_ABI_VERSION. See
+// docs/verification.md and CHANGELOG.md.
+const version = 2;
+/// Oldest snapshot wire version still accepted by `decode`.
+const min_version = 1;
 const header = 71;
 const Digest = [32]u8;
 
@@ -52,6 +55,11 @@ fn imageDigests(core: *const Core) [64]u8 {
 /// Serializes `core` into a caller-owned buffer. ROM/fw and other borrowed
 /// images are stored as digests, never copied. Free with the same allocator.
 pub fn encode(allocator: std.mem.Allocator, core: *const Core) ![]u8 {
+    return encodeVersion(allocator, core, version);
+}
+
+/// Encodes using an explicit wire version (tests exercise reading legacy v1).
+fn encodeVersion(allocator: std.mem.Allocator, core: *const Core, format_version: u16) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     // One allocation up front: the wire layout is bounded by the serialized
@@ -60,10 +68,10 @@ pub fn encode(allocator: std.mem.Allocator, core: *const Core) ![]u8 {
     try out.ensureTotalCapacity(allocator, capacityHint(core));
     const h = try out.addManyAsSlice(allocator, header);
     h[0..4].* = "MIYU".*;
-    std.mem.writeInt(u16, h[4..6], version, .little);
+    std.mem.writeInt(u16, h[4..6], format_version, .little);
     h[6] = modelTag(core);
     h[7..71].* = imageDigests(core);
-    var writer: Writer = .{ .out = &out, .allocator = allocator };
+    var writer: Writer = .{ .out = &out, .allocator = allocator, .version = format_version };
     switch (core.*) {
         inline else => |*m| try fields(&writer, m),
     }
@@ -89,7 +97,8 @@ fn capacityHint(core: *const Core) usize {
 /// `StateImageMismatch`, `OutOfMemory`.
 pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void {
     if (data.len < header + 32 or !std.mem.eql(u8, data[0..4], "MIYU")) return error.InvalidState;
-    if (std.mem.readInt(u16, data[4..6], .little) != version) return error.UnsupportedStateVersion;
+    const data_version = std.mem.readInt(u16, data[4..6], .little);
+    if (data_version < min_version or data_version > version) return error.UnsupportedStateVersion;
     const end = data.len - 32;
     if (!std.mem.eql(u8, data[end..], &digest(data[0..end]))) return error.InvalidState;
 
@@ -99,7 +108,7 @@ pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void
     // builds (macOS arm64). Copying the live machine also keeps borrowed image
     // pointers alive.
     @memcpy(std.mem.asBytes(next), std.mem.asBytes(core));
-    var reader: Reader = .{ .rest = data[header..end] };
+    var reader: Reader = .{ .rest = data[header..end], .version = data_version };
     // Single switch only. Debug builds copy the whole Core on each switch or
     // `core.gb`/`next.gba` access, so validations grab the small original
     // metadata into `fields` first, then avoid `core` until the final byte copy.
@@ -168,7 +177,8 @@ pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void
                     return error.InvalidState;
             }
             if (b.dot >= 1232 or b.save.block >= 1024 or (b.save.bank != 0 and b.save.bank != 65536) or
-                b.save.settle_cycles > GbaSave.eeprom_settle_cycles or b.save.settling_sector > 15 or
+                b.save.settle_cycles > GbaSave.eeprom_settle_cycles or
+                (b.save.settling_sector > 15 and b.save.settling_sector != 0xff) or
                 b.exwaitcnt_hi & 0x00ff != 0 or b.timing.ewram_wait == 0 or b.timing.ewram_wait > 15 or
                 b.rtc.direction > 15 or b.rtc.write_latch > 15 or b.rtc.pin_state > 15 or
                 (b.rtc.sio != 0 and b.rtc.sio != 2) or
@@ -209,6 +219,7 @@ pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void
 const Writer = struct {
     out: *std.ArrayList(u8),
     allocator: std.mem.Allocator,
+    version: u16,
 
     fn integer(self: *Writer, comptime T: type, value: T) !void {
         const W = wireType(T);
@@ -219,6 +230,7 @@ const Writer = struct {
 
 const Reader = struct {
     rest: []const u8,
+    version: u16,
 
     fn take(self: *Reader, n: usize) ![]const u8 {
         if (n > self.rest.len) return error.InvalidState;
@@ -354,8 +366,8 @@ fn fields(io: anytype, ptr: anytype) !void {
             }
             if (T == GbaVideo.Affine) {
                 // `latched_line` is a transient latch marker rebuilt from the bus
-                // VCOUNT on restore; excluding it keeps the snapshot v1 wire
-                // layout unchanged.
+                // VCOUNT on restore; excluding it keeps the snapshot wire
+                // layout for affine state unchanged.
                 inline for (s.field_names) |name| {
                     if (comptime std.mem.eql(u8, name, "latched_line")) continue;
                     try fields(io, &@field(ptr.*, name));
@@ -364,15 +376,25 @@ fn fields(io: anytype, ptr: anytype) !void {
                 return;
             }
             if (T == GbaDma.Channel) {
-                // `intern`, `glitch` and the shared ROM address latch are transient
-                // state, rebuilt from `src`/`dst` on restore; the snapshot wire format
-                // leaves the channel layout unchanged.
+                // v2 writes the in-flight internal source pointer, ROM-boundary
+                // glitch and shared ROM latch: they cannot be reconstructed from
+                // src/dst for fixed/decrementing ROM endpoints or an in-flight
+                // transfer. v1 omitted them; keep reading v1 by rebuilding the
+                // best-effort approximation so existing save states still load.
+                const is_transient = struct {
+                    fn f(comptime name: []const u8) bool {
+                        return std.mem.eql(u8, name, "intern") or std.mem.eql(u8, name, "glitch") or
+                            std.mem.eql(u8, name, "rom_addr") or std.mem.eql(u8, name, "rom_used");
+                    }
+                }.f;
                 inline for (s.field_names) |name| {
-                    if (comptime (std.mem.eql(u8, name, "intern") or std.mem.eql(u8, name, "glitch") or
-                        std.mem.eql(u8, name, "rom_addr") or std.mem.eql(u8, name, "rom_used"))) continue;
-                    try fields(io, &@field(ptr.*, name));
+                    if (comptime is_transient(name)) {
+                        if (io.version >= 2) try fields(io, &@field(ptr.*, name));
+                    } else {
+                        try fields(io, &@field(ptr.*, name));
+                    }
                 }
-                if (!writing) {
+                if (!writing and io.version < 2) {
                     ptr.intern = ptr.src;
                     ptr.glitch = false;
                     ptr.rom_used = false;
@@ -544,12 +566,20 @@ test "snapshot rejects unsupported, damaged and incomplete payloads atomically" 
     try std.testing.expectEqual(42, core.gba.bus.pending.?.fill.?);
     try std.testing.expectEqual(-7, core.gba.bus.affine.next[1][1]);
     core.gba.cpu.r[0] = 123;
-    try std.testing.expectEqual(@as(u16, 1), std.mem.readInt(u16, bytes[4..6], .little));
-    bytes[4] ^= 1; // older version 0
+    try std.testing.expectEqual(@as(u16, 2), std.mem.readInt(u16, bytes[4..6], .little));
+    // Legacy v1 snapshots remain readable (DMA transient fields are rebuilt).
+    const v1 = try encodeVersion(a, core, 1);
+    defer a.free(v1);
+    try std.testing.expectEqual(@as(u16, 1), std.mem.readInt(u16, v1[4..6], .little));
+    core.gba.cpu.r[0] = 0;
+    try decode(a, core, v1);
+    try std.testing.expectEqual(123, core.gba.cpu.r[0]);
+    try std.testing.expectEqual(@as(u16, 2), std.mem.readInt(u16, bytes[4..6], .little));
+    bytes[4] ^= 1; // version 3
     try std.testing.expectError(error.UnsupportedStateVersion, decode(a, core, bytes));
-    std.mem.writeInt(u16, bytes[4..6], 2, .little); // other version
+    std.mem.writeInt(u16, bytes[4..6], 0, .little); // older than v1
     try std.testing.expectError(error.UnsupportedStateVersion, decode(a, core, bytes));
-    std.mem.writeInt(u16, bytes[4..6], 1, .little);
+    std.mem.writeInt(u16, bytes[4..6], 2, .little);
     bytes[header] ^= 1;
     try std.testing.expectError(error.InvalidState, decode(a, core, bytes));
     // Recompute checksum on a short payload to fail after CPU regs decode.
@@ -557,6 +587,31 @@ test "snapshot rejects unsupported, damaged and incomplete payloads atomically" 
     bytes[end..][0..32].* = digest(bytes[0..end]);
     try std.testing.expectError(error.InvalidState, decode(a, core, bytes[0 .. end + 32]));
     try std.testing.expectEqual(123, core.gba.cpu.r[0]);
+}
+
+test "snapshot v2 preserves in-flight GBA DMA transient fields" {
+    const a = std.testing.allocator;
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    try core.initInto(.gba, &.{ 0, 0, 0, 0 }, null);
+    const ch = &core.gba.bus.dma.channels[1];
+    ch.src = 0x08020000;
+    ch.intern = 0x08020004;
+    ch.glitch = true;
+    ch.rom_addr = 0x0801fffc;
+    ch.rom_used = true;
+    const bytes = try encode(a, core);
+    defer a.free(bytes);
+    ch.intern = 0;
+    ch.glitch = false;
+    ch.rom_addr = 0;
+    ch.rom_used = false;
+    try decode(a, core, bytes);
+    const restored = &core.gba.bus.dma.channels[1];
+    try std.testing.expectEqual(@as(u32, 0x08020004), restored.intern);
+    try std.testing.expect(restored.glitch);
+    try std.testing.expectEqual(@as(u32, 0x0801fffc), restored.rom_addr);
+    try std.testing.expect(restored.rom_used);
 }
 
 test "snapshot restores SGB protocol, palette, attribute and sound state" {

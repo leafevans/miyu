@@ -594,6 +594,11 @@ pub const Core = union(enum) {
         const mbc7_tilt_x = m.bus.mbc7.tilt_x;
         const mbc7_tilt_y = m.bus.mbc7.tilt_y;
         const mbc7_has_tilt = m.bus.mbc7.has_tilt;
+        // Host presentation settings, not guest hardware: rebuild defaults from
+        // the ROM would otherwise silently re-enable the SGB border and revert
+        // a custom DMG tint on every console reset.
+        const sgb_border = m.bus.video.sgb_border;
+        const dmg_palette = m.bus.video.dmg_palette;
         // Rebuild with the active mapper so a forced `mbc` override (or explicit
         // unlicensed mapper) survives reset; auto-detected multicarts return null,
         // re-detected from the header.
@@ -608,6 +613,8 @@ pub const Core = union(enum) {
         m.bus.mbc7.tilt_x = mbc7_tilt_x;
         m.bus.mbc7.tilt_y = mbc7_tilt_y;
         m.bus.mbc7.has_tilt = mbc7_has_tilt;
+        m.bus.video.sgb_border = sgb_border;
+        m.bus.video.dmg_palette = dmg_palette;
         if (firmware) |image| {
             m.bus.boot = image;
             m.bus.firmware = image;
@@ -632,6 +639,10 @@ pub const Core = union(enum) {
         const idle_override = m.bus.idle.override_addr;
         const debug_sink = m.bus.debug_sink;
         const debug_sink_ctx = m.bus.debug_sink_ctx;
+        // A config-attached or detected e-Reader is host hardware wiring (and
+        // holds queued cards/scan state), so it survives the rebuild like GPIO,
+        // RTC and the Game Boy Player attachment do.
+        const reader = m.bus.reader;
         // Reset re-initialises the bus from scratch; release its lazily allocated
         // caches first so repeated resets do not leak them.
         m.bus.deinit();
@@ -649,6 +660,7 @@ pub const Core = union(enum) {
         m.bus.sio.gbp = gbp;
         m.bus.gbp_detection = gbp_detection;
         m.bus.sio.battlechip = gate;
+        if (reader) |_| m.bus.reader = reader;
         if (firmware) |image| {
             m.bus.firmware = image;
             m.bus.io[0x300] = 0;
@@ -1601,6 +1613,31 @@ test "host audio sample rate survives a console reset" {
     try gba.setAudioSampleRate(32000);
     try gba.reset(a, 0);
     try std.testing.expectEqual(@as(u32, 32000), gba.audioSampleRate());
+}
+
+test "console reset keeps host presentation and e-Reader wiring" {
+    const a = std.testing.allocator;
+    // SGB border and DMG tint are host presentation settings.
+    var sgb_rom: [0x8000]u8 = @splat(0);
+    var sgb = try Core.init(.sgb, &sgb_rom);
+    defer sgb.deinit();
+    sgb.setSgbBorder(false);
+    try std.testing.expectEqual(@as(u16, 160), sgb.frame().width);
+    try sgb.setDmgPalette(.{ 0x1234, 0x2345, 0x3456, 0x0456 });
+    const tint = sgb.gb.bus.video.dmg_palette;
+    try sgb.reset(a, 0);
+    try std.testing.expect(!sgb.gb.bus.video.sgb_border);
+    try std.testing.expectEqual(@as(u16, 160), sgb.frame().width);
+    try std.testing.expectEqual(tint, sgb.gb.bus.video.dmg_palette);
+
+    // A detected e-Reader attachment survives the bus rebuild.
+    var gba_rom: [0x200]u8 = @splat(0);
+    @memcpy(gba_rom[0xac..0xb0], "PEAJ");
+    var gba = try Core.init(.gba, &gba_rom);
+    defer gba.deinit();
+    try std.testing.expect(gba.gba.bus.reader != null);
+    try gba.reset(a, 0);
+    try std.testing.expect(gba.gba.bus.reader != null);
 }
 
 test "host audio sample rate is configurable and rejected when out of range" {

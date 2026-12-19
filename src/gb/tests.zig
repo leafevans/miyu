@@ -468,9 +468,9 @@ test "MBC1 bank mapping, RAM gating and CGB echo" {
     try expect(bus.read(0xf000) == 0);
 }
 
-test "MBC1, MBC2 and MBC5 keep RAM enabled across non-standard enable writes" {
-    // MBC1 decodes the low nibble: 0 disables, 0xA enables, other values
-    // preserve the current latch in both directions.
+test "MBC1, MBC2 and MBC5 decode RAM enable from the low nibble on every write" {
+    // Hardware is a pure decode, not a sticky latch: low nibble 0xA enables and
+    // any other value disables for MBC1, MBC1M, MBC2 and MBC5 alike.
     var rom: [0x8000]u8 = @splat(0);
     rom[0x147] = 1;
     rom[0x149] = 3;
@@ -480,19 +480,22 @@ test "MBC1, MBC2 and MBC5 keep RAM enabled across non-standard enable writes" {
     try expect(!bus.ram_enabled);
     bus.write(0x0000, 0x0a);
     try expect(bus.ram_enabled);
-    bus.write(0x1000, 0x0b);
-    bus.write(0x1fff, 0x5a);
-    try expect(bus.ram_enabled);
     bus.write(0xa000, 0x42);
-    bus.write(0x0000, 0x10); // low nibble 0 disables
+    bus.write(0x1000, 0x0b); // any low nibble other than A disables
     try expect(!bus.ram_enabled and bus.read(0xa000) == 0xff);
-    bus.write(0x0000, 0x1a); // low nibble 0xA enables
+    bus.write(0x1fff, 0x5a); // low nibble A enables and data persists
     try expect(bus.ram_enabled and bus.read(0xa000) == 0x42);
-    bus.write(0x0000, 0x0f);
+    bus.write(0x0000, 0x1a);
     try expect(bus.ram_enabled);
+    bus.write(0x0000, 0x0f);
+    try expect(!bus.ram_enabled and bus.read(0xa000) == 0xff);
+    bus.write(0x0000, 0x0a);
+    try expect(bus.ram_enabled and bus.read(0xa000) == 0x42);
+    bus.write(0x0000, 0x10); // low nibble 0 disables
+    try expect(!bus.ram_enabled);
 
     // MBC2 uses the same nibble decoder at even addresses with bit 8 clear;
-    // odd addresses and bit-8-set writes still hit the ROM bank register.
+    // writes with bit 8 set still hit the ROM bank register.
     @memset(&rom, 0);
     rom[0x147] = 0x05;
     var mbc2 = try init(&rom, false);
@@ -502,16 +505,15 @@ test "MBC1, MBC2 and MBC5 keep RAM enabled across non-standard enable writes" {
     mbc2.write(0x0000, 0x0a);
     try expect(mbc2.ram_enabled);
     mbc2.write(0x0100, 0x0b); // ROM bank register, not the enable latch
-    mbc2.write(0x1000, 0x5a); // enable mirrors still use the nibble rule
     try expect(mbc2.ram_enabled);
-    mbc2.write(0x0fff, 0x1b);
+    mbc2.write(0x1000, 0x1a); // low nibble A keeps RAM enabled
     try expect(mbc2.ram_enabled);
-    mbc2.write(0x0000, 0x10); // low nibble 0 disables
+    mbc2.write(0x0e00, 0x1b); // bit 8 clear: RAM enable latch; low nibble B disables
     try expect(!mbc2.ram_enabled);
     mbc2.write(0x1000, 0x0a);
     try expect(mbc2.ram_enabled);
 
-    // MBC5 compares the whole byte, so low-nibble-only values change nothing.
+    // MBC5 also decodes only the low nibble: 0x1A/0xFA enable, 0x0B/0x10 disable.
     @memset(&rom, 0);
     rom[0x147] = 0x19;
     rom[0x149] = 2;
@@ -519,26 +521,26 @@ test "MBC1, MBC2 and MBC5 keep RAM enabled across non-standard enable writes" {
     try expect(mbc5.mapper == .mbc5 and !mbc5.ram_enabled);
     mbc5.write(0x0000, 0x0b);
     mbc5.write(0x0000, 0x1a);
-    try expect(!mbc5.ram_enabled);
-    mbc5.write(0x1fff, 0x0a);
     try expect(mbc5.ram_enabled);
     mbc5.write(0xa000, 0x99);
     mbc5.write(0x0000, 0x10);
-    mbc5.write(0x1000, 0x1a);
+    try expect(!mbc5.ram_enabled and mbc5.read(0xa000) == 0xff);
+    mbc5.write(0x1000, 0xfa);
     try expect(mbc5.ram_enabled and mbc5.read(0xa000) == 0x99);
     mbc5.write(0x0000, 0x00);
     try expect(!mbc5.ram_enabled and mbc5.read(0xa000) == 0xff);
     mbc5.write(0x0000, 0x0a);
     try expect(mbc5.ram_enabled and mbc5.read(0xa000) == 0x99);
 
-    // MBC1M shares the MBC1 decoder; MBC3 keeps its any-non-0xA-disables rule.
+    // MBC1M shares the MBC1 decoder; MBC3 is also a pure low-nibble decode.
     var mbc1m = try GB.initWithModesMbc(&rom, false, false, false, false, null, .mbc1m);
     try expect(mbc1m.mapper == .mbc1m and !mbc1m.ram_enabled);
     mbc1m.write(0x0000, 0x0a);
-    mbc1m.write(0x0000, 0x1b);
     try expect(mbc1m.ram_enabled);
-    mbc1m.write(0x0000, 0x10);
+    mbc1m.write(0x0000, 0x1b);
     try expect(!mbc1m.ram_enabled);
+    mbc1m.write(0x0000, 0x1a);
+    try expect(mbc1m.ram_enabled);
 
     @memset(&rom, 0);
     rom[0x147] = 0x13;
@@ -548,6 +550,8 @@ test "MBC1, MBC2 and MBC5 keep RAM enabled across non-standard enable writes" {
     try expect(mbc3.ram_enabled);
     mbc3.write(0x0000, 0x1b);
     try expect(!mbc3.ram_enabled);
+    mbc3.write(0x0000, 0x1a);
+    try expect(mbc3.ram_enabled);
 }
 
 test "DMA bypasses CPU video locks" {

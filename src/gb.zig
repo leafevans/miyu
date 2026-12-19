@@ -646,10 +646,9 @@ fn select(self: *Self, addr: u16, v: u8) void {
     }
     switch (addr) {
         0...0x1fff => switch (self.mapper) {
-            // MBC1/MBC5 ignore values other than 0x00/0x0A; MBC3 treats any
-            // non-0x0A write as disable.
-            .mbc1, .mbc1m => self.updateRamEnable(v & 0x0f),
-            .mbc5, .mbc5_rumble => self.updateRamEnable(v),
+            // MBC1/MBC2/MBC5 decode the low nibble: 0xA enables, anything else
+            // disables (it is not a sticky latch). MBC3 follows the same rule.
+            .mbc1, .mbc1m, .mbc5, .mbc5_rumble => self.updateRamEnable(v & 0x0f),
             .mbc3, .mbc3_rtc => self.ram_enabled = v & 15 == 10,
             .huc1 => self.ram_enabled = v != 14,
             else => unreachable,
@@ -675,15 +674,11 @@ fn select(self: *Self, addr: u16, v: u8) void {
     }
 }
 
-/// MBC1/2/5 RAM-enable write: 0x00 clears the latch, 0x0A sets it, any
-/// other value leaves state untouched. Callers strip to decoder width
-/// (low nibble for MBC1/2, full byte for MBC5).
+/// MBC1/2/5 RAM-enable decode: enabled exactly when the low nibble is 0xA;
+/// any other value disables. Callers pass the low nibble for every one of
+/// these mappers (MBC5 is not a whole-byte compare).
 fn updateRamEnable(self: *Self, value: u8) void {
-    if (value == 0) {
-        self.ram_enabled = false;
-    } else if (value == 0x0a) {
-        self.ram_enabled = true;
-    }
+    self.ram_enabled = (value & 0x0f) == 0x0a;
 }
 
 fn cartRam(self: *Self, addr: u16, value: ?u8, pc: ?u16) u8 {

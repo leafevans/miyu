@@ -87,7 +87,11 @@ pub fn draw(bus: anytype, y: usize) void {
     // A line whose pixels were captured at their fetch cycles must not be
     // overwritten from the end-of-line state, nor reused from the cache.
     const captured = bus.video_cache.captured_line == y;
-    if (!captured and !timed_swap and bus.video_cache.reuse(bus, y)) return;
+    // Reuse is only valid when no enable delay is in flight: otherwise a line
+    // cached in an earlier frame (same DISPCNT, different write history) could
+    // show a layer too early, and the early return below would starve
+    // `finishLine` so the pipeline never completed.
+    if (!captured and !timed_swap and !bus.affine.pipelineBusy() and bus.video_cache.reuse(bus, y)) return;
     if (io[dispcnt] & 0x80 != 0) {
         // Forced blank wins over every layer and over captured pixels.
         return @memset(row, blank_pixel);

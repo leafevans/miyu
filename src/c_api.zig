@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Versioned C ABI: opaque handle lifecycle, ROM/BIOS loading, frame stepping,
-//! pixels, keys, PCM audio, saves, battery images, MIYU v1 snapshots, RTC and
+//! pixels, keys, PCM audio, saves, battery images, MIYU snapshots (v2; v1 readable), RTC and
 //! e-Reader/host-device controls, and logging callbacks. Keep constants and
 //! signatures in sync with include/miyu.h and bump the ABI version on
 //! incompatible changes. Handles are single-threaded, own ROM/BIOS copies, and
