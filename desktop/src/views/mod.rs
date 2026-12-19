@@ -11,16 +11,15 @@ mod settings;
 mod sidebar;
 mod titlebar;
 
-use gpui::prelude::*;
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, Context, Div, IntoElement, ParentElement, Stateful,
-    Styled, Window, div, ease_out_quint, px, rgb,
+    Animation, AnimationExt as _, AnyElement, Context, IntoElement, ParentElement, Styled, Window,
+    div, ease_out_quint, px, rgb,
 };
 
 use crate::app::{AppView, Page, ToastKind};
 use crate::i18n::{self, Lang};
 use crate::icons::{self, icon_c};
-use crate::theme::{FONT_SANS, Theme};
+use crate::theme::FONT_SANS;
 
 impl AppView {
     pub(crate) fn render_main(
@@ -132,31 +131,6 @@ impl AppView {
                 .into_any_element(),
         )
     }
-}
-
-/// A compact icon button for window controls and toolbars.
-pub(crate) fn icon_button(
-    id: impl Into<gpui::ElementId>,
-    path: &'static str,
-    size: f32,
-    theme: &Theme,
-) -> Stateful<Div> {
-    let hover_bg = theme.surface_hover;
-    let hover_fg = theme.text;
-    let base_fg = theme.text_muted;
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .justify_center()
-        .size(px(size))
-        .flex_none()
-        .rounded(px(7.0))
-        .text_color(rgb(base_fg))
-        .cursor_pointer()
-        .hover(move |style| style.bg(rgb(hover_bg)).text_color(rgb(hover_fg)))
-        .active(|style| style.opacity(0.7))
-        .child(icon_c(path, 15.0, rgb(base_fg)))
 }
 
 pub(crate) fn rel_time(lang: Lang, timestamp: u64) -> String {

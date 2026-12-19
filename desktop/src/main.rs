@@ -56,7 +56,7 @@ fn main() {
         })
         .detach();
 
-        let bounds = Bounds::centered(None, size(px(1200.0), px(680.0)), cx);
+        let bounds = Bounds::centered(None, size(px(1320.0), px(800.0)), cx);
         let options = options.clone();
         cx.open_window(
             WindowOptions {

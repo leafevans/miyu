@@ -1,6 +1,6 @@
 # Bundled fonts
 
-The desktop UI embeds two font families so the intended typography does not depend on fonts installed on the machine. Files are copied **unmodified** from the packages supplied for this project; licence texts live next to them.
+The desktop UI embeds three font families so the intended typography does not depend on fonts installed on the machine. Files are copied **unmodified** from the packages supplied for this project; licence texts live next to them.
 
 ## HarmonyOS Sans SC — UI (sans-serif)
 
@@ -18,8 +18,15 @@ The desktop UI embeds two font families so the intended typography does not depe
 - The NF CN build includes CJK glyphs as well, so Chinese strings that use the mono style (shortcuts, stats, save slots) stay in Maple Mono rather than falling back to another system font.
 - Licence: SIL Open Font License 1.1, © 2022 The Maple Mono Project Authors. See `maple-mono/LICENSE.txt` (and THIRD_PARTY_NOTICES.md).
 
+## Instrument Serif — editorial display face
+
+- Files: `instrument-serif/InstrumentSerif-Regular.ttf` and `instrument-serif/InstrumentSerif-Italic.ttf` (about 64 KB and 62 KB).
+- Family: **Instrument Serif** (400 Regular / Italic). Used only for editorial display type: the home hero game title, shelf game names, player title and similar Latin display accents. Chinese, Cyrillic and body/UI text stay on HarmonyOS Sans or Maple Mono, so all ten UI languages keep full coverage.
+- Source: the `Instrument Serif` family in Google Fonts (<https://github.com/google/fonts/tree/main/ofl/instrumentserif>), downloaded from the Google Fonts CSS API. The original download directory is not kept in the repository.
+- Licence: SIL Open Font License 1.1, © 2022 The Instrument Serif Project Authors (<https://github.com/Instrument/instrument-serif>). See `instrument-serif/OFL.txt` (and `THIRD_PARTY_NOTICES.md`). The in-app notice is under Settings → About → Fonts.
+
 ## Loading
 
-`src/fonts.rs` embeds the three files with `include_bytes!` and registers them at startup through `cx.text_system().add_fonts(...)` (GPUI 0.3 on Windows uses an in-memory DirectWrite font collection). `src/theme.rs` sets `FONT_SANS = "HarmonyOS Sans SC"` and `FONT_MONO = "Maple Mono NF CN"`.
+`src/fonts.rs` embeds the five files with `include_bytes!` and registers them at startup through `cx.text_system().add_fonts(...)` (GPUI 0.3 on Windows uses an in-memory DirectWrite font collection). `src/theme.rs` sets `FONT_SANS = "HarmonyOS Sans SC"`, `FONT_MONO = "Maple Mono NF CN"` and `FONT_SERIF = "Instrument Serif"`.
 
-Total embedded font payload: about 61.7 MB, which is why the release executable is larger than the icon-only build.
+Total embedded font payload: about 61.8 MB, which is why the release executable is larger than the icon-only build.

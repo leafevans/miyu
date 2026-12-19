@@ -10,6 +10,7 @@
 use gpui::prelude::*;
 use gpui::{Hsla, Svg, px, rgb, svg};
 
+pub const BRAND: &str = "icons/brand.svg";
 pub const LOGO: &str = "icons/sparkle.svg";
 pub const PLAY: &str = "icons/play.svg";
 pub const PAUSE: &str = "icons/pause.svg";
@@ -26,6 +27,7 @@ pub const LOAD: &str = "icons/folder-open.svg";
 pub const VOLUME: &str = "icons/volume-2.svg";
 pub const VOLUME_OFF: &str = "icons/volume-x.svg";
 pub const CHEVRON_DOWN: &str = "icons/chevron-down.svg";
+pub const CHEVRON_LEFT: &str = "icons/chevron-left.svg";
 pub const CHEVRON_RIGHT: &str = "icons/chevron-right.svg";
 pub const CHEVRON_UP: &str = "icons/chevron-up.svg";
 pub const ARROW_UP: &str = "icons/arrow-up.svg";
@@ -43,6 +45,7 @@ pub const ALERT: &str = "icons/triangle-alert.svg";
 pub const INFO: &str = "icons/info.svg";
 pub const MONITOR: &str = "icons/monitor.svg";
 pub const SPARKLES: &str = "icons/sparkles.svg";
+pub const CAMERA: &str = "icons/camera.svg";
 pub const TRASH: &str = "icons/trash-2.svg";
 
 /// A muted icon; pass an explicit color with `icon_c` when the background or state needs it.

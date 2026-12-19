@@ -20,17 +20,20 @@ use crate::runtime::{CoreInfo, Session, core_info, dll_path};
 use crate::settings::{APP_NAME, GameButton, RecentEntry, Settings, ThemeMode, pretty_key};
 use crate::theme::Theme;
 
-pub const SIDEBAR_WIDTH: f32 = 232.0;
-pub const TITLEBAR_HEIGHT: f32 = 38.0;
+/// Width of the dark bookshelf spine that replaces the old wide sidebar.
+pub const SIDEBAR_WIDTH: f32 = 84.0;
+/// The titlebar now doubles as each page's top bar (breadcrumb/actions or the
+/// player's now-playing strip).
+pub const TITLEBAR_HEIGHT: f32 = 76.0;
 pub const PLAYER_PANEL_WIDTH: f32 = 312.0;
 pub const PLAYER_GAP: f32 = 20.0;
 pub const PLAYER_STAGE_PAD: f32 = 16.0;
 /// Two-row player header: title/actions on top, fast-forward toolbar below.
 pub const PLAYER_HEADER_HEIGHT: f32 = 96.0;
 pub const PLAYER_HEADER_GAP: f32 = 16.0;
-pub const MAIN_PAD_X: f32 = 28.0;
-pub const MAIN_PAD_TOP: f32 = 20.0;
-pub const MAIN_PAD_BOTTOM: f32 = 22.0;
+pub const MAIN_PAD_X: f32 = 40.0;
+pub const MAIN_PAD_TOP: f32 = 0.0;
+pub const MAIN_PAD_BOTTOM: f32 = 16.0;
 
 /// One Game Boy Advance frame: 16.78 MHz / 280,896 dots (59.7275 Hz).
 pub const FRAME_DURATION: f32 = 1.0 / 59.7275;
@@ -284,6 +287,8 @@ pub struct AppView {
     pub(crate) toast_seq: u64,
     pub(crate) language_menu_open: bool,
     pub(crate) language_menu_seq: u64,
+    /// Floating player drawer with session stats, save slots and controls.
+    pub(crate) player_panel_open: bool,
     pub(crate) rebind: Option<GameButton>,
     pub(crate) error: Option<String>,
     pub(crate) core_info: Result<CoreInfo, String>,
@@ -390,6 +395,7 @@ impl AppView {
             toast_seq: 0,
             language_menu_open: false,
             language_menu_seq: 0,
+            player_panel_open: false,
             rebind: None,
             error: None,
             core_info: core,
@@ -572,6 +578,7 @@ impl AppView {
             self.overlay = None;
             self.rebind = None;
             self.language_menu_open = false;
+            self.player_panel_open = false;
         }
         window.focus(&self.focus_handle, cx);
         cx.notify();
@@ -655,6 +662,7 @@ impl AppView {
                 self.reset_emulation_clock();
                 self.overlay = None;
                 self.page = Page::Play;
+                self.player_panel_open = false;
                 self.rebind = None;
                 self.error = None;
                 self.audio.clear();
@@ -859,6 +867,7 @@ impl AppView {
     }
 
     pub fn open_browser(&mut self, mode: BrowserMode, cx: &mut Context<Self>) {
+        self.player_panel_open = false;
         let start = default_open_dir(self.settings.last_dir.as_deref());
         self.overlay = Some(Overlay::FileBrowser(BrowserState::open(Some(start), mode)));
         self.language_menu_open = false;
@@ -976,6 +985,16 @@ impl AppView {
         let _ = self.settings.save();
     }
 
+    /// Show or hide the floating player drawer (session stats, save slots and
+    /// the current control map).
+    pub fn toggle_player_panel(&mut self, cx: &mut Context<Self>) {
+        if self.page == Page::Play && self.session.is_some() && self.overlay.is_none() {
+            self.player_panel_open = !self.player_panel_open;
+            self.language_menu_open = false;
+            cx.notify();
+        }
+    }
+
     pub fn on_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -1023,6 +1042,12 @@ impl AppView {
 
         if first && key == "escape" && self.language_menu_open && self.overlay.is_none() {
             self.close_language_menu(cx);
+            return;
+        }
+
+        if first && key == "escape" && self.player_panel_open && self.overlay.is_none() {
+            self.player_panel_open = false;
+            cx.notify();
             return;
         }
 
@@ -1326,7 +1351,15 @@ impl AppView {
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = self.theme();
+        // The player is deliberately an always-dark "theater": it pulls the
+        // whole chrome into Theme::dark so the game frame is the brightest thing
+        // on screen, whatever theme the library uses.
+        let playing_screen = self.page == Page::Play && self.session.is_some();
+        let theme = if playing_screen {
+            Theme::dark()
+        } else {
+            self.theme()
+        };
         let mut root = div()
             .id("miyu-app")
             .relative()
@@ -1336,7 +1369,7 @@ impl Render for AppView {
             .bg(rgb(theme.bg))
             .text_color(rgb(theme.text))
             .font_family(crate::theme::FONT_SANS)
-            .text_size(px(15.0))
+            .text_size(px(14.0))
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_key_up(cx.listener(Self::on_key_up))
@@ -1346,18 +1379,23 @@ impl Render for AppView {
                     window.focus(&this.focus_handle, cx);
                     this.close_language_menu(cx);
                 }),
-            )
-            .child(self.render_titlebar(window, cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .w_full()
-                    .child(self.render_sidebar(window, cx))
-                    .child(self.render_main(window, cx)),
             );
+        let mut shell = div().flex().flex_row().flex_1().min_h(px(0.0)).w_full();
+        if !playing_screen {
+            shell = shell.child(self.render_sidebar(window, cx));
+        }
+        shell = shell.child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .h_full()
+                .child(self.render_titlebar(window, cx))
+                .child(self.render_main(window, cx)),
+        );
+        root = root.child(shell);
         if let Some(overlay) = self.render_overlay(window, cx) {
             root = root.child(overlay);
         }

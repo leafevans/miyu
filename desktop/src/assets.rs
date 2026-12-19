@@ -12,6 +12,18 @@ pub struct Assets;
 
 const ICONS: &[(&str, &[u8])] = &[
     (
+        "art/koro_scene_8x.png",
+        include_bytes!("../assets/art/koro_scene_8x.png"),
+    ),
+    (
+        "icons/brand.svg",
+        include_bytes!("../assets/icons/brand.svg"),
+    ),
+    (
+        "icons/camera.svg",
+        include_bytes!("../assets/icons/camera.svg"),
+    ),
+    (
         "icons/arrow-up.svg",
         include_bytes!("../assets/icons/arrow-up.svg"),
     ),
@@ -22,6 +34,10 @@ const ICONS: &[(&str, &[u8])] = &[
     (
         "icons/chevron-down.svg",
         include_bytes!("../assets/icons/chevron-down.svg"),
+    ),
+    (
+        "icons/chevron-left.svg",
+        include_bytes!("../assets/icons/chevron-left.svg"),
     ),
     (
         "icons/chevron-right.svg",

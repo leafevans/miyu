@@ -1,7 +1,7 @@
 # Icon set — Lucide
 
-All icons in this directory are vendored, **unmodified** SVG files from
-[Lucide](https://lucide.dev) `lucide-static` **v1.94.0** (npm package `lucide-static@1.94.0`).
+All icons in this directory except `brand.svg` are vendored, **unmodified** SVG files from
+[Lucide](https://lucide.dev) `lucide-static` **v1.94.0** (npm package `lucide-static@1.94.0`). `brand.svg` is Miyu's own four-point star mark, drawn for this project (MPL-2.0, like the rest of the desktop crate).
 They are distributed under the **ISC License**; the subset derived from Feather is
 also covered by the **MIT License**. The full upstream license text (including both
 copyright notices and the Feather-derived icon list) is in [`LICENSE`](LICENSE) and is
@@ -15,7 +15,8 @@ The app embeds these files through `src/assets.rs` and tints them explicitly wit
 
 | `icons::*` constant | Lucide file | Use |
 | --- | --- | --- |
-| `LOGO` | `sparkle.svg` | Brand mark |
+| `BRAND` | `brand.svg` (project-original) | Rail / player brand mark |
+| `LOGO` | `sparkle.svg` | Legacy brand/placeholder mark |
 | `PLAY` | `play.svg` | Play / resume |
 | `PAUSE` | `pause.svg` | Pause |
 | `FAST_FORWARD` | `fast-forward.svg` | Toggle fast-forward / speed |
@@ -31,7 +32,9 @@ The app embeds these files through `src/assets.rs` and tints them explicitly wit
 | `VOLUME` | `volume-2.svg` | Audio output on |
 | `VOLUME_OFF` | `volume-x.svg` | Muted audio |
 | `CHEVRON_DOWN` | `chevron-down.svg` | Dropdown closed affordance |
+| `CHEVRON_LEFT` | `chevron-left.svg` | Player back action |
 | `CHEVRON_RIGHT` | `chevron-right.svg` | Row and link affordance |
+| `CAMERA` | `camera.svg` | Screenshot action |
 | `CHEVRON_UP` | `chevron-up.svg` | Dropdown open affordance |
 | `ARROW_UP` | `arrow-up.svg` | Parent folder |
 | `X` | `x.svg` | Close / dismiss |

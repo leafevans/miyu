@@ -196,6 +196,14 @@ DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
 OTHER DEALINGS IN THE FONT SOFTWARE.
 
+## Instrument Serif
+
+The desktop frontend bundles the unmodified `InstrumentSerif-Regular.ttf` and `InstrumentSerif-Italic.ttf` files from `desktop/assets/fonts/instrument-serif/`. Instrument Serif is © 2022 The Instrument Serif Project Authors (<https://github.com/Instrument/instrument-serif>) and is licensed under the SIL Open Font License, Version 1.1. The full licence is retained in `desktop/assets/fonts/instrument-serif/OFL.txt` and reproduced below; the application also attributes it under Settings → About → Fonts.
+
+Copyright 2022 The Instrument Serif Project Authors (https://github.com/Instrument/instrument-serif)
+
+This Font Software is licensed under the SIL Open Font License, Version 1.1. The full SIL Open Font License Version 1.1 text is reproduced in the Maple Mono section above and in `desktop/assets/fonts/instrument-serif/OFL.txt`.
+
 ## Lua 5.4.8
 
 The files under `vendor/lua` are the Lua 5.4.8 core, standard libraries and headers,

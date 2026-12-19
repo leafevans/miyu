@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Design tokens for the Miyu desktop interface.
 //!
-//! "Warm ink + botanical mint": one stable token set backs two palettes — a
-//! warm-neutral ink dark theme and a soft paper light theme — with mint/emerald
-//! as the single, restrained accent. Field names are shared API across views
-//! (player, settings and components all compile against them); only the values
-//! change here. Text/caption pairings target WCAG AA (>= 4.5:1) at 12 px.
+//! "Pocket Library": one stable token set backs two palettes — a warm-paper
+//! daylight theme and a warm-ink night theme — with a single vermilion accent.
+//! Field names are shared API across views (player, settings and components
+//! all compile against them); only the values change here. Text/caption
+//! pairings target WCAG AA (>= 4.5:1) at 12 px.
 
 use gpui::{BoxShadow, Hsla, px, rgb, rgba};
 
@@ -15,6 +15,9 @@ use crate::settings::ThemeMode;
 pub const FONT_SANS: &str = "HarmonyOS Sans SC";
 /// Monospace typeface for labels, counters and keycaps; bundled with the app.
 pub const FONT_MONO: &str = "Maple Mono NF CN";
+/// Editorial display face for game titles and hero typography; bundled with
+/// the app and registered in `fonts::load` (SIL OFL 1.1).
+pub const FONT_SERIF: &str = "Instrument Serif";
 
 /// Semantic color palette. Colors are stored as 0xRRGGBB (or 0xRRGGBBAA).
 ///
@@ -59,71 +62,72 @@ impl Theme {
         }
     }
 
-    /// Warm ink: a quiet near-black canvas, cards lifted by eight RGB steps so
-    /// layers separate without glare, warm ivory type and a luminous mint accent.
+    /// Warm ink: near-black espresso canvas, paper-ivory type and a warm coral
+    /// accent. The darkest surfaces recede; controls sit one step above them.
     pub fn dark() -> Self {
         Self {
             dark: true,
-            bg: 0x0D0D0F,
-            sidebar: 0x101012,
-            surface: 0x151517,
-            surface_hover: 0x1E1E22,
-            surface_active: 0x28282D,
-            surface_raised: 0x1B1B1F,
-            border: 0x27272C,
-            border_strong: 0x3A3A42,
-            text: 0xF5F5F6,
-            text_muted: 0xB2B2BC,
-            text_faint: 0x8C8C98,
-            accent: 0xA7F3C8,
-            accent_soft: 0x172A21,
-            accent_text: 0x0B1F17,
-            primary: 0xF4F4F5,
+            bg: 0x13110F,
+            sidebar: 0x090807,
+            surface: 0x1B1815,
+            surface_hover: 0x27221D,
+            surface_active: 0x322B24,
+            surface_raised: 0x211D19,
+            border: 0x2D2822,
+            border_strong: 0x4C4339,
+            text: 0xF3EDE1,
+            text_muted: 0xA49C8F,
+            text_faint: 0x867E72,
+            accent: 0xFF7A4B,
+            accent_soft: 0x352018,
+            accent_text: 0x1A0B06,
+            primary: 0xF4EEE2,
             primary_hover: 0xFFFFFF,
-            primary_text: 0x111113,
-            success: 0x8BE3AF,
+            primary_text: 0x1B1612,
+            success: 0x7ED7A2,
             warning: 0xF3C987,
             danger: 0xF78A8C,
             danger_soft: 0x2A1719,
-            overlay: 0x050608D9,
-            viewport: 0x08080A,
-            viewport_border: 0x27272C,
-            glow_a: 0x173327,
+            overlay: 0x050406D9,
+            viewport: 0x0B0912,
+            viewport_border: 0x2A2532,
+            glow_a: 0x2D1711,
             shadow: 0x000000AA,
         }
     }
 
-    /// Warm paper: a soft off-white canvas, clean white cards and a deeper
-    /// emerald accent, with lifted faint/muted inks so 12 px captions stay AA.
+    /// Warm paper: a soft uncoated-paper canvas, near-black ink and a deep
+    /// burnt-vermilion accent. Rail and primary actions stay ink-dark in both
+    /// themes, which gives the system its pocket-hardware contrast.
     pub fn light() -> Self {
         Self {
             dark: false,
-            bg: 0xF7F7F5,
-            sidebar: 0xF1F1EE,
-            surface: 0xFFFFFF,
-            surface_hover: 0xF0F0EC,
-            surface_active: 0xE5E5E0,
-            surface_raised: 0xFFFFFF,
-            border: 0xE4E4DE,
-            border_strong: 0xCECEC7,
-            text: 0x17171A,
-            text_muted: 0x55555E,
-            text_faint: 0x6B6B75,
-            accent: 0x177A50,
-            accent_soft: 0xE1F2E9,
-            accent_text: 0xFFFFFF,
-            primary: 0x18181B,
-            primary_hover: 0x2A2A2E,
-            primary_text: 0xFAFAF9,
-            success: 0x1E8A5C,
-            warning: 0xA15C13,
-            danger: 0xBE3B3F,
-            danger_soft: 0xFCECEC,
-            overlay: 0x1C1C1E80,
-            viewport: 0x0B0B0C,
-            viewport_border: 0xDADAD5,
-            glow_a: 0xDDF3E6,
-            shadow: 0x0000002E,
+            bg: 0xEFE9DE,
+            sidebar: 0x171512,
+            surface: 0xF8F4EC,
+            surface_hover: 0xE7DFD2,
+            surface_active: 0xDCD3C4,
+            surface_raised: 0xFCF8F0,
+            border: 0xD6CDBD,
+            border_strong: 0xB9AE9C,
+            text: 0x181513,
+            text_muted: 0x6C655B,
+            text_faint: 0x6F675B,
+            accent: 0xB83A12,
+            accent_soft: 0xF6D9CA,
+            accent_text: 0xF5EFE3,
+            primary: 0x181513,
+            primary_hover: 0x2B2622,
+            primary_text: 0xF5EFE3,
+            success: 0x2B7350,
+            warning: 0x9A5A12,
+            danger: 0xB9383C,
+            danger_soft: 0xFBE7E1,
+            overlay: 0x1E1812B3,
+            viewport: 0x0B0912,
+            viewport_border: 0xC9BDAA,
+            glow_a: 0xEBD9C9,
+            shadow: 0x00000040,
         }
     }
 
@@ -198,12 +202,12 @@ impl Theme {
                 Hsla::from(rgb(if self.dark { 0x1B2238 } else { 0xE7ECFC })),
             ),
             Platform::Gbc => (
-                Hsla::from(rgb(if self.dark { 0xD4BCFF } else { 0x6334BC })),
-                Hsla::from(rgb(if self.dark { 0x241D3A } else { 0xEEE8FB })),
+                Hsla::from(rgb(if self.dark { 0xFFB08C } else { 0xB23C15 })),
+                Hsla::from(rgb(if self.dark { 0x382219 } else { 0xF9E2D5 })),
             ),
             Platform::Gb => (
-                Hsla::from(rgb(if self.dark { 0xEED18C } else { 0x805A10 })),
-                Hsla::from(rgb(if self.dark { 0x2E2718 } else { 0xFBF2D9 })),
+                Hsla::from(rgb(if self.dark { 0xD6DF9B } else { 0x5F721D })),
+                Hsla::from(rgb(if self.dark { 0x262B1A } else { 0xEEF1D7 })),
             ),
             Platform::Sgb => (
                 Hsla::from(rgb(if self.dark { 0xF3B1C8 } else { 0x9E3760 })),
@@ -253,11 +257,11 @@ mod tests {
         }
         // RGBA fields (overlay, shadow) blend all four channels including alpha,
         // so they remain valid 0xRRGGBBAA values for rgba() even when the
-        // resulting alpha byte is small (e.g. shadow 0xAA -> 0x6C).
-        assert_eq!(mid.overlay, 0x111113AD);
-        assert_eq!(mid.shadow, 0x0000006C);
-        assert_eq!(mid.overlay & 0xFF, 173);
-        assert_eq!(mid.shadow & 0xFF, 108);
+        // resulting alpha byte is small.
+        assert_eq!(mid.overlay, 0x120E0CC6);
+        assert_eq!(mid.shadow, 0x00000075);
+        assert_eq!(mid.overlay & 0xFF, 198);
+        assert_eq!(mid.shadow & 0xFF, 117);
         assert_eq!(mid.shadow >> 24, 0);
         // Every blended channel sits between the two endpoints (inclusive).
         let between = |v: u32, a: u32, b: u32| v >= a.min(b) && v <= a.max(b);
@@ -289,6 +293,46 @@ mod tests {
             assert_ne!(theme.text_muted, theme.text_faint);
             assert_ne!(theme.accent, theme.accent_soft);
             assert_ne!(theme.border, theme.border_strong);
+        }
+    }
+
+    #[test]
+    fn paper_and_ink_text_pairings_stay_wcag_aa() {
+        fn luminance(color: u32) -> f32 {
+            let channel = |shift: u32| {
+                let c = ((color >> shift) & 0xFF) as f32 / 255.0;
+                if c <= 0.04045 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+        }
+        fn contrast(a: u32, b: u32) -> f32 {
+            let (x, y) = (luminance(a), luminance(b));
+            (x.max(y) + 0.05) / (x.min(y) + 0.05)
+        }
+        for theme in [Theme::dark(), Theme::light()] {
+            for (name, fg) in [
+                ("text", theme.text),
+                ("muted", theme.text_muted),
+                ("faint", theme.text_faint),
+                ("accent", theme.accent),
+                ("success", theme.success),
+                ("warning", theme.warning),
+                ("danger", theme.danger),
+            ] {
+                let ratio = contrast(theme.bg, fg);
+                assert!(
+                    ratio >= 4.5,
+                    "{name} on bg has contrast {ratio:.2} in dark={}",
+                    theme.dark
+                );
+            }
+            // Accent-bed labels (selected controls, badges) also stay legible.
+            assert!(contrast(theme.accent, theme.accent_text) >= 4.5);
+            assert!(contrast(theme.primary, theme.primary_text) >= 4.5);
         }
     }
 }
