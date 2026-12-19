@@ -134,6 +134,14 @@ pub const Rtc = struct {
     /// Advances seconds -> minutes -> hours -> days, toggling the day counter
     /// carry flag and setting the 512-day overflow flag when the counter wraps.
     fn second(self: *Rtc) void {
+        // Guest register writes mask seconds/minutes to 6 bits and hours to 5,
+        // so values like 63/31 are legal and wrap through zero with a carry.
+        // Only a stored 255 would overflow the u8 increment below (e.g. corrupt
+        // snapshot state); advanceBy rebuilds those fields from wide arithmetic.
+        if (self.regs[0] == 255 or self.regs[1] == 255 or self.regs[2] == 255) {
+            self.advanceBy(1);
+            return;
+        }
         for ([_]u8{ 60, 60, 24 }, 0..) |limit, i| {
             self.regs[i] += 1;
             if (self.regs[i] < limit) return;
@@ -353,4 +361,18 @@ test "MBC3 host clock synchronizes on latch, write, save and load" {
     rtc.setHostClock(null);
     try std.testing.expect(rtc.host_clock == null);
     try std.testing.expectEqual([5]u8{ 0, 4, 0, 0, 0 }, rtc.regs);
+}
+
+test "one-second tick normalises out-of-range stored registers without overflow" {
+    var rtc: Rtc = .{ .regs = .{ 255, 0, 0, 0, 0 } };
+    rtc.second();
+    try std.testing.expectEqual([5]u8{ 16, 4, 0, 0, 0 }, rtc.regs);
+    // Masked register values (60..63, 24..31) are legal guest state and keep
+    // the wrapping carry-to-zero behavior instead of being normalised away.
+    rtc = .{ .regs = .{ 63, 63, 31, 0, 0 } };
+    rtc.second();
+    try std.testing.expectEqual([5]u8{ 0, 0, 0, 1, 0 }, rtc.regs);
+    rtc = .{ .regs = .{ 10, 70, 30, 0, 0 } };
+    rtc.second();
+    try std.testing.expectEqual([5]u8{ 11, 70, 30, 0, 0 }, rtc.regs);
 }

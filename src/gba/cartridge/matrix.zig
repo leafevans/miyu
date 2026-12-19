@@ -32,9 +32,13 @@ pub fn reset(self: *Self) void {
 }
 
 fn remap(self: *Self) void {
+    // A zero-sized request (reachable when the 32-bit size register shifted
+    // left by 9 wraps to zero) matches no visible page and must be ignored
+    // before the range check computes `vaddr + size - 1`.
+    if (self.size == 0) return;
     if (self.vaddr & 0xffffe1ff != 0) return;
     if (self.size & 0xffffe1ff != 0) return;
-    if (((self.vaddr + self.size - 1) & 0xffffe000) != 0) return;
+    if (@as(u64, self.vaddr) + self.size > 0x2000) return;
     const start: u32 = self.vaddr >> 9;
     const count: u32 = (self.size >> 9) & (mappings_max - 1);
     for (0..count) |i| {
@@ -99,4 +103,18 @@ test "Matrix reset and remap layouts" {
     m.write32(12, 2); // end 0x2200 exceeds 8 KiB
     m.write32(0, 0x01);
     try std.testing.expectEqualSlices(u32, &before, &m.mappings);
+}
+
+test "zero-sized mapping request does not underflow the range check" {
+    var m: Self = .{};
+    m.reset();
+    // 0x00800000 << 9 wraps to zero in the 32-bit size register; committing
+    // that request while the visible window starts at zero used to compute
+    // `vaddr + size - 1` and panic on unsigned underflow.
+    m.write32(0xc, 0x00800000);
+    try std.testing.expectEqual(@as(u32, 0), m.size);
+    m.write32(0x8, 0);
+    m.write32(0, 0x01);
+    try std.testing.expectEqual(@as(u32, 0), m.translated(0));
+    try std.testing.expectEqual(@as(u32, 0x200), m.translated(0x1000));
 }

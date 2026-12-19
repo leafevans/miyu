@@ -504,15 +504,23 @@ fn advance(self: *Self, seconds: u64) void {
     const days = seconds / 86400 + time / 86400;
     c[3] = @intCast((days + c[3]) % 7);
     // Two-digit year repeats after 36525 days; weekday is independent.
-    var day = days % 36525 + c[2];
-    while (day > monthDays(c[0], c[1])) {
-        day -= monthDays(c[0], c[1]);
-        c[1] += 1;
-        if (c[1] == 13) {
-            c[1] = 1;
-            c[0] = (c[0] + 1) % 100;
+    // Carry the day/month/year fields in wide locals normalised from the
+    // stored calendar. Legitimate clocks are already in range, but corrupt
+    // snapshot state can hold any byte; the u8 fields must not overflow or
+    // leave a month outside 1..12 while walking the calendar.
+    var year: u32 = c[0] % 100;
+    var month: u32 = if (c[1] >= 1 and c[1] <= 12) c[1] else 1;
+    var day: u64 = days % 36525 + c[2];
+    while (day > monthDays(@intCast(year), @intCast(month))) {
+        day -= monthDays(@intCast(year), @intCast(month));
+        month += 1;
+        if (month == 13) {
+            month = 1;
+            year = (year + 1) % 100;
         }
     }
+    c[0] = @intCast(year);
+    c[1] = @intCast(month);
     c[2] = @intCast(day);
 }
 
@@ -678,6 +686,20 @@ test "status reset, PM, invalid BCD and aborted writes" {
     send(&rtc, 0x40);
     start(&rtc, 0x67);
     for ([_]u8{ 0x13, 0x30, 0x45 }) |v| try std.testing.expectEqual(v, receive(&rtc));
+}
+
+test "calendar carry normalises out-of-range stored fields without u8 overflow" {
+    // Corrupt snapshot state can hold arbitrary clock bytes. A malformed month
+    // used to overflow `c[1] += 1` while a day carry walked the calendar.
+    var rtc: Self = .{ .enabled = true, .clock = .{ 0, 255, 255, 0, 0, 0, 59 }, .fraction = hz - 1 };
+    rtc.tick(2);
+    try std.testing.expectEqual([7]u8{ 0, 9, 11, 0, 0, 1, 0 }, rtc.clock);
+    // A year byte above 99 folds to the two-digit range, and the month wraps
+    // through 13 into the next year without overflowing the u8 field.
+    rtc.clock = .{ 255, 12, 31, 0, 23, 59, 59 };
+    rtc.fraction = hz - 1;
+    rtc.tick(2);
+    try std.testing.expectEqual([7]u8{ 56, 1, 1, 1, 0, 0, 0 }, rtc.clock);
 }
 
 test "RTC trailer loads BCD time, control and fast-forwards from lastLatch" {

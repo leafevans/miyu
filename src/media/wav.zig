@@ -45,12 +45,18 @@ pub const WavRecorder = struct {
 
     /// Returns a canonical 16-bit stereo PCM WAV file. The caller owns the
     /// returned slice and frees it with `allocator`.
+    /// Errors: `InvalidSampleRate` when the rate cannot be represented in the
+    /// 32-bit byte-rate field, `RecordingTooLong` when the RIFF/data sizes
+    /// would overflow their 32-bit fields, plus `OutOfMemory`.
     pub fn encode(self: *const WavRecorder, allocator: std.mem.Allocator) ![]u8 {
-        const data_bytes = self.samples.items.len * @sizeOf(i16);
+        // 16-bit stereo PCM: byte rate = rate * 4, and both RIFF sizes are u32.
+        if (self.rate == 0 or self.rate > std.math.maxInt(u32) / 4) return error.InvalidSampleRate;
+        const data_bytes = std.math.mul(usize, self.samples.items.len, @sizeOf(i16)) catch return error.RecordingTooLong;
+        const riff_size = try wavRiffSize(data_bytes);
         const out = try allocator.alloc(u8, 44 + data_bytes);
         errdefer allocator.free(out);
         @memcpy(out[0..4], "RIFF");
-        std.mem.writeInt(u32, out[4..8], @intCast(36 + data_bytes), .little);
+        std.mem.writeInt(u32, out[4..8], riff_size, .little);
         @memcpy(out[8..12], "WAVE");
         @memcpy(out[12..16], "fmt ");
         std.mem.writeInt(u32, out[16..20], 16, .little);
@@ -68,6 +74,13 @@ pub const WavRecorder = struct {
         return out;
     }
 };
+
+// RIFF chunk size for a data chunk of `data_bytes`: the 36-byte header plus
+// the samples, which must fit the 32-bit field.
+fn wavRiffSize(data_bytes: usize) !u32 {
+    const size = std.math.add(usize, 36, data_bytes) catch return error.RecordingTooLong;
+    return std.math.cast(u32, size) orelse error.RecordingTooLong;
+}
 
 const testing = std.testing;
 
@@ -91,6 +104,26 @@ test "WAV recorder writes a canonical stereo 48 kHz PCM header and samples" {
     try testing.expectEqual(@as(usize, 56), bytes.len);
     rec.clear();
     try testing.expectEqual(@as(usize, 0), rec.frameCount());
+}
+
+test "WAV recorder rejects unrepresentable sample rates and sample counts" {
+    const a = testing.allocator;
+    try testing.expectEqual(@as(u32, 36), try wavRiffSize(0));
+    try testing.expectEqual(@as(u32, 0xffffffff), try wavRiffSize(0xffffffff - 36));
+    try testing.expectError(error.RecordingTooLong, wavRiffSize(0xffffffff - 35));
+    try testing.expectError(error.RecordingTooLong, wavRiffSize(std.math.maxInt(usize)));
+    // A huge rate used to overflow the byte-rate field (rate * 4) and panic.
+    var rec = WavRecorder.initWithSampleRate(a, std.math.maxInt(u32) / 4 + 1);
+    defer rec.deinit();
+    try rec.append(&.{.{ 1, -1 }});
+    try testing.expectError(error.InvalidSampleRate, rec.encode(a));
+    rec.rate = 0;
+    try testing.expectError(error.InvalidSampleRate, rec.encode(a));
+    rec.rate = std.math.maxInt(u32) / 4;
+    const edge = try rec.encode(a);
+    defer a.free(edge);
+    try testing.expectEqual(@as(u32, std.math.maxInt(u32) / 4), std.mem.readInt(u32, edge[24..28], .little));
+    try testing.expectEqual(std.math.maxInt(u32) & ~@as(u32, 3), std.mem.readInt(u32, edge[28..32], .little));
 }
 
 test "WAV recorder can write a custom 24 kHz sample rate" {

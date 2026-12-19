@@ -29,7 +29,9 @@ pub const State = struct {
     /// `error.InvalidLinkState` when the port count, platform or timeline
     /// doesn't match.
     pub fn validate(self: State, count: usize, gba: bool) !void {
-        if (self.count != count or self.gba != gba) return error.InvalidLinkState;
+        // Reject impossible port counts before slicing `elapsed`; host-supplied
+        // link state used to panic here instead of returning the documented error.
+        if (count < 2 or count > 4 or self.count != count or self.gba != gba) return error.InvalidLinkState;
         const oldest = std.mem.min(u64, self.elapsed[0..count]);
         for (self.elapsed[0..count]) |time| {
             if (time - oldest > 255) return error.InvalidLinkState;
@@ -60,6 +62,12 @@ pub const Transfer = struct {
     /// Recomputes link pins and control bits, starts a multiplayer transfer once
     /// every port is ready, and publishes receive slots after all deadlines pass.
     pub fn sync(self: *Transfer, ports: []const *Core, elapsed: []const u64) void {
+        // A cable has two to four players; ignore a malformed slice instead of
+        // indexing the period table or `elapsed` out of bounds.
+        if (ports.len < 2 or ports.len > 4 or elapsed.len < ports.len) {
+            self.deadline = null;
+            return;
+        }
         const host = &ports[0].gba.bus.sio;
         const ready = for (ports) |port| {
             const s = &port.gba.bus.sio;
@@ -225,6 +233,22 @@ test "local cable: GBA multiplayer role, timing, missing slots and IRQ" {
             p.gba.bus.write16(0x04000202, 0x80);
         }
     }
+}
+
+test "link state validation rejects impossible port counts without panicking" {
+    // `State` is public serialized state: malformed port counts must return
+    // InvalidLinkState rather than slicing `elapsed` out of bounds or calling
+    // min on an empty slice.
+    const zero: State = .{ .count = 0, .gba = true };
+    try testing.expectError(error.InvalidLinkState, zero.validate(0, true));
+    const five: State = .{ .count = 5, .gba = true };
+    try testing.expectError(error.InvalidLinkState, five.validate(5, true));
+    try testing.expectError(error.InvalidLinkState, zero.validate(2, true));
+    var transfer: Transfer = .{};
+    var one_port: [1]*Core = .{undefined};
+    var elapsed = [_]u64{0};
+    transfer.sync(&one_port, &elapsed);
+    try testing.expectEqual(@as(?u64, null), transfer.deadline);
 }
 
 test "local cable: replay a three-player in-flight snapshot" {

@@ -45,6 +45,9 @@ fn parseHex(bytes: []const u8, pos: *usize) ?u32 {
     var value: u32 = 0;
     while (pos.* < bytes.len) {
         const d = digit(bytes[pos.*]) orelse break;
+        // Reject values wider than 32 bits instead of silently wrapping the
+        // address, length or register number they encode.
+        if (value > std.math.maxInt(u32) >> 4) return null;
         value = (value << 4) | d;
         pos.* += 1;
     }
@@ -120,8 +123,11 @@ pub fn scanFrame(bytes: []const u8) ?Scanned {
     }
     if (i >= bytes.len) return null;
     if (i + 2 >= bytes.len) return null;
-    const hi = digit(bytes[i + 1]) orelse return null;
-    const lo = digit(bytes[i + 2]) orelse return null;
+    // Both checksum bytes are present. A non-hex checksum is a complete bad
+    // frame (consumed so a transport can discard/NAK it), not an incomplete
+    // frame that would stall the stream waiting for more bytes.
+    const hi = digit(bytes[i + 1]) orelse return .{ .payload = bytes[1..i], .consumed = i + 3, .valid = false };
+    const lo = digit(bytes[i + 2]) orelse return .{ .payload = bytes[1..i], .consumed = i + 3, .valid = false };
     var sum: u8 = 0;
     for (bytes[1..i]) |byte| sum +%= byte;
     return .{ .payload = bytes[1..i], .consumed = i + 3, .valid = sum == ((hi << 4) | lo) };
@@ -210,16 +216,26 @@ pub const GdbStub = struct {
             try self.hexPayload(allocator, out, "E01");
             return;
         };
+        const offset_text = args[0..comma];
         var p: usize = 0;
-        const offset = parseHex(args[0..comma], &p) orelse {
+        const offset = parseHex(offset_text, &p) orelse {
             try self.hexPayload(allocator, out, "E01");
             return;
         };
-        var p2: usize = comma + 1;
-        const length = parseHex(args, &p2) orelse {
+        if (p != offset_text.len) {
+            try self.hexPayload(allocator, out, "E01");
+            return;
+        }
+        const length_text = args[comma + 1 ..];
+        var p2: usize = 0;
+        const length = parseHex(length_text, &p2) orelse {
             try self.hexPayload(allocator, out, "E01");
             return;
         };
+        if (p2 != length_text.len) {
+            try self.hexPayload(allocator, out, "E01");
+            return;
+        }
         const start = std.math.cast(usize, offset) orelse {
             try self.hexPayload(allocator, out, "l");
             return;
@@ -288,16 +304,24 @@ pub const GdbStub = struct {
                 try self.finishFrame(allocator, out);
             },
             'G' => {
+                // `g` replies with r0..r15 then CPSR, so `G` carries the same
+                // 17 words. Decode every word and reject short/long packets
+                // before touching the CPU, so a malformed write changes nothing.
+                var values: [17]u32 = undefined;
                 var pos: usize = 1;
-                var ok = true;
-                for (0..16) |reg| {
-                    const value = parseHexFixed(packet, &pos, 8) orelse {
-                        ok = false;
-                        break;
+                for (0..values.len) |reg| {
+                    values[reg] = parseHexFixed(packet, &pos, 8) orelse {
+                        try self.hexPayload(allocator, out, "E01");
+                        return;
                     };
-                    if (!self.writeRegister(@intCast(reg), value)) ok = false;
                 }
-                try self.hexPayload(allocator, out, if (ok) "OK" else "E01");
+                if (pos != packet.len) {
+                    try self.hexPayload(allocator, out, "E01");
+                    return;
+                }
+                for (0..16) |reg| _ = self.writeRegister(@intCast(reg), values[reg]);
+                _ = self.writeRegister(25, values[16]);
+                try self.hexPayload(allocator, out, "OK");
             },
             'p' => {
                 var pos: usize = 1;
@@ -305,6 +329,10 @@ pub const GdbStub = struct {
                     try self.hexPayload(allocator, out, "E01");
                     return;
                 };
+                if (pos != packet.len) {
+                    try self.hexPayload(allocator, out, "E01");
+                    return;
+                }
                 const value = self.readRegister(reg) orelse {
                     try self.hexPayload(allocator, out, "E01");
                     return;
@@ -328,6 +356,10 @@ pub const GdbStub = struct {
                     try self.hexPayload(allocator, out, "E01");
                     return;
                 };
+                if (pos != packet.len) {
+                    try self.hexPayload(allocator, out, "E01");
+                    return;
+                }
                 try self.hexPayload(allocator, out, if (self.writeRegister(reg, value)) "OK" else "E01");
             },
             'm' => {
@@ -335,6 +367,10 @@ pub const GdbStub = struct {
                     try self.hexPayload(allocator, out, "E01");
                     return;
                 };
+                if (range.pos != packet.len) {
+                    try self.hexPayload(allocator, out, "E01");
+                    return;
+                }
                 if (range.length > max_transfer) {
                     try self.hexPayload(allocator, out, "E01");
                     return;
@@ -356,10 +392,13 @@ pub const GdbStub = struct {
                     return;
                 }
                 pos += 1;
-                if (packet.len - pos < n * 2) {
+                if (packet.len - pos != n * 2) {
                     try self.hexPayload(allocator, out, "E01");
                     return;
                 }
+                // Decode into scratch first: a bad hex digit later in the
+                // packet must not leave the earlier bytes written to memory.
+                var decoded: [max_transfer]u8 = undefined;
                 for (0..n) |i| {
                     const hi = digit(packet[pos + i * 2]) orelse {
                         try self.hexPayload(allocator, out, "E01");
@@ -369,8 +408,9 @@ pub const GdbStub = struct {
                         try self.hexPayload(allocator, out, "E01");
                         return;
                     };
-                    self.debugger.poke(range.address +% @as(u32, @intCast(i)), hi << 4 | lo);
+                    decoded[i] = hi << 4 | lo;
                 }
+                for (0..n) |i| self.debugger.poke(range.address +% @as(u32, @intCast(i)), decoded[i]);
                 try self.hexPayload(allocator, out, "OK");
             },
             'X' => {
@@ -406,6 +446,10 @@ pub const GdbStub = struct {
                         pos += 1;
                     }
                     decoded[i] = byte;
+                }
+                if (pos != packet.len) {
+                    try self.hexPayload(allocator, out, "E01");
+                    return;
                 }
                 for (0..n) |j| self.debugger.poke(range.address +% @as(u32, @intCast(j)), decoded[j]);
                 try self.hexPayload(allocator, out, "OK");
@@ -640,6 +684,15 @@ test "GDB frame codec validates checksums and skips escaped terminators" {
     defer testing.allocator.free(bin);
     try testing.expectEqualSlices(u8, binary_payload, decodeFrame(bin).?.payload);
     try testing.expectEqual(bin.len, decodeFrame(bin).?.consumed);
+
+    // A non-hex checksum is a complete bad frame, not an incomplete one: it is
+    // consumed so a transport can NAK/discard it instead of stalling the stream.
+    const bad_hex = scanFrame("$p0#zz").?;
+    try testing.expect(!bad_hex.valid);
+    try testing.expectEqualStrings("p0", bad_hex.payload);
+    try testing.expectEqual(@as(usize, 6), bad_hex.consumed);
+    try testing.expect(scanFrame("$p0#z") == null); // second checksum byte still missing
+    try testing.expect(decodeFrame("$p0#zz") == null);
 }
 
 test "GDB qSupported/no-ack, vCont, X writes and memory map" {
@@ -762,6 +815,78 @@ test "GDB qSupported/no-ack, vCont, X writes and memory map" {
     try testing.expectEqualSlices(u8, "1", payloadOf(&out));
     try stub.handle(testing.allocator, "qOffsets", &out);
     try testing.expectEqual(@as(usize, 0), payloadOf(&out).len);
+}
+
+test "GDB G, M and X packets validate fully before changing CPU or memory" {
+    const Core = @import("../core.zig").Core;
+    const rom = [_]u8{ 0x2a, 0x00, 0xa0, 0xe3, 0xfe, 0xff, 0xff, 0xea };
+    var core = try Core.init(.gba, &rom);
+    var dbg = Debugger.init(&core);
+    var stub = GdbStub.init(&dbg);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+
+    // `G` carries r0..r15 followed by CPSR, matching the `g` reply.
+    var packet: [1 + 17 * 8]u8 = undefined;
+    packet[0] = 'G';
+    for (0..16) |reg| {
+        _ = std.fmt.bufPrint(packet[1 + reg * 8 ..][0..8], "{x:0>8}", .{@as(u32, @intCast(reg + 1))}) catch unreachable;
+    }
+    _ = std.fmt.bufPrint(packet[1 + 16 * 8 ..][0..8], "{x:0>8}", .{@as(u32, 0x6000001f)}) catch unreachable;
+    try stub.handle(testing.allocator, &packet, &out);
+    try testing.expectEqualSlices(u8, "OK", payloadOf(&out));
+    for (0..16) |reg| try testing.expectEqual(@as(u32, @intCast(reg + 1)), core.gba.cpu.r[reg]);
+    try testing.expectEqual(@as(u32, 0x6000001f), core.gba.cpu.cpsr);
+
+    // A bad CPSR digit, a short packet or a trailing byte replies E01 and leaves
+    // every register (including the ones that preceded the error) untouched.
+    const saved_regs = core.gba.cpu.r;
+    const saved_cpsr = core.gba.cpu.cpsr;
+    var bad = packet;
+    for (0..16) |reg| {
+        _ = std.fmt.bufPrint(bad[1 + reg * 8 ..][0..8], "{x:0>8}", .{@as(u32, 0xdeadbeef)}) catch unreachable;
+    }
+    bad[bad.len - 1] = 'z';
+    try stub.handle(testing.allocator, &bad, &out);
+    try testing.expectEqualSlices(u8, "E01", payloadOf(&out));
+    try testing.expectEqualSlices(u32, &saved_regs, &core.gba.cpu.r);
+    try testing.expectEqual(saved_cpsr, core.gba.cpu.cpsr);
+    try stub.handle(testing.allocator, bad[0 .. 1 + 16 * 8], &out);
+    try testing.expectEqualSlices(u8, "E01", payloadOf(&out));
+    try testing.expectEqualSlices(u32, &saved_regs, &core.gba.cpu.r);
+    try testing.expectEqual(saved_cpsr, core.gba.cpu.cpsr);
+    var long: [packet.len + 1]u8 = undefined;
+    @memcpy(long[0..packet.len], &packet);
+    long[packet.len] = '0';
+    try stub.handle(testing.allocator, &long, &out);
+    try testing.expectEqualSlices(u8, "E01", payloadOf(&out));
+    try testing.expectEqualSlices(u32, &saved_regs, &core.gba.cpu.r);
+    try testing.expectEqual(saved_cpsr, core.gba.cpu.cpsr);
+
+    // M decodes the whole hex payload before poking: a bad later nibble or a
+    // short/long payload leaves the existing bytes intact.
+    try stub.handle(testing.allocator, "M02000000,4:01020304", &out);
+    try testing.expectEqualSlices(u8, "OK", payloadOf(&out));
+    for ([_][]const u8{ "M02000000,4:0a0bzz0c", "M02000000,4:0a0b0c", "M02000000,2:abcdff", "M100000000,1:aa" }) |malformed| {
+        try stub.handle(testing.allocator, malformed, &out);
+        try testing.expectEqualSlices(u8, "E01", payloadOf(&out));
+        try stub.handle(testing.allocator, "m02000000,4", &out);
+        try testing.expectEqualSlices(u8, "01020304", payloadOf(&out));
+    }
+    // X likewise rejects trailing bytes and an incomplete escape before poking.
+    for ([_][]const u8{ "X02000000,1:Aaextra", "X02000000,1:}" }) |malformed| {
+        try stub.handle(testing.allocator, malformed, &out);
+        try testing.expectEqualSlices(u8, "E01", payloadOf(&out));
+        try stub.handle(testing.allocator, "m02000000,4", &out);
+        try testing.expectEqualSlices(u8, "01020304", payloadOf(&out));
+    }
+
+    // Hex fields wider than 32 bits are rejected rather than wrapped, and
+    // trailing junk on read/xfer arguments fails the request.
+    for ([_][]const u8{ "p100000000", "p0junk", "P0=1junk", "m100000000,1", "m02000000,2zz", "Z2,100000000,4", "qXfer:memory-map:read::0g,10", "qXfer:memory-map:read::0,10x" }) |malformed| {
+        try stub.handle(testing.allocator, malformed, &out);
+        try testing.expectEqualSlices(u8, "E01", payloadOf(&out));
+    }
 }
 
 test "GDB Z2/Z3/Z4 watchpoint stop replies use watch/rwatch/awatch" {

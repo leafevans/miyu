@@ -140,6 +140,10 @@ const State = struct {
     save_len: usize = 0,
     rtc_len: usize = 0,
     has_rtc: bool = false,
+    /// True when SAVE_RAM was read from the core after the last refresh; a
+    /// failed read zeroes the buffer and must not be written back as if the
+    /// frontend had edited it.
+    save_ready: bool = false,
     rumble_active: bool = false,
     message_buf: [256]u8 = @splat(0),
     save_buf: [MAX_SAVE]u8 = undefined,
@@ -269,7 +273,10 @@ fn refreshBuffers(core: *api.Handle) void {
     g.rtc_len = if (total <= MAX_SAVE) total else 0;
     g.has_rtc = g.rtc_len > g.save_len;
     if (g.save_len > 0) {
-        _ = api.miyu_read_battery(core, g.save_buf[0..].ptr, g.save_len);
+        g.save_ready = api.miyu_read_battery(core, g.save_buf[0..].ptr, g.save_len) == MIYU_OK;
+        if (!g.save_ready) @memset(g.save_buf[0..g.save_len], 0);
+    } else {
+        g.save_ready = false;
     }
     if (g.has_rtc) {
         if (api.miyu_write_save(core, g.rtc_buf[0..].ptr, g.rtc_len, nowSeconds()) == MIYU_OK) {
@@ -288,11 +295,12 @@ fn syncBeforeRun(core: *api.Handle) void {
     if (g.has_rtc and g.rtc_len > 0 and !std.mem.eql(u8, g.rtc_buf[0..g.rtc_len], g.rtc_shadow[0..g.rtc_len])) {
         if (api.miyu_load_save(core, g.rtc_buf[0..].ptr, g.rtc_len, nowSeconds()) == MIYU_OK) {
             if (g.save_len > 0) {
-                _ = api.miyu_read_battery(core, g.save_buf[0..].ptr, g.save_len);
+                g.save_ready = api.miyu_read_battery(core, g.save_buf[0..].ptr, g.save_len) == MIYU_OK;
+                if (!g.save_ready) @memset(g.save_buf[0..g.save_len], 0);
             }
             @memcpy(g.rtc_shadow[0..g.rtc_len], g.rtc_buf[0..g.rtc_len]);
         }
-    } else if (g.save_len > 0) {
+    } else if (g.save_len > 0 and g.save_ready) {
         _ = api.miyu_write_battery(core, g.save_buf[0..].ptr, g.save_len);
     }
 }
@@ -326,6 +334,7 @@ fn unloadGame() void {
     g.save_len = 0;
     g.rtc_len = 0;
     g.has_rtc = false;
+    g.save_ready = false;
     g.serialize_size = 0;
     g.width = 0;
     g.height = 0;

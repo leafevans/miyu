@@ -121,8 +121,14 @@ fn writeBucket(vm_opt: ?*lua.lua_State) callconv(.c) c_int {
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const path = std.fmt.bufPrint(&path_buffer, "{s}/{s}.json", .{ folder, name }) catch
         return pushWriteError(vm, "path too long");
-    cwd.writeFile(storageIo(), .{ .sub_path = path, .data = content }) catch |err|
-        return pushWriteError(vm, @errorName(err));
+    // Replace the bucket through a synced temp file + rename, so a crash or
+    // full disk mid-write leaves the previous JSON image intact.
+    const io = storageIo();
+    var tmp = cwd.createFileAtomic(io, path, .{ .replace = true }) catch |err| return pushWriteError(vm, @errorName(err));
+    defer tmp.deinit(io);
+    tmp.file.writeStreamingAll(io, content) catch |err| return pushWriteError(vm, @errorName(err));
+    tmp.file.sync(io) catch |err| return pushWriteError(vm, @errorName(err));
+    tmp.replace(io) catch |err| return pushWriteError(vm, @errorName(err));
     lua.lua_pushboolean(vm, 1);
     return 1;
 }

@@ -1268,6 +1268,49 @@ test "Lua storage persists JSON buckets and require loads sibling modules" {
     }
 }
 
+test "Lua storage corrupt bucket reloads fail again instead of caching an empty bucket" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(dir);
+    try tmp.dir.createDirPath(io, "miyu-storage");
+    const corrupt = "{\"count\":1,";
+    try tmp.dir.writeFile(io, .{ .sub_path = "miyu-storage/broken.json", .data = corrupt });
+
+    var rom: [0x200]u8 = @splat(0);
+    var core = try Core.init(.gba, &rom);
+    {
+        var script = try Script.initWithScriptPath(&core, dir);
+        defer script.deinit();
+        try expectLua(
+            &script,
+            "local ok, err = pcall(function() return storage:getBucket('broken') end)\n" ++
+                "assert(not ok and tostring(err):find('invalid JSON', 1, true))\n" ++
+                "-- The failed load must not be cached as an empty bucket: the next\n" ++
+                "-- call has to report the same corrupt file again.\n" ++
+                "local ok2, err2 = pcall(function() return storage:getBucket('broken') end)\n" ++
+                "assert(not ok2 and tostring(err2):find('invalid JSON', 1, true))\n" ++
+                "local good = assert(storage:getBucket('healthy'))\n" ++
+                "good.value = 7\n",
+            "storage_corrupt_retry",
+        );
+    }
+    // The corrupt file still holds its original bytes: no empty bucket was
+    // flushed over it on shutdown, and the healthy bucket was written.
+    const broken_path = try std.fs.path.join(allocator, &.{ dir, "miyu-storage", "broken.json" });
+    defer allocator.free(broken_path);
+    const remaining = try std.Io.Dir.cwd().readFileAlloc(io, broken_path, allocator, .limited(1024 * 1024));
+    defer allocator.free(remaining);
+    try testing.expectEqualStrings(corrupt, remaining);
+    const healthy_path = try std.fs.path.join(allocator, &.{ dir, "miyu-storage", "healthy.json" });
+    defer allocator.free(healthy_path);
+    const healthy = try std.Io.Dir.cwd().readFileAlloc(io, healthy_path, allocator, .limited(1024 * 1024));
+    defer allocator.free(healthy);
+    try testing.expect(std.mem.indexOf(u8, healthy, "\"value\":7") != null);
+}
+
 test "Lua storage works in memory without a script directory and writes no files" {
     const io = std.testing.io;
     const cwd = std.Io.Dir.cwd();

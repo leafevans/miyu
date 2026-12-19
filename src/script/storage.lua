@@ -531,8 +531,11 @@ function storage:getBucket(name)
         return existing
     end
     local bucket = new_bucket(name)
-    self._buckets[name] = bucket
+    -- Reload before caching: a corrupt or unreadable bucket file raises here
+    -- and must not leave an empty bucket cached, which would hide the error on
+    -- the next getBucket call and let auto-flush overwrite the file.
     bucket:reload()
+    self._buckets[name] = bucket
     return bucket
 end
 

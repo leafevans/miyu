@@ -599,6 +599,27 @@ test "GB byte order and conditional bank patches" {
     try std.testing.expect(core.gb.bus.read(0xc134) == 0x5a);
 }
 
+test "failed GBA condition skips guarded continuation lines and their ROM patch" {
+    // A guarded operation owns its following `continuation` lines, so a
+    // continuation patch is part of a false condition's body. The static
+    // patcher used to skip only the head and then apply that patch, while the
+    // runtime interpreter skipped the chain; both now share one skip rule.
+    var rom: [0x200]u8 = @splat(0);
+    var set: Self = .{};
+    set.operations[0] = .{ .kind = .eq, .address = 0x02000000, .value = 0, .width = 2, .repeat = 1 };
+    set.operations[1] = .{ .kind = .write, .address = 0x02000000, .value = 0x11223344, .width = 4 };
+    set.operations[2] = .{ .kind = .patch, .address = 2, .value = 0xcafe, .width = 2, .continuation = true };
+    set.count = 3;
+    set.patchRom(&rom);
+    try std.testing.expectEqual(@as(u8, 0), rom[2]);
+    try std.testing.expectEqual(@as(u8, 0), rom[3]);
+    // When the ROM-mirror condition holds, the guarded patch still applies.
+    set.operations[0] = .{ .kind = .eq, .address = 0x08000000, .value = 0, .width = 1, .repeat = 1 };
+    set.patchRom(&rom);
+    try std.testing.expectEqual(@as(u8, 0xfe), rom[2]);
+    try std.testing.expectEqual(@as(u8, 0xca), rom[3]);
+}
+
 test "encrypted GSA and PAR writes, CB condition and rollback" {
     var core = try Core.init(.gba, "test");
     var set: Self = .{};

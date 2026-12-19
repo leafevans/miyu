@@ -101,13 +101,17 @@ pub fn decode(allocator: std.mem.Allocator, data: []const u8) !Image {
             const h = std.mem.readInt(u32, body[4..8], .big);
             if (w == 0 or h == 0 or @as(u64, w) * h > max_pixels) return error.InvalidPng;
             const color_type = body[9];
+            // Color types 1 and 5 do not exist in the PNG specification, so they
+            // are malformed rather than merely unsupported.
             const supported = switch (color_type) {
                 0, 2, 3, 4, 6 => true,
                 else => false,
             };
-            if (!supported or body[8] != 8) return error.UnsupportedPng;
+            if (!supported) return error.InvalidPng;
+            if (body[8] != 8) return error.UnsupportedPng;
             if (body[10] != 0 or body[11] != 0) return error.InvalidPng;
-            if (body[12] != 0) return error.UnsupportedPng;
+            if (body[12] == 1) return error.UnsupportedPng;
+            if (body[12] != 0) return error.InvalidPng;
             header = .{ .width = w, .height = h, .color_type = color_type };
         } else if (std.mem.eql(u8, ctype, "PLTE")) {
             if (header == null or seen_idat or have_palette or chunk_len == 0 or chunk_len > 768 or chunk_len % 3 != 0)
@@ -118,10 +122,28 @@ pub fn decode(allocator: std.mem.Allocator, data: []const u8) !Image {
             }
             have_palette = true;
         } else if (std.mem.eql(u8, ctype, "tRNS")) {
-            if (header == null or header.?.color_type != 3 or !have_palette or seen_idat or chunk_len > palette_len)
-                return error.InvalidPng;
-            alpha_len = chunk_len;
-            @memcpy(alpha[0..alpha_len], body);
+            const trns_header = header orelse return error.InvalidPng;
+            if (seen_idat) return error.InvalidPng;
+            switch (trns_header.color_type) {
+                3 => {
+                    if (!have_palette or chunk_len > palette_len) return error.InvalidPng;
+                    alpha_len = chunk_len;
+                    @memcpy(alpha[0..alpha_len], body);
+                },
+                // A transparent color key is valid for grayscale (2 bytes) and
+                // truecolor (6 bytes) images, but this decoder does not compose
+                // it. Wrong lengths are malformed; valid ones are unsupported.
+                0 => {
+                    if (chunk_len != 2) return error.InvalidPng;
+                    return error.UnsupportedPng;
+                },
+                2 => {
+                    if (chunk_len != 6) return error.InvalidPng;
+                    return error.UnsupportedPng;
+                },
+                // tRNS is prohibited for gray+alpha and RGBA.
+                else => return error.InvalidPng,
+            }
         } else if (std.mem.eql(u8, ctype, "IDAT")) {
             if (header == null) return error.InvalidPng;
             try idat.appendSlice(allocator, body);
@@ -158,6 +180,12 @@ pub fn decode(allocator: std.mem.Allocator, data: []const u8) !Image {
     };
     defer allocator.free(raw);
     if (raw.len != expected) return error.InvalidPng;
+    // The inflater reads the trailing Adler-32 but does not verify it, so a
+    // corrupted zlib checksum would otherwise pass as a valid image.
+    const consumed = idat.items.len - input.bufferedLen();
+    if (consumed < 6 or consumed > idat.items.len) return error.InvalidPng;
+    const stored_adler = std.mem.readInt(u32, idat.items[consumed - 4 ..][0..4], .big);
+    if (std.hash.Adler32.hash(raw) != stored_adler) return error.InvalidPng;
 
     const zero = try allocator.alloc(u8, row_bytes);
     defer allocator.free(zero);
@@ -471,6 +499,72 @@ test "PNG rejects malformed streams and unsupported features" {
     try std.testing.expectError(error.UnsupportedPng, decode(a, low_depth));
     try std.testing.expectError(error.InvalidImage, encode(a, pixels[0..8], 3, 3, .rgb));
     try std.testing.expectError(error.InvalidImage, encode(a, &pixels, 0, 3, .rgb));
+}
+
+test "PNG verifies zlib Adler-32 and classifies tRNS and header errors" {
+    const a = std.testing.allocator;
+    var pixels: [27]u8 = undefined;
+    for (&pixels, 0..) |*p, i| p.* = @truncate(i * 7 + 1);
+    const good = try encode(a, &pixels, 3, 3, .rgb);
+    defer a.free(good);
+    // Corrupt only the zlib Adler-32 trailer of IDAT (chunk CRC is repaired), so
+    // decompression succeeds but the checksum no longer matches the pixels.
+    const idat = findChunk(good, "IDAT").?;
+    const corrupt = try a.dupe(u8, good);
+    defer a.free(corrupt);
+    corrupt[idat.body_start + idat.body_len - 1] ^= 1;
+    fixChunkCrc(corrupt, idat);
+    try std.testing.expectError(error.InvalidPng, decode(a, corrupt));
+
+    // Valid tRNS chunks for grayscale/RGB are unsupported features, not invalid
+    // data; wrong lengths and tRNS on RGBA are malformed.
+    const gray_trns = try encodeRaw(a, 1, 1, 0, &.{ 0, 5 }, null, &.{ 0, 5 });
+    defer a.free(gray_trns);
+    try std.testing.expectError(error.UnsupportedPng, decode(a, gray_trns));
+    const gray_trns_bad = try encodeRaw(a, 1, 1, 0, &.{ 0, 5 }, null, &.{ 0, 5, 6 });
+    defer a.free(gray_trns_bad);
+    try std.testing.expectError(error.InvalidPng, decode(a, gray_trns_bad));
+    const rgb_trns = try encodeRaw(a, 1, 1, 2, &.{ 0, 1, 2, 3 }, null, &.{ 0, 1, 2, 3, 4, 5 });
+    defer a.free(rgb_trns);
+    try std.testing.expectError(error.UnsupportedPng, decode(a, rgb_trns));
+    const rgb_trns_bad = try encodeRaw(a, 1, 1, 2, &.{ 0, 1, 2, 3 }, null, &.{ 0, 1, 2 });
+    defer a.free(rgb_trns_bad);
+    try std.testing.expectError(error.InvalidPng, decode(a, rgb_trns_bad));
+    const rgba_trns = try encodeRaw(a, 1, 1, 6, &.{ 0, 1, 2, 3, 4 }, null, &.{ 0, 1 });
+    defer a.free(rgba_trns);
+    try std.testing.expectError(error.InvalidPng, decode(a, rgba_trns));
+
+    // Nonexistent color types and interlace methods are malformed; only
+    // interlace method 1 (Adam7) is a valid unsupported feature.
+    const bad_color = try makeHeaderVariant(a, good, 8, 5, 0);
+    defer a.free(bad_color);
+    try std.testing.expectError(error.InvalidPng, decode(a, bad_color));
+    const bad_interlace = try makeHeaderVariant(a, good, 8, 2, 2);
+    defer a.free(bad_interlace);
+    try std.testing.expectError(error.InvalidPng, decode(a, bad_interlace));
+}
+
+const ChunkSpan = struct { body_start: usize, body_len: usize, crc_start: usize };
+
+fn findChunk(png_bytes: []const u8, name: *const [4]u8) ?ChunkSpan {
+    var pos: usize = signature.len;
+    while (pos + 12 <= png_bytes.len) {
+        const len: usize = std.mem.readInt(u32, png_bytes[pos..][0..4], .big);
+        if (pos + 12 + len > png_bytes.len) return null;
+        if (std.mem.eql(u8, png_bytes[pos + 4 ..][0..4], name)) return .{
+            .body_start = pos + 8,
+            .body_len = len,
+            .crc_start = pos + 8 + len,
+        };
+        pos += 12 + len;
+    }
+    return null;
+}
+
+fn fixChunkCrc(png_bytes: []u8, span: ChunkSpan) void {
+    var crc = Crc32.init();
+    crc.update(png_bytes[span.body_start - 4 .. span.body_start + span.body_len]);
+    std.mem.writeInt(u32, png_bytes[span.crc_start..][0..4], crc.final(), .big);
 }
 
 // Rewrites bit depth and interlace in IHDR, fixing the IHDR chunk CRC.

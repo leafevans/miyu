@@ -40,7 +40,19 @@ fn rawByte(core: *Core, addr: u32) ?u8 {
     switch (core.*) {
         .gb => |*m| {
             if (addr > 0xffff) return null;
-            return m.bus.read(@intCast(addr));
+            const a: u16 = @intCast(addr);
+            // Read plain storage directly above 0xbfff. Going through the
+            // CPU bus would run the mapper's high-page side effects (a
+            // Sachen MMC2 read at >= 0xc000 advances its overlay lock) and
+            // apply OAM-DMA read blocking, mutating or hiding state while
+            // searching. ROM, VRAM and the cartridge RAM window stay on the
+            // mapping path, which does not clock RTC/EEPROM on a read.
+            return switch (a) {
+                0x0000...0xbfff => m.bus.readMapped(a),
+                0xc000...0xfdff => m.bus.wram[gbWramBank(m, a) * 4096 + (a & 4095)],
+                0xff80...0xffff => m.bus.io[a & 255],
+                else => null,
+            };
         },
         .gba => |*m| {
             const b = &m.bus;
@@ -56,6 +68,11 @@ fn rawByte(core: *Core, addr: u32) ?u8 {
             return null;
         },
     }
+}
+
+/// Bank selected for `addr` in the GB WRAM/echo window, matching the bus.
+fn gbWramBank(m: anytype, addr: u16) usize {
+    return if (addr & 0x1000 == 0) 0 else @max(1, m.bus.io[0x70]);
 }
 
 /// Reads one width-sized little-endian value from a raw searchable address, or
@@ -190,4 +207,23 @@ test "memory search respects limits and value comparisons" {
     try testing.expectEqual(@as(usize, 2), hits.items.len);
     try testing.expectEqual(@as(u32, 0xc105), hits.items[0].address);
     try testing.expectEqual(@as(u32, 0xc106), hits.items[1].address);
+}
+
+test "GB search reads WRAM and HRAM without advancing a mapper or DMA state" {
+    var rom: [0x8000]u8 = @splat(0);
+    var core = try Core.initWithMbc(.gb, &rom, null, .sachen_mmc2);
+    core.gb.bus.wram[5] = 0x5a; // 0xc005
+    core.gb.bus.io[0x80] = 0x5a; // 0xff80
+    try testing.expectEqual(@as(u8, 0), @backingInt(core.gb.bus.unlicensed.lock));
+    var hits: std.ArrayList(Hit) = .empty;
+    defer hits.deinit(testing.allocator);
+    _ = try findInRam(testing.allocator, &core, .byte, .equal, 0x5a, 8, &hits);
+    // A Sachen MMC2 read at >= 0xc000 normally flips the overlay lock from
+    // DMG to CGB; scanning memory must not change guest state.
+    try testing.expectEqual(@as(u8, 0), @backingInt(core.gb.bus.unlicensed.lock));
+    try testing.expectEqual(@as(?u32, 0x5a), read(&core, 0xc005, .byte));
+    try testing.expectEqual(@as(?u32, 0x5a), read(&core, 0xff80, .byte));
+    try testing.expectEqual(@as(u8, 0), @backingInt(core.gb.bus.unlicensed.lock));
+    // Echo RAM still mirrors the same bank as the bus.
+    try testing.expectEqual(@as(?u32, 0x5a), read(&core, 0xe005, .byte));
 }

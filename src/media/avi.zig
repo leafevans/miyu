@@ -33,22 +33,40 @@ pub const AviRecorder = struct {
     pub fn clear(self: *AviRecorder) void {
         self.data.clearRetainingCapacity();
         self.frame_count = 0;
+        // Dimensions are derived from the first recorded frame, so clearing the
+        // recording also unlocks the layout for a different frame size.
+        self.width = 0;
+        self.height = 0;
+        self.stride = 0;
+        self.frame_size = 0;
     }
 
-    /// Appends one BGR555 frame. Dimensions must stay consistent across calls.
+    // DIB layout for one frame: rows padded to a DWORD boundary and the frame
+    // size checked so a large API frame cannot overflow the 32-bit AVI fields.
+    const Layout = struct { stride: u32, frame_size: u32 };
+
+    fn layoutFor(width: u16, height: u16) !Layout {
+        const stride: u32 = (@as(u32, width) * 3 + 3) & ~@as(u32, 3);
+        const frame_size = std.math.mul(u32, stride, height) catch return error.FrameTooLarge;
+        return .{ .stride = stride, .frame_size = frame_size };
+    }
+
+    /// Appends one BGR555 frame. Dimensions must stay consistent across calls
+    /// until `clear`.
     pub fn append(self: *AviRecorder, frame: Frame) !void {
         if (frame.width == 0 or frame.height == 0 or frame.pixels.len != @as(usize, frame.width) * frame.height) return error.InvalidFrame;
-        if (self.width == 0) {
-            self.width = frame.width;
-            self.height = frame.height;
-            self.stride = (@as(u32, frame.width) * 3 + 3) & ~@as(u32, 3);
-            self.frame_size = self.stride * frame.height;
-        } else if (self.width != frame.width or self.height != frame.height) return error.FrameSizeMismatch;
-        try self.data.ensureUnusedCapacity(self.allocator, self.frame_size);
-        for (0..self.height) |stored_row| {
-            const source_y: usize = self.height - 1 - stored_row;
-            for (0..self.width) |x| {
-                const pixel = frame.pixels[source_y * self.width + x];
+        const first = self.frame_count == 0;
+        if (!first and (self.width != frame.width or self.height != frame.height)) return error.FrameSizeMismatch;
+        // Compute the layout in locals so a rejected first append (too large or
+        // out of memory) leaves the recorder unconfigured.
+        const layout: Layout = if (first) try layoutFor(frame.width, frame.height) else .{ .stride = self.stride, .frame_size = self.frame_size };
+        try self.data.ensureUnusedCapacity(self.allocator, layout.frame_size);
+        const width: usize = frame.width;
+        const height: usize = frame.height;
+        for (0..height) |stored_row| {
+            const source_y: usize = height - 1 - stored_row;
+            for (0..width) |x| {
+                const pixel = frame.pixels[source_y * width + x];
                 const r = expand5(pixel);
                 const g = expand5(pixel >> 5);
                 const b = expand5(pixel >> 10);
@@ -56,7 +74,13 @@ pub const AviRecorder = struct {
                 self.data.appendAssumeCapacity(g);
                 self.data.appendAssumeCapacity(r);
             }
-            self.data.appendNTimesAssumeCapacity(0, self.stride - @as(u32, self.width) * 3);
+            self.data.appendNTimesAssumeCapacity(0, layout.stride - @as(u32, @intCast(width)) * 3);
+        }
+        if (first) {
+            self.width = frame.width;
+            self.height = frame.height;
+            self.stride = layout.stride;
+            self.frame_size = layout.frame_size;
         }
         self.frame_count += 1;
     }
@@ -77,9 +101,28 @@ pub const AviRecorder = struct {
         std.mem.writeInt(u32, out.items[offset..][0..4], value, .little);
     }
 
+    // dwMaxBytesPerSec is advisory; large frames saturate the 32-bit field
+    // instead of overflowing.
+    fn byteRate(frame_size: u32) u32 {
+        const rate = @as(u64, frame_size) * default_rate;
+        return @intCast(@min(rate, std.math.maxInt(u32)));
+    }
+
+    // A RIFF/AVI file has 32-bit chunk sizes, offsets and an idx1 whose size is
+    // 16 bytes per frame. Cap the payload conservatively below 4 GiB.
+    fn riffFits(frame_count: u32, frame_size: u32) bool {
+        const movi = std.math.mul(u64, frame_count, 8 + @as(u64, frame_size)) catch return false;
+        const index = std.math.mul(u64, frame_count, 16) catch return false;
+        const total = std.math.add(u64, movi, index) catch return false;
+        return total <= std.math.maxInt(u32) - 1024;
+    }
+
     /// Serializes all recorded frames into a standalone video-only AVI file.
+    /// Errors: `NoFrames`, `RecordingTooLong` when the RIFF/idx1 fields would
+    /// overflow 32 bits, plus `OutOfMemory`.
     pub fn encode(self: *const AviRecorder, allocator: std.mem.Allocator) ![]u8 {
         if (self.frame_count == 0) return error.NoFrames;
+        if (!riffFits(self.frame_count, self.frame_size)) return error.RecordingTooLong;
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
         try out.appendSlice(allocator, "RIFF");
@@ -93,7 +136,7 @@ pub const AviRecorder = struct {
         try out.appendSlice(allocator, "avih");
         try putU32(&out, allocator, 56);
         try putU32(&out, allocator, 1_000_000 / default_rate);
-        try putU32(&out, allocator, self.frame_size * default_rate);
+        try putU32(&out, allocator, byteRate(self.frame_size));
         try putU32(&out, allocator, 0);
         try putU32(&out, allocator, 0x10); // AVIF_HASINDEX
         try putU32(&out, allocator, self.frame_count);
@@ -171,6 +214,51 @@ pub const AviRecorder = struct {
 };
 
 const testing = std.testing;
+
+test "AVI recorder clear resets dimensions and rejects overflowing frame sizes" {
+    const pixels = [_]u16{ 0x001f, 0x7c00, 0x03e0, 0x7fff };
+    var rec = AviRecorder.init(testing.allocator);
+    defer rec.deinit();
+    // 240x160 GBA and 160x144 GB frames: pad rows and fit the 32-bit fields.
+    try testing.expectEqual(@as(u32, 720), (try AviRecorder.layoutFor(240, 160)).stride);
+    try testing.expectEqual(@as(u32, 115200), (try AviRecorder.layoutFor(240, 160)).frame_size);
+    try testing.expectEqual(@as(u32, 480), (try AviRecorder.layoutFor(160, 144)).stride);
+    try testing.expectEqual(@as(u32, 69120), (try AviRecorder.layoutFor(160, 144)).frame_size);
+    // 65535 * 196608 does not fit in u32 and used to overflow in append.
+    try testing.expectError(error.FrameTooLarge, AviRecorder.layoutFor(65535, 65535));
+    try testing.expectError(error.FrameTooLarge, AviRecorder.layoutFor(65535, 21846));
+    // AVI byte-rate and RIFF/idx1 size fields are 32-bit; huge frames or long
+    // recordings must be rejected/limited instead of overflowing in encode.
+    try testing.expectEqual(@as(u32, 6_912_000), AviRecorder.byteRate(115200));
+    try testing.expectEqual(std.math.maxInt(u32), AviRecorder.byteRate(0xffffffff));
+    try testing.expect(AviRecorder.riffFits(1000, 115200));
+    try testing.expect(!AviRecorder.riffFits(40000, 115200));
+    try testing.expect(!AviRecorder.riffFits(0xffffffff, 100));
+    try testing.expect(!AviRecorder.riffFits(1, 0xffffffff));
+
+    // Invalid frames do not lock in dimensions for a recording that never began.
+    try testing.expectError(error.InvalidFrame, rec.append(.{ .width = 2, .height = 2, .pixels = pixels[0..1] }));
+    try testing.expectError(error.InvalidFrame, rec.append(.{ .width = 0, .height = 2, .pixels = &pixels }));
+    try testing.expectEqual(@as(u16, 0), rec.width);
+
+    try rec.append(.{ .width = 2, .height = 2, .pixels = &pixels });
+    try testing.expectError(error.FrameSizeMismatch, rec.append(.{ .width = 1, .height = 1, .pixels = pixels[0..1] }));
+    rec.clear();
+    try testing.expectEqual(@as(u32, 0), rec.frame_count);
+    try testing.expectEqual(@as(u16, 0), rec.width);
+    try testing.expectEqual(@as(u32, 0), rec.frame_size);
+    // After clear the same recorder can start over with other dimensions.
+    const small = [_]u16{0x7fff};
+    try rec.append(.{ .width = 1, .height = 1, .pixels = &small });
+    try testing.expectEqual(@as(u16, 1), rec.width);
+    try testing.expectEqual(@as(u32, 4), rec.frame_size);
+    const bytes = try rec.encode(testing.allocator);
+    defer testing.allocator.free(bytes);
+    const movi = std.mem.indexOf(u8, bytes, "movi").?;
+    try testing.expectEqualSlices(u8, "00db", bytes[movi + 4 ..][0..4]);
+    try testing.expectEqual(@as(u32, 4), std.mem.readInt(u32, bytes[movi + 8 ..][0..4], .little));
+    try testing.expectEqualSlices(u8, &.{ 255, 255, 255, 0 }, bytes[movi + 12 ..][0..4]);
+}
 
 test "AVI recorder writes RIFF headers, bottom-up BGR rows and index entries" {
     const pixels = [_]u16{ 0x001f, 0x7c00, 0x03e0, 0x7fff }; // R, B, G, W

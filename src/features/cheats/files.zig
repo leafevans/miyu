@@ -490,6 +490,7 @@ fn parseEzFlashFile(allocator: std.mem.Allocator, list: *std.ArrayList(Set), tex
         const set = try addNamedSet(allocator, list, set_name, is_on, inherited, null);
         var write_address: ?u32 = null;
         var accumulator: u32 = 0;
+        var digits: u8 = 0;
         for (line[eq + 1 ..]) |c| {
             switch (c) {
                 ',' => {
@@ -497,8 +498,9 @@ fn parseEzFlashFile(allocator: std.mem.Allocator, list: *std.ArrayList(Set), tex
                         if (accumulator > 0xff) return error.InvalidValue;
                         try addEzFlashCode(set, address, @intCast(accumulator));
                         write_address = address + 1;
-                    } else write_address = mapEzFlashAddress(accumulator);
+                    } else write_address = try mapEzFlashAddress(accumulator);
                     accumulator = 0;
+                    digits = 0;
                 },
                 ';' => {
                     if (write_address) |address| {
@@ -507,10 +509,16 @@ fn parseEzFlashFile(allocator: std.mem.Allocator, list: *std.ArrayList(Set), tex
                         write_address = null;
                     }
                     accumulator = 0;
+                    digits = 0;
                 },
-                '0'...'9' => accumulator = (accumulator << 4) | (c - '0'),
-                'a'...'f' => accumulator = (accumulator << 4) | (c - 'a' + 10),
-                'A'...'F' => accumulator = (accumulator << 4) | (c - 'A' + 10),
+                '0'...'9', 'a'...'f', 'A'...'F' => {
+                    // Fields are at most eight hex digits; reject overflow
+                    // instead of silently truncating a longer address.
+                    if (digits == 8) return error.InvalidValue;
+                    const nibble: u32 = if (c <= '9') c - '0' else if (c <= 'F') c - 'A' + 10 else c - 'a' + 10;
+                    accumulator = (accumulator << 4) | nibble;
+                    digits += 1;
+                },
                 else => return error.InvalidCode,
             }
         }
@@ -525,10 +533,13 @@ fn parseEzFlashFile(allocator: std.mem.Allocator, list: *std.ArrayList(Set), tex
 }
 
 /// Maps an EZ Flash CHT address to GBA memory: below 0x40000 is EWRAM, the rest
-/// starts at IWRAM (0x03000000).
-fn mapEzFlashAddress(address: u32) u32 {
+/// starts at IWRAM (0x03000000). Addresses that would land outside the 256 KiB
+/// EWRAM or 32 KiB IWRAM window fail with `error.InvalidValue` rather than
+/// overflowing or wrapping into another region.
+fn mapEzFlashAddress(address: u32) !u32 {
     if (address < 0x40000) return address + 0x02000000;
-    return address + 0x03000000 - 0x40000;
+    if (address - 0x40000 >= 0x8000) return error.InvalidValue;
+    return 0x03000000 + (address - 0x40000);
 }
 
 /// Appends one EZ Flash byte as a VBA `AAAAAAAA:VV` line to `set`.
@@ -834,6 +845,23 @@ test "EZ Flash CHT malformed input fails clearly" {
     try std.testing.expectError(error.MalformedEzFlash, lib.load("[Bad\nON=1,2\n"));
     try std.testing.expectError(error.InvalidCode, lib.load("[Name]\nON=ZZ,1\n"));
     try std.testing.expectError(error.InvalidValue, lib.load("[Name]\nON=02000000,1FF\n"));
+}
+
+test "EZ Flash CHT rejects out-of-range addresses and oversized fields" {
+    var lib = Library.init(std.testing.allocator);
+    defer lib.deinit();
+    // High addresses used to overflow `address + 0x03000000` and panic;
+    // addresses beyond the EWRAM/IWRAM windows must be rejected, not wrapped.
+    try std.testing.expectError(error.InvalidValue, lib.load("[Name]\nON=FFFFFFFF,00;\n"));
+    try std.testing.expectError(error.InvalidValue, lib.load("[Name]\nON=03000000,00;\n"));
+    try std.testing.expectError(error.InvalidValue, lib.load("[Name]\nON=48000,00;\n"));
+    // Nine or more hex digits no longer truncate silently to a valid address.
+    try std.testing.expectError(error.InvalidValue, lib.load("[Name]\nON=000000000,00;\n"));
+    // The last IWRAM byte remains valid.
+    var ok = try parse(std.testing.allocator, "[Name]\nON=047FFF,00;\n");
+    defer ok.deinit();
+    try std.testing.expectEqual(@as(usize, 1), ok.sets[0].cheats.count);
+    try std.testing.expectEqual(@as(u32, 0x03007FFF), ok.sets[0].cheats.operations[0].address);
 }
 
 test "text .cheats malformed and unsupported input fails clearly" {

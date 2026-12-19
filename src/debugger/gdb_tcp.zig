@@ -381,8 +381,10 @@ fn scanFrame(bytes: []const u8) ?Frame {
     }
     if (i >= bytes.len) return null;
     if (i + 2 >= bytes.len) return null;
-    const hi = digit(bytes[i + 1]) orelse return null;
-    const lo = digit(bytes[i + 2]) orelse return null;
+    // Both checksum bytes are present: a non-hex checksum marks a complete
+    // bad frame instead of looking like an incomplete one forever.
+    const hi = digit(bytes[i + 1]) orelse return .{ .payload = bytes[1..i], .consumed = i + 3, .valid = false };
+    const lo = digit(bytes[i + 2]) orelse return .{ .payload = bytes[1..i], .consumed = i + 3, .valid = false };
     var sum: u8 = 0;
     for (bytes[1..i]) |byte| sum +%= byte;
     return .{ .payload = bytes[1..i], .consumed = i + 3, .valid = sum == ((hi << 4) | lo) };
@@ -423,4 +425,12 @@ test "server frame scanner waits for complete frames and handles escapes" {
     const bad_scanned = scanFrame(bad[0..bin.len]).?;
     try testing.expect(!bad_scanned.valid);
     try testing.expectEqual(bin.len, bad_scanned.consumed);
+
+    // Non-hex checksum bytes still form a complete bad frame (not "wait for
+    // more data"), so the pump can NAK it and continue with the next packet.
+    const nonhex = scanFrame("$p0#zz").?;
+    try testing.expect(!nonhex.valid);
+    try testing.expectEqualStrings("p0", nonhex.payload);
+    try testing.expectEqual(@as(usize, 6), nonhex.consumed);
+    try testing.expect(scanFrame("$p0#z") == null);
 }

@@ -189,6 +189,7 @@ pub const Options = struct {
             return error.Mp4OptionsRequireMp4;
         if (opts.webm_path == null and (opts.webm_crf != null or opts.webm_cpu_used != null or opts.webm_audio_bitrate != null))
             return error.WebmOptionsRequireWebm;
+        if (opts.input) |text| try validateInput(text);
         const outputs = [_]?[]const u8{ opts.output, opts.state_out, opts.save_path, opts.exported, opts.wav_path, opts.avi_path, opts.mp4_path, opts.webm_path, opts.card_out };
         const sources = [_]?[]const u8{ opts.rom_path, opts.bios_path, opts.patch_path, opts.imported, opts.card, opts.script_path, opts.cheats_path, opts.symbols_path, opts.config_path };
         for (outputs, 0..) |maybe, n| {
@@ -208,6 +209,23 @@ fn isMp4Preset(value: []const u8) bool {
         if (std.mem.eql(u8, value, preset)) return true;
     }
     return false;
+}
+
+/// Validates a `--input FRAME:KEYS,...` schedule: every event needs a decimal
+/// frame index, a `:` and a hexadecimal key mask, and frames must be
+/// non-decreasing. Checked before the run starts so a malformed schedule can
+/// never fail midway after warmup frames or media outputs exist, and so events
+/// past the requested frame count are still rejected instead of ignored.
+fn validateInput(text: []const u8) !void {
+    var events = std.mem.tokenizeScalar(u8, text, ',');
+    var next: u32 = 0;
+    while (events.next()) |event| {
+        const sep = std.mem.indexOfScalar(u8, event, ':') orelse return error.InvalidInput;
+        const at = std.fmt.parseInt(u32, event[0..sep], 10) catch return error.InvalidInput;
+        if (at < next) return error.InvalidInput;
+        _ = std.fmt.parseInt(u16, event[sep + 1 ..], 16) catch return error.InvalidInput;
+        next = at;
+    }
 }
 
 /// Parses an audio bitrate shared by the MP4 and WebM options; null when the
@@ -290,6 +308,24 @@ test "parse --script and reject conflicting input/output paths" {
     try std.testing.expectEqualStrings("hook.lua", opts.script_path.?);
     const conflict = [_][]const u8{ "miyu", "--script", "out.ppm", "gb", "rom.gb", "1", "out.ppm" };
     try std.testing.expectError(error.ConflictingPaths, Options.parse(&conflict));
+}
+
+test "parse --input validates every event before the run starts" {
+    const ok = [_][]const u8{ "miyu", "--input", "0:1,3:10,3:0", "gba", "rom.gba", "4" };
+    const parsed = try Options.parse(&ok);
+    try std.testing.expectEqualStrings("0:1,3:10,3:0", parsed.input.?);
+    // Malformed events now fail in parsing with InvalidInput, before any
+    // warmup frame, script callback or media output can run.
+    const bad = [_][]const []const u8{
+        &.{ "miyu", "--input", "0:1,bad", "gba", "rom.gba", "4" },
+        &.{ "miyu", "--input", "0:1,2", "gba", "rom.gba", "4" },
+        &.{ "miyu", "--input", "5:nothex", "gba", "rom.gba", "1" }, // event past count
+        &.{ "miyu", "--input", "2:1,1:0", "gba", "rom.gba", "4" }, // decreasing frame
+        &.{ "miyu", "--input", "0:10000", "gba", "rom.gba", "4" }, // mask above u16
+        &.{ "miyu", "--input", ":1", "gba", "rom.gba", "4" },
+        &.{ "miyu", "--input", "0:", "gba", "rom.gba", "4" },
+    };
+    for (bad) |args| try std.testing.expectError(error.InvalidInput, Options.parse(args));
 }
 
 test "parse --cheats and --gdb, rejecting bad ports and GB targets" {

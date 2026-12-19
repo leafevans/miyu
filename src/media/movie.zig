@@ -85,15 +85,14 @@ pub const MovieRecorder = struct {
         const audio_path = try std.fmt.allocPrint(allocator, "{s}.miyu-audio.tmp", .{output_path});
         errdefer allocator.free(audio_path);
         const video_file = try cwd.createFile(io, video_path, .{});
+        // Also owns the video temp file: if opening the audio file fails, this
+        // closes and removes it exactly once (closing here as well would close
+        // the same handle twice).
         errdefer {
             video_file.close(io);
             cwd.deleteFile(io, video_path) catch {};
         }
-        const audio_file = cwd.createFile(io, audio_path, .{}) catch |err| {
-            video_file.close(io);
-            cwd.deleteFile(io, video_path) catch {};
-            return err;
-        };
+        const audio_file = try cwd.createFile(io, audio_path, .{});
         return .{
             .allocator = allocator,
             .io = io,
@@ -135,10 +134,8 @@ pub const MovieRecorder = struct {
     pub fn append(self: *MovieRecorder, frame: Frame) !void {
         if (frame.width == 0 or frame.height == 0 or frame.pixels.len != @as(usize, frame.width) * frame.height)
             return error.InvalidFrame;
-        if (self.frame_count == 0) {
-            self.width = frame.width;
-            self.height = frame.height;
-        } else if (self.width != frame.width or self.height != frame.height) {
+        const first = self.frame_count == 0;
+        if (!first and (self.width != frame.width or self.height != frame.height)) {
             return error.FrameSizeMismatch;
         }
         const file = self.video_file orelse return error.RecorderClosed;
@@ -147,6 +144,12 @@ pub const MovieRecorder = struct {
         const bytes = self.rgb.items[0..byte_len];
         frame.rgb24(bytes);
         try file.writeStreamingAll(self.io, bytes);
+        // Dimensions are committed only after the frame has been written, so a
+        // failed or rejected first append leaves the recorder unconfigured.
+        if (first) {
+            self.width = frame.width;
+            self.height = frame.height;
+        }
         self.frame_count += 1;
     }
 
@@ -182,7 +185,7 @@ pub const MovieRecorder = struct {
         if (self.frame_count == 0) return error.NoFrames;
         if (std.meta.activeTag(options) != self.container) return error.ContainerMismatch;
         switch (options) {
-            .mp4 => |o| if (o.crf > max_mp4_crf or o.audio_bitrate_kbps < min_audio_bitrate_kbps or o.audio_bitrate_kbps > max_audio_bitrate_kbps) return error.InvalidEncodeOptions,
+            .mp4 => |o| if (o.crf > max_mp4_crf or !isMp4Preset(o.preset) or o.audio_bitrate_kbps < min_audio_bitrate_kbps or o.audio_bitrate_kbps > max_audio_bitrate_kbps) return error.InvalidEncodeOptions,
             .webm => |o| if (o.crf > max_webm_crf or o.cpu_used > max_webm_cpu_used or o.audio_bitrate_kbps < min_audio_bitrate_kbps or o.audio_bitrate_kbps > max_audio_bitrate_kbps) return error.InvalidEncodeOptions,
         }
         self.closeFiles();
@@ -262,6 +265,11 @@ pub const MovieRecorder = struct {
     }
 };
 
+fn isMp4Preset(preset: []const u8) bool {
+    for (MovieRecorder.mp4_presets) |known| if (std.mem.eql(u8, preset, known)) return true;
+    return false;
+}
+
 test "movie recorder streams RGB24 frames and little-endian stereo PCM" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -286,6 +294,34 @@ test "movie recorder streams RGB24 frames and little-endian stereo PCM" {
     try std.testing.expectEqual(@as(u16, 2), recorder.height);
 }
 
+test "movie recorder leaves state clean after failed init and rejected appends" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // A directory blocking the audio temp path makes opening it fail. init must
+    // close and remove the already-created video temp file, leaving the blocker.
+    try tmp.dir.createDir(io, "capture.mp4.miyu-audio.tmp", .default_dir);
+    try std.testing.expectError(error.IsDir, MovieRecorder.init(allocator, io, tmp.dir, .mp4, "capture.mp4"));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "capture.mp4.miyu-video.tmp", .{}));
+    try tmp.dir.deleteDir(io, "capture.mp4.miyu-audio.tmp");
+
+    var recorder = try MovieRecorder.init(allocator, io, tmp.dir, .mp4, "capture.mp4");
+    defer recorder.deinit();
+    const pixels = [_]u16{0x001f};
+    const frame: Frame = .{ .width = 1, .height = 1, .pixels = &pixels };
+    // Rejected or closed appends must not lock in dimensions for a frame that
+    // was never recorded.
+    try std.testing.expectError(error.InvalidFrame, recorder.append(.{ .width = 1, .height = 1, .pixels = &.{} }));
+    try std.testing.expectEqual(@as(u16, 0), recorder.width);
+    recorder.closeFiles();
+    try std.testing.expectError(error.RecorderClosed, recorder.append(frame));
+    try std.testing.expectEqual(@as(u16, 0), recorder.width);
+    try std.testing.expectEqual(@as(u16, 0), recorder.height);
+    try std.testing.expectEqual(@as(u32, 0), recorder.frame_count);
+}
+
 test "movie encode rejects empty/mismatched captures and cleans raw files when the encoder is missing" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -297,7 +333,12 @@ test "movie encode rejects empty/mismatched captures and cleans raw files when t
     const pixels = [_]u16{0x001f};
     try recorder.append(.{ .width = 1, .height = 1, .pixels = &pixels });
     try std.testing.expectError(error.ContainerMismatch, recorder.encode("missing-encoder", .{ .webm = .{} }));
-    try std.testing.expectError(error.EncoderUnavailable, recorder.encode("miyu-no-such-encoder", .{ .mp4 = .{} }));
+    // Unknown x264 presets are rejected like out-of-range numeric tuning, before
+    // the raw streams are closed, so the recorder can still be used or cleaned up.
+    try std.testing.expectError(error.InvalidEncodeOptions, recorder.encode("miyu-no-such-encoder", .{ .mp4 = .{ .preset = "turbo" } }));
+    try std.testing.expectError(error.InvalidEncodeOptions, recorder.encode("miyu-no-such-encoder", .{ .mp4 = .{ .preset = "" } }));
+    _ = try tmp.dir.statFile(io, "capture.mp4.miyu-video.tmp", .{});
+    try std.testing.expectError(error.EncoderUnavailable, recorder.encode("miyu-no-such-encoder", .{ .mp4 = .{ .preset = "medium" } }));
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "capture.mp4.miyu-video.tmp", .{}));
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "capture.mp4.miyu-audio.tmp", .{}));
 

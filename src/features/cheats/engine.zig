@@ -67,6 +67,19 @@ fn isConditionKind(kind: OperationKind) bool {
     };
 }
 
+/// Index just past the `repeat` operations guarded by a failed condition. Each
+/// guarded operation owns any following `continuation` lines, so the whole
+/// multi-line body is skipped; the static ROM patcher and the runtime
+/// interpreter share this so both skip identical bodies.
+fn skipConditionalBody(operations: []const Operation, start: usize, repeat: u32) usize {
+    var pc = start;
+    for (0..repeat) |_| {
+        pc += 1;
+        while (pc < operations.len and operations[pc].continuation) pc += 1;
+    }
+    return pc;
+}
+
 /// Applies static patch operations to a caller-owned writable ROM before
 /// Core.init. GBA patches write a little-endian halfword at the operation's
 /// doubled address when it fits; GB patches write one byte per 16 KiB bank,
@@ -94,12 +107,11 @@ pub fn patchRom(set: *const Cheats, rom: []u8) void {
         pc += 1;
         if (isConditionKind(operation.kind)) {
             const pass = evaluateRomCondition(operation, rom) orelse false;
-            if (operation.block_span) {
-                if (!pass) pc += operation.repeat;
-            } else if (!pass) {
-                for (0..operation.repeat) |_| {
-                    while (pc < set.count and set.operations[pc].continuation) pc += 1;
-                    pc += 1;
+            if (!pass) {
+                if (operation.block_span) {
+                    pc += operation.repeat;
+                } else {
+                    pc = skipConditionalBody(set.operations[0..set.count], pc, operation.repeat);
                 }
             }
             continue;
@@ -190,10 +202,7 @@ noinline fn applyGba(set: *const Cheats, bus: anytype) void {
                     if (operation.block_span) {
                         pc += operation.repeat;
                     } else {
-                        for (0..operation.repeat) |_| {
-                            pc += 1;
-                            while (pc < set.count and set.operations[pc].continuation) pc += 1;
-                        }
+                        pc = skipConditionalBody(set.operations[0..set.count], pc, operation.repeat);
                     }
                 }
                 continue;

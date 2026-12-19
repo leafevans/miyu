@@ -10,6 +10,7 @@ const Core = @import("core.zig").Core;
 const Model = @import("core.zig").Model;
 const Snapshot = @import("snapshot.zig");
 const MapperKind = @import("cartridge/unlicensed.zig").Kind;
+const GbMappers = @import("cartridge/mappers.zig");
 const SaveKind = @import("gba/save.zig").Kind;
 const DmgPalette = @import("gb/video.zig").DmgPalette;
 const EReaderScan = @import("gba/ereader/scan.zig");
@@ -69,6 +70,9 @@ pub const Handle = struct {
     core: ?*Core = null,
     rom: ?[]u8 = null,
     firmware: ?[]u8 = null,
+    /// MBC6 keeps its 1 MiB external flash off the machine; the handle owns
+    /// the buffer (like the CLI) so battery/save images cover it too.
+    flash: ?*[GbMappers.flash_size]u8 = null,
     rtc_bridge: RtcBridge = .{},
     log_callback: ?LogCallback = null,
     log_context: ?*anyopaque = null,
@@ -120,16 +124,34 @@ pub const Handle = struct {
     }
 };
 
-fn replaceCore(h: *Handle, next: *Core, rom: []u8, firmware: ?[]u8) void {
+fn replaceCore(h: *Handle, next: *Core, rom: []u8, firmware: ?[]u8, flash: ?*[GbMappers.flash_size]u8) void {
     if (h.core) |old| {
         old.deinit();
         allocator.destroy(old);
     }
     if (h.rom) |old_rom| allocator.free(old_rom);
     if (h.firmware) |old_fw| allocator.free(old_fw);
+    if (h.flash) |old_flash| allocator.destroy(old_flash);
     h.core = next;
     h.rom = rom;
     h.firmware = firmware;
+    h.flash = flash;
+}
+
+/// Attaches an erased (0xff) MBC6 flash buffer to a freshly built
+/// machine. Other mappers and GBA return null. The caller owns the returned
+/// buffer and stores it on the handle so it outlives the Core.
+fn attachFlash(next: *Core) error{OutOfMemory}!?*[GbMappers.flash_size]u8 {
+    switch (next.*) {
+        .gb => |*m| {
+            if (m.bus.flashSize() == 0 or m.bus.flash != null) return null;
+            const flash = try allocator.create([GbMappers.flash_size]u8);
+            @memset(flash, 0xff);
+            m.bus.flash = flash;
+            return flash;
+        },
+        .gba => return null,
+    }
 }
 
 /// Re-applies a host RTC clock after loading a new cart (if configured). Carts
@@ -307,6 +329,10 @@ pub export fn miyu_destroy(core: ?*Handle) callconv(.c) void {
         allocator.free(fw);
         h.firmware = null;
     }
+    if (h.flash) |flash| {
+        allocator.destroy(flash);
+        h.flash = null;
+    }
     allocator.destroy(h);
 }
 
@@ -327,7 +353,13 @@ pub export fn miyu_load_rom(core: ?*Handle, rom_ptr: ?[*]const u8, rom_len: usiz
         allocator.free(rom);
         return h.fail(loadStatus(err), "load ROM failed: {s}", .{@errorName(err)});
     };
-    replaceCore(h, next, rom, null);
+    const flash = attachFlash(next) catch {
+        next.deinit();
+        allocator.destroy(next);
+        allocator.free(rom);
+        return h.fail(STATUS_OUT_OF_MEMORY, "out of memory allocating MBC6 flash", .{});
+    };
+    replaceCore(h, next, rom, null, flash);
     applyHostClock(h);
     h.logFmt(.info, .core, "loaded {d}-byte ROM (model {s})", .{ rom_len, @tagName(model) });
     return STATUS_OK;
@@ -363,7 +395,14 @@ pub export fn miyu_boot_rom(core: ?*Handle, rom_ptr: ?[*]const u8, rom_len: usiz
         };
         return h.fail(status, "boot ROM failed: {s}", .{@errorName(err)});
     };
-    replaceCore(h, next, rom, firmware);
+    const flash = attachFlash(next) catch {
+        next.deinit();
+        allocator.destroy(next);
+        allocator.free(rom);
+        allocator.free(firmware);
+        return h.fail(STATUS_OUT_OF_MEMORY, "out of memory allocating MBC6 flash", .{});
+    };
+    replaceCore(h, next, rom, firmware, flash);
     applyHostClock(h);
     h.logFmt(.info, .core, "booted {d}-byte ROM with {d}-byte firmware (model {s})", .{ rom_len, fw_len, @tagName(model) });
     return STATUS_OK;
@@ -504,7 +543,10 @@ pub export fn miyu_read_battery(core: ?*Handle, out: ?[*]u8, out_len: usize) cal
     const ptr = out orelse return h.fail(STATUS_INVALID_ARGUMENT, "battery buffer is null", .{});
     const need = c.batterySize();
     if (out_len != need) return h.fail(STATUS_INVALID_SAVE_SIZE, "battery buffer needs {d} bytes", .{need});
-    c.readBattery(ptr[0..need]) catch |err| return h.fail(STATUS_INVALID_SAVE_SIZE, "read battery failed: {s}", .{@errorName(err)});
+    c.readBattery(ptr[0..need]) catch |err| {
+        if (err == error.InvalidSaveSize) return h.fail(STATUS_INVALID_SAVE_SIZE, "battery buffer needs {d} bytes", .{need});
+        return h.fail(STATUS_EMULATION, "read battery failed: {s}", .{@errorName(err)});
+    };
     return STATUS_OK;
 }
 
@@ -515,7 +557,10 @@ pub export fn miyu_write_battery(core: ?*Handle, data: ?[*]const u8, data_len: u
     const ptr = data orelse return h.fail(STATUS_INVALID_ARGUMENT, "battery data is null", .{});
     const need = c.batterySize();
     if (data_len != need) return h.fail(STATUS_INVALID_SAVE_SIZE, "battery data needs {d} bytes", .{need});
-    c.writeBattery(ptr[0..need]) catch |err| return h.fail(STATUS_INVALID_SAVE_SIZE, "write battery failed: {s}", .{@errorName(err)});
+    c.writeBattery(ptr[0..need]) catch |err| {
+        if (err == error.InvalidSaveSize) return h.fail(STATUS_INVALID_SAVE_SIZE, "battery data needs {d} bytes", .{need});
+        return h.fail(STATUS_EMULATION, "write battery failed: {s}", .{@errorName(err)});
+    };
     return STATUS_OK;
 }
 
@@ -528,6 +573,7 @@ pub export fn miyu_write_save(core: ?*Handle, out: ?[*]u8, out_len: usize, unix_
     if (out_len != need) return h.fail(STATUS_INVALID_SAVE_SIZE, "save buffer needs {d} bytes", .{need});
     c.writeSave(ptr[0..need], unix_seconds) catch |err| {
         if (err == error.InvalidSaveSize) return h.fail(STATUS_INVALID_SAVE_SIZE, "save buffer needs {d} bytes", .{need});
+        if (err == error.MissingFlashBuffer) return h.fail(STATUS_EMULATION, "write save failed: {s}", .{@errorName(err)});
         return h.fail(STATUS_INVALID_SAVE_DATA, "write save failed: {s}", .{@errorName(err)});
     };
     return STATUS_OK;
@@ -542,6 +588,7 @@ pub export fn miyu_load_save(core: ?*Handle, data: ?[*]const u8, data_len: usize
     c.loadSave(ptr[0..data_len], unix_seconds) catch |err| {
         if (err == error.OutOfMemory) return h.fail(STATUS_OUT_OF_MEMORY, "load save failed: {s}", .{@errorName(err)});
         if (err == error.InvalidSaveSize) return h.fail(STATUS_INVALID_SAVE_SIZE, "load save failed: {s}", .{@errorName(err)});
+        if (err == error.MissingFlashBuffer) return h.fail(STATUS_EMULATION, "load save failed: {s}", .{@errorName(err)});
         return h.fail(STATUS_INVALID_SAVE_DATA, "load save failed: {s}", .{@errorName(err)});
     };
     return STATUS_OK;
@@ -1037,6 +1084,44 @@ test "C ABI snapshots and RTC controls" {
     try testing.expectEqual(@as(c_int, STATUS_OK), miyu_load_rom(h, &plain, plain.len, 1, 0));
     try testing.expectEqual(@as(c_int, STATUS_RTC_UNAVAILABLE), miyu_set_rtc_time(h, 946684800));
     try testing.expectEqual(@as(c_int, STATUS_RTC_UNAVAILABLE), miyu_set_rtc_host_clock(h, &Host.read, null));
+}
+
+test "C ABI owns the MBC6 flash buffer so battery and save images round trip" {
+    const h = miyu_create() orelse return error.OutOfMemory;
+    defer miyu_destroy(h);
+    var rom = testRom();
+    rom[0x147] = 0x20; // MBC6 (1 MiB external flash + 32 KiB cart RAM)
+    rom[0x149] = 0x03;
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_load_rom(h, &rom, rom.len, 1, 0));
+    const need = 0x108000;
+    try testing.expectEqual(@as(usize, need), miyu_battery_size(h));
+    try testing.expectEqual(@as(usize, need), miyu_save_size(h));
+    const image = try testing.allocator.alloc(u8, need);
+    defer testing.allocator.free(image);
+    const readback = try testing.allocator.alloc(u8, need);
+    defer testing.allocator.free(readback);
+    // A fresh MBC6 flash reads erased and the battery API must not report
+    // INVALID_SAVE_SIZE merely because the handle forgot to own the buffer.
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_read_battery(h, image.ptr, need));
+    try testing.expect(std.mem.allEqual(u8, image, 0xff));
+    for (image, 0..) |*b, i| b.* = @truncate(i * 29 + 3);
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_write_battery(h, image.ptr, need));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_read_battery(h, readback.ptr, need));
+    try testing.expectEqualSlices(u8, image, readback);
+    // Full save image (raw SRAM + flash, no RTC trailer), reset and failed reload.
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_write_save(h, readback.ptr, need, 0));
+    try testing.expectEqualSlices(u8, image, readback);
+    @memset(image, 0);
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_load_save(h, readback.ptr, need, 0));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_read_battery(h, image.ptr, need));
+    try testing.expectEqualSlices(u8, readback, image);
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_reset(h, 0));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_read_battery(h, image.ptr, need));
+    try testing.expectEqualSlices(u8, readback, image);
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_run_frame(h));
+    try testing.expectEqual(@as(c_int, STATUS_INVALID_ROM), miyu_load_rom(h, &rom, 0x100, 1, 0));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_read_battery(h, image.ptr, need));
+    try testing.expectEqualSlices(u8, readback, image);
 }
 
 test "C ABI e-Reader queue and host device inputs" {

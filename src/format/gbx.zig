@@ -23,9 +23,10 @@ pub const Meta = struct {
     major: u32,
     minor: u32,
 
-    /// Borrows the ROM portion before the footer.
+    /// Borrows the ROM portion before the footer. A slice shorter than the
+    /// footer yields an empty ROM instead of underflowing the subtraction.
     pub fn romBytes(self: Meta, data: []const u8) []const u8 {
-        return data[0 .. data.len - self.footer_size];
+        return data[0..data.len -| self.footer_size];
     }
 };
 
@@ -99,6 +100,8 @@ test "GBX footer parses mapper flags and big-endian sizes" {
     try std.testing.expectEqual(@as(u32, 0x12345678), meta.vars[0]);
     try std.testing.expectEqual(@as(usize, 0x100), meta.romBytes(&data).len);
     try std.testing.expectEqual(@as(u8, 0x11), meta.romBytes(&data)[0]);
+    // A mismatched/short buffer must not underflow the footer subtraction.
+    try std.testing.expectEqual(@as(usize, 0), meta.romBytes(data[0..16]).len);
     // Ordinary GB images and malformed footer versions are distinguished.
     var plain: [64]u8 = @splat(0);
     try std.testing.expectError(error.NotGbx, parse(&plain));

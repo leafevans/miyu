@@ -195,6 +195,36 @@ fn validTiming(t: *const GbaTiming) bool {
     return true;
 }
 
+/// GBA RTC calendar bytes are always in range: guest writes validate the
+/// decoded calendar before storing it, `advance` normalizes carries, and
+/// `fraction` stays below one second (1 << 24 cycles, `hz` in gba/rtc.zig).
+/// Arbitrary bytes would otherwise overflow `fraction` in `tick` and feed
+/// out-of-range dates into `advance`.
+fn validGbaRtc(rtc: *const GbaRtc) bool {
+    if (rtc.fraction >= 1 << 24) return false;
+    const c = rtc.clock;
+    if (c[0] >= 100 or c[1] < 1 or c[1] > 12 or c[3] >= 7 or c[4] >= 24 or c[5] >= 60 or c[6] >= 60) return false;
+    const days: u8 = switch (c[1]) {
+        2 => if (c[0] % 4 == 0) 29 else 28,
+        4, 6, 9, 11 => 30,
+        else => 31,
+    };
+    return c[2] >= 1 and c[2] <= days;
+}
+
+/// GB MBC3 RTC registers are guest-writable through 6/5/8/8-bit masks, so
+/// live and latched values may legitimately hold seconds/minutes 0..63, hours
+/// 0..31, any day-low byte and only bits 0/6/7 of day-high. Wider values,
+/// reserved day-high bits and a cycle counter at or past one second are never
+/// produced by the machine; `cycles + cycles` would overflow u32 in `tick`.
+fn validGbRtc(rtc: *const GbRtc) bool {
+    if (rtc.cycles >= 4194304) return false;
+    for ([_][5]u8{ rtc.regs, rtc.snapshot }) |regs| {
+        if (regs[0] > 63 or regs[1] > 63 or regs[2] > 31 or regs[4] & 0x3e != 0) return false;
+    }
+    return true;
+}
+
 /// Multicart remap windows must stay inside the borrowed ROM; otherwise
 /// `activeRom` and the memory fast path slice out of bounds.
 fn validMulticart(mc: *const GbaMulticart, rom_len: usize) bool {
@@ -245,6 +275,7 @@ pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void
                 v.line >= 154 or v.dot >= 456 or v.mode > 3 or
                 m.bus.cart_bus_decay == 0 or m.bus.cart_bus_decay > 4 or
                 !validPsg(&m.bus.audio) or !m.bus.audio.external_frame or
+                !validGbRtc(&m.bus.rtc) or
                 m.bus.flash_target >= GbMappers.flash_size or m.bus.io[0x70] > 7) return error.InvalidState;
             const serial = &m.bus.serial;
             if (serial.bits_left > 8) return error.InvalidState;
@@ -283,8 +314,10 @@ pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void
             if ((b.reader != null) != orig_reader) return error.InvalidState;
             if (b.reader) |*device| {
                 // Scan window bounds: x starts at -24 or 0, steps by 210 up to 4200;
-                // y covers sensor rows 0..129 within a card.
-                if (device.queued > device.cards.len or device.x < -24 or device.x > 4200 or device.y > 129)
+                // y counts status writes until it matches the guest-configured
+                // row count (any u16 from the serial settings), so it can pass
+                // 129; sample() only consumes rows 10..129 and ignores the rest.
+                if (device.queued > device.cards.len or device.x < -24 or device.x > 4200)
                     return error.InvalidState;
             }
             if (b.dot >= 1232 or b.save.block >= 1024 or (b.save.bank != 0 and b.save.bank != 65536) or
@@ -293,6 +326,7 @@ pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void
                 b.save.settle_cycles > GbaSave.eeprom_settle_cycles or
                 (b.save.settling_sector > 15 and b.save.settling_sector != 0xff) or
                 b.exwaitcnt_hi & 0x00ff != 0 or !validTiming(&b.timing) or
+                !validGbaRtc(&b.rtc) or
                 b.rtc.direction > 15 or b.rtc.write_latch > 15 or b.rtc.pin_state > 15 or
                 (b.rtc.sio != 0 and b.rtc.sio != 2) or
                 b.rtc.index > b.rtc.length or b.rtc.length > b.rtc.buffer.len) return error.InvalidState;
@@ -1262,10 +1296,6 @@ test "snapshot round trips idle wake state and rejects malformed idle, SIO and e
     defer a.free(bad_neg_x);
     try std.testing.expectError(error.InvalidState, decode(a, restored, bad_neg_x));
     bus.reader.?.x = 0;
-    bus.reader.?.y = 130;
-    const bad_y = try encode(a, core);
-    defer a.free(bad_y);
-    try std.testing.expectError(error.InvalidState, decode(a, restored, bad_y));
     bus.reader.?.y = 129;
     bus.reader.?.x = -24;
     bus.reader.?.queued = 16;
@@ -1277,6 +1307,33 @@ test "snapshot round trips idle wake state and rejects malformed idle, SIO and e
     try std.testing.expectEqual(@as(u32, 129), restored.gba.bus.reader.?.y);
     try std.testing.expectEqual(@as(u4, 15), restored.gba.bus.reader.?.head);
     try std.testing.expectEqual(@as(u8, 16), restored.gba.bus.reader.?.queued);
+}
+
+test "snapshot round trips e-Reader row counters past the visible card window" {
+    const a = std.testing.allocator;
+    var rom: [0x200]u8 = @splat(0);
+    rom[0xac..0xb0].* = "PEAJ".*;
+    rom[0] = 0xfe; // B self
+    rom[1] = 0xff;
+    rom[2] = 0xff;
+    rom[3] = 0xea;
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    core.* = try Core.init(.gba, &rom);
+    const reader = &core.gba.bus.reader.?;
+    // Enable the scanner and clock status writes without configuring the row
+    // count (the settings default to 0, which never matches). sample() guards
+    // rows outside 10..129, so y legitimately advances past 129.
+    reader.writeFlash(0xffb0, 0x18);
+    for (0..131) |_| reader.writeFlash(0xffb1, 0);
+    try std.testing.expect(reader.y > 129);
+    const state = try encode(a, core);
+    defer a.free(state);
+    const restored = try a.create(Core);
+    defer a.destroy(restored);
+    restored.* = try Core.init(.gba, &rom);
+    try decode(a, restored, state);
+    try std.testing.expectEqual(reader.y, restored.gba.bus.reader.?.y);
 }
 
 test "snapshot round trips GB cartridge-bus open-bus latch and rejects bad decay" {
@@ -1910,4 +1967,92 @@ test "snapshot rejects GB SVBK, flash target and PSG fields that would panic on 
     defer a.free(good);
     try decode(a, restored, good);
     try std.testing.expectEqual(@as(usize, 0xfffff - 0xfffff), restored.gb.bus.flash_target);
+}
+
+test "snapshot rejects out-of-range RTC clocks and counters but keeps masked GB RTC registers" {
+    const a = std.testing.allocator;
+
+    // GBA SIIRTC: a live calendar and sub-second fraction are always in range.
+    var gba_rom: [0x200]u8 = @splat(0);
+    @memcpy(gba_rom[0x100..0x108], "SIIRTC_V");
+    gba_rom[0] = 0xfe;
+    gba_rom[1] = 0xff;
+    gba_rom[2] = 0xff;
+    gba_rom[3] = 0xea;
+    const gba = try a.create(Core);
+    defer a.destroy(gba);
+    const gba_back = try a.create(Core);
+    defer a.destroy(gba_back);
+    try gba.initInto(.gba, &gba_rom, null);
+    try gba_back.initInto(.gba, &gba_rom, null);
+    const rtc = &gba.gba.bus.rtc;
+    try std.testing.expect(rtc.enabled);
+    rtc.fraction = 1 << 24;
+    const bad_fraction = try encode(a, gba);
+    defer a.free(bad_fraction);
+    try std.testing.expectError(error.InvalidState, decode(a, gba_back, bad_fraction));
+    rtc.fraction = 0;
+    rtc.clock[1] = 13;
+    const bad_month = try encode(a, gba);
+    defer a.free(bad_month);
+    try std.testing.expectError(error.InvalidState, decode(a, gba_back, bad_month));
+    rtc.clock = .{ 0, 2, 30, 0, 0, 0, 0 };
+    const bad_day = try encode(a, gba);
+    defer a.free(bad_day);
+    try std.testing.expectError(error.InvalidState, decode(a, gba_back, bad_day));
+    rtc.clock = .{ 100, 1, 1, 0, 0, 0, 0 };
+    const bad_year = try encode(a, gba);
+    defer a.free(bad_year);
+    try std.testing.expectError(error.InvalidState, decode(a, gba_back, bad_year));
+    rtc.clock = .{ 0, 2, 29, 6, 23, 59, 59 };
+    rtc.fraction = (1 << 24) - 1;
+    const good_gba = try encode(a, gba);
+    defer a.free(good_gba);
+    try decode(a, gba_back, good_gba);
+    try std.testing.expectEqual(@as(u32, (1 << 24) - 1), gba_back.gba.bus.rtc.fraction);
+    try std.testing.expectEqual([7]u8{ 0, 2, 29, 6, 23, 59, 59 }, gba_back.gba.bus.rtc.clock);
+
+    // GB MBC3: guest writes are masked to sec/min 0..63 and hour 0..31, so
+    // those legal over-range values must round-trip; wider bytes, reserved
+    // day-high bits and a counter at/past one second must be rejected.
+    var gb_rom: [0x8000]u8 = @splat(0);
+    gb_rom[0x100] = 0x18;
+    gb_rom[0x101] = 0xfe;
+    gb_rom[0x147] = 0x10;
+    gb_rom[0x149] = 0x02;
+    const gb = try a.create(Core);
+    defer a.destroy(gb);
+    const gb_back = try a.create(Core);
+    defer a.destroy(gb_back);
+    try gb.initInto(.gb, &gb_rom, null);
+    try gb_back.initInto(.gb, &gb_rom, null);
+    const mbc3 = &gb.gb.bus.rtc;
+    try std.testing.expect(gb.gb.bus.hasMbc3Rtc());
+    mbc3.writeReg(0, 0x3f);
+    mbc3.writeReg(1, 0x3f);
+    mbc3.writeReg(2, 0x1f);
+    mbc3.writeReg(4, 0xc1);
+    const good_gb = try encode(a, gb);
+    defer a.free(good_gb);
+    try decode(a, gb_back, good_gb);
+    try std.testing.expectEqual([5]u8{ 63, 63, 31, 0, 193 }, gb_back.gb.bus.rtc.regs);
+    mbc3.cycles = 4194304;
+    const bad_cycles = try encode(a, gb);
+    defer a.free(bad_cycles);
+    try std.testing.expectError(error.InvalidState, decode(a, gb_back, bad_cycles));
+    mbc3.cycles = 0;
+    mbc3.regs[0] = 64;
+    const bad_sec = try encode(a, gb);
+    defer a.free(bad_sec);
+    try std.testing.expectError(error.InvalidState, decode(a, gb_back, bad_sec));
+    mbc3.regs[0] = 0;
+    mbc3.regs[4] = 0x20;
+    const bad_high = try encode(a, gb);
+    defer a.free(bad_high);
+    try std.testing.expectError(error.InvalidState, decode(a, gb_back, bad_high));
+    mbc3.regs[4] = 0;
+    mbc3.snapshot[1] = 64;
+    const bad_snapshot = try encode(a, gb);
+    defer a.free(bad_snapshot);
+    try std.testing.expectError(error.InvalidState, decode(a, gb_back, bad_snapshot));
 }

@@ -236,12 +236,22 @@ fn luaSavePng(vm_state: ?*lua.lua_State) callconv(.c) c_int {
     var length: usize = 0;
     const ptr = lua.luaL_checklstring(vm, 2, &length) orelse return raise(vm, "image: missing path");
     const bytes = png.encode(c_alloc, data.pixels, data.width, data.height, .rgba) catch |err| return raiseErr(vm, "image: PNG encode", err);
+    // Write through a synced temp file and rename it over the target, so a
+    // failed or interrupted save never replaces an existing PNG with a
+    // truncated one. Errors are captured first so the cleanup defers run
+    // before Lua raises (lua_error longjmps past Zig defers).
     const io = std.Io.Threaded.global_single_threaded.io();
-    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = ptr[0..length], .data = bytes }) catch |err| {
-        c_alloc.free(bytes);
-        return raiseErr(vm, "image: write", err);
+    const path = ptr[0..length];
+    const write_result: anyerror!void = blk: {
+        var tmp = std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true }) catch |err| break :blk err;
+        defer tmp.deinit(io);
+        tmp.file.writeStreamingAll(io, bytes) catch |err| break :blk err;
+        tmp.file.sync(io) catch |err| break :blk err;
+        tmp.replace(io) catch |err| break :blk err;
+        break :blk {};
     };
     c_alloc.free(bytes);
+    write_result catch |err| return raiseErr(vm, "image: write", err);
     lua.lua_pushboolean(vm, 1);
     return 1;
 }

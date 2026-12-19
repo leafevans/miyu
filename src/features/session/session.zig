@@ -60,9 +60,17 @@ pub fn deinit(self: *Self) void {
 
 /// Advances one emulated frame even when paused, recording or replaying input
 /// and pushing rewind first. Applies cheats and checks the autosave interval.
+/// A checkpoint that outgrows the rewind budget drops the retained history
+/// instead of wedging the session at the current frame.
 pub fn step(self: *Self, keys: u16) !void {
     const resolved = if (self.mode == .playback) self.movie.keysAt(self.frame) else self.input.resolve(self.frame, keys);
-    if (self.rewind) |*rw| try rw.push(self.core);
+    if (self.rewind) |*rw| rw.push(self.core) catch |err| switch (err) {
+        // A snapshot can grow past the budget (for example a fuller audio
+        // queue). Keeping a stale history would be wrong and retrying the
+        // same push would fail forever, so forget history and run the frame.
+        error.RewindBudgetTooSmall => rw.clear(),
+        else => return err,
+    };
     if (self.mode == .record) try self.movie.record(self.frame, resolved);
     self.core.setKeys(resolved);
     self.cheats.apply(self.core);
@@ -163,4 +171,18 @@ test "rewind after a failed step at frame zero stays at frame zero" {
     try s.back();
     try std.testing.expectEqual(@as(u64, 0), s.frame);
     try std.testing.expectEqual(@as(u16, 0), s.movie.keysAt(0));
+}
+
+test "a snapshot larger than the rewind budget does not wedge the session" {
+    const a = std.testing.allocator;
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    core.* = try Core.init(.gba, &.{ 0xfe, 0xff, 0xff, 0xea });
+    var s = try Self.init(a, core, 64); // smaller than any state snapshot
+    defer s.deinit();
+    try s.step(0);
+    try std.testing.expectEqual(@as(u64, 1), s.frame);
+    try std.testing.expectError(error.RewindEmpty, s.back());
+    try s.step(0);
+    try std.testing.expectEqual(@as(u64, 2), s.frame);
 }
