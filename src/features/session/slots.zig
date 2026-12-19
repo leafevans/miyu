@@ -5,6 +5,7 @@
 const std = @import("std");
 const Core = @import("../../core.zig").Core;
 const Frame = @import("../../core.zig").Frame;
+const GbMappers = @import("../../cartridge/mappers.zig");
 const Self = @This();
 
 /// Number of slots, including the autosave slot.
@@ -149,6 +150,8 @@ pub fn importData(self: *Self, core: *const Core, slot: usize, data: []const u8)
     const temp = try self.allocator.create(Core);
     defer self.allocator.destroy(temp);
     temp.* = core.*;
+    var temp_flash: ?*[GbMappers.flash_size]u8 = null;
+    defer if (temp_flash) |flash| self.allocator.destroy(flash);
     // The scratch Core is a shallow copy: detach the live core's heap-owned
     // transients so loading cannot free or overwrite its buffers. `temp.deinit`
     // then releases only transients allocated for the imported state.
@@ -158,7 +161,18 @@ pub fn importData(self: *Self, core: *const Core, slot: usize, data: []const u8)
             m.bus.agb_print.buffer = null;
             m.bus.agb_print.allocated = false;
         },
-        .gb => {},
+        .gb => |*m| {
+            // MBC6 flash is caller-owned, so the shallow scratch copy would
+            // otherwise alias the live buffer and a successful decode would
+            // overwrite the live core's flash while importing a different
+            // snapshot. Give the scratch machine its own validation buffer.
+            if (m.bus.flashSize() != 0) {
+                const flash = try self.allocator.create([GbMappers.flash_size]u8);
+                @memset(flash, 0xff);
+                m.bus.flash = flash;
+                temp_flash = flash;
+            }
+        },
     }
     defer temp.deinit();
     try temp.loadState(self.allocator, data[header_len..end]);
@@ -215,6 +229,32 @@ test "portable preview and transactional import" {
     try std.testing.expectError(error.InvalidSlotData, slots.importData(core, 2, data[0..4]));
     try std.testing.expectEqual(0x100000001, try slots.load(core, 2));
     try std.testing.expectEqual(0x1234, core.gba.bus.pixels[4]);
+}
+
+test "MBC6 slot import validates with a private flash buffer and does not touch live flash" {
+    const a = std.testing.allocator;
+    var rom: [0x8000]u8 = @splat(0);
+    rom[0x147] = 0x20; // MBC6
+    rom[0x149] = 0x03; // 32 KiB RAM
+    const live_flash = try a.create([GbMappers.flash_size]u8);
+    defer a.destroy(live_flash);
+    @memset(live_flash, 0x11);
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    try core.initInto(.gb, &rom, null);
+    core.gb.bus.flash = live_flash;
+    var slots = init(a);
+    defer slots.deinit();
+    try slots.save(core, 1, 0x100);
+    const data = try slots.exportData(a, 1);
+    defer a.free(data);
+    @memset(live_flash, 0x22);
+    try slots.importData(core, 2, data);
+    // Importing into the slot store must not restore the slot into the live
+    // machine (and must not leak a scratch decode's flash bytes into it).
+    try std.testing.expect(std.mem.allEqual(u8, live_flash, 0x22));
+    _ = try slots.load(core, 2);
+    try std.testing.expect(std.mem.allEqual(u8, live_flash, 0x11));
 }
 
 test "slot import leaves the live core's AGB Print ring untouched" {

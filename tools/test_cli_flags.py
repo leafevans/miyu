@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MPL-2.0
-"""Check CLI --version, logger flags, --frameskip, portable config-directory INI defaults and snapshot v2."""
+"""Check CLI --version, logger flags, --frameskip, portable config-directory INI defaults and snapshot v3."""
 
 import argparse
 import os
@@ -221,12 +221,12 @@ def main():
         )
         print("Config directories and [miyu] INI defaults: OK")
 
-        # Snapshot files use MIYU format v2; unsupported (v0) versions are rejected.
+        # Snapshot files use MIYU format v3; unsupported (v0) versions are rejected.
         state_path = root / "state.bin"
         saved = run(miyu, ["--state-out", str(state_path), "gba", rom_arg, "2"])
         assert saved.returncode == 0 and state_path.exists(), saved.stderr
         payload = state_path.read_bytes()
-        assert payload[:4] == b"MIYU" and int.from_bytes(payload[4:6], "little") == 2
+        assert payload[:4] == b"MIYU" and int.from_bytes(payload[4:6], "little") == 3
         restored = run(miyu, ["--state-in", str(state_path), "gba", rom_arg, "1"])
         assert restored.returncode == 0, restored.stderr
         old_state = bytearray(payload)
@@ -237,7 +237,7 @@ def main():
         assert (
             rejected.returncode != 0 and "UnsupportedStateVersion" in rejected.stderr
         ), rejected.stderr
-        print("CLI snapshot v2 round trip and old-version rejection: OK")
+        print("CLI snapshot v3 round trip and old-version rejection: OK")
 
         # Explicit save sources suppress competing ROM-adjacent sidecars, so a
         # stale rom.sav cannot break --state-in and a rom.state cannot override

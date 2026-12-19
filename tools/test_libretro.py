@@ -549,7 +549,7 @@ def main():
     state = (ctypes.c_ubyte * state_size)()
     assert lib.retro_serialize(ctypes.cast(state, ctypes.c_void_p), state_size)
     raw_state = bytes(state)
-    assert raw_state[:4] == b"MIYU" and int.from_bytes(raw_state[4:6], "little") == 2
+    assert raw_state[:4] == b"MIYU" and int.from_bytes(raw_state[4:6], "little") == 3
     lib.retro_run()
     next_frame = front.video["data"]
     assert lib.retro_unserialize(ctypes.cast(state, ctypes.c_void_p), state_size)
@@ -575,7 +575,34 @@ def main():
     front.reset_video_audio()
     assert front.load(bytes(mbc6_rom), {})
     assert lib.retro_get_memory_size(0) == 0x108000, lib.retro_get_memory_size(0)
-    assert lib.retro_get_memory_data(0)
+    mbc6_ptr = lib.retro_get_memory_data(0)
+    assert mbc6_ptr
+    # v3 serialization carries the attached MBC6 flash; a frontend buffer edit
+    # survives run/serialize/unserialize through the same memory view.
+    flash_off = 0x8000 + 0x1234
+    flash_pattern = bytes((i * 37 + 11) & 0xFF for i in range(64))
+    ctypes.memmove(mbc6_ptr + flash_off, flash_pattern, len(flash_pattern))
+    lib.retro_run()
+    assert ctypes.string_at(mbc6_ptr + flash_off, len(flash_pattern)) == flash_pattern
+    mbc6_state_size = lib.retro_serialize_size()
+    assert mbc6_state_size > 0x108000
+    mbc6_state = (ctypes.c_ubyte * mbc6_state_size)()
+    assert lib.retro_serialize(
+        ctypes.cast(mbc6_state, ctypes.c_void_p), mbc6_state_size
+    )
+    assert (
+        bytes(mbc6_state[:6])[:4] == b"MIYU"
+        and int.from_bytes(bytes(mbc6_state[4:6]), "little") == 3
+    )
+    ctypes.memset(mbc6_ptr + flash_off, 0, len(flash_pattern))
+    lib.retro_run()
+    assert ctypes.string_at(mbc6_ptr + flash_off, len(flash_pattern)) == bytes(
+        len(flash_pattern)
+    )
+    assert lib.retro_unserialize(
+        ctypes.cast(mbc6_state, ctypes.c_void_p), mbc6_state_size
+    )
+    assert ctypes.string_at(mbc6_ptr + flash_off, len(flash_pattern)) == flash_pattern
     lib.retro_unload_game()
 
     # ---- GB: RGB565 conversion and audio-sample fallback ----

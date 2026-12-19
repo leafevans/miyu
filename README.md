@@ -37,8 +37,8 @@ The CLI has **38 options**:
 | `--export-save FILE` | Export GBA battery bytes as SPS/GSV; `.xps` names write SPS (no XPS codec). |
 | `--input FRAME:KEYS,...` | Scripted keys: comma-separated `frame:hexmask` (`setKeys` order), held until the next event. |
 | `--save FILE` | Load battery data; atomically replace it on normal exit. |
-| `--state-in FILE` | Resume a trusted MIYU snapshot (v2, or legacy v1). |
-| `--state-out FILE` | Save a MIYU v2 snapshot on exit. |
+| `--state-in FILE` | Resume a trusted MIYU snapshot (v3, or legacy v1/v2). |
+| `--state-out FILE` | Save a MIYU v3 snapshot on exit. |
 | `--save-kind TYPE` | Force GBA save: `none`, `sram`, `sram64`, `flash64`, `flash128`, `eeprom512`, `eeprom8k` or `auto`. |
 | `--rtc-time UNIX` | Seed a fresh GBA RTC and use it as save/load host clock (default: wall clock). |
 | `--tilt X,Y` | Raw GBA tilt readings (12-bit, centre `0x3a0`). |
@@ -77,7 +77,7 @@ Sidecars load when the matching flag is absent: same-stem `.ips`/`.ups`/`.bps`, 
 
 ### C ABI
 
-`zig build` installs the versioned C ABI v1 (phase 1 plus additive phase-2 APIs): `zig-out/include/miyu.h`, shared `miyu` (`miyu.dll` under `zig-out/bin/` on Windows; `libmiyu.so` or `libmiyu.dylib` under `zig-out/lib/` elsewhere) and static `miyu_static` (`miyu_static.lib` or `libmiyu_static.a` under `zig-out/lib/`). The opaque `miyu_core` handle covers lifecycle, ROM/BIOS loading, frames, keys, PCM audio, save kinds, battery/save images, RTC, `MIYU` snapshots (v2; v1 remains readable), e-Reader and host device input, and logging callbacks. Handles are single-threaded; failed loads, saves and snapshot loads keep the previous machine/state. Ownership, buffer-size and error contracts are in [include/miyu.h](include/miyu.h).
+`zig build` installs the versioned C ABI v1 (phase 1 plus additive phase-2 APIs): `zig-out/include/miyu.h`, shared `miyu` (`miyu.dll` under `zig-out/bin/` on Windows; `libmiyu.so` or `libmiyu.dylib` under `zig-out/lib/` elsewhere) and static `miyu_static` (`miyu_static.lib` or `libmiyu_static.a` under `zig-out/lib/`). The opaque `miyu_core` handle covers lifecycle, ROM/BIOS loading, frames, keys, PCM audio, save kinds, battery/save images, RTC, `MIYU` snapshots (v3; v1/v2 remain readable), e-Reader and host device input, and logging callbacks. Handles are single-threaded; failed loads, saves and snapshot loads keep the previous machine/state. Ownership, buffer-size and error contracts are in [include/miyu.h](include/miyu.h).
 
 ```c
 #include "miyu.h"
@@ -93,7 +93,7 @@ miyu_destroy(core);
 
 ### libretro core
 
-`zig build` installs the headless libretro core (`miyu_libretro.dll` on Windows; `libmiyu_libretro.so`/`libmiyu_libretro.dylib` elsewhere) and `zig-out/share/retroarch/info/miyu_libretro.info`. It covers lifecycle and ROM loading, XRGB8888/RGB565 video, 48 kHz stereo audio, port-0 joypad with rumble, battery/RTC memory, `MIYU` snapshots (v2; v1 remains readable), geometry and legacy core options. See [Frontend adapter](docs/frontend.md) for RetroArch setup, the ABI subset, option table, memory semantics and limits. The core has been validated in RetroArch 1.22.2 on Windows with GBA content; GB/GBC content and other hosts are covered by the headless frontend.
+`zig build` installs the headless libretro core (`miyu_libretro.dll` on Windows; `libmiyu_libretro.so`/`libmiyu_libretro.dylib` elsewhere) and `zig-out/share/retroarch/info/miyu_libretro.info`. It covers lifecycle and ROM loading, XRGB8888/RGB565 video, 48 kHz stereo audio, port-0 joypad with rumble, battery/RTC memory, `MIYU` snapshots (v3; v1/v2 remain readable), geometry and legacy core options. See [Frontend adapter](docs/frontend.md) for RetroArch setup, the ABI subset, option table, memory semantics and limits. The core has been validated in RetroArch 1.22.2 on Windows with GBA content; GB/GBC content and other hosts are covered by the headless frontend.
 
 ### Zig library
 

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Versioned C ABI: opaque handle lifecycle, ROM/BIOS loading, frame stepping,
-//! pixels, keys, PCM audio, saves, battery images, MIYU snapshots (v2; v1 readable), RTC and
+//! pixels, keys, PCM audio, saves, battery images, MIYU snapshots (v3; v1/v2 readable), RTC and
 //! e-Reader/host-device controls, and logging callbacks. Keep constants and
 //! signatures in sync with include/miyu.h and bump the ABI version on
 //! incompatible changes. Handles are single-threaded, own ROM/BIOS copies, and
@@ -1120,6 +1120,24 @@ test "C ABI owns the MBC6 flash buffer so battery and save images round trip" {
     try testing.expectEqualSlices(u8, readback, image);
     try testing.expectEqual(@as(c_int, STATUS_OK), miyu_run_frame(h));
     try testing.expectEqual(@as(c_int, STATUS_INVALID_ROM), miyu_load_rom(h, &rom, 0x100, 1, 0));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_read_battery(h, image.ptr, need));
+    try testing.expectEqualSlices(u8, readback, image);
+
+    // v3 snapshots include the MBC6 flash payload; size queries include it and
+    // restoring replaces flash bytes through the handle-owned buffer.
+    var snap_len: usize = 0;
+    try testing.expectEqual(@as(c_int, STATUS_BUFFER_TOO_SMALL), miyu_save_state(h, null, 0, &snap_len));
+    try testing.expect(snap_len > need + 0x10000);
+    const snap = try testing.allocator.alloc(u8, snap_len);
+    defer testing.allocator.free(snap);
+    var written: usize = 0;
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_save_state(h, snap.ptr, snap.len, &written));
+    try testing.expectEqual(snap_len, written);
+    @memset(image, 0);
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_write_battery(h, image.ptr, need));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_read_battery(h, image.ptr, need));
+    try testing.expect(std.mem.allEqual(u8, image, 0));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_load_state(h, snap.ptr, snap.len));
     try testing.expectEqual(@as(c_int, STATUS_OK), miyu_read_battery(h, image.ptr, need));
     try testing.expectEqualSlices(u8, readback, image);
 }

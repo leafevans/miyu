@@ -25,11 +25,12 @@ const registers = @import("gba/register_map.zig");
 // Layout: MIYU | version (LE16) | model | ROM/fw digests (0 if absent) |
 // machine fields | BLAKE3 over all prior bytes. Only live audio slots are
 // hashed, not borrowed images. Bump `version` on any change to field order,
-// width, enum tag or meaning. Current format is v2 (adds in-flight GBA DMA
-// internal source/glitch/ROM-latch state); v1 remains readable with the old
-// reconstructed DMA fields. Independent of MIYU_ABI_VERSION. See
-// docs/verification.md and CHANGELOG.md.
-const version = 2;
+// width, enum tag or meaning. Current format is v3 (v3 appends the GB MBC6
+// external flash payload after the normal machine fields); v2 remains readable
+// with its in-flight GBA DMA state and v1 with the old reconstructed DMA
+// fields. Independent of MIYU_ABI_VERSION. See docs/verification.md and
+// CHANGELOG.md.
+const version = 3;
 /// Oldest snapshot wire version still accepted by `decode`.
 const min_version = 1;
 const header = 71;
@@ -72,7 +73,8 @@ fn encodedLenVersion(core: *const Core, format_version: u16) !usize {
     switch (core.*) {
         inline else => |*m| try fields(&sizer, m),
     }
-    return header + sizer.total + @sizeOf(Digest);
+    const tail: usize = if (format_version >= 3) flashTailLen(core) else 0;
+    return header + sizer.total + tail + @sizeOf(Digest);
 }
 
 /// Writes the current snapshot into caller-provided storage without
@@ -104,6 +106,7 @@ fn encodeVersion(allocator: std.mem.Allocator, core: *const Core, format_version
     switch (core.*) {
         inline else => |*m| try fields(&writer, m),
     }
+    if (format_version >= 3) try encodeFlashTail(core, &writer);
     const sum = digest(out.items);
     try out.appendSlice(allocator, &sum);
     return out.toOwnedSlice(allocator);
@@ -115,9 +118,41 @@ fn encodeVersion(allocator: std.mem.Allocator, core: *const Core, format_version
 /// struct padding/`usize`-to-`u64` widening differences.
 fn capacityHint(core: *const Core) usize {
     return switch (core.*) {
-        .gb => @sizeOf(GB) + 256,
+        .gb => |*m| @sizeOf(GB) + 256 + (if (m.bus.flash != null and m.bus.flashSize() != 0) 1 + m.bus.flashSize() else 1),
         .gba => @sizeOf(GBA) + @as(usize, AgbPrint.size) + 256,
     };
+}
+
+// v3 tail: one presence byte, then the full external flash when a buffer is
+// attached. GBA has no tail; v1/v2 snapshots contain neither. The bytes are
+// appended after the normal field traversal so all older layouts stay intact.
+fn flashTailLen(core: *const Core) usize {
+    return switch (core.*) {
+        .gb => |*m| blk: {
+            const size = m.bus.flashSize();
+            if (size != 0 and m.bus.flash != null) break :blk 1 + size;
+            break :blk 1;
+        },
+        .gba => 0,
+    };
+}
+
+fn encodeFlashTail(core: *const Core, writer: anytype) !void {
+    switch (core.*) {
+        .gb => |*m| {
+            const size = m.bus.flashSize();
+            if (size != 0) {
+                if (m.bus.flash) |flash| {
+                    const bytes: []const u8 = flash[0..];
+                    try writer.integer(u8, 1);
+                    try writer.raw(bytes[0..size]);
+                    return;
+                }
+            }
+            try writer.integer(u8, 0);
+        },
+        .gba => {},
+    }
 }
 
 fn encodeIntoVersion(core: *const Core, out: []u8, format_version: u16) ![]u8 {
@@ -131,6 +166,7 @@ fn encodeIntoVersion(core: *const Core, out: []u8, format_version: u16) ![]u8 {
     switch (core.*) {
         inline else => |*m| try fields(&writer, m),
     }
+    if (format_version >= 3) try encodeFlashTail(core, &writer);
     if (writer.pos != writer.out.len) return error.InvalidState;
     out[body_end..][0..@sizeOf(Digest)].* = digest(out[0..body_end]);
     return out;
@@ -251,6 +287,7 @@ pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void
     // pointers alive.
     @memcpy(std.mem.asBytes(next), std.mem.asBytes(core));
     var reader: Reader = .{ .rest = data[header..end], .version = data_version };
+    var decoded_flash: ?[]const u8 = null;
     // Single switch only. Debug builds copy the whole Core on each switch or
     // `core.gb`/`next.gba` access, so validations grab the small original
     // metadata into `fields` first, then avoid `core` until the final byte copy.
@@ -268,6 +305,12 @@ pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void
             const orig_cgb_hw = m.bus.cgb_hw;
             const orig_sgb_enabled = m.bus.video.sgb.enabled;
             try fields(&reader, m);
+            if (data_version >= 3) {
+                const flash_state = try reader.integer(u8);
+                if (flash_state == 1) {
+                    decoded_flash = try reader.take(GbMappers.flash_size);
+                } else if (flash_state != 0) return error.InvalidState;
+            }
             const v = &m.bus.video;
             if (m.bus.ram_size != orig_ram_size or m.bus.mapper != orig_mapper or
                 v.cgb != orig_video_cgb or v.cgb_hw != orig_video_cgb_hw or
@@ -293,6 +336,8 @@ pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void
             for (v.sprites[0..v.count]) |offset| if (offset >= v.oam.len or offset % 4 != 0) return error.InvalidState;
             const decoded_model: u8 = m.bus.model.snapshotTag();
             if (reader.rest.len != 0 or decoded_model != expected_model) return error.InvalidState;
+            if (decoded_flash != null and (m.bus.flash == null or m.bus.flashSize() != GbMappers.flash_size))
+                return error.MissingFlashBuffer;
         },
         .gba => |*m| {
             if (data[6] != 2) return error.StateModelMismatch;
@@ -362,6 +407,15 @@ pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void
         },
     }
     @memcpy(std.mem.asBytes(core), std.mem.asBytes(next));
+    if (decoded_flash) |bytes| {
+        switch (core.*) {
+            .gb => |*m| {
+                const dst: []u8 = m.bus.flash.?[0..];
+                @memcpy(dst[0..bytes.len], bytes);
+            },
+            .gba => unreachable,
+        }
+    }
 }
 
 // Wire helpers. `fields` takes a Writer, a Reader or a Sizer, sharing one
@@ -774,7 +828,7 @@ test "snapshot rejects unsupported, damaged and incomplete payloads atomically" 
     try std.testing.expectEqual(42, core.gba.bus.pending.?.fill.?);
     try std.testing.expectEqual(-7, core.gba.bus.affine.next[1][1]);
     core.gba.cpu.r[0] = 123;
-    try std.testing.expectEqual(@as(u16, 2), std.mem.readInt(u16, bytes[4..6], .little));
+    try std.testing.expectEqual(@as(u16, 3), std.mem.readInt(u16, bytes[4..6], .little));
     // Legacy v1 snapshots remain readable (DMA transient fields are rebuilt).
     const v1 = try encodeVersion(a, core, 1);
     defer a.free(v1);
@@ -782,12 +836,12 @@ test "snapshot rejects unsupported, damaged and incomplete payloads atomically" 
     core.gba.cpu.r[0] = 0;
     try decode(a, core, v1);
     try std.testing.expectEqual(123, core.gba.cpu.r[0]);
-    try std.testing.expectEqual(@as(u16, 2), std.mem.readInt(u16, bytes[4..6], .little));
-    bytes[4] ^= 1; // version 3
+    try std.testing.expectEqual(@as(u16, 3), std.mem.readInt(u16, bytes[4..6], .little));
+    std.mem.writeInt(u16, bytes[4..6], 4, .little); // future version
     try std.testing.expectError(error.UnsupportedStateVersion, decode(a, core, bytes));
     std.mem.writeInt(u16, bytes[4..6], 0, .little); // older than v1
     try std.testing.expectError(error.UnsupportedStateVersion, decode(a, core, bytes));
-    std.mem.writeInt(u16, bytes[4..6], 2, .little);
+    std.mem.writeInt(u16, bytes[4..6], 3, .little);
     bytes[header] ^= 1;
     try std.testing.expectError(error.InvalidState, decode(a, core, bytes));
     // Recompute checksum on a short payload to fail after CPU regs decode.
@@ -816,7 +870,7 @@ test "snapshot rejects out-of-range EEPROM protocol fields" {
     try std.testing.expectError(error.InvalidState, decode(a, core, bytes2));
 }
 
-test "snapshot v2 preserves in-flight GBA DMA transient fields" {
+test "snapshot preserves in-flight GBA DMA transient fields" {
     const a = std.testing.allocator;
     const core = try a.create(Core);
     defer a.destroy(core);
@@ -839,6 +893,79 @@ test "snapshot v2 preserves in-flight GBA DMA transient fields" {
     try std.testing.expect(restored.glitch);
     try std.testing.expectEqual(@as(u32, 0x0801fffc), restored.rom_addr);
     try std.testing.expect(restored.rom_used);
+}
+
+test "snapshot v3 round trips MBC6 flash while v1 and v2 remain readable" {
+    const a = std.testing.allocator;
+    var rom: [0x8000]u8 = @splat(0);
+    rom[0x147] = 0x20; // MBC6 (1 MiB external flash)
+    rom[0x149] = 0x03; // 32 KiB cartridge RAM
+    const flash = try a.create([GbMappers.flash_size]u8);
+    defer a.destroy(flash);
+    @memset(flash, 0xff);
+    flash[0] = 0x12;
+    flash[0x4000] = 0x34;
+    flash[flash.len - 1] = 0x56;
+    const other = try a.create([GbMappers.flash_size]u8);
+    defer a.destroy(other);
+    @memset(other, 0xaa);
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    const restored = try a.create(Core);
+    defer a.destroy(restored);
+    try core.initInto(.gb, &rom, null);
+    try restored.initInto(.gb, &rom, null);
+    core.gb.bus.flash = flash;
+    restored.gb.bus.flash = other;
+
+    const state = try encode(a, core);
+    defer a.free(state);
+    try std.testing.expectEqual(@as(u16, 3), std.mem.readInt(u16, state[4..6], .little));
+    try std.testing.expectEqual(state.len, encodedLen(core));
+    // v2 and v1 stay readable and do not touch the live flash contents.
+    const v2 = try encodeVersion(a, core, 2);
+    defer a.free(v2);
+    try std.testing.expectEqual(state.len, v2.len + 1 + GbMappers.flash_size);
+    try decode(a, restored, v2);
+    try std.testing.expect(std.mem.allEqual(u8, other, 0xaa));
+    const v1 = try encodeVersion(a, core, 1);
+    defer a.free(v1);
+    try decode(a, restored, v1);
+    try std.testing.expect(std.mem.allEqual(u8, other, 0xaa));
+    // v3 restores the full 1 MiB flash image and re-encodes identically.
+    try decode(a, restored, state);
+    try std.testing.expectEqualSlices(u8, flash[0..], other[0..]);
+    const again = try encode(a, restored);
+    defer a.free(again);
+    try std.testing.expectEqualSlices(u8, state, again);
+
+    // A detached live core cannot receive the flash payload; the error happens
+    // before any live state, including its caller-owned flash, is modified.
+    restored.gb.bus.flash = null;
+    @memset(other, 0xaa);
+    try std.testing.expectError(error.MissingFlashBuffer, decode(a, restored, state));
+    try std.testing.expect(std.mem.allEqual(u8, other, 0xaa));
+    restored.gb.bus.flash = other;
+
+    // A state encoded without an attached flash records presence 0 and decodes
+    // without requiring/altering a buffer.
+    core.gb.bus.flash = null;
+    const bare = try encode(a, core);
+    defer a.free(bare);
+    try std.testing.expectEqual(state.len, bare.len + GbMappers.flash_size);
+    try decode(a, restored, bare);
+    try std.testing.expect(std.mem.allEqual(u8, other, 0xaa));
+
+    // A bad presence byte is rejected before the live machine changes.
+    const corrupt = try a.dupe(u8, state);
+    defer a.free(corrupt);
+    const marker = corrupt.len - @sizeOf(Digest) - GbMappers.flash_size - 1;
+    corrupt[marker] = 2;
+    const end = corrupt.len - @sizeOf(Digest);
+    corrupt[end..][0..@sizeOf(Digest)].* = digest(corrupt[0..end]);
+    @memset(other, 0xaa);
+    try std.testing.expectError(error.InvalidState, decode(a, restored, corrupt));
+    try std.testing.expect(std.mem.allEqual(u8, other, 0xaa));
 }
 
 test "snapshot restores SGB protocol, palette, attribute and sound state" {
