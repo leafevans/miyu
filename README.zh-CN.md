@@ -2,7 +2,7 @@
 
 [English](README.md) · 简体中文
 
-用 Zig 0.17.1 编写的 Game Boy、Game Boy Color 与 Game Boy Advance 模拟器。其模拟核心无界面，同时提供 Zig 库、CLI、带版本号的 C ABI、无头 libretro 核心与原生 GPUI 桌面应用；不分发 ROM 或固件。
+用 Zig 0.17.1 编写的 Game Boy、Game Boy Color 与 Game Boy Advance 模拟器。其模拟核心无界面，同时提供 Zig 库、CLI、带版本号的 C ABI、无头 libretro 核心与原生 CPUI 桌面应用；不分发 ROM 或固件。
 
 ## 快速开始
 
@@ -71,7 +71,7 @@ CLI 共 **38 个选项**：
 
 ## 桌面应用
 
-`desktop/` 是面向 Windows 的原生 GPUI 0.3 前端，现已重构为 **Pocket Library**：暖纸浅色 / 暖墨深色、84px 墨色书脊侧栏、朱砂橙强调色和 Instrument Serif 编辑感标题。主页是一张游戏海报加一架安静的书架；播放页是常暗的影院式舞台，游戏画面是唯一主角，底部悬浮控制坞，会话统计、三个存档槽与按键表收进可滑出的抽屉。它还提供程序化封面的游戏库、暂停/重置/可点击锁定的快进与倍率选择、音频、PNG 截图、应用内文件浏览器弹层以及可重映射按键。先构建 Zig 核心，再在 `desktop/` 中运行 `cargo run --release`。界面文案支持十种语言（English、简体中文、繁體中文、日本語、Español、Français、Deutsch、Italiano、Português、Русский），默认跟随 Windows 显示语言，可在设置中即时切换。应用内打包 HarmonyOS Sans SC、Maple Mono NF CN 与 Instrument Serif 字体；图标来自 Lucide，品牌星标为 Miyu 自绘。安装、快捷键、数据位置、架构与截图见 [desktop/README.md](desktop/README.md)。
+`desktop/` 是面向 Windows 的原生 **CPUI 0.4** 前端（纯 CPU 渲染的 Rust UI，不再依赖 GPU 或 GPUI），界面为 **Pocket Library**：暖纸浅色 / 暖墨深色的编辑风格主页海报与书架、可搜索的封面游戏库、以及可设置主题、十种语言、音频、倍速、按键与游戏文件夹的设置页。播放页把游戏画面以 CPU 最近邻缩放**铺满整个窗口**，HUD 悬浮并自动隐藏（暂停、重置、点击/按住快进 2×–10×、存档槽 1–3、全屏）；模拟、输入与音频运行在独立节拍工作线程上，音频会立即跟随 1× 与快进倍率（0.25×–12× 带限重采样），界面由 CPUI 刷新。打开 ROM / 添加文件夹使用系统文件对话框；HarmonyOS Sans SC、Maple Mono NF CN 与 Instrument Serif 字体内嵌在可执行文件中。先构建 Zig 核心，再在 `desktop/` 中运行 `cargo run --release`。安装、快捷键、架构与截图见 [desktop/README.md](desktop/README.md)。
 
 ## 集成方式
 
@@ -109,7 +109,7 @@ Miyu 建模的是可玩且确定性模拟所需的硬件行为，而非所有模
 
 - **GB / GBC / SGB：** SM83、常见 mapper 与存档芯片、SGB 边框/调色板/音频、相机与打印机、RTC、DMG 配色预设与修订型号。未含：完整 SPC700/DSP 级 S-APU、PSG 幅度 bit-exact、亚 M-cycle 时序及部分 APU/RTC 边角。
 - **GBA：** ARM7TDMI/Thumb、HLE 与真实 BIOS、模式 0–5、DMA/定时器/IRQ、存档、RTC、传感器与倾斜、GPIO/外设、e-Reader。未含：SOUNDBIAS sweep/过渡细节、部分 HBlank/Misc/SIO 时序边角、GameCube JoyBus TCP 与无线。
-- **宿主/工具：** Zig API、CLI、C ABI v1、libretro 核心与 GPUI 桌面应用（仅支持 Windows x86_64）；Lua 5.4 子集；调试器/GDB；作弊与钩子；PNG/WAV/AVI，以及经外部编码器的可选 MP4/WebM。没有：Python 绑定、交互式 CLI 调试器、反向执行、事件/AV-stream 回调或内存/寄存器/图层枚举。
+- **宿主/工具：** Zig API、CLI、C ABI v1、libretro 核心与 CPUI 桌面应用（仅支持 Windows x86_64）；Lua 5.4 子集；调试器/GDB；作弊与钩子；PNG/WAV/AVI，以及经外部编码器的可选 MP4/WebM。没有：Python 绑定、交互式 CLI 调试器、反向执行、事件/AV-stream 回调或内存/寄存器/图层枚举。
 
 完整能力表、格式契约、测试命令与已知限制见[验证与格式](docs/verification.md)。
 

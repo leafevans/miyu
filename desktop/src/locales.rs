@@ -237,6 +237,24 @@ pub const ZH_HANS: &[(&str, &str)] = &[
     ("Down", "下"),
     ("Left", "左"),
     ("Right", "右"),
+    ("Full-window player", "全窗口播放"),
+    ("Grid", "网格"),
+    ("List", "列表"),
+    ("Quit", "退出"),
+    ("Remove folder", "移除文件夹"),
+    ("Search library", "搜索游戏库"),
+    ("No games match your search", "没有符合搜索条件的游戏"),
+    (
+        "Try another title, platform or file name.",
+        "试试其他标题、平台或文件名。",
+    ),
+    ("Clear search", "清除搜索"),
+    (
+        "The system file dialog is unavailable",
+        "系统文件对话框不可用",
+    ),
+    ("Overlay", "悬浮层"),
+    ("Back", "返回"),
 ];
 
 /// Traditional Chinese translations.
@@ -471,6 +489,24 @@ pub const ZH_HANT: &[(&str, &str)] = &[
     ("Down", "下"),
     ("Left", "左"),
     ("Right", "右"),
+    ("Full-window player", "全視窗播放"),
+    ("Grid", "網格"),
+    ("List", "清單"),
+    ("Quit", "結束"),
+    ("Remove folder", "移除資料夾"),
+    ("Search library", "搜尋遊戲庫"),
+    ("No games match your search", "沒有符合搜尋條件的遊戲"),
+    (
+        "Try another title, platform or file name.",
+        "試試其他標題、平台或檔案名稱。",
+    ),
+    ("Clear search", "清除搜尋"),
+    (
+        "The system file dialog is unavailable",
+        "系統檔案對話框無法使用",
+    ),
+    ("Overlay", "懸浮層"),
+    ("Back", "返回"),
 ];
 
 /// Japanese translations.
@@ -723,6 +759,24 @@ pub const JA: &[(&str, &str)] = &[
     ("Down", "下"),
     ("Left", "左"),
     ("Right", "右"),
+    ("Full-window player", "Full-window player"),
+    ("Grid", "Grid"),
+    ("List", "List"),
+    ("Quit", "Quit"),
+    ("Remove folder", "Remove folder"),
+    ("Search library", "Search library"),
+    ("No games match your search", "No games match your search"),
+    (
+        "Try another title, platform or file name.",
+        "Try another title, platform or file name.",
+    ),
+    ("Clear search", "Clear search"),
+    (
+        "The system file dialog is unavailable",
+        "The system file dialog is unavailable",
+    ),
+    ("Overlay", "Overlay"),
+    ("Back", "Back"),
 ];
 
 /// Spanish translations.
@@ -969,6 +1023,24 @@ pub const ES: &[(&str, &str)] = &[
     ("Down", "Abajo"),
     ("Left", "Izquierda"),
     ("Right", "Derecha"),
+    ("Full-window player", "Full-window player"),
+    ("Grid", "Grid"),
+    ("List", "List"),
+    ("Quit", "Quit"),
+    ("Remove folder", "Remove folder"),
+    ("Search library", "Search library"),
+    ("No games match your search", "No games match your search"),
+    (
+        "Try another title, platform or file name.",
+        "Try another title, platform or file name.",
+    ),
+    ("Clear search", "Clear search"),
+    (
+        "The system file dialog is unavailable",
+        "The system file dialog is unavailable",
+    ),
+    ("Overlay", "Overlay"),
+    ("Back", "Back"),
 ];
 
 /// French translations.
@@ -1227,6 +1299,24 @@ pub const FR: &[(&str, &str)] = &[
     ("Down", "Bas"),
     ("Left", "Gauche"),
     ("Right", "Droite"),
+    ("Full-window player", "Full-window player"),
+    ("Grid", "Grid"),
+    ("List", "List"),
+    ("Quit", "Quit"),
+    ("Remove folder", "Remove folder"),
+    ("Search library", "Search library"),
+    ("No games match your search", "No games match your search"),
+    (
+        "Try another title, platform or file name.",
+        "Try another title, platform or file name.",
+    ),
+    ("Clear search", "Clear search"),
+    (
+        "The system file dialog is unavailable",
+        "The system file dialog is unavailable",
+    ),
+    ("Overlay", "Overlay"),
+    ("Back", "Back"),
 ];
 
 /// German translations.
@@ -1479,6 +1569,24 @@ pub const DE: &[(&str, &str)] = &[
     ("Down", "Runter"),
     ("Left", "Links"),
     ("Right", "Rechts"),
+    ("Full-window player", "Full-window player"),
+    ("Grid", "Grid"),
+    ("List", "List"),
+    ("Quit", "Quit"),
+    ("Remove folder", "Remove folder"),
+    ("Search library", "Search library"),
+    ("No games match your search", "No games match your search"),
+    (
+        "Try another title, platform or file name.",
+        "Try another title, platform or file name.",
+    ),
+    ("Clear search", "Clear search"),
+    (
+        "The system file dialog is unavailable",
+        "The system file dialog is unavailable",
+    ),
+    ("Overlay", "Overlay"),
+    ("Back", "Back"),
 ];
 
 /// Italian translations.
@@ -1731,6 +1839,24 @@ pub const IT: &[(&str, &str)] = &[
     ("Down", "Giù"),
     ("Left", "Sinistra"),
     ("Right", "Destra"),
+    ("Full-window player", "Full-window player"),
+    ("Grid", "Grid"),
+    ("List", "List"),
+    ("Quit", "Quit"),
+    ("Remove folder", "Remove folder"),
+    ("Search library", "Search library"),
+    ("No games match your search", "No games match your search"),
+    (
+        "Try another title, platform or file name.",
+        "Try another title, platform or file name.",
+    ),
+    ("Clear search", "Clear search"),
+    (
+        "The system file dialog is unavailable",
+        "The system file dialog is unavailable",
+    ),
+    ("Overlay", "Overlay"),
+    ("Back", "Back"),
 ];
 
 /// Portuguese translations.
@@ -1977,6 +2103,24 @@ pub const PT: &[(&str, &str)] = &[
     ("Down", "Baixo"),
     ("Left", "Esquerda"),
     ("Right", "Direita"),
+    ("Full-window player", "Full-window player"),
+    ("Grid", "Grid"),
+    ("List", "List"),
+    ("Quit", "Quit"),
+    ("Remove folder", "Remove folder"),
+    ("Search library", "Search library"),
+    ("No games match your search", "No games match your search"),
+    (
+        "Try another title, platform or file name.",
+        "Try another title, platform or file name.",
+    ),
+    ("Clear search", "Clear search"),
+    (
+        "The system file dialog is unavailable",
+        "The system file dialog is unavailable",
+    ),
+    ("Overlay", "Overlay"),
+    ("Back", "Back"),
 ];
 
 /// Russian translations.
@@ -2220,4 +2364,22 @@ pub const RU: &[(&str, &str)] = &[
     ("Down", "Вниз"),
     ("Left", "Влево"),
     ("Right", "Вправо"),
+    ("Full-window player", "Full-window player"),
+    ("Grid", "Grid"),
+    ("List", "List"),
+    ("Quit", "Quit"),
+    ("Remove folder", "Remove folder"),
+    ("Search library", "Search library"),
+    ("No games match your search", "No games match your search"),
+    (
+        "Try another title, platform or file name.",
+        "Try another title, platform or file name.",
+    ),
+    ("Clear search", "Clear search"),
+    (
+        "The system file dialog is unavailable",
+        "The system file dialog is unavailable",
+    ),
+    ("Overlay", "Overlay"),
+    ("Back", "Back"),
 ];

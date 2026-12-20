@@ -1,1581 +1,1642 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Settings — "Pocket Library": an editorial left column (mono eyebrow, large
-//! serif heading, numbered section index) beside a quiet right column of
-//! compact, hairline-separated setting rows. No boxed cards: hierarchy comes
-//! from type, spacing and a single vermilion accent, in paper and ink alike.
+//! Settings — "Pocket Library": an editorial left column (mono eyebrow, large serif
+//! heading, numbered section index) beside a quiet right column of compact, hairline-
+//! separated setting rows, now drawn with CPUI 0.4 controls.
+//!
+//! CPUI draws the controls (`segmented`, `select`, `switch`, `slider`, `button`, `kbd`)
+//! with `ui.theme()`, which is fixed at startup; the view calls `ui.set_theme(app.theme)`
+//! at the start of every frame so Dark/Light and the accent apply to them too. Every
+//! change is persisted with `Settings::save()` and pushed live through
+//! `App::apply_settings()` (theme, language, fast-forward speed, audio and keymap) or
+//! `App::rescan_library()` (folder list); `integer_scale` is read by the player paint on
+//! the next frame, so pixel-perfect scaling applies as soon as the settings are saved.
+//!
+//! Key bindings are captured with Win32 `GetAsyncKeyState` through the shared
+//! `crate::input::is_key_down` helper instead of CPUI's `Key` set: `Key` has no letter
+//! or digit keys, and bindings are stored as `"x"`, `"enter"`, …. While a binding waits
+//! for a key the view asks CPUI to repaint every frame and ignores held keys until every
+//! bindable key has been released, so activating the binding with Space/Enter cannot
+//! bind the activating key. Escape cancels. Only the button being rebound (and whether
+//! its capture is armed) is view state; it lives in CPUI's `ui.local_mut` and drops when
+//! the page is left. Everything else lives on `App`.
 
-use std::cell::Cell;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
-use gpui::prelude::*;
-use gpui::{
-    Anchor, Animation, AnimationExt as _, AnyElement, Bounds, BoxShadow, ClickEvent, Context, Div,
-    ElementId, FontWeight, Hsla, IntoElement, MouseButton, MouseDownEvent, ParentElement, Rgba,
-    ScrollEvent, ScrollHandle, SharedString, Stateful, Styled, Window, anchored, deferred, div,
-    ease_out_quint, point, px, relative, rgb, rgba, size,
+use cpui::{
+    Align, Color, FileDialog, FileDialogOutcome, FontKind, IconName, Place, Response, Style, Theme,
+    Ui,
 };
 
-use crate::app::{
-    AppView, FAST_FORWARD_SPEEDS, MAIN_PAD_BOTTOM, MAIN_PAD_X, SIDEBAR_WIDTH, TITLEBAR_HEIGHT,
-};
-use crate::browser::BrowserMode;
-use crate::components::{
-    Segment, anchor_bounds, anchor_probe, animated_segments, animated_toggle, keycap,
-};
+use crate::app::{App, Page, ToastKind};
 use crate::i18n::{self, Language};
-use crate::icons::{self, icon_c};
-use crate::settings::{GameButton, ThemeMode, pretty_key};
-use crate::theme::{FONT_MONO, FONT_SANS, FONT_SERIF, Theme};
+use crate::input;
+use crate::settings::{
+    GameButton, KeyMap, MAX_FAST_FORWARD_SPEED, MIN_FAST_FORWARD_SPEED, ThemeMode, pretty_key,
+};
 
-/// Sections listed in the editorial index: appearance, audio, controls, library
-/// folders and about. Each one is a direct child of the scrolling panel, so the
-/// index can jump to it and the highlight can follow the scroll position.
-const SECTION_COUNT: usize = 5;
-/// Mono folio printed at the right edge of every section header.
-const FOLIOS: [&str; SECTION_COUNT] = ["01 / 05", "02 / 05", "03 / 05", "04 / 05", "05 / 05"];
-/// Keyboard shortcuts shown in the Controls section (fixed for now).
-const SHORTCUTS: [(&str, &str); 9] = [
-    ("Ctrl O", "Open ROM"),
-    ("Space", "Pause / resume"),
-    ("F12", "Screenshot to PNG"),
-    ("Tab", "Fast-forward while held"),
-    ("F5", "Save slot 1"),
-    ("F9", "Load slot 1"),
-    ("Ctrl R", "Reset console"),
-    ("F11", "Fullscreen"),
-    ("Ctrl ,", "Open settings"),
-];
+/// Native folder-picker key for "Add folder" (the result is polled at the top of [`ui`]).
+const ADD_FOLDER_DIALOG: &str = "miyu-settings-add-folder";
 
-/// Editorial column width at the default window size.
-const SIDE_W_WIDE: f32 = 244.0;
-/// Editorial column width toward the 1040 px minimum.
-const SIDE_W_NARROW: f32 = 204.0;
-/// Gutter between the editorial column and the settings panel.
-const COLUMN_GAP_WIDE: f32 = 56.0;
-const COLUMN_GAP_NARROW: f32 = 36.0;
-/// Below this content width the page switches to its compact metrics.
+/// Width of the editorial side column, the gutter beside it and the wide page padding.
+const SIDE_W: f32 = 232.0;
+const COLUMN_GAP: f32 = 56.0;
+const PAGE_PAD_X: f32 = 40.0;
+/// Below this window width the side column folds into a compact heading above the rows.
 const COMPACT_BELOW: f32 = 1000.0;
+/// Minimum panel width for a two-column, side-by-side setting row (label left, control right).
+const ROW_INLINE_BELOW: f32 = 640.0;
+/// Minimum panel width for the two-column key-binding grid.
+const BINDINGS_TWO_COLS_BELOW: f32 = 600.0;
 
-/// Language trigger geometry (kept in sync with the popover anchor).
-const LANG_TRIGGER_MIN_W: f32 = 180.0;
-const LANG_TRIGGER_H: f32 = 38.0;
-/// Floating language popover: 430 px wide, a full-width System row followed by
-/// the ten concrete languages in two columns of five 38 px rows. That keeps the
-/// popover about 270 px tall, so it fits under the trigger in the 1040×660
-/// window without covering the trigger.
-const LANG_POPOVER_W: f32 = 430.0;
-const LANG_POPOVER_GAP: f32 = 8.0;
-const LANG_OPTION_W: f32 = 206.0;
-const LANG_OPTION_H: f32 = 38.0;
-/// Id of the zero-paint canvas probe that records the trigger's bounds.
-const LANG_ANCHOR_ID: &str = "language-anchor";
+/// Mono folios printed at the right edge of every section header.
+const FOLIOS: [&str; 5] = ["01 / 05", "02 / 05", "03 / 05", "04 / 05", "05 / 05"];
+/// Section names, in the order shown in the side index and the scrolling panel.
+const SECTION_TITLES: [&str; 5] = ["Appearance", "Audio", "Controls", "Library", "About"];
+/// Buttons in the key-binding editor, in the order they are read as five rows of two.
+const BINDING_ORDER: [GameButton; 10] = [
+    GameButton::Up,
+    GameButton::Down,
+    GameButton::Left,
+    GameButton::Right,
+    GameButton::A,
+    GameButton::B,
+    GameButton::L,
+    GameButton::R,
+    GameButton::Start,
+    GameButton::Select,
+];
+/// Player shortcuts that are fixed for now: the worker samples Win32 keys directly.
+const SHORTCUTS: [(&str, &str); 6] = [
+    ("Space", "Pause / resume"),
+    ("Tab", "Fast-forward while held"),
+    ("F", "Fast-forward"),
+    ("F11", "Fullscreen"),
+    ("O", "Overlay"),
+    ("Esc", "Back"),
+];
+/// Fixed width of the right-aligned monospace values in About.
+const META_W: f32 = 250.0;
 
-thread_local! {
-    /// Scroll state of the settings panel. `ScrollHandle` is `Rc`-backed and not
-    /// `Send`, so it lives in a thread-local for the single app window.
-    static SETTINGS_SCROLL: ScrollHandle = ScrollHandle::new();
-    /// Section highlighted in the left index. Clicking an entry records its
-    /// target here so the highlight moves at once (the scroll offset is applied
-    /// on the next prepaint); the next wheel scroll clears it and the highlight
-    /// follows the scroll position again.
-    static SETTINGS_JUMP: Cell<Option<usize>> = const { Cell::new(None) };
+/// View-transient Settings state, kept in `ui.local_mut` so it drops with the page.
+#[derive(Clone, Debug, Default)]
+struct SettingsViewState {
+    /// The button whose binding row waits for the next key, if any.
+    rebind: Option<GameButton>,
+    /// False until every bindable key has been released after rebind began; keeps the
+    /// click or Enter/Space that started the capture from binding itself.
+    capture_armed: bool,
 }
 
-/// Animated opacity of the popover's drop shadow. GPUI multiplies element
-/// opacity into each primitive separately (no group compositing), so a shadow
-/// at full strength would show through the translucent panel mid-fade; ramping
-/// the ink by `t³` keeps it hidden until the panel is nearly opaque.
-fn popover_shadow(theme: &Theme, strength: f32) -> Vec<BoxShadow> {
-    let base = rgba(theme.shadow);
-    let k = strength.clamp(0.0, 1.0);
-    let ink = |factor: f32| {
-        Hsla::from(Rgba {
-            a: (base.a * factor * k).clamp(0.0, 1.0),
-            ..base
-        })
-    };
+/// Declares the Settings page for one CPUI frame.
+pub fn ui(app: &mut App, ui: &mut Ui<'_>) {
+    let now = Instant::now();
+    // CPUI built-in widgets read `ui.theme()`, fixed at startup; follow the app theme so
+    // Dark/Light and the accent apply to them as well as to the colours passed explicitly.
+    ui.set_theme(app.theme);
+    handle_folder_dialog(app, ui, now);
+
+    // CPUI's `local_mut` borrows the whole `Ui` for its closure, so copy the small view
+    // state out with `local`, mutate it while rendering, and write it back at the end.
+    let mut state: SettingsViewState = ui.local("settings-state", SettingsViewState::default);
+    poll_rebind(app, ui, &mut state, now);
+    ui.column()
+        .fill()
+        .bg(crate::theme::canvas_color(&app.settings))
+        .children(|ui| {
+            top_bar(app, ui);
+            ui.scroll().fill().children(|ui| {
+                page_body(app, ui, &mut state, now);
+            });
+        });
+    toast_overlay(app, ui);
+    ui.local_mut("settings-state", SettingsViewState::default, |slot| {
+        *slot = state;
+    });
+}
+
+// ---------------------------------------------------------------------------------------
+// Page chrome: brand, page navigation, editorial column and scrolling panel
+// ---------------------------------------------------------------------------------------
+
+/// Top strip: the Miyu wordmark on the left, page tabs on the right, and a hairline below.
+fn top_bar(app: &mut App, ui: &mut Ui<'_>) {
+    let t = app.theme;
+    let lang = app.lang;
+    let (win_w, _) = ui.window_size();
+    let compact = win_w < COMPACT_BELOW;
+    let pad = if compact { 24.0 } else { PAGE_PAD_X };
+    ui.column().w_fill().children(|ui| {
+        ui.row()
+            .w_fill()
+            .items_center()
+            .justify_between()
+            .gap(16.0)
+            .px(pad)
+            .py(13.0)
+            .children(|ui| {
+                ui.row().gap(9.0).items_center().children(|ui| {
+                    ui.container(Style::row().size(8.0, 8.0).rounded(8.0).bg(t.accent));
+                    ui.text("Miyu")
+                        .text_size(19.0)
+                        .font(FontKind::Custom(0))
+                        .text_color(t.foreground);
+                    if win_w >= 620.0 {
+                        ui.text("POCKET LIBRARY")
+                            .mono()
+                            .text_size(9.0)
+                            .letter_spacing(1.0)
+                            .text_color(t.muted_foreground);
+                    }
+                });
+                ui.row().gap(4.0).items_center().children(|ui| {
+                    for (page, label, icon) in [
+                        (Page::Home, lang.t("Home"), IconName::Home),
+                        (Page::Library, lang.t("Library"), IconName::FolderOpen),
+                        (Page::Settings, lang.t("Settings"), IconName::Settings),
+                    ] {
+                        let active = page == app.page;
+                        let element = if active {
+                            ui.button(label).icon(icon).small().primary()
+                        } else {
+                            ui.button(label).icon(icon).small().ghost()
+                        };
+                        if !active && element.clicked() {
+                            app.set_page(page);
+                            ui.request_repaint();
+                        }
+                    }
+                });
+            });
+        ui.container(Style::default().w_fill().h(1.0).bg(t.border));
+    });
+}
+
+/// Scrolling content: compact heading (narrow windows) or the editorial side column, beside
+/// the five sections. The side index jumps by handing `scroll_into_view` a section response.
+fn page_body(app: &mut App, ui: &mut Ui<'_>, state: &mut SettingsViewState, now: Instant) {
+    let (win_w, _) = ui.window_size();
+    let compact = win_w < COMPACT_BELOW;
+    let pad = if compact { 24.0 } else { PAGE_PAD_X };
+    ui.column()
+        .w_fill()
+        .px(pad)
+        .pt(if compact { 18.0 } else { 26.0 })
+        .pb(40.0)
+        .children(|ui| {
+            let mut jump: Option<usize> = None;
+            if compact {
+                compact_header(app, ui);
+            }
+            ui.row()
+                .w_fill()
+                .gap(if compact { 0.0 } else { COLUMN_GAP })
+                .items_start()
+                .children(|ui| {
+                    if !compact {
+                        side_column(app, ui, &mut jump);
+                    }
+                    ui.column().w_fill().min_w(0.0).children(|ui| {
+                        let responses = sections(app, ui, state, now);
+                        if let Some(target) = jump
+                            && let Some(response) = responses.get(target)
+                        {
+                            ui.scroll_into_view(response);
+                        }
+                    });
+                });
+        });
+}
+
+/// Editorial left column: eyebrow, serif heading, intro, numbered index and colophon.
+fn side_column(app: &App, ui: &mut Ui<'_>, jump: &mut Option<usize>) {
+    let t = app.theme;
+    let lang = app.lang;
+    ui.column().w(SIDE_W).children(|ui| {
+        ui.text(format!("MIYU DESKTOP · v{}", env!("CARGO_PKG_VERSION")))
+            .mono()
+            .text_size(9.5)
+            .letter_spacing(0.8)
+            .text_color(t.muted_foreground);
+        ui.column().w_fill().gap(8.0).pt(8.0).children(|ui| {
+            let heading = lang.t("Settings");
+            if heading.is_ascii() {
+                ui.text(heading)
+                    .text_size(62.0)
+                    .line_height(64.0)
+                    .font(FontKind::Custom(0))
+                    .text_color(t.foreground);
+            } else {
+                ui.text(heading)
+                    .text_size(42.0)
+                    .line_height(50.0)
+                    .font_semibold()
+                    .text_color(t.foreground);
+            }
+            ui.text(lang.t("Make Miyu feel like yours. Changes save automatically."))
+                .text_size(12.5)
+                .line_height(19.0)
+                .text_color(t.muted_foreground)
+                .w_fill();
+        });
+        ui.column().w_fill().gap(2.0).pt(28.0).children(|ui| {
+            for (index, title) in SECTION_TITLES.iter().enumerate() {
+                let label = format!("{:02}   {}", index + 1, lang.t(title));
+                if ui.button(label).ghost().small().clicked() {
+                    *jump = Some(index);
+                }
+            }
+        });
+        ui.column().w_fill().gap(6.0).pt(24.0).children(|ui| {
+            ui.container(Style::default().w(18.0).h(1.0).bg(t.border_strong));
+            ui.text(format!("CPUI 0.4 · v{}", env!("CARGO_PKG_VERSION")))
+                .mono()
+                .text_size(9.0)
+                .line_height(14.0)
+                .text_color(t.muted_foreground);
+        });
+    });
+}
+
+/// Compact heading shown instead of the side column on narrow windows.
+fn compact_header(app: &App, ui: &mut Ui<'_>) {
+    let t = app.theme;
+    let lang = app.lang;
+    ui.column().w_fill().gap(0.0).pb(4.0).children(|ui| {
+        ui.text(format!("MIYU DESKTOP · v{}", env!("CARGO_PKG_VERSION")))
+            .mono()
+            .text_size(9.5)
+            .letter_spacing(0.8)
+            .text_color(t.muted_foreground);
+        ui.column().w_fill().gap(6.0).pt(8.0).children(|ui| {
+            ui.text(lang.t("Settings"))
+                .text_size(38.0)
+                .line_height(42.0)
+                .font_bold()
+                .text_color(t.foreground);
+            ui.text(lang.t("Make Miyu feel like yours. Changes save automatically."))
+                .text_size(12.5)
+                .line_height(19.0)
+                .text_color(t.muted_foreground)
+                .w_fill();
+        });
+    });
+}
+
+// ---------------------------------------------------------------------------------------
+// The five sections
+// ---------------------------------------------------------------------------------------
+
+/// Renders the scrolling panel. Returns each section wrapper's response (in order) so the
+/// side index can scroll to it. Layout thresholds follow the measured panel width.
+fn sections(
+    app: &mut App,
+    ui: &mut Ui<'_>,
+    state: &mut SettingsViewState,
+    now: Instant,
+) -> Vec<Response> {
+    let panel_w = ui.available_width();
+    let inline = panel_w >= ROW_INLINE_BELOW;
+    let stacked = !inline;
+    let two_cols = panel_w >= BINDINGS_TWO_COLS_BELOW;
     vec![
-        // Resting shadow matches theme.popover_shadow() (0, 20, blur 56) plus a
-        // tighter contact shadow so the panel reads as lifted off the paper.
-        BoxShadow::new(px(0.0), px(20.0), ink(1.0)).blur_radius(px(56.0)),
-        BoxShadow::new(px(0.0), px(2.0), ink(0.5)).blur_radius(px(10.0)),
+        appearance_section(app, ui, now, stacked, inline),
+        audio_section(app, ui, now, stacked, inline),
+        controls_section(app, ui, state, now, two_cols, inline),
+        library_section(app, ui, now, inline),
+        about_section(app, ui, stacked, inline),
     ]
 }
 
-/// One language option row. Label color is inherited from the row so the hover
-/// state can brighten both text and background; the check icon marks the
-/// current choice so selection never relies on color alone.
-fn language_option(
-    language: Language,
-    label: &'static str,
-    resolved_native: &'static str,
-    active: bool,
-    theme: &Theme,
-    cx: &mut Context<AppView>,
-) -> Stateful<Div> {
-    let hover_bg = if active {
-        theme.accent_soft
-    } else {
-        theme.surface_hover
-    };
-    let hover_text = theme.text;
-    let is_system = language == Language::System;
-    let mut row = div()
-        .id(("language-option", language as usize))
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(8.0))
-        .h(px(LANG_OPTION_H))
-        .px(px(10.0))
-        .rounded(px(8.0))
-        .bg(if active {
-            rgb(theme.accent_soft)
-        } else {
-            rgba(0x00000000)
-        })
-        .text_color(rgb(if active { theme.text } else { theme.text_muted }))
-        .cursor_pointer()
-        .hover(move |style| style.bg(rgb(hover_bg)).text_color(rgb(hover_text)))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                // Keep keyboard focus on the app root so Esc can dismiss the
-                // popover, and stop the root's click-outside handler from
-                // closing it before the option's click fires.
-                window.focus(&this.focus_handle, cx);
-                cx.stop_propagation();
-            }),
-        )
-        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_language(language, cx)))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .min_w(px(0.0))
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .line_height(relative(1.2))
-                        .font_family(FONT_SANS)
-                        .font_weight(if active {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .child(label),
-                )
-                .when(is_system, |this| {
-                    this.child(
-                        div()
-                            .text_size(px(11.5))
-                            .line_height(relative(1.2))
-                            .font_family(FONT_SANS)
-                            .text_color(rgb(theme.text_faint))
-                            .child(format!("· {resolved_native}")),
-                    )
-                }),
-        );
-    if active {
-        row = row.child(icon_c(icons::CHECK, 14.0, rgb(theme.accent)));
-    }
-    row
-}
-
-/// A section of the scrolling panel. A hairline on top is the only rule; the
-/// first section uses the stronger token so the column has a clear start.
-fn section(theme: &Theme, first: bool) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .flex_none()
-        .w_full()
-        .pt(px(20.0))
-        .pb(px(4.0))
-        .border_t_1()
-        .border_color(rgb(if first {
-            theme.border_strong
-        } else {
-            theme.border
-        }))
-}
-
-/// Section header: accent icon, 14 px title, a quiet hint and a mono folio.
-fn section_header(
-    theme: &Theme,
-    icon_path: &'static str,
-    title: &'static str,
-    hint: &'static str,
-    folio: &'static str,
-) -> Div {
-    let mut row = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(9.0))
-        .w_full()
-        .pb(px(2.0))
-        .child(icon_c(icon_path, 16.0, rgb(theme.accent)))
-        .child(
-            div()
-                .flex_none()
-                .text_size(px(14.0))
-                .line_height(relative(1.2))
-                .font_family(FONT_SANS)
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(theme.text))
-                .child(title),
-        );
-    if hint.is_empty() {
-        row = row.child(div().flex_1().min_w(px(0.0)));
-    } else {
-        row = row.child(
-            div()
-                .flex_1()
-                .min_w(px(0.0))
-                .ml(px(6.0))
-                .text_size(px(11.5))
-                .line_height(relative(1.35))
-                .font_family(FONT_SANS)
-                .text_color(rgb(theme.text_faint))
-                .child(hint),
-        );
-    }
-    row.child(
-        div()
-            .flex_none()
-            .text_size(px(9.5))
-            .line_height(relative(1.0))
-            .font_family(FONT_MONO)
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(rgb(theme.text_faint))
-            .child(folio),
-    )
-}
-
-/// Quiet supporting copy under a row title.
-fn row_note(theme: &Theme, text: impl Into<SharedString>) -> Div {
-    div()
-        .max_w(px(540.0))
-        .text_size(px(12.0))
-        .line_height(relative(1.5))
-        .font_family(FONT_SANS)
-        .text_color(rgb(theme.text_muted))
-        .child(text.into())
-}
-
-/// One setting row: title and supporting copy on the left, the control on the
-/// right, and a single hairline below everything but the last row.
-fn setting_row(
-    theme: &Theme,
-    title: impl Into<SharedString>,
-    description: impl IntoElement,
-    control: impl IntoElement,
-    last: bool,
-) -> Div {
-    let mut row = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(24.0))
-        .w_full()
-        .py(px(14.0))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .flex_1()
-                .min_w(px(0.0))
-                .child(
-                    div()
-                        .text_size(px(13.5))
-                        .line_height(relative(1.35))
-                        .font_family(FONT_SANS)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme.text))
-                        .child(title.into()),
-                )
-                .child(description),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_end()
-                .gap(px(8.0))
-                .flex_none()
-                .child(control),
-        );
-    if !last {
-        row = row.border_b_1().border_color(rgb(theme.border));
-    }
-    row
-}
-
-/// Quiet outlined button for row-level actions (reset keymap, rescan library).
-fn secondary_button(
-    theme: &Theme,
-    id: impl Into<ElementId>,
-    icon_path: &'static str,
-    label: &'static str,
-) -> Stateful<Div> {
-    let hover_bg = theme.surface_hover;
-    let hover_border = theme.border_strong;
-    let hover_fg = theme.text;
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .gap(px(7.0))
-        .flex_none()
-        .h(px(34.0))
-        .px(px(12.0))
-        .rounded(px(9.0))
-        .bg(rgb(theme.surface))
-        .border_1()
-        .border_color(rgb(theme.border))
-        .text_size(px(12.0))
-        .line_height(relative(1.0))
-        .font_family(FONT_SANS)
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(theme.text_muted))
-        .cursor_pointer()
-        .hover(move |style| {
-            style
-                .bg(rgb(hover_bg))
-                .border_color(rgb(hover_border))
-                .text_color(rgb(hover_fg))
-        })
-        .active(|style| style.opacity(0.72))
-        .child(icon_c(icon_path, 14.0, rgb(theme.text_muted)))
-        .child(label)
-}
-
-/// Right-aligned monospace value used by the About rows.
-fn meta_value(text: String, color: u32, max_w: f32) -> Div {
-    div()
-        .flex_none()
-        .max_w(px(max_w))
-        .overflow_hidden()
-        .text_ellipsis()
-        .text_right()
-        .text_size(px(11.5))
-        .line_height(relative(1.35))
-        .font_family(FONT_MONO)
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(color))
-        .child(text)
-}
-
-impl AppView {
-    pub(crate) fn render_settings(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let theme = self.theme();
-        let lang = self.lang;
-        let settings = self.settings.clone();
-        let core_info = self.core_info.clone();
-        let dll_path = self.dll_path.clone();
-        let audio_available = self.audio.available();
-        let audio_error = self.audio.error();
-        let library_dirs = settings.library_dirs.clone();
-        let rebind = self.rebind;
-        let volume = settings.volume;
-        let volume_percent = (volume * 100.0).round() as i32;
-
-        // ---- Responsive geometry -----------------------------------------
-        // The view sits to the right of the 84 px rail, below the top bar, so
-        // the full viewport width minus the rail is the space we can use.
-        let viewport_w = f32::from(window.viewport_size().width);
-        let content_w = (viewport_w - SIDEBAR_WIDTH - 2.0 * MAIN_PAD_X).max(320.0);
-        let compact = content_w < COMPACT_BELOW;
-        let side_w = if compact { SIDE_W_NARROW } else { SIDE_W_WIDE };
-        let col_gap = if compact {
-            COLUMN_GAP_NARROW
-        } else {
-            COLUMN_GAP_WIDE
-        };
-        let panel_w = (content_w - side_w - col_gap).max(320.0);
-        // Two equal binding columns with a 24 px gutter at every width.
-        let bind_w = ((panel_w - 25.0) / 2.0).max(160.0);
-        let volume_track_w = if panel_w >= 760.0 { 150.0 } else { 104.0 };
-        let about_meta_w = (panel_w * 0.42).clamp(220.0, 400.0);
-
-        let scroll = SETTINGS_SCROLL.with(|handle| handle.clone());
-
-        // ---- Left editorial column ----------------------------------------
-        let heading_text: &'static str = lang.t("Settings");
-        let heading = if heading_text.is_ascii() {
-            div()
-                .mt(px(14.0))
-                .font_family(FONT_SERIF)
-                .font_weight(FontWeight::NORMAL)
-                .text_size(px(60.0))
-                .line_height(relative(0.96))
-                .text_color(rgb(theme.text))
-                .child(heading_text)
-        } else {
-            div()
-                .mt(px(16.0))
-                .font_family(FONT_SANS)
-                .font_weight(FontWeight::BOLD)
-                .text_size(px(46.0))
-                .line_height(relative(1.08))
-                .text_color(rgb(theme.text))
-                .child(heading_text)
-        };
-        let eyebrow = div()
-            .font_family(FONT_MONO)
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_size(px(9.5))
-            .line_height(relative(1.0))
-            .text_color(rgb(theme.text_muted))
-            .child("PREFERENCES");
-        let intro = div()
-            .mt(px(14.0))
-            .max_w(px(side_w - 4.0))
-            .text_size(px(12.5))
-            .line_height(relative(1.72))
-            .font_family(FONT_SANS)
-            .text_color(rgb(theme.text_muted))
-            .child(lang.t("Make Miyu feel like yours. Changes save automatically."));
-
-        // Which section the index should emphasise: a pending click wins until
-        // the next wheel scroll, otherwise the scroll position decides.
-        let active_section = match SETTINGS_JUMP.with(|jump| jump.get()) {
-            Some(index) => index.min(SECTION_COUNT - 1),
-            None => {
-                let top = scroll.top_item().min(SECTION_COUNT - 1);
-                let offset_y = f32::from(scroll.offset().y);
-                let max_y = f32::from(scroll.max_offset().y);
-                // The last section is short, so it can never reach the top of
-                // the viewport; when the panel is scrolled to its end, it wins.
-                if max_y < -0.5 && offset_y <= max_y + 2.0 {
-                    SECTION_COUNT - 1
-                } else {
-                    top
-                }
-            }
-        };
-        let index_labels: [&'static str; SECTION_COUNT] = [
-            lang.t("Appearance"),
-            lang.t("Audio"),
-            lang.t("Controls"),
-            lang.t("Library"),
-            lang.t("About"),
-        ];
-        let mut nav = div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .mt(px(38.0))
-            .border_t_1()
-            .border_color(rgb(theme.border));
-        for (index, label) in index_labels.into_iter().enumerate() {
-            let active = index == active_section;
-            let target_scroll = scroll.clone();
-            let hover_text = theme.text;
-            let item = div()
-                .id(("settings-index", index))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(10.0))
-                .w_full()
-                .h(px(40.0))
-                .border_b_1()
-                .border_color(rgb(theme.border))
-                .cursor_pointer()
-                .text_color(rgb(if active { theme.text } else { theme.text_muted }))
-                .hover(move |style| style.text_color(rgb(hover_text)))
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    SETTINGS_JUMP.with(|jump| jump.set(Some(index)));
-                    target_scroll.scroll_to_top_of_item(index);
-                    this.close_language_menu(cx);
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .min_w(px(0.0))
-                        .when(active, |this| {
-                            this.child(
-                                div()
-                                    .flex_none()
-                                    .size(px(5.0))
-                                    .rounded_full()
-                                    .bg(rgb(theme.accent)),
-                            )
-                        })
-                        .child(
-                            div()
-                                .text_size(px(13.0))
-                                .line_height(relative(1.2))
-                                .font_family(FONT_SANS)
-                                .font_weight(if active {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
-                                .child(label),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(px(9.5))
-                        .line_height(relative(1.0))
-                        .font_family(FONT_MONO)
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(if active {
-                            theme.accent
-                        } else {
-                            theme.text_faint
-                        }))
-                        .child(format!("{:02}", index + 1)),
-                );
-            nav = nav.child(item);
-        }
-        let core_meta = match &core_info {
-            Ok(info) => format!("CORE ABI {} · GPUI 0.3", info.abi),
-            Err(_) => "CORE ABI — · GPUI 0.3".to_string(),
-        };
-        let side_meta = div()
-            .flex()
-            .flex_col()
-            .gap(px(7.0))
-            .mt_auto()
-            .pt(px(28.0))
-            .font_family(FONT_MONO)
-            .text_size(px(9.0))
-            .line_height(relative(1.5))
-            .text_color(rgb(theme.text_faint))
-            .child(format!("MIYU DESKTOP · v{}", env!("CARGO_PKG_VERSION")))
-            .child(core_meta);
-        let side = div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .w(px(side_w))
-            .h_full()
-            .min_h(px(0.0))
-            .pt(px(2.0))
-            .child(eyebrow)
-            .child(heading)
-            .child(intro)
-            .child(nav)
-            .child(side_meta);
-
-        // ---- Appearance controls ------------------------------------------
-        let theme_control = animated_segments(
-            "theme-segments",
-            vec![
-                Segment::new(
-                    "theme-dark",
-                    lang.t("Dark"),
-                    cx.listener(|this, _: &ClickEvent, _, cx| this.set_theme(ThemeMode::Dark, cx)),
-                )
-                .icon(icons::MOON),
-                Segment::new(
-                    "theme-light",
-                    lang.t("Light"),
-                    cx.listener(|this, _: &ClickEvent, _, cx| this.set_theme(ThemeMode::Light, cx)),
-                )
-                .icon(icons::SUN),
-            ],
-            usize::from(settings.theme == ThemeMode::Light),
-            88.0,
-            &theme,
-        );
-
-        // Language trigger: 38 px tall, 180 px minimum, accent outline while
-        // open. Geometry stays in sync with the popover anchor below.
-        let language_open = self.language_menu_open;
-        let language_menu_seq = self.language_menu_seq;
-        let trigger_bg = if language_open {
-            theme.surface_hover
-        } else {
-            theme.surface
-        };
-        let trigger_border = if language_open {
-            theme.accent
-        } else {
-            theme.border
-        };
-        let trigger_hover_bg = theme.surface_hover;
-        let trigger_hover_border = if language_open {
-            theme.accent
-        } else {
-            theme.border_strong
-        };
-        let trigger_chevron = if language_open {
-            theme.accent
-        } else {
-            theme.text_muted
-        };
-        let inner_trigger = div()
-            .id("language-trigger")
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(14.0))
-            .h(px(LANG_TRIGGER_H))
-            .min_w(px(LANG_TRIGGER_MIN_W))
-            .pl(px(12.0))
-            .pr(px(10.0))
-            .rounded(px(10.0))
-            .bg(rgb(trigger_bg))
-            .border_1()
-            .border_color(rgb(trigger_border))
-            .text_color(rgb(theme.text))
-            .cursor_pointer()
-            .hover(move |style| {
-                style
-                    .bg(rgb(trigger_hover_bg))
-                    .border_color(rgb(trigger_hover_border))
-            })
-            .active(|style| style.opacity(0.85))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                    // Same as the options: keep root focus (Esc) and let the
-                    // click toggle the menu instead of click-outside closing it.
-                    window.focus(&this.focus_handle, cx);
-                    cx.stop_propagation();
-                }),
-            )
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_language_menu(cx)))
-            .child(
-                div()
-                    .text_size(px(12.5))
-                    .line_height(relative(1.2))
-                    .font_family(FONT_SANS)
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(settings.language.label(lang)),
-            )
-            .child(icon_c(
-                if language_open {
-                    icons::CHEVRON_UP
-                } else {
-                    icons::CHEVRON_DOWN
-                },
-                14.0,
-                rgb(trigger_chevron),
-            ));
-        let language_anchor_id = ElementId::from(LANG_ANCHOR_ID);
-        let language_trigger = div()
-            .relative()
-            .flex_none()
-            .child(inner_trigger)
-            .child(anchor_probe(language_anchor_id.clone()));
-
-        // Floating popover content (rendered only while open). It is a normal
-        // `Div` in flow terms only for the deferred layer below; the layer
-        // itself is an absolutely positioned, deferred `anchored()` sibling of
-        // the columns, so it never reflows the page and is never clipped.
-        let popover_panel = if language_open {
-            let mut options = div().flex().flex_row().flex_wrap().gap(px(4.0)).w_full();
-            for language in Language::ALL {
-                if language == Language::System {
-                    continue;
-                }
-                let active = settings.language == language;
-                options = options.child(
-                    language_option(
-                        language,
-                        language.label(lang),
-                        lang.native_name(),
-                        active,
-                        &theme,
-                        cx,
-                    )
-                    .w(px(LANG_OPTION_W)),
-                );
-            }
-            let system_active = settings.language == Language::System;
-            let panel = div()
-                .id("language-menu")
-                .flex()
-                .flex_col()
-                .w(px(LANG_POPOVER_W))
-                .p(px(6.0))
-                .rounded(px(14.0))
-                .bg(rgb(theme.surface_raised))
-                .border_1()
-                .border_color(rgb(theme.border_strong))
-                .occlude()
-                // Clicks on the panel's padding must not reach the root's
-                // click-outside handler; options stop propagation themselves.
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                        window.focus(&this.focus_handle, cx);
-                        cx.stop_propagation();
-                    }),
-                )
-                .child(
-                    language_option(
-                        Language::System,
-                        lang.t("System"),
-                        lang.native_name(),
-                        system_active,
-                        &theme,
-                        cx,
-                    )
-                    .w_full(),
-                )
-                .child(
-                    div()
-                        .h(px(1.0))
-                        .w_full()
-                        .bg(rgb(theme.border))
-                        .mt(px(6.0))
-                        .mb(px(6.0)),
-                )
-                .child(options)
-                .with_animation(
-                    ("language-popover", language_menu_seq),
-                    Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
-                    move |el, t| {
-                        el.opacity(t)
-                            // Slide the last 6 px up into place while fading in.
-                            .top(px(6.0 * (1.0 - t)))
-                            // Ramp the shadow ink by t³ to avoid shadow show-through.
-                            .shadow(popover_shadow(&theme, t * t * t))
-                    },
-                );
-            Some(panel)
-        } else {
-            None
-        };
-        let popover_layer = popover_panel.map(|panel| {
-            // The probe recorded the trigger's window bounds on the previous
-            // frame. Opening the popover does not move the trigger (the layer is
-            // deferred/absolute and out of flow), so those are still current.
-            let fallback = Bounds::new(
-                point(
-                    px((viewport_w - MAIN_PAD_X - LANG_TRIGGER_MIN_W).max(16.0)),
-                    px(TITLEBAR_HEIGHT + 180.0),
-                ),
-                size(px(LANG_TRIGGER_MIN_W), px(LANG_TRIGGER_H)),
-            );
-            let anchor = anchor_bounds(&language_anchor_id).unwrap_or(fallback);
-            deferred(
-                anchored()
-                    // Popover's top-right corner on the trigger's bottom-right
-                    // corner: right-aligned dropdown, 8 px below the trigger.
-                    .anchor(Anchor::TopRight)
-                    .attach(anchor, Anchor::BottomRight)
-                    .offset(point(px(0.0), px(LANG_POPOVER_GAP)))
-                    // Flip above the trigger when there is no room below and keep
-                    // a 12 px safety margin from every window edge.
-                    .snap_to_window_with_margin(px(12.0))
-                    .child(panel),
-            )
-            // Paint after every normal element in the tree, above the columns.
-            .with_priority(20)
-        });
-
-        let scale_toggle = animated_toggle("toggle-scale", settings.integer_scale, &theme)
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_pixel_scale(cx)));
-
-        let ff_active = FAST_FORWARD_SPEEDS
-            .iter()
-            .position(|&speed| speed == settings.fast_forward_speed)
-            .unwrap_or(0);
-        let mut ff_segments = Vec::with_capacity(FAST_FORWARD_SPEEDS.len());
-        for speed in FAST_FORWARD_SPEEDS {
-            ff_segments.push(Segment::new(
-                ("ff-speed", speed as usize),
-                format!("{speed}×"),
-                cx.listener(move |this, _: &ClickEvent, _, cx| this.set_ff_speed(speed, cx)),
-            ));
-        }
-        let ff_control =
-            animated_segments("ff-speed-segments", ff_segments, ff_active, 40.0, &theme);
-
-        let appearance = section(&theme, true)
-            .child(section_header(
-                &theme,
-                icons::SUN,
+/// 01 — Appearance: theme, language, pixel-perfect scaling, full-window note, FF speed.
+fn appearance_section(
+    app: &mut App,
+    ui: &mut Ui<'_>,
+    now: Instant,
+    stacked: bool,
+    inline: bool,
+) -> Response {
+    let (_, response) = ui.container(Style::column().w_fill().pb(4.0)).children_with_response(|ui| {
+        let t = app.theme;
+        let lang = app.lang;
+        section_rule(ui, t, true);
+        ui.column().w_fill().pt(18.0).children(|ui| {
+            section_header(
+                ui,
+                &t,
+                IconName::Palette,
                 lang.t("Appearance"),
                 lang.t("Theme, pixels and fast-forward"),
                 FOLIOS[0],
-            ))
-            .child(setting_row(
-                &theme,
+                inline,
+            );
+            setting_row(
+                ui,
+                &t,
                 lang.t("Theme"),
-                row_note(
-                    &theme,
-                    lang.t("Dark is tuned for low-light sessions; Light keeps things airy."),
-                ),
-                theme_control,
+                lang.t("Dark is tuned for low-light sessions; Light keeps things airy."),
+                t.muted_foreground,
+                stacked,
                 false,
-            ))
-            .child(setting_row(
-                &theme,
+                |ui| {
+                    let changed = ui
+                        .segmented(&mut app.settings.theme)
+                        .small()
+                        .aria_label(lang.t("Theme"))
+                        .children(|group| {
+                            group.item(ThemeMode::Dark, lang.t("Dark")).icon(IconName::Moon);
+                            group.item(ThemeMode::Light, lang.t("Light")).icon(IconName::Sun);
+                        });
+                    if changed {
+                        app.apply_settings();
+                        ui.set_theme(app.theme);
+                        save_settings(app, now);
+                        ui.request_repaint();
+                    }
+                },
+            );
+            setting_row(
+                ui,
+                &t,
                 lang.t("Language"),
-                row_note(
-                    &theme,
-                    lang.t("Interface language. Follow the Windows display language, or set it explicitly."),
-                ),
-                language_trigger,
+                lang.t("Interface language. Follow the Windows display language, or set it explicitly."),
+                t.muted_foreground,
+                stacked,
                 false,
-            ))
-            .child(setting_row(
-                &theme,
+                |ui| {
+                    let options: Vec<(Language, String)> = Language::ALL
+                        .iter()
+                        .map(|&language| {
+                            let label = if language == Language::System {
+                                format!("{} · {}", lang.t("System"), lang.native_name())
+                            } else {
+                                language.label(lang).to_string()
+                            };
+                            (language, label)
+                        })
+                        .collect();
+                    let changed = ui
+                        .select(&mut app.settings.language, &options)
+                        .w(238)
+                        .aria_label(lang.t("Language"))
+                        .changed();
+                    if changed {
+                        app.apply_settings();
+                        ui.set_theme(app.theme);
+                        save_settings(app, now);
+                        ui.request_repaint();
+                    }
+                },
+            );
+            setting_row(
+                ui,
+                &t,
                 lang.t("Pixel-perfect scaling"),
-                row_note(
-                    &theme,
-                    lang.t("Integer-scale the game canvas with nearest-neighbour pixels. Turn off to fill the stage."),
-                ),
-                scale_toggle,
+                lang.t("Integer-scale the game canvas with nearest-neighbour pixels. Turn off to fill the stage."),
+                t.muted_foreground,
+                stacked,
                 false,
-            ))
-            .child(setting_row(
-                &theme,
+                |ui| {
+                    let changed = ui
+                        .switch(&mut app.settings.integer_scale, "")
+                        .aria_label(lang.t("Pixel-perfect scaling"))
+                        .changed();
+                    if changed {
+                        // The player paint reads `settings.integer_scale` directly; applying
+                        // also refreshes the shared state and schedules the next frame.
+                        app.apply_settings();
+                        save_settings(app, now);
+                        ui.request_repaint();
+                    }
+                },
+            );
+            setting_row(
+                ui,
+                &t,
+                lang.t("Full-window player"),
+                "The CPUI player fills the window edge to edge with nearest-neighbour pixels. With Pixel-perfect scaling on, the frame is integer-scaled and centred on black bars. Hover the top strip or pause to reveal the floating HUD; F11 toggles fullscreen and Esc leaves the player.",
+                t.muted_foreground,
+                stacked,
+                false,
+                |ui| {
+                    ui.badge(lang.t("Fixed for now"));
+                },
+            );
+            setting_row(
+                ui,
+                &t,
                 lang.t("Fast-forward speed"),
-                row_note(
-                    &theme,
-                    lang.t("How fast fast-forward runs above normal speed, whether toggled in the player or held with Tab."),
-                ),
-                ff_control,
+                lang.t("How fast fast-forward runs above normal speed, whether toggled in the player or held with Tab."),
+                t.muted_foreground,
+                stacked,
                 true,
-            ));
-
-        // ---- Audio --------------------------------------------------------
-        let audio_toggle = animated_toggle("toggle-audio", settings.audio_enabled, &theme)
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_audio_enabled(cx)));
-        let mute_toggle = animated_toggle("toggle-mute", settings.muted, &theme)
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_mute(cx)));
-
-        let meter_on = settings.audio_enabled && !settings.muted;
-        let meter_fill = if meter_on {
-            theme.text
-        } else {
-            theme.border_strong
-        };
-        let meter_track = if meter_on {
-            rgb(theme.border_strong).opacity(0.48)
-        } else {
-            rgb(theme.border)
-        };
-        let knob_border = if meter_on {
-            theme.text
-        } else {
-            theme.border_strong
-        };
-        let track_inner_w = volume_track_w - 14.0;
-        let fraction = volume.clamp(0.0, 1.0);
-        let fill_w = track_inner_w * fraction;
-        let knob_left = 7.0 + track_inner_w * fraction - 6.5;
-        let volume_meter = div()
-            .relative()
-            .flex_none()
-            .w(px(volume_track_w))
-            .h(px(20.0))
-            .child(
-                div()
-                    .absolute()
-                    .left(px(7.0))
-                    .right(px(7.0))
-                    .top(px(8.5))
-                    .h(px(3.0))
-                    .rounded_full()
-                    .bg(meter_track)
-                    .child(
-                        div()
-                            .h_full()
-                            .w(px(fill_w))
-                            .rounded_full()
-                            .bg(rgb(meter_fill)),
-                    ),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .top(px(3.0))
-                    .left(px(knob_left))
-                    .size(px(13.0))
-                    .rounded_full()
-                    .bg(rgb(theme.surface_raised))
-                    .border_1()
-                    .border_color(rgb(knob_border))
-                    .shadow(vec![
-                        BoxShadow::new(px(0.0), px(2.0), Hsla::from(rgba(theme.shadow)))
-                            .blur_radius(px(4.0)),
-                    ]),
+                |ui| {
+                    let changed = ui
+                        .segmented(&mut app.settings.fast_forward_speed)
+                        .small()
+                        .aria_label(lang.t("Fast-forward speed"))
+                        .children(|group| {
+                            for speed in MIN_FAST_FORWARD_SPEED..=MAX_FAST_FORWARD_SPEED {
+                                group.item(speed, format!("{speed}×"));
+                            }
+                        });
+                    if changed {
+                        app.settings.fast_forward_speed = app
+                            .settings
+                            .fast_forward_speed
+                            .clamp(MIN_FAST_FORWARD_SPEED, MAX_FAST_FORWARD_SPEED);
+                        app.apply_settings();
+                        save_settings(app, now);
+                    }
+                },
             );
-        let volume_button = |id: &'static str, icon_path: &'static str| -> Stateful<Div> {
-            div()
-                .id(id)
-                .flex()
-                .items_center()
-                .justify_center()
-                .flex_none()
-                .size(px(28.0))
-                .rounded(px(8.0))
-                .bg(rgb(theme.surface))
-                .border_1()
-                .border_color(rgb(theme.border))
-                .cursor_pointer()
-                .hover(|style| {
-                    style
-                        .bg(rgb(theme.surface_hover))
-                        .border_color(rgb(theme.border_strong))
-                })
-                .active(|style| style.opacity(0.72))
-                .child(icon_c(icon_path, 13.0, rgb(theme.text_muted)))
-        };
-        let volume_minus = volume_button("volume-minus", icons::MINUS)
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.adjust_volume(-0.05, cx)));
-        let volume_plus = volume_button("volume-plus", icons::PLUS)
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.adjust_volume(0.05, cx)));
-        let volume_control = div()
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .child(volume_minus)
-            .child(volume_meter)
-            .child(
-                div()
-                    .w(px(36.0))
-                    .text_size(px(11.5))
-                    .line_height(relative(1.0))
-                    .font_family(FONT_MONO)
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(if meter_on {
-                        theme.text_muted
-                    } else {
-                        theme.text_faint
-                    }))
-                    .text_right()
-                    .child(format!("{volume_percent}%")),
-            )
-            .child(volume_plus);
+        });
+    });
+    response
+}
 
-        let sample_rate = self.audio.sample_rate().to_string();
-        let mut status_color = theme.text_muted;
-        let mut status_dot_color = theme.text_faint;
-        let audio_status = if let Some(err) = &audio_error {
-            status_color = theme.danger;
-            status_dot_color = theme.danger;
-            i18n::tf(
-                lang,
-                "Audio device unavailable ({0}). The game still runs silently.",
-                &[err],
-            )
-        } else if !audio_available {
-            lang.t("No audio device found. The game still runs silently.")
-                .to_string()
-        } else {
-            status_dot_color = theme.success;
-            i18n::tf(
-                lang,
-                "Output device is ready at {0} Hz stereo.",
-                &[&sample_rate],
-            )
-        };
-        let audio_note = div()
-            .flex()
-            .flex_row()
-            .items_start()
-            .gap(px(7.0))
-            .max_w(px(540.0))
-            .child(
-                div()
-                    .flex_none()
-                    .mt(px(5.5))
-                    .size(px(5.0))
-                    .rounded_full()
-                    .bg(rgb(status_dot_color)),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .text_size(px(12.0))
-                    .line_height(relative(1.5))
-                    .font_family(FONT_SANS)
-                    .text_color(rgb(status_color))
-                    .child(audio_status),
-            );
-        let audio = section(&theme, false)
-            .child(section_header(
-                &theme,
-                icons::VOLUME,
-                lang.t("Audio"),
-                lang.t("Playback and volume"),
-                FOLIOS[1],
-            ))
-            .child(setting_row(
-                &theme,
-                lang.t("Audio output"),
-                audio_note,
-                audio_toggle,
-                false,
-            ))
-            .child(setting_row(
-                &theme,
-                lang.t("Mute"),
-                row_note(
-                    &theme,
-                    lang.t("Silence audio without changing the volume level."),
-                ),
-                mute_toggle,
-                false,
-            ))
-            .child(setting_row(
-                &theme,
+/// 02 — Audio: master switch + device status, mute, and volume (slider plus -/+ buttons).
+fn audio_section(
+    app: &mut App,
+    ui: &mut Ui<'_>,
+    now: Instant,
+    stacked: bool,
+    inline: bool,
+) -> Response {
+    let (_, response) =
+        ui.container(Style::column().w_fill().pb(4.0))
+            .children_with_response(|ui| {
+                let t = app.theme;
+                let lang = app.lang;
+                section_rule(ui, t, false);
+                ui.column().w_fill().pt(18.0).children(|ui| {
+                    section_header(
+                        ui,
+                        &t,
+                        IconName::Volume,
+                        lang.t("Audio"),
+                        lang.t("Playback and volume"),
+                        FOLIOS[1],
+                        inline,
+                    );
+                    let (status, status_color) = audio_status(app);
+                    setting_row(
+                        ui,
+                        &t,
+                        lang.t("Audio output"),
+                        &status,
+                        status_color,
+                        stacked,
+                        false,
+                        |ui| {
+                            let changed = ui
+                                .switch(&mut app.settings.audio_enabled, "")
+                                .aria_label(lang.t("Audio output"))
+                                .changed();
+                            if changed {
+                                app.apply_settings();
+                                save_settings(app, now);
+                            }
+                        },
+                    );
+                    setting_row(
+                        ui,
+                        &t,
+                        lang.t("Mute"),
+                        lang.t("Silence audio without changing the volume level."),
+                        t.muted_foreground,
+                        stacked,
+                        false,
+                        |ui| {
+                            let changed = ui
+                                .switch(&mut app.settings.muted, "")
+                                .aria_label(lang.t("Mute"))
+                                .changed();
+                            if changed {
+                                app.apply_settings();
+                                save_settings(app, now);
+                            }
+                        },
+                    );
+                    setting_row(
+                ui,
+                &t,
                 lang.t("Volume"),
-                row_note(
-                    &theme,
-                    lang.t(
-                        "Master volume for emulated sound. You can also use the − and + buttons.",
-                    ),
-                ),
-                volume_control,
+                lang.t("Master volume for emulated sound. You can also use the − and + buttons."),
+                t.muted_foreground,
+                stacked,
                 true,
-            ));
+                |ui| {
+                    let mut percent = (app.settings.volume.clamp(0.0, 1.0) * 100.0).round();
+                    let down = ui
+                        .button("−")
+                        .small()
+                        .ghost()
+                        .aria_label(format!("{} −", lang.t("Volume")))
+                        .tooltip(format!("{} −", lang.t("Volume")))
+                        .clicked();
+                    let slide_changed = ui
+                        .slider(&mut percent, 0.0..=100.0)
+                        .step(5.0)
+                        .w(190.0)
+                        .aria_label(lang.t("Volume"))
+                        .changed();
+                    let up = ui
+                        .button("+")
+                        .small()
+                        .ghost()
+                        .aria_label(format!("{} +", lang.t("Volume")))
+                        .tooltip(format!("{} +", lang.t("Volume")))
+                        .clicked();
+                    if down {
+                        percent = (percent - 5.0).max(0.0);
+                    }
+                    if up {
+                        percent = (percent + 5.0).min(100.0);
+                    }
+                    if down || up || slide_changed {
+                        let volume = (percent.clamp(0.0, 100.0) / 100.0).clamp(0.0, 1.0);
+                        app.settings.volume = volume;
+                        app.apply_settings();
+                        save_settings(app, now);
+                    }
+                    ui.text(format!("{percent:.0}%"))
+                        .mono()
+                        .text_sm()
+                        .text_color(t.muted_foreground);
+                },
+            );
+                });
+            });
+    response
+}
 
-        // ---- Controls -----------------------------------------------------
-        let reset_button = secondary_button(
-            &theme,
-            "reset-keymap",
-            icons::REFRESH,
-            lang.t("Reset to defaults"),
-        )
-        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.reset_keymap(cx)));
-        let binding_grid = div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .gap_x(px(24.0))
-            .w_full()
-            .pt(px(2.0))
-            .children(binding_rows(
-                &theme,
-                lang,
-                &settings.keymap,
-                rebind,
-                bind_w,
-                cx,
-            ));
-        let reset_row = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(20.0))
-            .w_full()
-            .border_t_1()
-            .border_color(rgb(theme.border))
-            .pt(px(14.0))
-            .pb(px(12.0))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .max_w(px(560.0))
-                    .text_size(px(11.5))
-                    .line_height(relative(1.5))
-                    .font_family(FONT_SANS)
-                    .text_color(rgb(theme.text_muted))
-                    .child(lang.t(
-                        "Bindings are stored in settings.json. Keys already in use are swapped automatically.",
-                    )),
-            )
-            .child(reset_button);
-
-        let shortcut = |key: &'static str, label: &'static str| {
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .flex_none()
-                .child(keycap(&theme, key))
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .line_height(relative(1.3))
-                        .font_family(FONT_SANS)
-                        .text_color(rgb(theme.text_muted))
-                        .child(label),
-                )
-        };
-        let mut shortcut_row = div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .gap_x(px(22.0))
-            .gap_y(px(11.0))
-            .w_full();
-        for (key, label) in SHORTCUTS {
-            shortcut_row = shortcut_row.child(shortcut(key, lang.t(label)));
-        }
-        let shortcuts_block = div()
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .w_full()
-            .border_t_1()
-            .border_color(rgb(theme.border))
-            .pt(px(16.0))
-            .pb(px(14.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(icon_c(icons::SPARKLES, 14.0, rgb(theme.text_muted)))
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .line_height(relative(1.2))
-                            .font_family(FONT_SANS)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme.text))
-                            .child(lang.t("App shortcuts")),
-                    )
-                    .child(
-                        div()
-                            .ml(px(2.0))
-                            .text_size(px(11.5))
-                            .line_height(relative(1.2))
-                            .font_family(FONT_SANS)
-                            .text_color(rgb(theme.text_faint))
-                            .child(lang.t("Fixed for now")),
-                    ),
-            )
-            .child(shortcut_row);
-
-        let controls = section(&theme, false)
-            .child(section_header(
-                &theme,
-                icons::KEYBOARD,
+/// 03 — Controls: the remappable game buttons, reset, and the fixed player shortcuts.
+fn controls_section(
+    app: &mut App,
+    ui: &mut Ui<'_>,
+    state: &mut SettingsViewState,
+    now: Instant,
+    two_cols: bool,
+    inline: bool,
+) -> Response {
+    let (_, response) = ui.container(Style::column().w_fill().pb(4.0)).children_with_response(|ui| {
+        let t = app.theme;
+        let lang = app.lang;
+        section_rule(ui, t, false);
+        ui.column().w_fill().pt(18.0).children(|ui| {
+            section_header(
+                ui,
+                &t,
+                IconName::Keyboard,
                 lang.t("Controls"),
                 lang.t("Click a binding, then press a key · Esc cancels"),
                 FOLIOS[2],
-            ))
-            .child(binding_grid)
-            .child(reset_row)
-            .child(shortcuts_block);
-
-        // ---- Library folders ---------------------------------------------
-        let mut folders_body = div().flex().flex_col().w_full().pt(px(2.0));
-        if library_dirs.is_empty() {
-            folders_body = folders_body.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(9.0))
-                    .w_full()
-                    .pt(px(12.0))
-                    .pb(px(16.0))
-                    .child(icon_c(icons::FOLDER, 15.0, rgb(theme.text_faint)))
-                    .child(row_note(
-                        &theme,
-                        lang.t("No folders yet. Add one to build your library."),
-                    )),
+                inline,
             );
-        } else {
-            let mut list = div().flex().flex_col().w_full().pt(px(4.0));
-            for (index, dir) in library_dirs.iter().enumerate() {
-                let label = crate::app::display_path(dir);
-                let del_path = dir.clone();
-                let is_last = index + 1 == library_dirs.len();
-                let del_btn = div()
-                    .id(("remove-lib", index))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .flex_none()
-                    .size(px(28.0))
-                    .rounded(px(8.0))
-                    .cursor_pointer()
-                    .hover(move |style| style.bg(rgb(theme.danger_soft)))
-                    .active(|style| style.opacity(0.7))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.remove_library_dir(&del_path, cx)
-                    }))
-                    .child(icon_c(icons::TRASH, 14.0, rgb(theme.text_faint)));
-                let mut entry = div().flex().flex_col().w_full();
-                if !is_last {
-                    entry = entry.border_b_1().border_color(rgb(theme.border));
-                }
-                entry = entry.child(
-                    div()
-                        .id(("lib-row", index))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(10.0))
-                        .w_full()
-                        .h(px(44.0))
-                        .px(px(8.0))
-                        .rounded(px(8.0))
-                        .hover(move |style| style.bg(rgb(theme.surface_hover)))
-                        .child(icon_c(icons::FOLDER, 15.0, rgb(theme.text_muted)))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .text_size(px(12.0))
-                                .line_height(relative(1.3))
-                                .font_family(FONT_MONO)
-                                .text_color(rgb(theme.text_muted))
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .child(label),
-                        )
-                        .child(del_btn),
-                );
-                list = list.child(entry);
+            if two_cols {
+                ui.row().w_fill().gap(24.0).items_start().pt(6.0).children(|ui| {
+                    for column in 0..2usize {
+                        ui.column().w_fill().gap(0.0).children(|ui| {
+                            for (index, button) in BINDING_ORDER.into_iter().enumerate() {
+                                if index % 2 == column {
+                                    let last = index + 2 >= BINDING_ORDER.len();
+                                    binding_row(app, ui, state, button, last);
+                                }
+                            }
+                        });
+                    }
+                });
+            } else {
+                ui.column().w_fill().gap(0.0).pt(6.0).children(|ui| {
+                    for (index, button) in BINDING_ORDER.into_iter().enumerate() {
+                        let last = index + 1 == BINDING_ORDER.len();
+                        binding_row(app, ui, state, button, last);
+                    }
+                });
             }
-            folders_body = folders_body.child(list);
+            section_rule(ui, t, false);
+            ui.row().w_fill().gap(20.0).items_center().py(12.0).children(|ui| {
+                ui.text(lang.t("Bindings are stored in settings.json. Keys already in use are swapped automatically."))
+                    .text_size(11.5)
+                    .line_height(17.0)
+                    .text_color(t.muted_foreground)
+                    .w_fill();
+                if ui
+                    .button(lang.t("Reset to defaults"))
+                    .icon(IconName::RotateCcw)
+                    .outline()
+                    .small()
+                    .clicked()
+                {
+                    state.rebind = None;
+                    app.settings.keymap.reset();
+                    app.apply_settings();
+                    if save_settings(app, now) {
+                        let message = app.lang.t("Controls reset to defaults");
+                        app.show_toast(message, ToastKind::Info, now);
+                    }
+                }
+            });
+            section_rule(ui, t, false);
+            ui.column().w_fill().gap(12.0).pt(16.0).pb(14.0).children(|ui| {
+                ui.row().w_fill().items_center().gap(8.0).children(|ui| {
+                    ui.icon(IconName::Keyboard).size(14.0).text_color(t.muted_foreground);
+                    ui.text(lang.t("App shortcuts"))
+                        .text_size(12.5)
+                        .font_semibold()
+                        .text_color(t.foreground);
+                    ui.text(lang.t("Fixed for now"))
+                        .text_size(11.5)
+                        .text_color(t.muted_foreground);
+                    ui.spacer();
+                });
+                ui.flow().gap_x(22.0).gap_y(11.0).w_fill().children(|ui| {
+                    for (key, label) in SHORTCUTS {
+                        ui.row().items_center().gap(8.0).children(|ui| {
+                            ui.kbd(key);
+                            ui.text(lang.t(label))
+                                .text_size(12.0)
+                                .text_color(t.muted_foreground);
+                        });
+                    }
+                });
+            });
+        });
+    });
+    response
+}
+
+/// One key binding row: the button label on the left, its key (or the waiting hint) on the
+/// right. Clicking starts capture; clicking the waiting row again cancels it.
+fn binding_row(
+    app: &mut App,
+    ui: &mut Ui<'_>,
+    state: &mut SettingsViewState,
+    button: GameButton,
+    last: bool,
+) {
+    let t = app.theme;
+    let lang = app.lang;
+    let waiting = state.rebind == Some(button);
+    let key_label = if waiting {
+        lang.t("Press a key…").to_string()
+    } else {
+        pretty_key(app.settings.keymap.get(button))
+    };
+    ui.column().w_fill().children(|ui| {
+        ui.row()
+            .w_fill()
+            .items_center()
+            .justify_between()
+            .gap(12.0)
+            .h(42.0)
+            .children(|ui| {
+                ui.text(i18n::button_label(lang, button))
+                    .text_size(12.5)
+                    .font_medium()
+                    .text_color(if waiting {
+                        t.accent
+                    } else {
+                        t.muted_foreground
+                    });
+                let element = ui.button(key_label).small();
+                let element = if waiting {
+                    element.primary()
+                } else {
+                    element.outline()
+                };
+                if element.clicked() {
+                    if waiting {
+                        state.rebind = None;
+                    } else {
+                        state.rebind = Some(button);
+                        state.capture_armed = !capture::any_down(key_down);
+                        ui.request_repaint();
+                    }
+                }
+            });
+        if !last {
+            ui.container(Style::default().w_fill().h(1.0).bg(t.border));
         }
-        let add_folder = div()
-            .id("settings-add-folder")
-            .flex()
-            .items_center()
-            .gap(px(7.0))
-            .flex_none()
-            .h(px(36.0))
-            .px(px(14.0))
-            .rounded(px(9.0))
-            .bg(rgb(theme.primary))
-            .text_color(rgb(theme.primary_text))
-            .text_size(px(12.5))
-            .line_height(relative(1.0))
-            .font_family(FONT_SANS)
-            .font_weight(FontWeight::SEMIBOLD)
-            .cursor_pointer()
-            .shadow(vec![
-                BoxShadow::new(px(0.0), px(2.0), Hsla::from(rgba(theme.shadow)))
-                    .blur_radius(px(5.0)),
-            ])
-            .hover(move |style| style.bg(rgb(theme.primary_hover)))
-            .active(|style| style.opacity(0.86))
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.open_browser(BrowserMode::AddFolder, cx)
-            }))
-            .child(icon_c(icons::PLUS, 14.0, rgb(theme.primary_text)))
-            .child(lang.t("Add folder"));
-        let rescan_button = secondary_button(
-            &theme,
-            "settings-rescan",
-            icons::REFRESH,
-            lang.t("Rescan library"),
-        )
-        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.rescan_library(cx)));
-        let folder_actions = div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap(px(10.0))
-            .w_full()
-            .border_t_1()
-            .border_color(rgb(theme.border))
-            .pt(px(14.0))
-            .pb(px(14.0))
-            .child(add_folder)
-            .child(rescan_button);
-        let library = section(&theme, false)
-            .child(section_header(
-                &theme,
-                icons::FOLDER,
-                lang.t("Library folders"),
-                lang.t("Scanned for .gb, .gbc and .gba files"),
-                FOLIOS[3],
-            ))
-            .child(folders_body)
-            .child(folder_actions);
+    });
+}
 
-        // ---- About --------------------------------------------------------
-        let (core_label, core_color) = match &core_info {
-            Ok(info) => (
-                format!("Miyu {} · C ABI {}", info.version, info.abi),
-                theme.text_muted,
-            ),
-            Err(err) => (i18n::tf(lang, "Unavailable · {0}", &[err]), theme.danger),
-        };
-        let dll_label = dll_path
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| lang.t("miyu.dll not found").to_string());
-        // The localised notice credits the HarmonyOS and Maple Mono families.
-        // Instrument Serif (the editorial display face) is appended in English
-        // so the third bundled family carries its OFL attribution in every UI
-        // language without adding a new translation key.
-        let fonts_notice = format!(
-            "{} Instrument Serif © 2022 The Instrument Serif Project Authors (SIL OFL 1.1).",
-            lang.t(
-                "HarmonyOS Sans Fonts are used in this application (© Huawei Device Co., Ltd., HarmonyOS Sans Fonts License Agreement). Maple Mono © 2022 The Maple Mono Project Authors (SIL OFL 1.1)."
-            )
-        );
-        let about = section(&theme, false)
-            .child(section_header(
-                &theme,
-                icons::INFO,
-                lang.t("About"),
-                "",
-                FOLIOS[4],
-            ))
-            .child(setting_row(
-                &theme,
+/// 04 — Library folders: scanned count, the folder list with remove buttons, add and rescan.
+fn library_section(app: &mut App, ui: &mut Ui<'_>, now: Instant, inline: bool) -> Response {
+    let (_, response) = ui
+        .container(Style::column().w_fill().pb(4.0))
+        .children_with_response(|ui| {
+            let t = app.theme;
+            let lang = app.lang;
+            section_rule(ui, t, false);
+            ui.column().w_fill().pt(18.0).children(|ui| {
+                section_header(
+                    ui,
+                    &t,
+                    IconName::FolderOpen,
+                    lang.t("Library folders"),
+                    lang.t("Scanned for .gb, .gbc and .gba files"),
+                    FOLIOS[3],
+                    inline,
+                );
+                let dirs = app.settings.library_dirs.clone();
+                ui.column().w_fill().gap(0.0).pt(8.0).children(|ui| {
+                    ui.text(i18n::library_summary(lang, app.library.len(), dirs.len()))
+                        .text_size(12.0)
+                        .text_color(t.muted_foreground);
+                    if dirs.is_empty() {
+                        ui.row()
+                            .w_fill()
+                            .items_center()
+                            .gap(9.0)
+                            .py(14.0)
+                            .children(|ui| {
+                                ui.icon(IconName::Folder)
+                                    .size(15.0)
+                                    .text_color(t.muted_foreground);
+                                ui.text(lang.t("No folders yet. Add one to build your library."))
+                                    .text_size(12.0)
+                                    .line_height(18.0)
+                                    .text_color(t.muted_foreground)
+                                    .w_fill();
+                            });
+                    } else {
+                        ui.column().w_fill().pt(4.0).children(|ui| {
+                            for (index, dir) in dirs.iter().enumerate() {
+                                ui.column().w_fill().children(|ui| {
+                                    ui.row().w_fill().items_center().gap(10.0).h(44.0).children(
+                                        |ui| {
+                                            ui.icon(IconName::Folder)
+                                                .size(15.0)
+                                                .text_color(t.muted_foreground);
+                                            ui.text(dir.display().to_string())
+                                                .mono()
+                                                .text_size(11.5)
+                                                .text_color(t.muted_foreground)
+                                                .truncate()
+                                                .w_fill();
+                                            let remove = lang.t("Remove folder");
+                                            if ui
+                                                .button(remove)
+                                                .icon(IconName::Trash)
+                                                .ghost()
+                                                .small()
+                                                .icon_only()
+                                                .tooltip(remove)
+                                                .aria_label(remove)
+                                                .clicked()
+                                            {
+                                                remove_library_dir(app, dir, now);
+                                            }
+                                        },
+                                    );
+                                    if index + 1 < dirs.len() {
+                                        ui.container(Style::default().w_fill().h(1.0).bg(t.border));
+                                    }
+                                });
+                            }
+                        });
+                    }
+                    section_rule(ui, t, false);
+                    ui.flow()
+                        .gap_x(10.0)
+                        .gap_y(10.0)
+                        .w_fill()
+                        .items_center()
+                        .pt(14.0)
+                        .pb(14.0)
+                        .children(|ui| {
+                            if ui
+                                .button(lang.t("Add folder"))
+                                .icon(IconName::Plus)
+                                .small()
+                                .primary()
+                                .clicked()
+                            {
+                                ui.show_file_dialog(
+                                    ADD_FOLDER_DIALOG,
+                                    FileDialog::open_folder().title(lang.t("Add folder")),
+                                );
+                            }
+                            if ui
+                                .button(lang.t("Rescan library"))
+                                .icon(IconName::Refresh)
+                                .outline()
+                                .small()
+                                .clicked()
+                            {
+                                rescan_library(app, now);
+                            }
+                        });
+                });
+            });
+        });
+    response
+}
+
+/// 05 — About: app version, emulation core and ABI, core library path, CPUI interface, fonts.
+fn about_section(app: &mut App, ui: &mut Ui<'_>, stacked: bool, inline: bool) -> Response {
+    let (_, response) = ui.container(Style::column().w_fill().pb(4.0)).children_with_response(|ui| {
+        let t = app.theme;
+        let lang = app.lang;
+        section_rule(ui, t, false);
+        ui.column().w_fill().pt(18.0).children(|ui| {
+            section_header(ui, &t, IconName::Info, lang.t("About"), "", FOLIOS[4], inline);
+            let (core_label, core_color) = match core_info() {
+                Ok(info) => (
+                    format!("Miyu {} · C ABI {}", info.version, info.abi),
+                    t.muted_foreground,
+                ),
+                Err(err) => (
+                    i18n::tf(lang, "Unavailable · {0}", &[err.as_str()]),
+                    t.danger,
+                ),
+            };
+            let dll_label = core_path()
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| lang.t("miyu.dll not found").to_string());
+            setting_row(
+                ui,
+                &t,
                 lang.t("Miyu Desktop"),
-                row_note(
-                    &theme,
-                    lang.t("A native, calm frontend for the Miyu emulator."),
-                ),
-                meta_value(
-                    format!("v{}", env!("CARGO_PKG_VERSION")),
-                    theme.text_muted,
-                    about_meta_w,
-                ),
+                lang.t("A native, calm frontend for the Miyu emulator."),
+                t.muted_foreground,
+                stacked,
                 false,
-            ))
-            .child(setting_row(
-                &theme,
-                lang.t("Emulation core"),
-                row_note(
-                    &theme,
-                    lang.t("Loaded at runtime through the versioned C ABI."),
-                ),
-                meta_value(core_label, core_color, about_meta_w),
-                false,
-            ))
-            .child(setting_row(
-                &theme,
-                lang.t("Core library"),
-                row_note(
-                    &theme,
-                    lang.t("Override with the MIYU_DLL environment variable if needed."),
-                ),
-                meta_value(dll_label, theme.text_faint, about_meta_w),
-                false,
-            ))
-            .child(setting_row(
-                &theme,
-                lang.t("Interface"),
-                row_note(
-                    &theme,
-                    lang.t("GPUI 0.3 on Windows · dark and light themes."),
-                ),
-                meta_value("GPUI 0.3".to_string(), theme.text_faint, about_meta_w),
-                false,
-            ))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .w_full()
-                    .pt(px(14.0))
-                    .pb(px(10.0))
-                    .child(
-                        div()
-                            .text_size(px(13.5))
-                            .line_height(relative(1.35))
-                            .font_family(FONT_SANS)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme.text))
-                            .child(lang.t("Fonts")),
-                    )
-                    .child(
-                        div()
-                            .max_w(px(720.0))
-                            .text_size(px(11.5))
-                            .line_height(relative(1.6))
-                            .font_family(FONT_SANS)
-                            .text_color(rgb(theme.text_muted))
-                            .child(fonts_notice),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .pt(px(16.0))
-                    .pb(px(4.0))
-                    .child(
-                        div()
-                            .w(px(16.0))
-                            .h(px(1.0))
-                            .flex_none()
-                            .bg(rgb(theme.border_strong)),
-                    )
-                    .child(
-                        div()
-                            .font_family(FONT_MONO)
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_size(px(9.0))
-                            .line_height(relative(1.0))
-                            .text_color(rgb(theme.text_faint))
-                            .child(format!(
-                                "MIYU DESKTOP · v{} · GPUI 0.3",
-                                env!("CARGO_PKG_VERSION")
-                            )),
-                    ),
+                |ui| {
+                    ui.text(format!("v{}", env!("CARGO_PKG_VERSION")))
+                        .mono()
+                        .text_sm()
+                        .text_color(t.muted_foreground)
+                        .w(META_W)
+                        .truncate()
+                        .text_align(Align::End);
+                },
             );
+            setting_row(
+                ui,
+                &t,
+                lang.t("Emulation core"),
+                lang.t("Loaded at runtime through the versioned C ABI."),
+                t.muted_foreground,
+                stacked,
+                false,
+                |ui| {
+                    ui.text(&core_label)
+                        .mono()
+                        .text_sm()
+                        .text_color(core_color)
+                        .w(META_W)
+                        .truncate()
+                        .text_align(Align::End);
+                },
+            );
+            setting_row(
+                ui,
+                &t,
+                lang.t("Core library"),
+                lang.t("Override with the MIYU_DLL environment variable if needed."),
+                t.muted_foreground,
+                stacked,
+                false,
+                |ui| {
+                    ui.text(&dll_label)
+                        .mono()
+                        .text_sm()
+                        .text_color(t.muted_foreground)
+                        .w(META_W)
+                        .truncate()
+                        .text_align(Align::End);
+                },
+            );
+            setting_row(
+                ui,
+                &t,
+                lang.t("Interface"),
+                "CPU-rendered interface. Dark and light themes follow the setting above.",
+                t.muted_foreground,
+                stacked,
+                false,
+                |ui| {
+                    ui.text("CPUI 0.4")
+                        .mono()
+                        .text_sm()
+                        .text_color(t.muted_foreground)
+                        .w(META_W)
+                        .truncate()
+                        .text_align(Align::End);
+                },
+            );
+            ui.column().w_fill().gap(6.0).pt(14.0).pb(10.0).children(|ui| {
+                ui.text(lang.t("Fonts"))
+                    .text_size(13.5)
+                    .font_semibold()
+                    .text_color(t.foreground);
+                let notice = format!(
+                    "{} Instrument Serif © 2022 The Instrument Serif Project Authors (SIL OFL 1.1).",
+                    lang.t("HarmonyOS Sans Fonts are used in this application (© Huawei Device Co., Ltd., HarmonyOS Sans Fonts License Agreement). Maple Mono © 2022 The Maple Mono Project Authors (SIL OFL 1.1).")
+                );
+                ui.text(notice)
+                    .text_size(11.5)
+                    .line_height(18.0)
+                    .text_color(t.muted_foreground)
+                    .w_fill();
+                let embedded_note = if crate::fonts::embedded() {
+                    "Bundled fonts are embedded in this build: HarmonyOS Sans SC · Maple Mono NF CN · Instrument Serif."
+                } else {
+                    "System font fallback: build with --features embedded-fonts to embed HarmonyOS Sans SC, Maple Mono NF CN and Instrument Serif."
+                };
+                ui.text(embedded_note)
+                    .text_size(11.5)
+                    .line_height(17.0)
+                    .text_color(t.muted_foreground)
+                    .w_fill();
+            });
+            ui.row().w_fill().items_center().gap(8.0).pt(16.0).pb(4.0).children(|ui| {
+                ui.container(Style::default().w(16.0).h(1.0).bg(t.border_strong));
+                ui.text(format!(
+                    "MIYU DESKTOP · v{} · CPUI 0.4",
+                    env!("CARGO_PKG_VERSION")
+                ))
+                .mono()
+                .text_size(9.0)
+                .letter_spacing(0.6)
+                .text_color(t.muted_foreground);
+            });
+        });
+    });
+    response
+}
 
-        // ---- Right scrolling column --------------------------------------
-        // The five sections are the direct children of the scroll container so
-        // the index can jump to them by position and the highlight can follow
-        // the scroll. The floating popover lives outside this clipping column.
-        let panel = div()
-            .id("settings-scroll")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w(px(0.0))
-            .h_full()
-            .min_h(px(0.0))
-            .overflow_y_scroll()
-            .track_scroll(&scroll)
-            // A small top inset lets the left eyebrow sit just above the first
-            // section rule, as in the reference composition.
-            .pt(px(8.0))
-            .pb(px(36.0))
-            // Wheel/trackpad scrolling dismisses the popover (the event keeps
-            // bubbling, so the scroll itself still happens) and hands the index
-            // highlight back to the scroll position.
-            .on_scroll(cx.listener(|this, _: &ScrollEvent, _, cx| {
-                SETTINGS_JUMP.with(|jump| jump.set(None));
-                this.close_language_menu(cx);
-            }))
-            .child(appearance)
-            .child(audio)
-            .child(controls)
-            .child(library)
-            .child(about);
+// ---------------------------------------------------------------------------------------
+// Shared row / section helpers
+// ---------------------------------------------------------------------------------------
 
-        div()
-            .id("settings-root")
-            .relative()
-            .flex()
-            .flex_row()
-            .flex_1()
-            .w_full()
-            .h_full()
-            .min_h(px(0.0))
-            .px(px(MAIN_PAD_X))
-            // Align the mono eyebrow with the Library masthead kicker, which
-            // starts 22 px below the 76 px top bar.
-            .pt(px(20.0))
-            .pb(px(MAIN_PAD_BOTTOM))
-            .gap(px(col_gap))
-            .child(side)
-            .child(panel)
-            // Window-level overlay layer: a deferred, anchored, absolute sibling
-            // of the columns. It paints above everything, is not clipped by the
-            // scrolling panel, and adds no flow size to the page.
-            .when_some(popover_layer, |this, layer| this.child(layer))
+/// A section's top hairline: stronger for the first section so the column has a clear start.
+fn section_rule(ui: &mut Ui<'_>, t: Theme, first: bool) {
+    ui.container(Style::default().w_fill().h(1.0).bg(if first {
+        t.border_strong
+    } else {
+        t.border
+    }));
+}
+
+/// Section header: accent icon, 14 px title, quiet hint and a mono folio. On wide panels the
+/// hint sits inline before the folio; on narrow panels it moves under the title row.
+fn section_header(
+    ui: &mut Ui<'_>,
+    t: &Theme,
+    icon: IconName,
+    title: &str,
+    hint: &str,
+    folio: &str,
+    inline: bool,
+) {
+    if inline {
+        ui.row().w_fill().items_center().gap(9.0).children(|ui| {
+            ui.icon(icon).size(16.0).text_color(t.accent);
+            ui.text(title)
+                .text_size(14.0)
+                .font_semibold()
+                .text_color(t.foreground);
+            if hint.is_empty() {
+                ui.spacer();
+            } else {
+                ui.text(hint)
+                    .text_size(11.5)
+                    .line_height(16.0)
+                    .text_color(t.muted_foreground)
+                    .w_fill();
+            }
+            ui.text(folio)
+                .mono()
+                .text_size(9.5)
+                .text_color(t.muted_foreground);
+        });
+    } else {
+        ui.column().w_fill().gap(3.0).children(|ui| {
+            ui.row().w_fill().items_center().gap(9.0).children(|ui| {
+                ui.icon(icon).size(16.0).text_color(t.accent);
+                ui.text(title)
+                    .text_size(14.0)
+                    .font_semibold()
+                    .text_color(t.foreground);
+                ui.spacer();
+                ui.text(folio)
+                    .mono()
+                    .text_size(9.5)
+                    .text_color(t.muted_foreground);
+            });
+            if !hint.is_empty() {
+                ui.text(hint)
+                    .text_size(11.5)
+                    .line_height(16.0)
+                    .text_color(t.muted_foreground)
+                    .w_fill();
+            }
+        });
     }
 }
 
-fn binding_rows(
-    theme: &Theme,
-    lang: crate::i18n::Lang,
-    keymap: &crate::settings::KeyMap,
-    rebind: Option<GameButton>,
-    width: f32,
-    cx: &mut Context<AppView>,
-) -> Vec<AnyElement> {
-    let order = [
-        GameButton::Up,
-        GameButton::Down,
-        GameButton::Left,
-        GameButton::Right,
-        GameButton::A,
-        GameButton::B,
-        GameButton::L,
-        GameButton::R,
-        GameButton::Start,
-        GameButton::Select,
-    ];
-    let mut rows = Vec::new();
-    for (index, button) in order.into_iter().enumerate() {
-        let waiting = rebind == Some(button);
-        let key = pretty_key(keymap.get(button));
-        let last_row = index + 2 >= order.len();
-        let label_color = if waiting {
-            theme.accent
+/// One setting row: title and supporting copy on the left, the control on the right, and a
+/// hairline below everything but the last row. Narrow panels stack the control under the copy.
+#[allow(clippy::too_many_arguments)]
+fn setting_row(
+    ui: &mut Ui<'_>,
+    t: &Theme,
+    title: &str,
+    note: &str,
+    note_color: Color,
+    stacked: bool,
+    last: bool,
+    control: impl FnOnce(&mut Ui<'_>),
+) {
+    ui.column().w_fill().children(|ui| {
+        if stacked {
+            ui.column().w_fill().gap(10.0).py(14.0).children(|ui| {
+                row_text(ui, t, title, note, note_color);
+                ui.row()
+                    .w_fill()
+                    .gap(8.0)
+                    .items_center()
+                    .children(|ui| control(ui));
+            });
         } else {
-            theme.text_muted
-        };
-        let control: AnyElement = if waiting {
-            div()
-                .flex_none()
-                .text_size(px(11.5))
-                .line_height(relative(1.0))
-                .font_family(FONT_MONO)
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(theme.accent))
-                .child(lang.t("Press a key…"))
-                .into_any_element()
-        } else {
-            keycap(theme, key).into_any_element()
-        };
-        // The hairline lives on an outer wrapper so the clickable row inside
-        // can still use a rounded hover pill without clipping its border.
-        let mut slot = div().flex().flex_col().flex_none().w(px(width));
-        if !last_row {
-            slot = slot.border_b_1().border_color(rgb(theme.border));
-        }
-        slot = slot.child(
-            div()
-                .id(("binding", button as usize))
-                .flex()
+            ui.row()
+                .w_fill()
+                .gap(24.0)
                 .items_center()
-                .justify_between()
-                .gap(px(10.0))
-                .w_full()
-                .h(px(44.0))
-                .px(px(10.0))
-                .rounded(px(8.0))
-                .cursor_pointer()
-                .when(waiting, |this| {
-                    this.bg(rgb(theme.accent_soft))
-                        .border_1()
-                        .border_color(rgb(theme.accent))
-                })
-                .hover(move |style| {
-                    style.bg(rgb(if waiting {
-                        theme.accent_soft
-                    } else {
-                        theme.surface_hover
-                    }))
-                })
-                .on_click(
-                    cx.listener(move |this, _: &ClickEvent, _, cx| this.begin_rebind(button, cx)),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .line_height(relative(1.2))
-                        .font_family(FONT_SANS)
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(label_color))
-                        .child(i18n::button_label(lang, button)),
-                )
-                .child(control),
-        );
-        rows.push(slot.into_any_element());
+                .py(14.0)
+                .children(|ui| {
+                    row_text(ui, t, title, note, note_color);
+                    ui.row().gap(8.0).items_center().children(|ui| control(ui));
+                });
+        }
+        if !last {
+            ui.container(Style::default().w_fill().h(1.0).bg(t.border));
+        }
+    });
+}
+
+/// Left half of a setting row: semibold title above the supporting copy.
+fn row_text(ui: &mut Ui<'_>, t: &Theme, title: &str, note: &str, note_color: Color) {
+    ui.column().w_fill().min_w(0.0).gap(4.0).children(|ui| {
+        ui.text(title)
+            .text_size(13.5)
+            .font_semibold()
+            .text_color(t.foreground);
+        ui.text(note)
+            .text_size(12.0)
+            .line_height(18.0)
+            .text_color(note_color)
+            .w_fill();
+    });
+}
+
+/// Bottom-left transient message, the same placement as the player HUD. App::ui clears the
+/// toast at expiry; schedule one frame after it so the message disappears without input.
+fn toast_overlay(app: &App, ui: &mut Ui<'_>) {
+    let Some(toast) = &app.toast else {
+        return;
+    };
+    let accent = match toast.kind {
+        ToastKind::Error => app.theme.danger,
+        ToastKind::Success => app.theme.success,
+        ToastKind::Info => app.theme.accent,
+    };
+    let message = toast.message.clone();
+    let remaining = toast.until.saturating_duration_since(Instant::now());
+    ui.request_repaint_after(remaining + Duration::from_millis(40));
+    let (_, height) = ui.window_size();
+    ui.overlay(Place::At(12.0, (height - 52.0).max(12.0)))
+        .px(12.0)
+        .py(8.0)
+        .bg_surface()
+        .rounded(10.0)
+        .bordered()
+        .shadow_md()
+        .children(|ui| {
+            ui.text(message).text_color(accent).text_sm();
+        });
+}
+
+// ---------------------------------------------------------------------------------------
+// Settings actions
+// ---------------------------------------------------------------------------------------
+
+/// Persists settings; on failure shows the "Save failed" toast and returns false.
+fn save_settings(app: &mut App, now: Instant) -> bool {
+    match app.settings.save() {
+        Ok(()) => true,
+        Err(err) => {
+            let err = err.to_string();
+            let message = i18n::tf(app.lang, "Save failed: {0}", &[err.as_str()]);
+            app.show_toast(message, ToastKind::Error, now);
+            false
+        }
     }
-    rows
+}
+
+/// Polls the native folder picker opened by "Add folder". CPUI delivers the result in the
+/// frame the dialog closes; Chosen adds and rescans, Unavailable explains the failure.
+fn handle_folder_dialog(app: &mut App, ui: &mut Ui<'_>, now: Instant) {
+    match ui.file_dialog_outcome(ADD_FOLDER_DIALOG) {
+        Some(FileDialogOutcome::Chosen(paths)) => {
+            if let Some(dir) = paths.first().cloned() {
+                add_library_folder(app, &dir, now);
+            }
+        }
+        Some(FileDialogOutcome::Unavailable) => {
+            app.show_toast(
+                "The system folder dialog is unavailable",
+                ToastKind::Error,
+                now,
+            );
+        }
+        Some(FileDialogOutcome::Cancelled) | None => {}
+        Some(_) => {}
+    }
+}
+
+/// Adds one library folder (once), remembers it as the last directory, saves and rescans.
+fn add_library_folder(app: &mut App, dir: &Path, now: Instant) -> bool {
+    if app
+        .settings
+        .library_dirs
+        .iter()
+        .any(|existing| existing == dir)
+    {
+        let count = app.rescan_library();
+        let message = i18n::library_refreshed(app.lang, count);
+        app.show_toast(message, ToastKind::Info, now);
+        return false;
+    }
+    app.settings.library_dirs.push(dir.to_path_buf());
+    app.settings.last_dir = Some(dir.to_path_buf());
+    let saved = save_settings(app, now);
+    let count = app.rescan_library();
+    if saved {
+        let message = i18n::library_folder_added(app.lang, count);
+        app.show_toast(message, ToastKind::Success, now);
+    }
+    true
+}
+
+/// Removes one library folder, saves and rescans. Returns whether the folder was present.
+fn remove_library_dir(app: &mut App, dir: &Path, now: Instant) -> bool {
+    let before = app.settings.library_dirs.len();
+    app.settings.library_dirs.retain(|existing| existing != dir);
+    if app.settings.library_dirs.len() == before {
+        return false;
+    }
+    let saved = save_settings(app, now);
+    app.rescan_library();
+    if saved {
+        let message = app.lang.t("Folder removed from library");
+        app.show_toast(message, ToastKind::Info, now);
+    }
+    true
+}
+
+/// "Rescan library": drops stale recents, saves, scans the folders and reports the count.
+fn rescan_library(app: &mut App, now: Instant) {
+    app.settings.prune_recent();
+    let saved = save_settings(app, now);
+    let count = app.rescan_library();
+    if saved {
+        let message = i18n::library_refreshed(app.lang, count);
+        app.show_toast(message, ToastKind::Info, now);
+    }
+}
+
+/// The audio status line under "Audio output", following the worker device report (the
+/// same strings the desktop settings view uses). No session yet: the device opens with a ROM.
+fn audio_status(app: &App) -> (String, Color) {
+    let t = app.theme;
+    let lang = app.lang;
+    let rate = crate::audio::DEFAULT_SAMPLE_RATE;
+    if !app.audio_enabled {
+        return (lang.t("Audio unavailable").to_string(), t.muted_foreground);
+    }
+    if !app.settings.audio_enabled || app.settings.muted {
+        return (lang.t("Muted").to_string(), t.muted_foreground);
+    }
+    if app.worker.is_some() {
+        let ok = app.shared.audio_ok();
+        let error = app.shared.audio_error();
+        if ok {
+            let rate = rate.to_string();
+            let text = i18n::tf(
+                lang,
+                "Output device is ready at {0} Hz stereo.",
+                &[rate.as_str()],
+            );
+            return (text, t.success);
+        }
+        if let Some(err) = error {
+            let text = i18n::tf(
+                lang,
+                "Audio device unavailable ({0}). The game still runs silently.",
+                &[err.as_str()],
+            );
+            return (text, t.danger);
+        }
+        // The worker reports the device right after it opens it on its first tick.
+        if app.shared.frames() == 0 {
+            return (format!("{rate} Hz stereo"), t.muted_foreground);
+        }
+        return (
+            lang.t("No audio device found. The game still runs silently.")
+                .to_string(),
+            t.warning,
+        );
+    }
+    (format!("{rate} Hz stereo"), t.muted_foreground)
+}
+
+/// Process-wide immutable core metadata, loaded once when About is first shown.
+fn core_info() -> &'static Result<crate::runtime::CoreInfo, String> {
+    static CORE: OnceLock<Result<crate::runtime::CoreInfo, String>> = OnceLock::new();
+    CORE.get_or_init(crate::runtime::core_info)
+}
+
+/// Path of the loaded `miyu.dll` (or `None`), cached with [`core_info`].
+fn core_path() -> &'static Option<PathBuf> {
+    static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+    PATH.get_or_init(crate::runtime::dll_path)
+}
+
+// ---------------------------------------------------------------------------------------
+// Key-binding capture
+// ---------------------------------------------------------------------------------------
+
+/// Reads one Win32 virtual key through the player's shared async-key-state helper.
+fn key_down(vk: i32) -> bool {
+    input::is_key_down(vk)
+}
+
+/// Rebinds `button` to `key`, swapping the old binding with any other button already using
+/// `key` (case-insensitively, as `KeyMap::mask_for` matches). Returns the swapped button.
+fn apply_binding(map: &mut KeyMap, button: GameButton, key: &str) -> Option<GameButton> {
+    let old = map.get(button).to_string();
+    let mut swapped = None;
+    for other in GameButton::ALL {
+        if other != button && same_key(map.get(other), key) {
+            map.set(other, old.clone());
+            swapped = Some(other);
+        }
+    }
+    map.set(button, key.to_string());
+    swapped
+}
+
+/// Whether two stored key names are the same key, ignoring case and surrounding space.
+fn same_key(a: &str, b: &str) -> bool {
+    a.trim().eq_ignore_ascii_case(b.trim())
+}
+
+/// Polls the capture while a binding waits for a key. `capture_armed` is set as soon as no
+/// bindable key is held, so the click/Enter/Space that started capture cannot bind itself.
+fn poll_rebind(app: &mut App, ui: &mut Ui<'_>, state: &mut SettingsViewState, now: Instant) {
+    let Some(button) = state.rebind else {
+        return;
+    };
+    // Keep CPUI drawing so the Win32 key state is sampled at the display refresh rate.
+    ui.request_repaint();
+    if !state.capture_armed {
+        if capture::any_down(key_down) {
+            return;
+        }
+        state.capture_armed = true;
+    }
+    match capture::pressed(key_down) {
+        None => {}
+        Some(capture::Captured::Cancel) => {
+            state.rebind = None;
+        }
+        Some(capture::Captured::Key(key)) => {
+            state.rebind = None;
+            apply_binding(&mut app.settings.keymap, button, key);
+            app.apply_settings();
+            if save_settings(app, now) {
+                let label = i18n::button_label(app.lang, button);
+                let pretty = pretty_key(key);
+                let message = i18n::tf(
+                    app.lang,
+                    "{0} is now bound to {1}",
+                    &[label, pretty.as_str()],
+                );
+                app.show_toast(message, ToastKind::Info, now);
+            }
+        }
+    }
+}
+
+/// Reverse mapping from Win32 virtual-key codes to the canonical key names stored in
+/// `settings.keymap` (the names `crate::input::vk_for_key` resolves back to the same keys).
+mod capture {
+    use std::sync::OnceLock;
+
+    /// What one Win32 key poll found: nothing, Escape (cancel), or a bindable key name.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Captured {
+        Cancel,
+        Key(&'static str),
+    }
+
+    /// Keyboard keys that can be captured, in scan order: Escape first (it cancels), then
+    /// named keys, punctuation, letters, digits and numpad digits. Modifier keys (Shift,
+    /// Ctrl, Alt, Win, Caps Lock) are deliberately absent: they are ignored while capturing,
+    /// matching the GPUI player where a modified key binds the key itself (Shift+X -> x).
+    pub(super) fn candidates() -> &'static [(i32, &'static str)] {
+        static CANDIDATES: OnceLock<Vec<(i32, &'static str)>> = OnceLock::new();
+        CANDIDATES.get_or_init(|| {
+            let mut keys: Vec<(i32, &'static str)> = vec![(0x1B, "escape")];
+            const NAMED: &[(i32, &str)] = &[
+                (0x08, "backspace"),
+                (0x09, "tab"),
+                (0x0D, "enter"),
+                (0x20, "space"),
+                (0x21, "pageup"),
+                (0x22, "pagedown"),
+                (0x23, "end"),
+                (0x24, "home"),
+                (0x25, "left"),
+                (0x26, "up"),
+                (0x27, "right"),
+                (0x28, "down"),
+                (0x2D, "insert"),
+                (0x2E, "delete"),
+                (0x70, "f1"),
+                (0x71, "f2"),
+                (0x72, "f3"),
+                (0x73, "f4"),
+                (0x74, "f5"),
+                (0x75, "f6"),
+                (0x76, "f7"),
+                (0x77, "f8"),
+                (0x78, "f9"),
+                (0x79, "f10"),
+                (0x7A, "f11"),
+                (0x7B, "f12"),
+                (0xBA, ";"),
+                (0xBB, "="),
+                (0xBC, ","),
+                (0xBD, "-"),
+                (0xBE, "."),
+                (0xBF, "/"),
+                (0xC0, "`"),
+                (0xDB, "["),
+                (0xDC, "\\"),
+                (0xDD, "]"),
+                (0xDE, "'"),
+            ];
+            keys.extend_from_slice(NAMED);
+            const LETTERS: [&str; 26] = [
+                "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p",
+                "q", "r", "s", "t", "u", "v", "w", "x", "y", "z",
+            ];
+            for (index, name) in LETTERS.iter().enumerate() {
+                keys.push((0x41 + index as i32, name));
+            }
+            const DIGITS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+            for (index, name) in DIGITS.iter().enumerate() {
+                keys.push((0x30 + index as i32, name));
+            }
+            const NUMPAD: [&str; 10] = [
+                "numpad0", "numpad1", "numpad2", "numpad3", "numpad4", "numpad5", "numpad6",
+                "numpad7", "numpad8", "numpad9",
+            ];
+            for (index, name) in NUMPAD.iter().enumerate() {
+                keys.push((0x60 + index as i32, name));
+            }
+            keys
+        })
+    }
+
+    /// Whether any bindable key (Escape included) is currently held.
+    pub(super) fn any_down(down: impl Fn(i32) -> bool) -> bool {
+        candidates().iter().any(|&(vk, _)| down(vk))
+    }
+
+    /// The first bindable key that is held, or `None`. Escape is reported as `Cancel`.
+    pub(super) fn pressed(down: impl Fn(i32) -> bool) -> Option<Captured> {
+        candidates().iter().find_map(|&(vk, name)| {
+            if !down(vk) {
+                return None;
+            }
+            Some(if vk == 0x1B {
+                Captured::Cancel
+            } else {
+                Captured::Key(name)
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::Settings;
+
+    #[test]
+    fn every_capture_candidate_resolves_back_to_the_same_virtual_key() {
+        for &(vk, name) in capture::candidates() {
+            assert_eq!(
+                input::vk_for_key(name),
+                Some(vk),
+                "candidate {name} must resolve to vk {vk:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn capture_finds_letters_arrows_function_and_punctuation_keys() {
+        assert_eq!(
+            capture::pressed(|vk| vk == 0x58),
+            Some(capture::Captured::Key("x"))
+        );
+        assert_eq!(
+            capture::pressed(|vk| vk == 0x26),
+            Some(capture::Captured::Key("up"))
+        );
+        assert_eq!(
+            capture::pressed(|vk| vk == 0x7A),
+            Some(capture::Captured::Key("f11"))
+        );
+        assert_eq!(
+            capture::pressed(|vk| vk == 0xBD),
+            Some(capture::Captured::Key("-"))
+        );
+        assert_eq!(
+            capture::pressed(|vk| vk == 0x30),
+            Some(capture::Captured::Key("0"))
+        );
+        assert_eq!(
+            capture::pressed(|vk| vk == 0x67),
+            Some(capture::Captured::Key("numpad7"))
+        );
+    }
+
+    #[test]
+    fn escape_cancels_instead_of_binding() {
+        assert_eq!(
+            capture::pressed(|vk| vk == 0x1B),
+            Some(capture::Captured::Cancel)
+        );
+        assert_eq!(capture::pressed(|_| false), None);
+        assert!(!capture::any_down(|_| false));
+    }
+
+    #[test]
+    fn modifiers_and_unbindable_keys_are_not_captured() {
+        // Shift, Ctrl, Alt, Caps Lock and the left Windows key are ignored.
+        let down = |vk: i32| matches!(vk, 0x10 | 0x11 | 0x12 | 0x14 | 0x5B);
+        assert_eq!(capture::pressed(down), None);
+        assert!(!capture::any_down(down));
+        // ...but the letter pressed with Shift is captured as the plain letter.
+        let shifted_x = |vk: i32| vk == 0x10 || vk == 0x58;
+        assert_eq!(
+            capture::pressed(shifted_x),
+            Some(capture::Captured::Key("x"))
+        );
+    }
+
+    #[test]
+    fn rebinding_swaps_the_button_that_held_the_key() {
+        let mut map = KeyMap::default();
+        // Defaults: A=x, B=z, R=s, L=a.
+        assert_eq!(
+            apply_binding(&mut map, GameButton::A, "z"),
+            Some(GameButton::B)
+        );
+        assert_eq!(map.get(GameButton::A), "z");
+        assert_eq!(map.get(GameButton::B), "x");
+        // Pressing the key already bound to the chosen button changes nothing else.
+        assert_eq!(apply_binding(&mut map, GameButton::B, "x"), None);
+        assert_eq!(map.get(GameButton::B), "x");
+        assert_eq!(map.get(GameButton::A), "z");
+        // Collision matching is case-insensitive, like KeyMap::mask_for: R -> "z" swaps A.
+        assert_eq!(
+            apply_binding(&mut map, GameButton::R, "z"),
+            Some(GameButton::A)
+        );
+        assert_eq!(map.get(GameButton::R), "z");
+        assert_eq!(map.get(GameButton::A), "s");
+        // A key nobody uses is simply bound.
+        assert_eq!(apply_binding(&mut map, GameButton::Start, "numpad0"), None);
+        assert_eq!(map.get(GameButton::Start), "numpad0");
+    }
+
+    #[test]
+    fn key_names_match_ignoring_case_and_surrounding_space() {
+        assert!(same_key("X", "x"));
+        assert!(same_key(" enter ", "Enter"));
+        assert!(!same_key("x", "z"));
+        assert!(!same_key("", "x"));
+    }
+
+    #[test]
+    fn rebinding_keeps_every_button_bound_to_a_distinct_default_key() {
+        // Round-trip a few swaps: the KeyMap still resolves every default key to a button.
+        let mut map = KeyMap::default();
+        apply_binding(&mut map, GameButton::A, "enter");
+        assert_eq!(map.get(GameButton::Start), "x");
+        assert_eq!(map.get(GameButton::A), "enter");
+        for button in GameButton::ALL {
+            let key = map.get(button);
+            assert!(!key.is_empty());
+            assert!(
+                map.mask_for(key)
+                    .is_some_and(|mask| mask & button.mask() != 0)
+            );
+        }
+    }
+
+    /// An English, file-free App on the Settings page (never saves, so the user's real
+    /// settings.json is untouched by these rendering tests).
+    fn offscreen_app(theme: ThemeMode) -> App {
+        let mut settings = Settings::default();
+        settings.language = Language::English;
+        settings.theme = theme;
+        let mut app = App::with_shared(
+            settings,
+            crate::app::AppOptions::default(),
+            std::sync::Arc::new(crate::player::Shared::new()),
+        );
+        app.set_page(Page::Settings);
+        app
+    }
+
+    /// Renders the Settings page twice offscreen and returns the snapshot pixels (ARGB).
+    fn render(theme: ThemeMode, width: f32, height: f32) -> Vec<u32> {
+        let fonts = crate::fonts::font_set().0;
+        let mut app = offscreen_app(theme);
+        let mut target = cpui::Offscreen::with_fonts(width, height, 1.0, &fonts).unwrap();
+        let mut ctx = cpui::Context::new(app.theme);
+        let _ = ctx.frame(&mut target, &mut app);
+        let out = ctx.frame(&mut target, &mut app);
+        assert!(
+            out.drawn,
+            "the Settings page should paint at {width}x{height}"
+        );
+        assert_eq!(app.page, Page::Settings);
+        target.snapshot().pixels.clone()
+    }
+
+    #[test]
+    fn settings_page_renders_wide_compact_and_minimum_in_both_themes() {
+        for (width, height) in [(1280.0_f32, 720.0_f32), (900.0, 600.0), (480.0, 320.0)] {
+            let dark = render(ThemeMode::Dark, width, height);
+            let light = render(ThemeMode::Light, width, height);
+            assert_eq!(dark.len(), width as usize * height as usize);
+            assert_ne!(
+                dark, light,
+                "Dark and Light must paint differently at {width}x{height}"
+            );
+            // The top-left pixel is the page canvas behind the transparent top bar.
+            let dark_canvas = dark[0] & 0x00ff_ffff;
+            let light_canvas = light[0] & 0x00ff_ffff;
+            assert!(
+                light_canvas > dark_canvas,
+                "the light canvas must be brighter at {width}x{height}: {light_canvas:#x} vs {dark_canvas:#x}"
+            );
+            assert!(
+                dark.windows(4).any(|pair| pair[0] != pair[1]),
+                "the page must contain text and controls, not one flat colour"
+            );
+        }
+    }
+
+    #[test]
+    fn settings_page_renders_folder_rows_and_a_toast_without_panicking() {
+        let fonts = crate::fonts::font_set().0;
+        let mut app = offscreen_app(ThemeMode::Light);
+        app.settings.library_dirs = vec![
+            PathBuf::from("C:/Users/example/ROMs/Game Boy Advance"),
+            PathBuf::from("C:/Users/example/ROMs/Game Boy"),
+        ];
+        app.show_toast(
+            "Folder removed from library",
+            ToastKind::Info,
+            Instant::now(),
+        );
+        let mut target = cpui::Offscreen::with_fonts(1280.0, 720.0, 1.0, &fonts).unwrap();
+        let mut ctx = cpui::Context::new(app.theme);
+        let _ = ctx.frame(&mut target, &mut app);
+        let out = ctx.frame(&mut target, &mut app);
+        assert!(out.drawn);
+        assert!(
+            app.toast.is_some(),
+            "the toast must stay on screen until it expires"
+        );
+        // Narrow layout with folders too (rows stack under their copy).
+        let mut narrow = cpui::Offscreen::with_fonts(480.0, 320.0, 1.0, &fonts).unwrap();
+        let mut ctx = cpui::Context::new(app.theme);
+        let out = ctx.frame(&mut narrow, &mut app);
+        assert!(out.drawn);
+    }
 }
