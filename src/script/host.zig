@@ -153,6 +153,11 @@ pub const Script = struct {
         errdefer std.heap.c_allocator.free(last);
         const now = try std.heap.c_allocator.alloc(u8, size);
         errdefer std.heap.c_allocator.free(now);
+        // A failed read (for example MBC6 with no attached flash buffer,
+        // where batterySize() still includes the 1 MiB flash) must not leave
+        // `last` undefined and then copy it into the latched images. Zero it
+        // first, matching the size-change path in refreshBattery.
+        @memset(last, 0);
         self.core.readBattery(last) catch {};
         @memcpy(now, last);
         self.last_battery = last;

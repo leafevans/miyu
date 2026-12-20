@@ -412,7 +412,13 @@ pub export fn miyu_reset(core: ?*Handle, unix_seconds: i64) callconv(.c) c_int {
     const h = core orelse return STATUS_INVALID_ARGUMENT;
     h.clearError();
     const c = h.requireCore() orelse return h.fail(STATUS_NOT_LOADED, "no ROM loaded", .{});
-    c.reset(allocator, unix_seconds) catch |err| return h.fail(STATUS_EMULATION, "reset failed: {s}", .{@errorName(err)});
+    c.reset(allocator, unix_seconds) catch |err| {
+        // `Core.reset` allocates its save image before rebuilding the machine;
+        // report an allocation failure with the dedicated status like every
+        // other allocating export instead of mislabelling it as emulation.
+        if (err == error.OutOfMemory) return h.fail(STATUS_OUT_OF_MEMORY, "reset failed: {s}", .{@errorName(err)});
+        return h.fail(STATUS_EMULATION, "reset failed: {s}", .{@errorName(err)});
+    };
     return STATUS_OK;
 }
 

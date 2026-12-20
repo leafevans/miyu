@@ -477,6 +477,24 @@ pub const GdbStub = struct {
                     return;
                 };
                 if (kind == '0' or kind == '1') {
+                    // Breakpoints accept either `addr` or `addr,kind`, but not
+                    // trailing junk or an empty kind: a malformed packet must
+                    // not add or remove a breakpoint before reporting E01.
+                    if (pos < packet.len) {
+                        if (packet[pos] != ',') {
+                            try self.hexPayload(allocator, out, "E01");
+                            return;
+                        }
+                        pos += 1;
+                        _ = parseHex(packet, &pos) orelse {
+                            try self.hexPayload(allocator, out, "E01");
+                            return;
+                        };
+                        if (pos != packet.len) {
+                            try self.hexPayload(allocator, out, "E01");
+                            return;
+                        }
+                    }
                     if (packet[0] == 'Z') {
                         self.debugger.addBreakpoint(address) catch {
                             try self.hexPayload(allocator, out, "E01");
@@ -665,6 +683,49 @@ test "GDB stub registers, memory and breakpoint stepping" {
     try testing.expectEqualSlices(u8, "S05", payloadOf(&out));
     try stub.handle(testing.allocator, "z0,8000004,2", &out);
     try testing.expectEqualSlices(u8, "OK", payloadOf(&out));
+}
+
+test "GDB breakpoint packets reject trailing junk without changing the list" {
+    const rom = [_]u8{ 0x2a, 0x00, 0xa0, 0xe3, 0x01, 0x10, 0xa0, 0xe3, 0x01, 0x00, 0x80, 0xe0, 0xfe, 0xff, 0xff, 0xea };
+    var core = try @import("../core.zig").Core.init(.gba, &rom);
+    var dbg = Debugger.init(&core);
+    var stub = GdbStub.init(&dbg);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+
+    // Malformed add packets reply E01 and install nothing: a continue with a
+    // 100-step budget finds no breakpoint and produces no stop reply.
+    for ([_][]const u8{ "Z0,800000cjunk", "Z0,800000c,2junk", "Z0,800000c,", "Z0,800000c,zz", "Z0,800000c,,2", "Z0,800000c,2," }) |bad| {
+        try stub.handle(testing.allocator, bad, &out);
+        try testing.expectEqualSlices(u8, "E01", payloadOf(&out));
+    }
+    try stub.handle(testing.allocator, "c", &out);
+    try testing.expectEqual(@as(usize, 0), out.items.len);
+    try stub.poll(testing.allocator, &out, 100);
+    try testing.expectEqual(@as(usize, 0), out.items.len);
+    try testing.expect(stub.running);
+    try stub.interrupt(testing.allocator, &out);
+    try testing.expectEqualSlices(u8, "S02", payloadOf(&out));
+
+    // A valid breakpoint is installed; malformed remove packets leave it in
+    // place (the next continue still stops there) and a valid z0 removes it.
+    try stub.handle(testing.allocator, "Z0,800000c,2", &out);
+    try testing.expectEqualSlices(u8, "OK", payloadOf(&out));
+    for ([_][]const u8{ "z0,800000cjunk", "z0,800000c,2junk", "z0,800000c,", "z0,800000c,zz", "z0,800000c,,2" }) |bad| {
+        try stub.handle(testing.allocator, bad, &out);
+        try testing.expectEqualSlices(u8, "E01", payloadOf(&out));
+    }
+    try stub.handle(testing.allocator, "c", &out);
+    try stub.poll(testing.allocator, &out, 100);
+    try testing.expectEqualSlices(u8, "S05", payloadOf(&out));
+
+    try stub.handle(testing.allocator, "z0,800000c,2", &out);
+    try testing.expectEqualSlices(u8, "OK", payloadOf(&out));
+    try stub.handle(testing.allocator, "c", &out);
+    try stub.poll(testing.allocator, &out, 100);
+    try testing.expectEqual(@as(usize, 0), out.items.len);
+    try testing.expect(stub.running);
+    try stub.interrupt(testing.allocator, &out);
 }
 
 test "GDB frame codec validates checksums and skips escaped terminators" {

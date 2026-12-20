@@ -994,6 +994,11 @@ test "Lua loadStateBuffer on an MBC6 core without a flash buffer fails safely" {
             core.gb.bus.wram[0] = 0x33;
             var script = try Script.init(core);
             defer script.deinit();
+            // The failed battery read (no attached flash) must leave the
+            // latched images zeroed, not copied from uninitialised memory.
+            try testing.expect(script.last_battery != null and script.battery_now != null);
+            try testing.expect(std.mem.allEqual(u8, script.last_battery.?, 0));
+            try testing.expect(std.mem.allEqual(u8, script.battery_now.?, 0));
             try expectLua(
                 &script,
                 "snap = emu:saveStateBuffer()\n" ++

@@ -24,7 +24,7 @@ use crate::components::{
 };
 use crate::i18n::{self, Language};
 use crate::icons::{self, icon_c};
-use crate::settings::{GameButton, ThemeMode, pretty_key};
+use crate::settings::{FillMode, GameButton, ThemeMode, pretty_key};
 use crate::theme::{FONT_MONO, FONT_SANS, FONT_SERIF, Theme};
 
 /// Sections listed in the editorial index: appearance, audio, controls, library
@@ -788,6 +788,35 @@ impl AppView {
         let scale_toggle = animated_toggle("toggle-scale", settings.integer_scale, &theme)
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_pixel_scale(cx)));
 
+        let fill_toggle = animated_toggle("toggle-fill-window", settings.fill_window, &theme)
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_fill_window(cx)));
+        let fill_segments = vec![
+            Segment::new(
+                "fill-mode-fit",
+                lang.t("Fit"),
+                cx.listener(|this, _: &ClickEvent, _, cx| this.set_fill_mode(FillMode::Fit, cx)),
+            ),
+            Segment::new(
+                "fill-mode-cover",
+                lang.t("Cover"),
+                cx.listener(|this, _: &ClickEvent, _, cx| this.set_fill_mode(FillMode::Cover, cx)),
+            ),
+            Segment::new(
+                "fill-mode-stretch",
+                lang.t("Stretch"),
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.set_fill_mode(FillMode::Stretch, cx)
+                }),
+            ),
+        ];
+        let fill_control = animated_segments(
+            "fill-mode-segments",
+            fill_segments,
+            settings.fill_mode.index(),
+            82.0,
+            &theme,
+        );
+
         let ff_active = FAST_FORWARD_SPEEDS
             .iter()
             .position(|&speed| speed == settings.fast_forward_speed)
@@ -839,6 +868,26 @@ impl AppView {
                     lang.t("Integer-scale the game canvas with nearest-neighbour pixels. Turn off to fill the stage."),
                 ),
                 scale_toggle,
+                false,
+            ))
+            .child(setting_row(
+                &theme,
+                lang.t("Full-window player"),
+                row_note(
+                    &theme,
+                    lang.t("Let the game fill the window edge to edge under floating controls. Move the mouse to reveal them; Esc returns to the library."),
+                ),
+                fill_toggle,
+                false,
+            ))
+            .child(setting_row(
+                &theme,
+                lang.t("Window fill mode"),
+                row_note(
+                    &theme,
+                    lang.t("Fit keeps the whole frame visible. Cover fills the window and crops the edges. Stretch fills the window and distorts the picture."),
+                ),
+                fill_control,
                 false,
             ))
             .child(setting_row(

@@ -237,6 +237,19 @@ pub const ZH_HANS: &[(&str, &str)] = &[
     ("Down", "下"),
     ("Left", "左"),
     ("Right", "右"),
+    ("Full-window player", "全窗口游戏"),
+    (
+        "Let the game fill the window edge to edge under floating controls. Move the mouse to reveal them; Esc returns to the library.",
+        "让游戏铺满整个窗口，控制栏浮在其上。移动鼠标即可显示控制栏；按 Esc 返回游戏库。",
+    ),
+    ("Window fill mode", "窗口填充方式"),
+    (
+        "Fit keeps the whole frame visible. Cover fills the window and crops the edges. Stretch fills the window and distorts the picture.",
+        "适应：完整显示整个画面；裁剪填充：铺满窗口并裁掉边缘；拉伸填充：铺满窗口但画面会变形。",
+    ),
+    ("Fit", "适应"),
+    ("Cover", "裁剪填充"),
+    ("Stretch", "拉伸填充"),
 ];
 
 /// Traditional Chinese translations.
@@ -471,6 +484,19 @@ pub const ZH_HANT: &[(&str, &str)] = &[
     ("Down", "下"),
     ("Left", "左"),
     ("Right", "右"),
+    ("Full-window player", "全視窗遊戲"),
+    (
+        "Let the game fill the window edge to edge under floating controls. Move the mouse to reveal them; Esc returns to the library.",
+        "讓遊戲填滿整個視窗，控制列浮在其上。移動滑鼠即可顯示控制列；按 Esc 返回遊戲庫。",
+    ),
+    ("Window fill mode", "視窗填滿方式"),
+    (
+        "Fit keeps the whole frame visible. Cover fills the window and crops the edges. Stretch fills the window and distorts the picture.",
+        "適應：完整顯示整個畫面；裁切填滿：填滿視窗並裁掉邊緣；拉伸填滿：填滿視窗但畫面會變形。",
+    ),
+    ("Fit", "適應"),
+    ("Cover", "裁切填滿"),
+    ("Stretch", "拉伸填滿"),
 ];
 
 /// Japanese translations.
@@ -723,6 +749,19 @@ pub const JA: &[(&str, &str)] = &[
     ("Down", "下"),
     ("Left", "左"),
     ("Right", "右"),
+    ("Full-window player", "フルウィンドウ表示"),
+    (
+        "Let the game fill the window edge to edge under floating controls. Move the mouse to reveal them; Esc returns to the library.",
+        "ゲームをウィンドウいっぱいに表示し、コントロールはその上に浮かびます。マウスを動かすと表示され、Esc でライブラリに戻ります。",
+    ),
+    ("Window fill mode", "ウィンドウのフィット方法"),
+    (
+        "Fit keeps the whole frame visible. Cover fills the window and crops the edges. Stretch fills the window and distorts the picture.",
+        "フィット：全体を表示します。カバー：ウィンドウを埋めて端を切り取ります。ストレッチ：ウィンドウを埋めますが画像がゆがみます。",
+    ),
+    ("Fit", "フィット"),
+    ("Cover", "カバー"),
+    ("Stretch", "ストレッチ"),
 ];
 
 /// Spanish translations.
@@ -969,6 +1008,19 @@ pub const ES: &[(&str, &str)] = &[
     ("Down", "Abajo"),
     ("Left", "Izquierda"),
     ("Right", "Derecha"),
+    ("Full-window player", "Reproductor a ventana completa"),
+    (
+        "Let the game fill the window edge to edge under floating controls. Move the mouse to reveal them; Esc returns to the library.",
+        "Deja que el juego llene la ventana de borde a borde bajo controles flotantes. Mueve el ratón para mostrarlos; Esc vuelve a la biblioteca.",
+    ),
+    ("Window fill mode", "Modo de relleno de ventana"),
+    (
+        "Fit keeps the whole frame visible. Cover fills the window and crops the edges. Stretch fills the window and distorts the picture.",
+        "Ajustar mantiene visible todo el cuadro. Cubrir llena la ventana y recorta los bordes. Estirar llena la ventana y deforma la imagen.",
+    ),
+    ("Fit", "Ajustar"),
+    ("Cover", "Cubrir"),
+    ("Stretch", "Estirar"),
 ];
 
 /// French translations.
@@ -1227,6 +1279,19 @@ pub const FR: &[(&str, &str)] = &[
     ("Down", "Bas"),
     ("Left", "Gauche"),
     ("Right", "Droite"),
+    ("Full-window player", "Lecture sur toute la fenêtre"),
+    (
+        "Let the game fill the window edge to edge under floating controls. Move the mouse to reveal them; Esc returns to the library.",
+        "Laissez le jeu remplir la fenêtre de bord à bord sous des contrôles flottants. Déplacez la souris pour les afficher ; Échap revient à la bibliothèque.",
+    ),
+    ("Window fill mode", "Mode de remplissage de la fenêtre"),
+    (
+        "Fit keeps the whole frame visible. Cover fills the window and crops the edges. Stretch fills the window and distorts the picture.",
+        "Ajuster garde toute l'image visible. Couvrir remplit la fenêtre et rogne les bords. Étirer remplit la fenêtre et déforme l'image.",
+    ),
+    ("Fit", "Ajuster"),
+    ("Cover", "Couvrir"),
+    ("Stretch", "Étirer"),
 ];
 
 /// German translations.
@@ -1479,6 +1544,19 @@ pub const DE: &[(&str, &str)] = &[
     ("Down", "Runter"),
     ("Left", "Links"),
     ("Right", "Rechts"),
+    ("Full-window player", "Ganzfenster-Wiedergabe"),
+    (
+        "Let the game fill the window edge to edge under floating controls. Move the mouse to reveal them; Esc returns to the library.",
+        "Lass das Spiel das Fenster randlos füllen, mit schwebenden Bedienelementen darüber. Bewege die Maus, um sie einzublenden; Esc kehrt zur Bibliothek zurück.",
+    ),
+    ("Window fill mode", "Fensterfüllmodus"),
+    (
+        "Fit keeps the whole frame visible. Cover fills the window and crops the edges. Stretch fills the window and distorts the picture.",
+        "Einpassen zeigt das ganze Bild. Ausfüllen füllt das Fenster und schneidet die Ränder ab. Strecken füllt das Fenster und verzerrt das Bild.",
+    ),
+    ("Fit", "Einpassen"),
+    ("Cover", "Ausfüllen"),
+    ("Stretch", "Strecken"),
 ];
 
 /// Italian translations.
@@ -1731,6 +1809,19 @@ pub const IT: &[(&str, &str)] = &[
     ("Down", "Giù"),
     ("Left", "Sinistra"),
     ("Right", "Destra"),
+    ("Full-window player", "Player a finestra intera"),
+    (
+        "Let the game fill the window edge to edge under floating controls. Move the mouse to reveal them; Esc returns to the library.",
+        "Lascia che il gioco riempia la finestra da bordo a bordo sotto i controlli flottanti. Muovi il mouse per mostrarli; Esc torna alla libreria.",
+    ),
+    ("Window fill mode", "Modalità di riempimento finestra"),
+    (
+        "Fit keeps the whole frame visible. Cover fills the window and crops the edges. Stretch fills the window and distorts the picture.",
+        "Adatta mantiene visibile l'intera immagine. Copri riempie la finestra e ritaglia i bordi. Allunga riempie la finestra e deforma l'immagine.",
+    ),
+    ("Fit", "Adatta"),
+    ("Cover", "Copri"),
+    ("Stretch", "Allunga"),
 ];
 
 /// Portuguese translations.
@@ -1977,6 +2068,19 @@ pub const PT: &[(&str, &str)] = &[
     ("Down", "Baixo"),
     ("Left", "Esquerda"),
     ("Right", "Direita"),
+    ("Full-window player", "Player em janela inteira"),
+    (
+        "Let the game fill the window edge to edge under floating controls. Move the mouse to reveal them; Esc returns to the library.",
+        "Deixe o jogo preencher a janela de ponta a ponta sob controles flutuantes. Mova o mouse para exibi-los; Esc volta à biblioteca.",
+    ),
+    ("Window fill mode", "Modo de preenchimento da janela"),
+    (
+        "Fit keeps the whole frame visible. Cover fills the window and crops the edges. Stretch fills the window and distorts the picture.",
+        "Ajustar mantém o quadro inteiro visível. Cobrir preenche a janela e corta as bordas. Esticar preenche a janela e distorce a imagem.",
+    ),
+    ("Fit", "Ajustar"),
+    ("Cover", "Cobrir"),
+    ("Stretch", "Esticar"),
 ];
 
 /// Russian translations.
@@ -2220,4 +2324,17 @@ pub const RU: &[(&str, &str)] = &[
     ("Down", "Вниз"),
     ("Left", "Влево"),
     ("Right", "Вправо"),
+    ("Full-window player", "Игра на всё окно"),
+    (
+        "Let the game fill the window edge to edge under floating controls. Move the mouse to reveal them; Esc returns to the library.",
+        "Игра заполняет окно от края до края, а элементы управления парят поверх неё. Двигайте мышью, чтобы показать их; Esc возвращает в библиотеку.",
+    ),
+    ("Window fill mode", "Режим заполнения окна"),
+    (
+        "Fit keeps the whole frame visible. Cover fills the window and crops the edges. Stretch fills the window and distorts the picture.",
+        "Вписать — видно всё изображение. Заполнить — окно заполняется, края обрезаются. Растянуть — окно заполняется, изображение искажается.",
+    ),
+    ("Fit", "Вписать"),
+    ("Cover", "Заполнить"),
+    ("Stretch", "Растянуть"),
 ];

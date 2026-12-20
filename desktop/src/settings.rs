@@ -130,6 +130,37 @@ impl ThemeMode {
     }
 }
 
+/// How the game frame is mapped into the full-window player stage.
+///
+/// Serialized as `"fit"`, `"cover"` or `"stretch"`. Only used while
+/// [`Settings::fill_window`] is on; the framed theater always fits the frame
+/// inside its shaped stage.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FillMode {
+    /// Keep the whole frame visible at the console's aspect ratio (letterbox).
+    #[default]
+    Fit,
+    /// Cover the whole window at the console's aspect ratio, cropping overflow.
+    Cover,
+    /// Fill the whole window, distorting the picture to the window's aspect.
+    Stretch,
+}
+
+impl FillMode {
+    /// Every option, in the order shown by the Settings selector.
+    pub const ALL: [FillMode; 3] = [FillMode::Fit, FillMode::Cover, FillMode::Stretch];
+
+    /// Position of this mode in [`FillMode::ALL`], used by the segmented control.
+    pub const fn index(self) -> usize {
+        match self {
+            FillMode::Fit => 0,
+            FillMode::Cover => 1,
+            FillMode::Stretch => 2,
+        }
+    }
+}
+
 /// One emulated console button.
 ///
 /// [`GameButton::mask`] bits follow the libretro/ABI mapping: A = bit 0,
@@ -469,6 +500,11 @@ pub struct Settings {
     pub audio_enabled: bool,
     /// Prefer integer window scaling (pixel-perfect output).
     pub integer_scale: bool,
+    /// Let the player stage fill the whole window edge to edge, with the title
+    /// bar and transport dock floating over the game and auto-hiding.
+    pub fill_window: bool,
+    /// How the game frame maps into the full-window stage (Fit / Cover / Stretch).
+    pub fill_mode: FillMode,
     /// Fast-forward multiplier (e.g. 3 = 3x speed).
     pub fast_forward_speed: u32,
     /// Keyboard bindings.
@@ -490,6 +526,8 @@ impl Default for Settings {
             muted: false,
             audio_enabled: true,
             integer_scale: false,
+            fill_window: true,
+            fill_mode: FillMode::Fit,
             fast_forward_speed: DEFAULT_FAST_FORWARD_SPEED,
             keymap: KeyMap::default(),
             recent: Vec::new(),
@@ -679,6 +717,8 @@ mod tests {
         assert!(!settings.muted);
         assert!(settings.audio_enabled);
         assert!(!settings.integer_scale);
+        assert!(settings.fill_window, "full-window player is the default");
+        assert_eq!(settings.fill_mode, FillMode::Fit);
         assert_eq!(settings.fast_forward_speed, 3);
         assert_eq!(settings.keymap, KeyMap::default());
         assert!(settings.recent.is_empty());
@@ -710,6 +750,36 @@ mod tests {
         assert_eq!(ThemeMode::default(), ThemeMode::Dark);
         assert_eq!(ThemeMode::Dark.toggled(), ThemeMode::Light);
         assert_eq!(ThemeMode::Light.toggled(), ThemeMode::Dark);
+    }
+
+    #[test]
+    fn fill_mode_uses_snake_case_and_lists_every_option() {
+        assert_eq!(FillMode::default(), FillMode::Fit);
+        assert_eq!(
+            FillMode::ALL,
+            [FillMode::Fit, FillMode::Cover, FillMode::Stretch]
+        );
+        for (index, mode) in FillMode::ALL.into_iter().enumerate() {
+            assert_eq!(mode.index(), index);
+        }
+        assert_eq!(serde_json::to_string(&FillMode::Fit).unwrap(), "\"fit\"");
+        assert_eq!(
+            serde_json::to_string(&FillMode::Cover).unwrap(),
+            "\"cover\""
+        );
+        assert_eq!(
+            serde_json::to_string(&FillMode::Stretch).unwrap(),
+            "\"stretch\""
+        );
+        assert_eq!(
+            serde_json::from_str::<FillMode>("\"cover\"").unwrap(),
+            FillMode::Cover
+        );
+        assert_eq!(
+            serde_json::from_str::<FillMode>("\"stretch\"").unwrap(),
+            FillMode::Stretch
+        );
+        assert!(serde_json::from_str::<FillMode>("\"Fill\"").is_err());
     }
 
     #[test]
@@ -982,6 +1052,8 @@ mod tests {
             muted: true,
             audio_enabled: false,
             integer_scale: true,
+            fill_window: false,
+            fill_mode: FillMode::Cover,
             fast_forward_speed: 8,
             ..Settings::default()
         };
@@ -1013,6 +1085,8 @@ mod tests {
         assert_eq!(value["theme"], "light");
         assert_eq!(value["audio_enabled"], false);
         assert_eq!(value["integer_scale"], true);
+        assert_eq!(value["fill_window"], false);
+        assert_eq!(value["fill_mode"], "cover");
         assert_eq!(value["fast_forward_speed"], 8);
         assert_eq!(value["keymap"]["a"], "q");
         assert_eq!(value["keymap"]["r"], "f2");
@@ -1041,9 +1115,20 @@ mod tests {
         assert_eq!(settings.keymap.r, "s");
         assert!(settings.audio_enabled);
         assert!(!settings.muted);
+        assert!(
+            settings.fill_window,
+            "older files enable the full-window player"
+        );
+        assert_eq!(settings.fill_mode, FillMode::Fit);
         assert_eq!(settings.fast_forward_speed, 3);
         assert!(settings.recent.is_empty());
         assert!(settings.library_dirs.is_empty());
+
+        // The new fill preferences deserialize explicitly as well.
+        let filled: Settings =
+            serde_json::from_str(r#"{"fill_window":false,"fill_mode":"stretch"}"#).unwrap();
+        assert!(!filled.fill_window);
+        assert_eq!(filled.fill_mode, FillMode::Stretch);
 
         // Unknown fields are ignored for forward compatibility.
         let future: Settings =
@@ -1064,6 +1149,8 @@ mod tests {
         let settings = Settings {
             theme: ThemeMode::Light,
             volume: 0.6,
+            fill_window: false,
+            fill_mode: FillMode::Stretch,
             keymap,
             library_dirs: vec![PathBuf::from("C:/Games")],
             ..Settings::default()
@@ -1076,12 +1163,16 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.ends_with('\n'));
         assert!(text.contains("\n  \"theme\": \"light\""));
+        assert!(text.contains("\n  \"fill_window\": false"));
+        assert!(text.contains("\n  \"fill_mode\": \"stretch\""));
         assert!(text.lines().count() > 10, "expected pretty-printed JSON");
         // The file is valid JSON on its own.
         let _: serde_json::Value = serde_json::from_str(&text).unwrap();
 
         let loaded = Settings::load_from(&path);
         assert_eq!(loaded, settings);
+        assert!(!loaded.fill_window);
+        assert_eq!(loaded.fill_mode, FillMode::Stretch);
     }
 
     #[test]

@@ -142,6 +142,14 @@ pub fn init(rom: []const u8) !Self {
     return bus;
 }
 
+/// Bits packed into the serialized `irq_delay` byte: low 3 bits count down;
+/// bit 3 holds the IRQ off for the instruction after an IME enable write;
+/// bit 4 marks an IME-enabled pending request whose entry pays the abandoned
+/// fetch at its return address.
+const irq_count_mask: u8 = 0x07;
+const irq_hold_bit: u8 = 0x08;
+const irq_ime_bit: u8 = 0x10;
+
 /// Initializes `self` in place so callers with a heap-allocated Core never
 /// materialize the ~710 KiB bus on the stack. Used by `Core.initInto`;
 /// returns `error.InvalidRom` for images outside 4 B..64 MiB.
@@ -1337,18 +1345,38 @@ pub fn servicePending(self: *Self, cpu: anytype) !?u8 {
         }
     }
     const flags = half(&self.io, registers.ie) & (half(&self.io, registers.iflag) | self.irq_gather);
+    // An IME enable over an already-pending request lets the next instruction
+    // retire, then pays the abandoned fetch at its return address at entry.
+    if (self.irq_delay & irq_hold_bit != 0) {
+        if (self.halted) {
+            // A halted wake keeps the plain propagation countdown; the hold
+            // and abandoned-fetch entry bits only apply to a running CPU.
+            self.irq_delay &= irq_count_mask;
+        } else if (flags == 0 and !self.irq_inflight) {
+            self.irq_delay = 7;
+            return if (self.halted) self.nextEvent(255) else null;
+        } else {
+            self.irq_delay = (self.irq_delay & irq_count_mask) | irq_ime_bit;
+            return null;
+        }
+    }
     // Once scheduled, the wake event survives IF acknowledgement.
     if (self.irq_delay == 7 and flags == 0 and !self.irq_inflight) {
         return if (self.halted) self.nextEvent(255) else null;
     }
+    const delay: u8 = self.irq_delay & irq_count_mask;
+    if (self.irq_delay & irq_ime_bit != 0 and flags == 0 and !self.irq_inflight) {
+        self.irq_delay = 7;
+        return if (self.halted) self.nextEvent(255) else null;
+    }
     // Timer requests overlap two pipeline clocks; external requests and
     // HALT keep the full propagation delay.
-    if (self.irq_delay != 0 and self.halted) {
+    if (delay != 0 and self.halted) {
         // The BIOS does IntrWait bookkeeping after the handler; HLE resumes
         // directly, so keep the wake aligned with the hardware path. A HALT
         // woken by SIO pays only IRQ propagation + the pipeline tail; the
         // serial start/stop clocks already cover the rest.
-        return self.irq_delay + (if (self.wait_mask != null) hle_intr_wait_wake else 0) +
+        return delay + (if (self.wait_mask != null) hle_intr_wait_wake else 0) +
             (if (self.wait_mask == null and flags & 0x80 != 0) hle_halt_sio_wake else 0);
     }
     const timer_irq = flags & 0x78 != 0;
@@ -1356,7 +1384,7 @@ pub fn servicePending(self: *Self, cpu: anytype) !?u8 {
     // its pipeline delay is nearly done; a still-asserted external request
     // waits the full delay before sampling.
     const latched_timer = self.irq_inflight and self.irq_inflight_timer;
-    if (self.irq_delay > 2 or (self.irq_delay != 0 and !timer_irq and !latched_timer)) return null;
+    if (delay > 2 or (delay != 0 and !timer_irq and !latched_timer)) return null;
     const waking = self.halted;
     self.halted = false;
     self.idle.wake();
@@ -1372,14 +1400,25 @@ pub fn servicePending(self: *Self, cpu: anytype) !?u8 {
         }
         return if (waking and self.wait_mask != null) 1 else null;
     }
-    if (self.io[registers.ime] == 0 and !self.irq_inflight) return if (waking and self.wait_mask != null) 1 else null;
+    if (self.io[registers.ime] == 0 and !self.irq_inflight) {
+        return if (waking and self.wait_mask != null) 1 else null;
+    }
     self.commitIrqGather();
+    const ret_pc = cpu.r[15];
+    const ime_pending = self.irq_delay & irq_ime_bit != 0;
     try cpu.irq();
     self.fetch_pipe.valid = false;
     self.irq_delay = 7;
     self.irq_inflight = false;
     self.irq_inflight_timer = false;
-    return @as(u8, if (!waking and timer_irq) 5 else 3) + self.timing.refill(cpu.r[15], 4, false);
+    // Taking an IRQ from running code first spends one abandoned fetch at the
+    // return address (region wait states apply); timer requests then overlap
+    // the remaining pipeline clocks with the BIOS entry.
+    // An IRQ enabled by an IME write over an already-pending request pays the
+    // abandoned fetch at the return address at entry; requests that became
+    // pending during execution already paid their fetch inside `irq_delay`.
+    const entry: u8 = if (!waking and timer_irq) (if (ime_pending) 2 + self.timing.nextFetchCost(ret_pc, 4) else 5) else 3;
+    return entry + self.timing.refill(cpu.r[15], 4, false);
 }
 
 inline fn irqPending(self: *const Self) bool {
@@ -1602,7 +1641,13 @@ fn writeByte(self: *Self, addr: u32, v: u8) void {
                     self.io[i] = if (i == registers.waitcnt + 1) v & 0x5f else v;
                     self.timing.configure(half(&self.io, registers.waitcnt));
                 },
-                0x208 => self.io[i] = v & 1,
+                0x208 => {
+                    self.io[i] = v & 1;
+                    // Enabling IME with a request already pending accepts the
+                    // IRQ at the boundary after the next instruction, not
+                    // immediately on this store's boundary.
+                    if (v & 1 != 0 and old & 1 == 0 and !self.irq_inflight and self.irqPending()) self.irq_delay = irq_count_mask | irq_hold_bit;
+                },
                 0x209, 0x20a, 0x20b => {},
                 // POSTFLG/HALTCNT accept BIOS-origin stores: BIOS code or a HLE
                 // transfer, and DMA channels started by those. A DMA channel
@@ -1629,7 +1674,7 @@ fn writeByte(self: *Self, addr: u32, v: u8) void {
             // Any IE/IF/IME write restarts propagation for a request not yet
             // latched into the pipeline; in-flight requests keep their deadline,
             // so later acks or mask clears don't cancel them.
-            if (((i >= registers.ie and i <= registers.iflag + 1) or i == registers.ime) and !self.irq_inflight) self.irq_delay = 7;
+            if (((i >= registers.ie and i <= registers.iflag + 1) or i == registers.ime) and !self.irq_inflight and (self.irq_delay & irq_hold_bit) == 0) self.irq_delay = 7;
         },
         5 => self.video_cache.paletteWrite(&self.palette, addr & 0x3ff, v),
         6 => self.video_cache.vramWrite(&self.vram, self.videoOffset(addr) orelse return, v),
@@ -1881,10 +1926,12 @@ pub fn tick(self: *Self, cycles: u16) void {
     while (left != 0) {
         const span = self.nextEventWide(left);
         const pending = self.irqPending();
-        if (self.irq_delay != 7 or pending or self.irq_inflight) {
-            const before = self.irq_delay;
-            self.irq_delay -|= @as(u8, @intCast(@min(span, 255)));
-            if (!self.irq_inflight and before == 7 and pending and self.io[registers.ime] != 0) {
+        const packed_delay = self.irq_delay;
+        if ((packed_delay & irq_count_mask) != 7 or (packed_delay & (irq_hold_bit | irq_ime_bit)) != 0 or pending or self.irq_inflight) {
+            const was_plain = packed_delay == 7;
+            const low = (packed_delay & irq_count_mask) -| @as(u8, @intCast(@min(span, 255)));
+            self.irq_delay = (packed_delay & (irq_hold_bit | irq_ime_bit)) | low;
+            if (!self.irq_inflight and was_plain and pending and self.io[registers.ime] != 0) {
                 self.irq_inflight = true;
                 self.irq_inflight_timer = half(&self.io, registers.ie) & (half(&self.io, registers.iflag) | self.irq_gather) & 0x78 != 0;
             }

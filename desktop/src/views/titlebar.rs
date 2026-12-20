@@ -4,9 +4,11 @@
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, ClickEvent, Context, FontWeight, IntoElement, ParentElement, SharedString, Styled,
-    Window, WindowControlArea, div, px, relative, rgb,
+    Animation, AnimationExt as _, AnyElement, ClickEvent, Context, FontWeight, IntoElement,
+    ParentElement, SharedString, Styled, Window, WindowControlArea, div, ease_out_quint,
+    linear_color_stop, linear_gradient, px, relative, rgb, rgba,
 };
+use std::time::Duration;
 
 use crate::app::{AppView, MAIN_PAD_X, Page, TITLEBAR_HEIGHT};
 use crate::browser::BrowserMode;
@@ -20,13 +22,16 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let playing_screen = self.page == Page::Play && self.session.is_some();
+        // In the full-window player the bar floats over the stage and fades in
+        // when the auto-hidden chrome is revealed; otherwise it stays in flow.
+        let floating = playing_screen && self.settings.fill_window;
         let theme = if playing_screen {
             Theme::dark()
         } else {
             self.theme()
         };
         if playing_screen {
-            return self.render_player_bar(&theme, cx);
+            return self.render_player_bar(&theme, cx, floating);
         }
         let vp_w = f32::from(window.viewport_size().width);
         self.render_page_bar(&theme, vp_w, cx)
@@ -182,9 +187,15 @@ impl AppView {
             .into_any_element()
     }
 
-    fn render_player_bar(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn render_player_bar(
+        &mut self,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+        floating: bool,
+    ) -> AnyElement {
         let theme = *theme;
         let lang = self.lang;
+        let chrome_seq = self.player_chrome_seq;
         let Some(info) = self.current_game().cloned() else {
             return div().h(px(TITLEBAR_HEIGHT)).into_any_element();
         };
@@ -350,7 +361,7 @@ impl AppView {
 
         let controls = window_controls(&theme, "player", true);
 
-        div()
+        let bar = div()
             .flex()
             .items_center()
             .justify_between()
@@ -359,7 +370,6 @@ impl AppView {
             .flex_none()
             .pl(px(28.0))
             .pr(px(14.0))
-            .bg(rgb(theme.bg))
             .child(
                 div()
                     .flex()
@@ -396,8 +406,28 @@ impl AppView {
                     .child(fps)
                     .child(info_button)
                     .child(controls),
-            )
-            .into_any_element()
+            );
+        if floating {
+            // A soft ink gradient keeps the brand, title and window buttons
+            // legible over the brightest frames without boxing the bar in.
+            bar.absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .right(px(0.0))
+                .bg(linear_gradient(
+                    180.0,
+                    linear_color_stop(rgba(0x090710F2), 0.0),
+                    linear_color_stop(rgba(0x09071000), 1.0),
+                ))
+                .with_animation(
+                    ("player-top-chrome", chrome_seq),
+                    Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
+                    |el, t| el.opacity(t),
+                )
+                .into_any_element()
+        } else {
+            bar.bg(rgb(theme.bg)).into_any_element()
+        }
     }
 }
 

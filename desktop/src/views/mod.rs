@@ -44,6 +44,11 @@ impl AppView {
             | (u64::from(self.theme.dark) << 2)
             | (u64::from(self.session.is_some()) << 3)
             | ((self.lang as u64) << 4);
+        // The full-window player owns every pixel of the client area: a fade is
+        // welcome, but sliding the stage down 8 px would expose the root canvas at
+        // the top edge for a few frames.
+        let full_window_player =
+            self.page == Page::Play && self.session.is_some() && self.settings.fill_window;
         div()
             .flex()
             .flex_col()
@@ -56,7 +61,13 @@ impl AppView {
             .with_animation(
                 ("page-content", anim_key),
                 Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()),
-                |el, t| el.opacity(t).top(px(8.0 * (1.0 - t))),
+                move |el, t| {
+                    if full_window_player {
+                        el.opacity(t)
+                    } else {
+                        el.opacity(t).top(px(8.0 * (1.0 - t)))
+                    }
+                },
             )
             .into_any_element()
     }
@@ -89,6 +100,14 @@ impl AppView {
         let toast = self.toast.clone()?;
         let toast_seq = self.toast_seq;
         let theme = self.theme();
+        // In the full-window player the floating dock occupies the bottom edge:
+        // lift the toast above it while the chrome is revealed so it never covers
+        // the transport buttons. Keep the familiar corner position otherwise.
+        let base_bottom = if self.fill_window_active() && self.player_chrome_shown() {
+            146.0
+        } else {
+            22.0
+        };
         let (icon_path, color, bg) = match toast.kind {
             ToastKind::Info => (icons::INFO, theme.text, theme.surface_raised),
             ToastKind::Success => (icons::CHECK, theme.accent, theme.accent_soft),
@@ -97,7 +116,7 @@ impl AppView {
         Some(
             div()
                 .absolute()
-                .bottom(px(22.0))
+                .bottom(px(base_bottom))
                 .right(px(24.0))
                 .flex()
                 .justify_end()
@@ -126,7 +145,7 @@ impl AppView {
                 .with_animation(
                     ("toast", toast_seq),
                     Animation::new(Duration::from_millis(200)).with_easing(ease_out_quint()),
-                    |el, t| el.opacity(t).bottom(px(22.0 - 8.0 * (1.0 - t))),
+                    move |el, t| el.opacity(t).bottom(px(base_bottom - 8.0 * (1.0 - t))),
                 )
                 .into_any_element(),
         )

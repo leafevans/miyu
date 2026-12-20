@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use gpui::prelude::*;
 use gpui::{
     Context, FocusHandle, IntoElement, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent,
-    ParentElement, Render, RenderImage, Styled, Window, div, px, rgb,
+    MouseMoveEvent, ParentElement, Render, RenderImage, Styled, Window, div, px, rgb,
 };
 use image::{Frame, ImageBuffer, Rgba};
 
@@ -18,7 +18,8 @@ use crate::i18n::{self, Lang, Language};
 use crate::library::{GameInfo, inspect_rom, scan_library};
 use crate::runtime::{CoreInfo, Session, core_info, dll_path};
 use crate::settings::{
-    APP_NAME, GameButton, MAX_FAST_FORWARD_SPEED, RecentEntry, Settings, ThemeMode, pretty_key,
+    APP_NAME, FillMode, GameButton, MAX_FAST_FORWARD_SPEED, RecentEntry, Settings, ThemeMode,
+    pretty_key,
 };
 use crate::theme::Theme;
 
@@ -29,6 +30,16 @@ pub const SIDEBAR_WIDTH: f32 = 84.0;
 pub const TITLEBAR_HEIGHT: f32 = 76.0;
 pub const MAIN_PAD_X: f32 = 40.0;
 pub const MAIN_PAD_BOTTOM: f32 = 16.0;
+/// How long the floating full-window chrome stays revealed after the last
+/// mouse movement (or after the pointer leaves it) before auto-hiding.
+pub const PLAYER_CHROME_IDLE: Duration = Duration::from_millis(2600);
+/// Height of the floating top strip; a pointer resting within it keeps the
+/// title bar revealed.
+pub const PLAYER_CHROME_TOP_H: f32 = TITLEBAR_HEIGHT;
+/// Height of the floating bottom strip (dock, caption and legend with their
+/// padding, see `views/player.rs`); a pointer resting on a control keeps it
+/// revealed so a click never lands on chrome that vanished under the cursor.
+pub const PLAYER_CHROME_BOTTOM_H: f32 = 140.0;
 
 /// One Game Boy Advance frame: 16.78 MHz / 280,896 dots (59.7275 Hz).
 pub const FRAME_DURATION: f32 = 1.0 / 59.7275;
@@ -154,6 +165,196 @@ pub fn steps_for_tick(accumulator: &mut f32, interval: f32, max_steps: u32) -> u
     let half = interval * 0.5;
     *accumulator = accumulator.clamp(-half, half);
     steps
+}
+
+/// Visibility state of the floating title bar / dock in the full-window player.
+///
+/// Chrome is revealed by pointer movement and hides again after
+/// [`PLAYER_CHROME_IDLE`] of pointer inactivity. While the pointer rests on the
+/// top or bottom chrome strip the deadline keeps moving, so a stationary
+/// pointer over a button never sees the controls vanish; pausing, opening the
+/// drawer or a modal keeps the chrome on screen unconditionally.
+#[derive(Clone, Copy, Debug)]
+pub struct PlayerChrome {
+    shown: bool,
+    hide_at: Option<Instant>,
+}
+
+impl Default for PlayerChrome {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PlayerChrome {
+    /// Start revealed (the first frames after opening a ROM show the chrome,
+    /// then the idle timer starts).
+    pub const fn new() -> Self {
+        Self {
+            shown: true,
+            hide_at: None,
+        }
+    }
+
+    /// Whether the chrome should currently be painted.
+    pub const fn shown(&self) -> bool {
+        self.shown
+    }
+
+    /// When the current reveal will auto-hide, if a timer is running.
+    pub const fn hide_at(&self) -> Option<Instant> {
+        self.hide_at
+    }
+
+    /// Reveal the chrome (e.g. on pointer movement or after a shortcut). When
+    /// `auto_hide` is allowed this also restarts the idle timer; otherwise the
+    /// chrome stays up (paused, drawer or modal open). Returns `true` when the
+    /// visibility changed, so the caller can restart the fade-in animation.
+    pub fn reveal(&mut self, now: Instant, auto_hide: bool) -> bool {
+        let changed = !self.shown;
+        self.shown = true;
+        self.hide_at = auto_hide.then(|| now + PLAYER_CHROME_IDLE);
+        changed
+    }
+
+    /// Advance the idle timer. Returns `true` when the chrome was hidden by
+    /// this tick, so the caller can request a repaint. With `auto_hide` off the
+    /// chrome is forced visible; with the pointer over the chrome strip the
+    /// deadline is pushed forward; a fresh reveal with no timer gets one.
+    pub fn tick(&mut self, now: Instant, auto_hide: bool, pointer_over_chrome: bool) -> bool {
+        if !auto_hide {
+            let changed = !self.shown;
+            self.shown = true;
+            self.hide_at = None;
+            return changed;
+        }
+        if !self.shown {
+            self.hide_at = None;
+            return false;
+        }
+        match self.hide_at {
+            None => {
+                self.hide_at = Some(now + PLAYER_CHROME_IDLE);
+                false
+            }
+            Some(_) if pointer_over_chrome => {
+                self.hide_at = Some(now + PLAYER_CHROME_IDLE);
+                false
+            }
+            Some(deadline) if now >= deadline => {
+                self.shown = false;
+                self.hide_at = None;
+                true
+            }
+            Some(_) => false,
+        }
+    }
+}
+
+/// Logical size of the player stage.
+///
+/// With the full-window player on the stage is the whole client area, so the
+/// game runs edge to edge behind the floating chrome. With it off the original
+/// shaped theater is kept: the stage reserves the title bar, dock, caption and
+/// bottom margins and is capped at 78% of the window width.
+pub fn player_stage_size(vp_w: f32, vp_h: f32, game_aspect: f32, fill_window: bool) -> (f32, f32) {
+    let vp_w = vp_w.max(1.0);
+    let vp_h = vp_h.max(1.0);
+    if fill_window {
+        return (vp_w, vp_h);
+    }
+    let aspect = if game_aspect.is_finite() && game_aspect > 0.0 {
+        game_aspect
+    } else {
+        160.0 / 144.0
+    };
+    let dock_h = 64.0;
+    let caption_h = 18.0;
+    let avail_h =
+        (vp_h - TITLEBAR_HEIGHT - dock_h - caption_h - 8.0 - 24.0 - 10.0 - 18.0).max(120.0);
+    let max_stage_w = (vp_w - 80.0).max(200.0).min(vp_w * 0.78);
+    let stage_w = (avail_h * aspect).min(max_stage_w).max(220.0);
+    (stage_w, stage_w / aspect)
+}
+
+/// Target device-pixel size of the scaled game frame.
+///
+/// `fill_mode = Some(mode)` applies the full-window mapping: `Fit` contains the
+/// frame inside the window, `Cover` fills every pixel at the game's aspect
+/// (cropping overflow) and `Stretch` fills every pixel ignoring aspect. `None`
+/// is the framed theater, which always fits the image inside its stage.
+/// `integer_scale` rounds Fit down to a whole multiple (so the whole frame
+/// stays visible) and Cover up to a whole multiple that still covers the
+/// window; Stretch ignores it because no integer scale preserves its aspect.
+pub fn frame_target_size(
+    avail_px_w: f32,
+    avail_px_h: f32,
+    src_w: u32,
+    src_h: u32,
+    integer_scale: bool,
+    fill_mode: Option<FillMode>,
+) -> (u32, u32) {
+    let avail_w = if avail_px_w.is_finite() {
+        avail_px_w.max(1.0)
+    } else {
+        1.0
+    };
+    let avail_h = if avail_px_h.is_finite() {
+        avail_px_h.max(1.0)
+    } else {
+        1.0
+    };
+    let sw = src_w.max(1) as f32;
+    let sh = src_h.max(1) as f32;
+    let fit = (avail_w / sw).min(avail_h / sh);
+    match fill_mode {
+        Some(FillMode::Stretch) => (
+            avail_w.round().max(1.0) as u32,
+            avail_h.round().max(1.0) as u32,
+        ),
+        Some(FillMode::Cover) => {
+            let cover = (avail_w / sw).max(avail_h / sh);
+            let scale = if integer_scale {
+                cover.ceil().max(1.0)
+            } else {
+                cover
+            };
+            (
+                (sw * scale).ceil().max(1.0) as u32,
+                (sh * scale).ceil().max(1.0) as u32,
+            )
+        }
+        _ => {
+            let scale = if integer_scale {
+                fit.floor().max(1.0)
+            } else {
+                fit
+            };
+            (
+                (sw * scale).round().max(1.0) as u32,
+                (sh * scale).round().max(1.0) as u32,
+            )
+        }
+    }
+}
+
+/// Centered logical offset of the scaled frame inside the stage. Negative
+/// offsets are expected for `Cover`: the stage clips the overflow symmetrically.
+pub fn centered_offset(stage_w: f32, stage_h: f32, image_w: f32, image_h: f32) -> (f32, f32) {
+    ((stage_w - image_w) / 2.0, (stage_h - image_h) / 2.0)
+}
+
+/// Whether a pointer position lies on the floating top bar or bottom dock /
+/// legend strip. While it does, the full-window chrome stays revealed so a
+/// stationary pointer resting on a control never sees it vanish.
+pub fn pointer_over_player_chrome(x: f32, y: f32, vp_w: f32, vp_h: f32) -> bool {
+    let _ = x;
+    if vp_w <= 0.0 || vp_h <= 0.0 || !y.is_finite() {
+        return false;
+    }
+    let top = PLAYER_CHROME_TOP_H.min(vp_h);
+    let bottom = PLAYER_CHROME_BOTTOM_H.min(vp_h);
+    y <= top || y >= vp_h - bottom
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -311,6 +512,18 @@ fn scale_nearest_bgra(
     out
 }
 
+/// Inputs the current `frame_image` was scaled for. Kept so a paused player can
+/// re-scale the last frame when the stage changes (window resize, fullscreen,
+/// DPI move or a fill-mode change) without waiting for another emulated frame.
+#[derive(Clone, Copy, PartialEq)]
+struct FrameScaleKey {
+    avail_w: f32,
+    avail_h: f32,
+    scale_factor: f32,
+    integer_scale: bool,
+    fill_mode: Option<FillMode>,
+}
+
 pub struct AppView {
     pub(crate) focus_handle: FocusHandle,
     pub(crate) settings: Settings,
@@ -342,11 +555,16 @@ pub struct AppView {
     pub(crate) language_menu_seq: u64,
     /// Floating player drawer with session stats, save slots and controls.
     pub(crate) player_panel_open: bool,
+    /// Visibility of the floating title bar / dock in the full-window player.
+    player_chrome: PlayerChrome,
+    /// Bumped whenever the floating chrome is revealed, keying its fade-in.
+    pub(crate) player_chrome_seq: u64,
     pub(crate) rebind: Option<GameButton>,
     pub(crate) error: Option<String>,
     pub(crate) core_info: Result<CoreInfo, String>,
     pub(crate) dll_path: Option<PathBuf>,
     pub(crate) viewport_avail: (f32, f32),
+    frame_scale_key: Option<FrameScaleKey>,
     accumulator: f32,
     /// Emulated frames per second measured over the last stats window; drives
     /// the audio resampling ratio so callback-rate drift cannot drain the queue.
@@ -451,11 +669,14 @@ impl AppView {
             language_menu_open: false,
             language_menu_seq: 0,
             player_panel_open: false,
+            player_chrome: PlayerChrome::new(),
+            player_chrome_seq: 0,
             rebind: None,
             error: None,
             core_info: core,
             dll_path: path,
             viewport_avail: (560.0, 360.0),
+            frame_scale_key: None,
             accumulator: 0.0,
             measured_fps: 0.0,
             last_tick: Instant::now(),
@@ -661,6 +882,12 @@ impl AppView {
             // Without this the first stats window after returning would reuse the
             // old fast-forward rate as its audio playback ratio.
             self.reset_emulation_clock();
+            if page == Page::Play {
+                // Returning to the player always reveals the floating chrome
+                // once; after that the idle timer takes over.
+                self.player_chrome = PlayerChrome::new();
+                self.player_chrome_seq = self.player_chrome_seq.wrapping_add(1);
+            }
         }
         window.focus(&self.focus_handle, cx);
         cx.notify();
@@ -747,6 +974,7 @@ impl AppView {
                 self.slots = saved;
                 self.frame_image = None;
                 self.frame_display_size = (0.0, 0.0);
+                self.frame_scale_key = None;
                 self.playing = true;
                 self.fast_forward.clear();
                 self.keys_mask = 0;
@@ -756,6 +984,8 @@ impl AppView {
                 self.overlay = None;
                 self.page = Page::Play;
                 self.player_panel_open = false;
+                self.player_chrome = PlayerChrome::new();
+                self.player_chrome_seq = self.player_chrome_seq.wrapping_add(1);
                 self.rebind = None;
                 self.error = None;
                 self.audio.clear();
@@ -793,6 +1023,7 @@ impl AppView {
         // speed until the player latches the toggle or holds Tab again.
         self.fast_forward.clear();
         self.reset_emulation_clock();
+        self.reveal_player_chrome();
         cx.notify();
     }
 
@@ -804,6 +1035,7 @@ impl AppView {
         if self.page != Page::Play || self.overlay.is_some() || self.session.is_none() {
             return;
         }
+        self.reveal_player_chrome();
         let was_paused = !self.playing;
         let changed = self.fast_forward.toggle_latched();
         if self.fast_forward.is_latched() && was_paused {
@@ -941,6 +1173,90 @@ impl AppView {
         self.settings.integer_scale = !self.settings.integer_scale;
         let _ = self.settings.save();
         cx.notify();
+    }
+
+    /// Toggle the full-window player. Persisted immediately; when switched on
+    /// the floating chrome starts revealed and then auto-hides after idle.
+    pub fn toggle_fill_window(&mut self, cx: &mut Context<Self>) {
+        self.settings.fill_window = !self.settings.fill_window;
+        let _ = self.settings.save();
+        if self.settings.fill_window {
+            self.player_chrome = PlayerChrome::new();
+            self.player_chrome_seq = self.player_chrome_seq.wrapping_add(1);
+        }
+        cx.notify();
+    }
+
+    /// Choose how the game frame maps into the full-window stage (Fit / Cover /
+    /// Stretch). Persisted immediately; the next render re-scales the last frame.
+    pub fn set_fill_mode(&mut self, mode: FillMode, cx: &mut Context<Self>) {
+        if self.settings.fill_mode != mode {
+            self.settings.fill_mode = mode;
+            let _ = self.settings.save();
+            cx.notify();
+        }
+    }
+
+    /// Whether the player is currently in full-window (immersive) mode: the
+    /// stage owns the whole client area and the title bar / dock float over it.
+    pub(crate) fn fill_window_active(&self) -> bool {
+        self.settings.fill_window && self.page == Page::Play && self.session.is_some()
+    }
+
+    /// Auto-hide is only allowed while the game is running uncovered: paused
+    /// play, an open drawer or a modal overlay all pin the chrome on screen.
+    fn chrome_auto_hide_allowed(&self) -> bool {
+        self.fill_window_active()
+            && self.playing
+            && self.overlay.is_none()
+            && !self.player_panel_open
+    }
+
+    fn reveal_player_chrome(&mut self) {
+        if !self.fill_window_active() {
+            return;
+        }
+        let auto_hide = self.chrome_auto_hide_allowed();
+        if self.player_chrome.reveal(Instant::now(), auto_hide) {
+            self.player_chrome_seq = self.player_chrome_seq.wrapping_add(1);
+        }
+    }
+
+    /// Whether the floating title bar and dock should be painted this frame.
+    /// Always true outside full-window play, where there is no auto-hide.
+    pub(crate) fn player_chrome_shown(&self) -> bool {
+        !self.fill_window_active() || self.player_chrome.shown()
+    }
+
+    /// Re-scale the last presented frame when the stage or scale inputs changed
+    /// while the game is not ticking (paused, resized, fullscreen toggled, DPI
+    /// moved or fill mode switched). Keeps the frozen image edge-to-edge until
+    /// the next emulated frame arrives, instead of leaving it at its old size.
+    pub(crate) fn refresh_frame_scaling(&mut self, window: &Window) {
+        if self.frame_image.is_none() {
+            return;
+        }
+        let key = self.current_frame_scale_key(window);
+        if self.frame_scale_key == Some(key) {
+            return;
+        }
+        if let Some((sw, sh)) = self.session.as_ref().map(|s| (s.width(), s.height())) {
+            self.update_frame_image(sw, sh, window);
+        }
+    }
+
+    /// Any pointer movement over the full-window player reveals the floating
+    /// chrome and restarts its idle timer. Chrome hidden again is mounted lazily
+    /// by `render`, so a fade-in can be keyed by `player_chrome_seq`.
+    pub(crate) fn on_mouse_move(&mut self, cx: &mut Context<Self>) {
+        if !self.fill_window_active() {
+            return;
+        }
+        let auto_hide = self.chrome_auto_hide_allowed();
+        if self.player_chrome.reveal(Instant::now(), auto_hide) {
+            self.player_chrome_seq = self.player_chrome_seq.wrapping_add(1);
+            cx.notify();
+        }
     }
 
     pub fn rescan_library(&mut self, cx: &mut Context<Self>) {
@@ -1090,6 +1406,7 @@ impl AppView {
         if self.page == Page::Play && self.session.is_some() && self.overlay.is_none() {
             self.player_panel_open = !self.player_panel_open;
             self.language_menu_open = false;
+            self.reveal_player_chrome();
             cx.notify();
         }
     }
@@ -1190,6 +1507,8 @@ impl AppView {
 
         if first && key == "f11" && !ctrl && !alt && !bound_game_key {
             window.toggle_fullscreen();
+            self.reveal_player_chrome();
+            cx.notify();
             return;
         }
 
@@ -1200,6 +1519,20 @@ impl AppView {
             }
             if self.page != Page::Play {
                 self.go_page(Page::Play, window, cx);
+                return;
+            }
+            if self.fill_window_active() {
+                // The floating title bar is auto-hidden in full-window play, so
+                // Esc is the keyboard way out: leave fullscreen first (if any),
+                // then return to the library. With the drawer open the earlier
+                // handling above closes the drawer instead.
+                if window.is_fullscreen() {
+                    window.toggle_fullscreen();
+                    self.reveal_player_chrome();
+                    cx.notify();
+                } else {
+                    self.go_page(Page::Library, window, cx);
+                }
                 return;
             }
         }
@@ -1307,6 +1640,26 @@ impl AppView {
             self.toast = None;
             self.toast_until = None;
             dirty = true;
+        }
+
+        // Full-window chrome auto-hide. Runs before the paused/covered early
+        // return below so pausing, opening the drawer or a modal pins the
+        // chrome on screen, while pointer movement keeps resetting its idle
+        // timer (and a pointer resting on the chrome keeps it up).
+        if self.fill_window_active() {
+            let vp = window.viewport_size();
+            let pos = window.mouse_position();
+            let over_chrome = pointer_over_player_chrome(
+                f32::from(pos.x),
+                f32::from(pos.y),
+                f32::from(vp.width),
+                f32::from(vp.height),
+            );
+            let auto_hide = self.chrome_auto_hide_allowed();
+            if self.player_chrome.tick(now, auto_hide, over_chrome) {
+                self.player_chrome_seq = self.player_chrome_seq.wrapping_add(1);
+                dirty = true;
+            }
         }
 
         let should_run = self.page == Page::Play
@@ -1422,6 +1775,11 @@ impl AppView {
         if let Some(err) = error {
             self.playing = false;
             self.fast_forward.clear();
+            // Paused by a core/frame error: pin the floating chrome back on so
+            // the title bar and dock return on the same repaint as the error pill.
+            if self.player_chrome.reveal(now, false) {
+                self.player_chrome_seq = self.player_chrome_seq.wrapping_add(1);
+            }
             self.stats.last_error = Some(err.clone());
             self.error = Some(err.clone());
             self.audio.clear();
@@ -1433,6 +1791,23 @@ impl AppView {
         }
     }
 
+    /// The scaling inputs for the current stage, settings and DPI. Compared
+    /// against `frame_scale_key` so the last presented frame can be re-scaled
+    /// while paused when the stage changes (resize, fullscreen, fill mode, DPI).
+    fn current_frame_scale_key(&self, window: &Window) -> FrameScaleKey {
+        FrameScaleKey {
+            avail_w: self.viewport_avail.0,
+            avail_h: self.viewport_avail.1,
+            scale_factor: window.scale_factor().max(0.5),
+            integer_scale: self.settings.integer_scale,
+            fill_mode: if self.fill_window_active() {
+                Some(self.settings.fill_mode)
+            } else {
+                None
+            },
+        }
+    }
+
     fn update_frame_image(&mut self, width: u32, height: u32, window: &Window) {
         if width == 0
             || height == 0
@@ -1440,24 +1815,21 @@ impl AppView {
         {
             return;
         }
-        let sf = window.scale_factor().max(0.5);
-        let (avail_w, avail_h) = self.viewport_avail;
-        let avail_px_w = (avail_w * sf).max(64.0);
-        let avail_px_h = (avail_h * sf).max(64.0);
-        let (target_w, target_h) = if self.settings.integer_scale {
-            let fit = (avail_px_w / width as f32).min(avail_px_h / height as f32);
-            let scale = fit.floor().max(1.0);
-            (
-                (width as f32 * scale).round() as u32,
-                (height as f32 * scale).round() as u32,
-            )
-        } else {
-            let fit = (avail_px_w / width as f32).min(avail_px_h / height as f32);
-            (
-                (width as f32 * fit).round().max(1.0) as u32,
-                (height as f32 * fit).round().max(1.0) as u32,
-            )
-        };
+        let key = self.current_frame_scale_key(window);
+        let sf = key.scale_factor;
+        let avail_px_w = (key.avail_w * sf).max(64.0);
+        let avail_px_h = (key.avail_h * sf).max(64.0);
+        // The stage is either the whole client area (`Some(fill_mode)`) or the
+        // framed theater (`None`); `frame_target_size` owns the Fit/Cover/
+        // Stretch and integer-scale rules.
+        let (target_w, target_h) = frame_target_size(
+            avail_px_w,
+            avail_px_h,
+            width,
+            height,
+            key.integer_scale,
+            key.fill_mode,
+        );
         let target_w = target_w.max(1);
         let target_h = target_h.max(1);
         let sw = width as usize;
@@ -1475,6 +1847,7 @@ impl AppView {
             let frame = Frame::new(buffer);
             self.frame_image = Some(Arc::new(RenderImage::new(vec![frame])));
             self.frame_display_size = (target_w as f32 / sf, target_h as f32 / sf);
+            self.frame_scale_key = Some(key);
         }
     }
 }
@@ -1503,6 +1876,9 @@ impl Render for AppView {
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_key_up(cx.listener(Self::on_key_up))
+            .on_mouse_move(
+                cx.listener(|this, _: &MouseMoveEvent, _window, cx| this.on_mouse_move(cx)),
+            )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseDownEvent, window, cx| {
@@ -1516,22 +1892,33 @@ impl Render for AppView {
                     this.close_language_menu(cx);
                 }),
             );
+        let full_window = playing_screen && self.settings.fill_window;
         let mut shell = div().flex().flex_row().flex_1().min_h(px(0.0)).w_full();
         if !playing_screen {
             shell = shell.child(self.render_sidebar(window, cx));
         }
-        shell = shell.child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w(px(0.0))
-                .min_h(px(0.0))
-                .h_full()
-                .child(self.render_titlebar(window, cx))
-                .child(self.render_main(window, cx)),
-        );
+        if full_window {
+            // The game stage owns the whole client area; the title bar is
+            // mounted as a floating overlay only while the auto-hidden chrome
+            // is revealed (see `render_player` for the dock and legend).
+            shell = shell.child(self.render_main(window, cx));
+        } else {
+            shell = shell.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .min_h(px(0.0))
+                    .h_full()
+                    .child(self.render_titlebar(window, cx))
+                    .child(self.render_main(window, cx)),
+            );
+        }
         root = root.child(shell);
+        if full_window && self.player_chrome.shown() {
+            root = root.child(self.render_titlebar(window, cx));
+        }
         if let Some(overlay) = self.render_overlay(window, cx) {
             root = root.child(overlay);
         }
@@ -1774,5 +2161,246 @@ mod tests {
         // Before the first stats window, keep the nominal speed × lock ratio.
         assert_eq!(playback_ratio(0.0, 1.25), 1.25);
         assert_eq!(playback_ratio(f32::NAN, 1.25), 1.25);
+    }
+    #[test]
+    fn full_window_stage_fills_the_viewport_and_framed_theater_keeps_its_cap() {
+        // Full-window mode: the stage is exactly the client area at any size,
+        // for both console aspects.
+        for (w, h) in [(1320.0, 800.0), (1040.0, 660.0), (1920.0, 1080.0)] {
+            assert_eq!(player_stage_size(w, h, 1.5, true), (w, h));
+            assert_eq!(player_stage_size(w, h, 160.0 / 144.0, true), (w, h));
+        }
+        // Framed theater (fill_window = false) keeps the old shaped stage:
+        // title bar + dock + caption + margins reserved, aspect fitted.
+        let (w, h) = player_stage_size(1320.0, 800.0, 1.5, false);
+        assert!((w - 873.0).abs() < 0.01, "GBA stage width {w}");
+        assert!((h - 582.0).abs() < 0.01, "GBA stage height {h}");
+        let (w, h) = player_stage_size(1320.0, 800.0, 160.0 / 144.0, false);
+        assert!((w - 646.6667).abs() < 0.01, "GBC stage width {w}");
+        assert!((h - 582.0).abs() < 0.01, "GBC stage height {h}");
+        // The framed stage never exceeds 78% of the window width.
+        let (w, h) = player_stage_size(1040.0, 1200.0, 1.5, false);
+        assert!((w - 1040.0 * 0.78).abs() < 0.01, "capped width {w}");
+        assert!((h - w / 1.5).abs() < 0.01, "aspect kept {h}");
+        // The full-window stage ignores the 78% cap and the reserved rows.
+        assert_eq!(
+            player_stage_size(1040.0, 1200.0, 1.5, true),
+            (1040.0, 1200.0)
+        );
+        // A degenerate aspect falls back to the Game Boy Color shape instead
+        // of producing a zero/NaN stage.
+        let (w, h) = player_stage_size(1320.0, 800.0, f32::NAN, false);
+        assert!((w / h - 160.0 / 144.0).abs() < 0.001);
+        assert!(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0);
+    }
+
+    #[test]
+    fn fit_mode_keeps_the_whole_frame_visible_inside_the_full_window() {
+        // 1320x800 logical at 125% DPI is a 1650x1000 px full-window stage.
+        let avail = (1650.0, 1000.0);
+        assert_eq!(
+            frame_target_size(avail.0, avail.1, 240, 160, false, Some(FillMode::Fit)),
+            (1500, 1000)
+        );
+        assert_eq!(
+            frame_target_size(avail.0, avail.1, 160, 144, false, Some(FillMode::Fit)),
+            (1111, 1000)
+        );
+        // The framed theater (`None`) uses the same contain rule inside its stage.
+        assert_eq!(
+            frame_target_size(avail.0, avail.1, 240, 160, false, None),
+            (1500, 1000)
+        );
+        assert_eq!(
+            frame_target_size(700.0, 420.0, 240, 160, false, None),
+            (630, 420)
+        );
+        for (sw, sh) in [(240u32, 160u32), (160, 144), (256, 224)] {
+            let (w, h) = frame_target_size(avail.0, avail.1, sw, sh, false, Some(FillMode::Fit));
+            assert!(w as f32 <= avail.0, "fit width {w} overflows");
+            assert!(h as f32 <= avail.1, "fit height {h} overflows");
+            // One dimension touches the window; the aspect error is sub-pixel.
+            assert!(w as f32 >= avail.0 - 1.0 || h as f32 >= avail.1 - 1.0);
+            let expected = sw as f32 / sh as f32;
+            let actual = w as f32 / h as f32;
+            assert!((actual - expected).abs() < 0.01, "{sw}x{sh}: {w}x{h}");
+        }
+    }
+
+    #[test]
+    fn cover_mode_fills_every_pixel_at_the_console_aspect_and_crops_overflow() {
+        let avail = (1650.0, 1000.0);
+        // GBA 3:2: width-limited, 80 px taller than the window -> 40 px cropped
+        // from the top and bottom (logical 32 px).
+        assert_eq!(
+            frame_target_size(avail.0, avail.1, 240, 160, false, Some(FillMode::Cover)),
+            (1650, 1100)
+        );
+        // GBC 10:9: width-limited, 485 px taller than the window.
+        assert_eq!(
+            frame_target_size(avail.0, avail.1, 160, 144, false, Some(FillMode::Cover)),
+            (1650, 1485)
+        );
+        // A tall window is height-limited.
+        assert_eq!(
+            frame_target_size(1000.0, 1500.0, 240, 160, false, Some(FillMode::Cover)),
+            (2250, 1500)
+        );
+        for (sw, sh) in [(240u32, 160u32), (160, 144), (256, 224)] {
+            let (w, h) = frame_target_size(avail.0, avail.1, sw, sh, false, Some(FillMode::Cover));
+            assert!(w as f32 >= avail.0, "cover width {w} leaves a gap");
+            assert!(h as f32 >= avail.1, "cover height {h} leaves a gap");
+            // No distortion: exactly one dimension touches the window.
+            assert!(w as f32 == avail.0 || h as f32 == avail.1);
+            let expected = sw as f32 / sh as f32;
+            let actual = w as f32 / h as f32;
+            assert!((actual - expected).abs() < 0.01, "{sw}x{sh}: {w}x{h}");
+        }
+        // Centering the cover crop overflows symmetrically; the stage clips it.
+        assert_eq!(centered_offset(1320.0, 800.0, 1320.0, 880.0), (0.0, -40.0));
+        assert_eq!(
+            centered_offset(1320.0, 800.0, 1320.0, 1188.0),
+            (0.0, -194.0)
+        );
+        // Fit letterboxes symmetrically instead.
+        assert_eq!(centered_offset(1320.0, 800.0, 1200.0, 800.0), (60.0, 0.0));
+        assert_eq!(centered_offset(1320.0, 800.0, 889.0, 800.0), (215.5, 0.0));
+    }
+
+    #[test]
+    fn stretch_mode_fills_the_window_exactly_and_ignores_aspect_and_integer_scale() {
+        let avail = (1650.0, 1000.0);
+        assert_eq!(
+            frame_target_size(avail.0, avail.1, 240, 160, false, Some(FillMode::Stretch)),
+            (1650, 1000)
+        );
+        assert_eq!(
+            frame_target_size(avail.0, avail.1, 160, 144, false, Some(FillMode::Stretch)),
+            (1650, 1000)
+        );
+        // Pixel-perfect is a contain/cover concept; stretch still fills exactly.
+        assert_eq!(
+            frame_target_size(avail.0, avail.1, 240, 160, true, Some(FillMode::Stretch)),
+            (1650, 1000)
+        );
+        // Fractional availabilities round to whole device pixels.
+        assert_eq!(
+            frame_target_size(1500.4, 901.6, 240, 160, false, Some(FillMode::Stretch)),
+            (1500, 902)
+        );
+        // With a full-window Stretch target equal to the stage, nothing is offset.
+        let (w, h) = frame_target_size(avail.0, avail.1, 240, 160, false, Some(FillMode::Stretch));
+        assert_eq!(
+            centered_offset(1650.0, 1000.0, w as f32, h as f32),
+            (0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn pixel_perfect_scaling_rounds_fit_down_and_cover_up() {
+        let avail = (1650.0, 1000.0);
+        // Fit: floor(min(6.875, 6.25)) = 6 -> 1440x960 (whole frame still fits).
+        assert_eq!(
+            frame_target_size(avail.0, avail.1, 240, 160, true, Some(FillMode::Fit)),
+            (1440, 960)
+        );
+        // GBC: floor(min(10.3125, 6.944)) = 6 -> 960x864.
+        assert_eq!(
+            frame_target_size(avail.0, avail.1, 160, 144, true, Some(FillMode::Fit)),
+            (960, 864)
+        );
+        // Cover: ceil(max(6.875, 6.25)) = 7 -> 1680x1120 covers 1650x1000.
+        let (w, h) = frame_target_size(avail.0, avail.1, 240, 160, true, Some(FillMode::Cover));
+        assert_eq!((w, h), (1680, 1120));
+        assert!(w as f32 >= avail.0 && h as f32 >= avail.1);
+        // GBC cover: ceil(10.3125) = 11 -> 1760x1584.
+        assert_eq!(
+            frame_target_size(avail.0, avail.1, 160, 144, true, Some(FillMode::Cover)),
+            (1760, 1584)
+        );
+        // The framed theater keeps the old integer-fit behavior.
+        assert_eq!(
+            frame_target_size(700.0, 420.0, 240, 160, true, None),
+            (480, 320)
+        );
+        // Tiny stages never yield a zero-sized texture; integer fit keeps 1x.
+        let (w, h) = frame_target_size(10.0, 10.0, 240, 160, true, Some(FillMode::Fit));
+        assert_eq!((w, h), (240, 160));
+        let (w, h) = frame_target_size(10.0, 10.0, 240, 160, false, Some(FillMode::Fit));
+        assert!(w >= 1 && h >= 1);
+        // Degenerate input cannot panic or emit zero dimensions.
+        let (w, h) = frame_target_size(0.0, f32::NAN, 0, 0, false, Some(FillMode::Cover));
+        assert!(w >= 1 && h >= 1);
+    }
+
+    #[test]
+    fn pointer_over_the_chrome_strips_keeps_the_floating_controls_revealed() {
+        let (w, h) = (1320.0, 800.0);
+        // Top title-bar strip (0..=76).
+        assert!(pointer_over_player_chrome(10.0, 0.0, w, h));
+        assert!(pointer_over_player_chrome(660.0, 76.0, w, h));
+        assert!(!pointer_over_player_chrome(660.0, 76.5, w, h));
+        // Bottom dock/legend strip (last 140 px).
+        assert!(pointer_over_player_chrome(660.0, 800.0 - 140.0, w, h));
+        assert!(pointer_over_player_chrome(660.0, 795.0, w, h));
+        assert!(!pointer_over_player_chrome(
+            660.0,
+            800.0 - 140.0 - 0.5,
+            w,
+            h
+        ));
+        // The middle of the game is not chrome.
+        assert!(!pointer_over_player_chrome(660.0, 400.0, w, h));
+        // Degenerate viewports are never treated as chrome.
+        assert!(!pointer_over_player_chrome(0.0, 0.0, 0.0, 800.0));
+        assert!(!pointer_over_player_chrome(0.0, f32::NAN, w, h));
+    }
+
+    #[test]
+    fn floating_chrome_hides_after_idle_and_pins_while_paused_or_hovered() {
+        let t0 = Instant::now();
+        let mut chrome = PlayerChrome::new();
+        assert!(chrome.shown(), "chrome starts revealed after opening a ROM");
+        // The first running tick arms the idle timer; nothing hides yet.
+        assert!(!chrome.tick(t0, true, false));
+        assert_eq!(chrome.hide_at(), Some(t0 + PLAYER_CHROME_IDLE));
+        // Just before the deadline it is still visible...
+        let almost = t0 + PLAYER_CHROME_IDLE - Duration::from_millis(1);
+        assert!(!chrome.tick(almost, true, false));
+        assert!(chrome.shown());
+        // ...and at the deadline it hides, reporting the change for a repaint.
+        let due = t0 + PLAYER_CHROME_IDLE;
+        assert!(chrome.tick(due, true, false));
+        assert!(!chrome.shown());
+        assert_eq!(chrome.hide_at(), None);
+        // A hidden chrome stays hidden while the game runs untouched.
+        assert!(!chrome.tick(due + Duration::from_secs(1), true, false));
+        assert!(!chrome.shown());
+        // Pointer movement reveals it again and re-arms the timer.
+        let moved = due + Duration::from_secs(2);
+        assert!(chrome.reveal(moved, true));
+        assert!(chrome.shown());
+        assert_eq!(chrome.hide_at(), Some(moved + PLAYER_CHROME_IDLE));
+        // Resting the pointer over the chrome keeps pushing the deadline out.
+        let rest = moved + Duration::from_secs(2);
+        assert!(!chrome.tick(rest, true, true));
+        assert!(chrome.shown());
+        assert_eq!(chrome.hide_at(), Some(rest + PLAYER_CHROME_IDLE));
+        // Leaving chrome and going idle again eventually hides it.
+        let later = rest + Duration::from_millis(500);
+        assert!(!chrome.tick(later, true, false));
+        assert!(chrome.shown());
+        let gone = rest + PLAYER_CHROME_IDLE;
+        assert!(chrome.tick(gone, true, false));
+        assert!(!chrome.shown());
+        // Pausing / opening the drawer or a modal pins an auto-hidden chrome up.
+        assert!(chrome.tick(gone + Duration::from_secs(1), false, false));
+        assert!(chrome.shown());
+        assert_eq!(chrome.hide_at(), None);
+        assert!(!chrome.tick(gone + Duration::from_secs(5), false, false));
+        assert!(chrome.shown());
+        // Revealing while pinned never arms a timer.
+        assert!(!chrome.reveal(gone + Duration::from_secs(6), false));
+        assert_eq!(chrome.hide_at(), None);
     }
 }

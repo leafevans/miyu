@@ -6,12 +6,16 @@
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, ClickEvent, Context, FontWeight, ImageSource, IntoElement, ObjectFit,
-    ParentElement, Styled, Window, div, img, linear_color_stop, linear_gradient, px, relative, rgb,
-    rgba,
+    Animation, AnimationExt as _, AnyElement, ClickEvent, Context, FontWeight, ImageSource,
+    IntoElement, ObjectFit, ParentElement, Styled, Window, div, ease_out_quint, img,
+    linear_color_stop, linear_gradient, px, relative, rgb, rgba,
 };
+use std::time::Duration;
 
-use crate::app::{AppView, FAST_FORWARD_SPEEDS, TITLEBAR_HEIGHT, effective_speed};
+use crate::app::{
+    AppView, FAST_FORWARD_SPEEDS, TITLEBAR_HEIGHT, centered_offset, effective_speed,
+    player_stage_size,
+};
 use crate::i18n;
 use crate::icons::{self, icon_c};
 use crate::settings::{GameButton, pretty_key};
@@ -39,19 +43,14 @@ impl AppView {
         let playing = self.playing;
         let fast_forward = self.fast_forward.is_active();
         let speed = effective_speed(true, self.settings.fast_forward_speed);
-        let frame_image = self.frame_image.clone();
-        let display_size = self.frame_display_size;
+        let fill_window = self.settings.fill_window;
+        let chrome_visible = self.player_chrome_shown();
+        let chrome_seq = self.player_chrome_seq;
         let panel_open = self.player_panel_open;
 
-        // Fit the frame like a poster: a 10:9 Game Boy Color frame at full
-        // available height, capped by a generous share of the window width.
-        let dock_h = 64.0;
-        let caption_h = 18.0;
-        let avail_h =
-            (vp_h - TITLEBAR_HEIGHT - dock_h - caption_h - 8.0 - 24.0 - 10.0 - 18.0).max(120.0);
-        // Shape the stage to the running console: a GBC/GB frame is 10:9 and a
-        // GBA frame is 3:2. That gives each generation the largest poster it
-        // can have without letterboxing or touching the window edges.
+        // Shape the stage: in the full-window player it owns the whole client
+        // area and the chrome floats above it; with the setting off the framed
+        // poster theater keeps its reserved title bar, dock and caption rows.
         let (game_w, game_h) = self
             .session
             .as_ref()
@@ -62,20 +61,27 @@ impl AppView {
         } else {
             160.0 / 144.0
         };
-        let max_stage_w = (vp_w - 80.0).max(200.0).min(vp_w * 0.78);
-        let stage_w = (avail_h * aspect).min(max_stage_w).max(220.0);
-        let stage_h = stage_w / aspect;
+        let (stage_w, stage_h) = player_stage_size(vp_w, vp_h, aspect, fill_window);
         // The frame scaler reads these to do nearest-neighbour upscaling at the
         // exact logical stage size.
         self.viewport_avail = (stage_w, stage_h);
+        // A paused player does not tick, so a resize, fullscreen switch, DPI
+        // move or fill-mode change must re-scale the last presented frame here;
+        // otherwise the frozen image would keep its old size until resume.
+        self.refresh_frame_scaling(window);
+        let frame_image = self.frame_image.clone();
+        let display_size = self.frame_display_size;
 
         // ---- Stage ---------------------------------------------------------
+        let (image_left, image_top) =
+            centered_offset(stage_w, stage_h, display_size.0, display_size.1);
         let stage_content: AnyElement = match frame_image {
             Some(image) if display_size.0 > 0.0 && display_size.1 > 0.0 => div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .size_full()
+                .absolute()
+                .left(px(image_left))
+                .top(px(image_top))
+                .w(px(display_size.0))
+                .h(px(display_size.1))
                 .child(
                     img(ImageSource::Render(image))
                         .w(px(display_size.0))
@@ -111,21 +117,46 @@ impl AppView {
             .flex_none()
             .w(px(stage_w))
             .h(px(stage_h))
-            .rounded(px(9.0))
             .overflow_hidden()
-            .bg(rgb(0x0A0812))
-            .border_1()
-            .border_color(rgb(theme.text).opacity(0.10))
-            .shadow(theme.popover_shadow())
+            .bg(rgb(0x07060C))
             .child(stage_content);
+        if !fill_window {
+            // Framed theater: the rounded poster stage with border and shadow.
+            stage = stage
+                .rounded(px(9.0))
+                .border_1()
+                .border_color(rgb(theme.text).opacity(0.10))
+                .shadow(theme.popover_shadow());
+        } else {
+            // Full-window backdrop: Fit mode letterboxes against a soft warm-ink
+            // gradient instead of flat black, so the bars read as part of the
+            // theater. Cover and Stretch paint over every pixel of it.
+            stage = stage.bg(linear_gradient(
+                180.0,
+                linear_color_stop(rgb(0x0B0918), 0.0),
+                linear_color_stop(rgb(0x040309), 1.0),
+            ));
+        }
 
         if fast_forward && playing {
             let badge_text = i18n::tf(lang, "FF {0}", &[&format!("{speed}×")]);
+            // Keep the badge clear of the floating title bar while the chrome
+            // is revealed; it tucks into the corner when the chrome is hidden.
+            let badge_top = if fill_window {
+                if chrome_visible {
+                    TITLEBAR_HEIGHT + 10.0
+                } else {
+                    14.0
+                }
+            } else {
+                12.0
+            };
+            let badge_left = if fill_window { 16.0 } else { 12.0 };
             stage = stage.child(
                 div()
                     .absolute()
-                    .top(px(12.0))
-                    .left(px(12.0))
+                    .top(px(badge_top))
+                    .left(px(badge_left))
                     .flex()
                     .items_center()
                     .gap(px(6.0))
@@ -144,10 +175,24 @@ impl AppView {
             );
         }
         if !playing {
+            // The paused pill sits above the floating dock when it is shown,
+            // or low in the corner when the chrome is auto-hidden.
+            let paused_bottom = if fill_window {
+                if chrome_visible { 150.0 } else { 24.0 }
+            } else {
+                14.0
+            };
+            // Dim the frozen frame a little so the paused state reads at a glance
+            // and the resume pill stays the brightest thing over the game.
+            stage = stage.child(div().absolute().inset_0().bg(linear_gradient(
+                180.0,
+                linear_color_stop(rgba(0x05040852), 0.0),
+                linear_color_stop(rgba(0x0504088C), 1.0),
+            )));
             stage = stage.child(
                 div()
                     .absolute()
-                    .bottom(px(14.0))
+                    .bottom(px(paused_bottom))
                     .left(px(0.0))
                     .right(px(0.0))
                     .flex()
@@ -168,6 +213,7 @@ impl AppView {
                             .line_height(relative(1.2))
                             .font_family(FONT_SANS)
                             .font_weight(FontWeight::MEDIUM)
+                            .shadow(theme.card_shadow())
                             .child(icon_c(icons::PAUSE, 12.0, rgb(PLAYER_CREAM)))
                             .child(lang.t("Paused · Space to resume")),
                     ),
@@ -450,7 +496,7 @@ impl AppView {
             .flex()
             .items_center()
             .gap(px(2.0))
-            .h(px(dock_h))
+            .h(px(64.0))
             .px(px(11.0))
             .flex_none()
             .rounded(px(20.0))
@@ -522,6 +568,38 @@ impl AppView {
         }
 
         // ---- Main column. ---------------------------------------------------
+        let caption_h = 18.0;
+        // The transport dock and key legend. In the framed theater they sit in
+        // flow under the stage; in the full-window player they float at the
+        // bottom of the game and fade in only while the chrome is revealed.
+        let bottom_chrome = div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(dock)
+            .child(div().h(px(9.0)).flex_none())
+            .child(
+                div()
+                    .h(px(caption_h))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_none()
+                    .child(legend),
+            );
+        let mut bottom_chrome = Some(bottom_chrome);
+        let mut column = div().flex().flex_col().items_center().w_full().h_full();
+        if fill_window {
+            // The stage already is the whole client area; the chrome is an overlay.
+            column = column.child(stage);
+        } else {
+            column = column
+                .pt(px(8.0))
+                .child(stage)
+                .child(div().h(px(24.0)).flex_none())
+                .child(bottom_chrome.take().expect("bottom chrome"))
+                .child(div().h(px(18.0)).flex_none());
+        }
         let mut main = div()
             .id("player-main")
             .relative()
@@ -529,40 +607,64 @@ impl AppView {
             .flex_col()
             .items_center()
             .size_full()
-            .bg(linear_gradient(
+            .child(column);
+        if fill_window {
+            // Edge-to-edge stage backdrop; the scaled frame is clipped by the
+            // stage, so Cover crops and Fit letterboxes against this dark ink.
+            main = main.bg(rgb(0x050409));
+            if chrome_visible && let Some(chrome) = bottom_chrome.take() {
+                main = main.child(
+                    div()
+                        .id("player-bottom-chrome")
+                        .absolute()
+                        .left(px(0.0))
+                        .right(px(0.0))
+                        .bottom(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .pt(px(28.0))
+                        .pb(px(14.0))
+                        // A soft ink gradient keeps the legend and dock legible
+                        // over the brightest frames without a hard bar edge.
+                        .bg(linear_gradient(
+                            180.0,
+                            linear_color_stop(rgba(0x09071000), 0.0),
+                            linear_color_stop(rgba(0x090710D9), 1.0),
+                        ))
+                        .child(chrome)
+                        .with_animation(
+                            ("player-bottom-chrome", chrome_seq),
+                            Animation::new(Duration::from_millis(180))
+                                .with_easing(ease_out_quint()),
+                            |el, t| el.opacity(t),
+                        ),
+                );
+            }
+        } else {
+            // Original theater gradient behind the framed poster stage.
+            main = main.bg(linear_gradient(
                 180.0,
                 linear_color_stop(rgb(theme.bg), 0.0),
                 linear_color_stop(rgb(0x090710), 1.0),
-            ))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .w_full()
-                    .h_full()
-                    .pt(px(8.0))
-                    .child(stage)
-                    .child(div().h(px(24.0)).flex_none())
-                    .child(dock)
-                    .child(
-                        div()
-                            .h(px(caption_h))
-                            .mt(px(10.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .flex_none()
-                            .child(legend),
-                    )
-                    .child(div().h(px(18.0)).flex_none()),
-            );
+            ));
+        }
 
         if let Some(note) = self.stats.last_error.clone().or_else(|| self.error.clone()) {
+            // Keep the error pill below the floating title bar when it is shown.
+            let error_top = if fill_window {
+                if chrome_visible {
+                    TITLEBAR_HEIGHT + 10.0
+                } else {
+                    10.0
+                }
+            } else {
+                4.0
+            };
             main = main.child(
                 div()
                     .absolute()
-                    .top(px(4.0))
+                    .top(px(error_top))
                     .left(px(18.0))
                     .right(px(18.0))
                     .flex()
@@ -1062,11 +1164,19 @@ impl AppView {
         }
 
         let panel_w = 312.0_f32.min(vp_w - 32.0).max(240.0);
+        // The drawer lives inside `main`, which is the whole window in
+        // full-window mode. Drop it below the revealed floating title bar so
+        // its header and close button never collide with the window controls.
+        let panel_top = if self.fill_window_active() {
+            TITLEBAR_HEIGHT + 8.0
+        } else {
+            12.0
+        };
         div()
             .id("player-drawer")
             .occlude()
             .absolute()
-            .top(px(12.0))
+            .top(px(panel_top))
             .bottom(px(12.0))
             .right(px(20.0))
             .w(px(panel_w))

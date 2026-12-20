@@ -71,7 +71,7 @@ CLI 共 **38 个选项**：
 
 ## 桌面应用
 
-`desktop/` 是面向 Windows 的原生 GPUI 0.3 前端，现已重构为 **Pocket Library**：暖纸浅色 / 暖墨深色、84px 墨色书脊侧栏、朱砂橙强调色和 Instrument Serif 编辑感标题。主页是一张游戏海报加一架安静的书架；播放页是常暗的影院式舞台，游戏画面是唯一主角，底部悬浮控制坞，会话统计、三个存档槽与按键表收进可滑出的抽屉。它还提供程序化封面的游戏库、暂停/重置/可点击锁定的快进与倍率选择、音频、PNG 截图、应用内文件浏览器弹层以及可重映射按键。先构建 Zig 核心，再在 `desktop/` 中运行 `cargo run --release`。界面文案支持十种语言（English、简体中文、繁體中文、日本語、Español、Français、Deutsch、Italiano、Português、Русский），默认跟随 Windows 显示语言，可在设置中即时切换。应用内打包 HarmonyOS Sans SC、Maple Mono NF CN 与 Instrument Serif 字体；图标来自 Lucide，品牌星标为 Miyu 自绘。安装、快捷键、数据位置、架构与截图见 [desktop/README.md](desktop/README.md)。
+`desktop/` 是面向 Windows 的原生 GPUI 0.3 前端，现已重构为 **Pocket Library**：暖纸浅色 / 暖墨深色、84px 墨色书脊侧栏、朱砂橙强调色和 Instrument Serif 编辑感标题。主页是一张游戏海报加一架安静的书架；播放页是常暗影院式舞台，游戏画面是唯一主角，默认**铺满整个窗口**，标题栏与控制坞悬浮并自动隐藏（Fit / Cover / Stretch、像素完美整数缩放），会话统计、三个存档槽与按键表收进可滑出的抽屉。它还提供程序化封面的游戏库、暂停/重置/可点击锁定的 2×–10× 快进、跟随 1× 与快进倍率的音频（0.25×–12× 带限重采样）、PNG 截图、应用内文件浏览器弹层以及可重映射按键。先构建 Zig 核心，再在 `desktop/` 中运行 `cargo run --release`。界面文案支持十种语言，默认跟随 Windows 显示语言，可在设置中即时切换。应用内打包 HarmonyOS Sans SC、Maple Mono NF CN 与 Instrument Serif 字体；图标来自 Lucide，品牌星标为 Miyu 自绘。安装、快捷键、数据位置、架构与截图见 [desktop/README.md](desktop/README.md)。
 
 ## 集成方式
 

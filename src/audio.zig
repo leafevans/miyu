@@ -362,6 +362,7 @@ pub fn write(self: *Self, addr: u16, v: u8) void {
             const just_reloaded = i < 2 and self.external_frame and self.squareStepAtNow(i);
             self.run(channel_mask, null);
             const old_freq = self.frequency(i);
+            if (i == 3 and self.cgbEnvelope() and voice.active) self.noiseAdjustNr43(old, v);
             self.regs[r] = v;
             if (i < 2 and voice.active and self.external_frame) self.rescheduleSquare(i, old_freq, just_reloaded);
         },
@@ -674,6 +675,13 @@ fn runNoise(self: *Self, now: u32) void {
         if (diff < 0) return;
         const steps: u32 = @as(u32, @intCast(diff)) / cycles + 1;
         voice.last_update +%= steps * cycles;
+        // Track the reference noise counter's low byte at the next shift:
+        // each LFSR shift is one rising edge of the selected counter bit, i.e.
+        // 2^(shift+1) counter increments. `voice.envelope` is unused by the
+        // CGB noise path (its envelope state lives in phase/index), so it
+        // carries this phase without touching the snapshot wire.
+        const shift: u5 = @truncate(poly >> 4);
+        if (shift < 7) voice.envelope +%= @truncate(steps *% (@as(u32, 1) << @intCast(shift + 1)));
         const volume: i32 = voice.volume;
         var signed_sum: i32 = 0;
         var remaining = steps;
@@ -888,6 +896,45 @@ fn triggerNoise(self: *Self) void {
     if (voice.active) voice.last_update = self.now;
 }
 
+/// Re-phases a playing CGB noise channel after an NR43 write, following the
+/// reference's counter model: the free-running counter keeps its value and
+/// cadence, the selected bit changes, and the next LFSR shift is the next
+/// rising edge of the newly selected counter bit. The existing anchor model
+/// (last_update = next shift time) is not enough on its own because the old
+/// schedule only fixes the low bits of the counter; `voice.envelope` carries
+/// the counter's low byte at the next shift (maintained by runNoise/trigger).
+fn noiseAdjustNr43(self: *Self, old: u8, new: u8) void {
+    const voice = &self.voices[3];
+    const new_shift: u5 = @truncate(new >> 4);
+    if (new_shift > 7) return; // counter low byte cannot resolve higher bits
+    const d_old: u32 = (if (old & 7 == 0) @as(u32, 2) else @as(u32, old & 7) << 2) * 4;
+    const d_new: u32 = (if (new & 7 == 0) @as(u32, 2) else @as(u32, new & 7) << 2) * 4;
+    const now = self.now;
+    const ahead: u32 = voice.last_update -% now; // half-dots to next old shift
+    if (ahead == 0 or ahead > 0x40000000) return;
+    const k: u32 = (ahead + d_old - 1) / d_old; // counter increments until that shift
+    const counter: u32 = (@as(u32, voice.envelope) -% k) & 0xff;
+    const reloaded = ahead % d_old == 0; // a counter increment lands exactly at now
+    var next_inc: u32 = undefined;
+    if (reloaded) {
+        // Reference CGB-D/E: a write on a counter reload re-seeds the countdown
+        // with the alignment-dependent delay table (CGB-E: {2,1,0,3}).
+        const align_phase: usize = @intCast(((now -% (self.frame_cycles & ~@as(u32, 3))) >> 2) & 3);
+        const ticks = if (new & 7 == 0) @as(u32, 2) else @as(u32, new & 7) << 2;
+        const table = [4]u32{ 2, 1, 0, 3 };
+        const extra: u32 = if (ticks == 2) 0 else table[align_phase];
+        next_inc = now +% (ticks + extra) * 4;
+    } else {
+        next_inc = voice.last_update -% (k - 1) * d_old;
+    }
+    const period_inc: u32 = @as(u32, 1) << @intCast(new_shift + 1);
+    const target: u32 = @as(u32, 1) << @intCast(new_shift);
+    var delta = (target + period_inc - (counter % period_inc)) % period_inc;
+    if (delta == 0) delta = period_inc;
+    voice.last_update = next_inc +% (delta - 1) * d_new;
+    voice.envelope = @truncate((counter + delta) & 0xff);
+}
+
 /// CGB noise start alignment, following the reference's counter-based model:
 /// the first LFSR shift happens after the loaded counter countdown, and later
 /// shifts follow the counter bit selected by NR43's shift.
@@ -947,6 +994,8 @@ fn triggerNoiseCgb(self: *Self) void {
         const run_divisor: u32 = if (divisor == 0) 2 else @as(u32, divisor) << 2;
         const first_delay_ticks: u32 = @as(u32, @intCast(@max(countdown, 0))) + ((@as(u32, 1) << shift) - 1) * run_divisor;
         voice.last_update = self.now +% first_delay_ticks * 4;
+        // Counter value at the first scheduled shift (counter starts at 0).
+        voice.envelope = @truncate((@as(u32, 1) << shift) & 0xff);
     }
 }
 
@@ -2097,4 +2146,26 @@ test "CGB-E sweep calculation waits for the reload timer and NR52 reflects overf
     try expectEqual(@as(u8, 0xf0), apu.read(0xff26));
     try expect(!apu.voices[0].active);
     try expectEqual(@as(u16, 0x7ff), apu.sweepGet().shadow);
+}
+
+test "CGB noise NR43 write re-phases the next shift to the new counter bit" {
+    var apu: Self = .{ .cgb = true, .external_frame = true };
+    apu.write(0xff26, 0x80); // power on at now=0
+    apu.write(0xff21, 0xf0); // NR42: DAC on, volume 15
+    apu.write(0xff22, 0x18); // NR43: ratio 0, shift 1 (shift every 32 half-dots)
+    apu.write(0xff23, 0x80); // trigger at now=0; first shift due at half-dot 32
+    // At half-dot 936 the free-running noise counter is at 0x73 and an increment
+    // lands exactly on the write. Switching to shift 3 must not keep the old
+    // 32-half-dot shift schedule: the next rising edge of counter bit 3 is at
+    // half-dot 976, so the LFSR stays high through half-dot 1096 and steps low
+    // on the bit-3 rise at 1104 (matches SameBoy CGB-E and SameSuite expectations).
+    apu.now = 936;
+    apu.write(0xff22, 0x38);
+    try expect(apu.voices[3].active);
+    apu.now = 936 + 152;
+    try expectEqual(@as(u8, 0xf0), apu.pcm(true));
+    apu.now += 8;
+    try expectEqual(@as(u8, 0xf0), apu.pcm(true));
+    apu.now += 8;
+    try expectEqual(@as(u8, 0x00), apu.pcm(true));
 }

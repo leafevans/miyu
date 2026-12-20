@@ -471,6 +471,27 @@ test "running ARM samples timer IRQ before the vector refill" {
     try expect(0x08000004, cpu.r[14]);
 }
 
+test "IME enable over a pending timer IRQ lets one instruction retire and prices its abandoned fetch" {
+    var b = try init(&.{ 0, 0, 0, 0 });
+    var cpu: Cpu = .{};
+    cpu.cpsr = 0x1f;
+    b.write16(0x04000200, 8); // IE: timer 0
+    b.io[0x202] = 8; // IF already pending before IME is enabled
+    b.write16(0x04000208, 1);
+    // The IME store arms the hold/entry bits in the packed irq delay.
+    try std.testing.expect(b.irq_delay & 0x18 != 0);
+    try std.testing.expectEqual(@as(?u8, null), try b.servicePending(&cpu));
+    // One IWRAM instruction (three cycles) retires before the vector.
+    b.tick(3);
+    cpu.r[15] = 0x03000000;
+    try std.testing.expectEqual(@as(?u8, null), try b.servicePending(&cpu));
+    b.tick(2);
+    // Entry = 2 + one abandoned IWRAM fetch (1 cycle); no BIOS refill extra.
+    try expect(3, (try b.servicePending(&cpu)).?);
+    try expect(0x18, cpu.r[15]);
+    try expect(0x03000004, cpu.r[14]);
+}
+
 test "timer cascade preserves multiple overflows and latches IF" {
     var b = try init(&.{ 0, 0, 0, 0 });
     const base = 0x04000100;

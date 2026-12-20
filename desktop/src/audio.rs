@@ -36,6 +36,12 @@ const THREAD_SLEEP_MS: u64 = 4;
 /// Highest resampling factor accepted for playback (covers 10x fast-forward
 /// plus the tiny display-lock correction).
 const MAX_PLAYBACK_SPEED: f32 = 12.0;
+/// Lowest resampling factor accepted for playback. Emulation can run slower
+/// than the 59.7275 Hz handheld clock (a 58–59 Hz panel, a CPU-bound tick or a
+/// sub-native measured rate); the audio thread then has to consume fewer source
+/// frames per output frame so pitch and tempo follow the real emulation rate
+/// instead of drifting the queue. 0.25 covers slowdowns down to ~15 fps.
+const MIN_PLAYBACK_SPEED: f32 = 0.25;
 /// Minimum half-width, in source frames, of the windowed-sinc kernel. The
 /// kernel scales with the playback ratio: 25 frames per side at normal
 /// playback, 48 at 2x, 96 at 4x, 192 at 8x and 240 at 10x. Scaling keeps the
@@ -44,10 +50,10 @@ const MAX_PLAYBACK_SPEED: f32 = 12.0;
 const RESAMPLER_HALF_TAPS: usize = 24;
 /// Polyphase table resolution for the fractional interpolation position.
 const RESAMPLER_PHASES: usize = 32;
-/// Relative ratio change that warrants rebuilding the kernel. Measured-fps
-/// wobble of a few hundredths of a percent should not allocate and recompute
-/// the table on the audio thread; the playback ratio itself still follows the
-/// measured rate exactly.
+/// Relative ratio change that warrants rebuilding the kernel (1% of the
+/// current ratio). Measured-fps wobble of a fraction of a percent should not
+/// allocate and recompute the table on the audio thread; the playback ratio
+/// itself still follows the measured rate exactly.
 const RESAMPLER_REBUILD_TOLERANCE: f32 = 0.01;
 
 /// Frames in one `waveOut` buffer for `rate` (20 ms, with a small floor).
@@ -160,7 +166,10 @@ struct PolyphaseFilter {
 
 impl PolyphaseFilter {
     fn build(ratio: f32) -> PolyphaseFilter {
-        let cutoff = 0.5 / ratio;
+        // Fast-forward (ratio > 1) must low-pass below the output Nyquist to
+        // reject aliases. Slow-down (ratio < 1) is interpolation: the source is
+        // already band-limited to its own Nyquist, so the cutoff stays at 0.5.
+        let cutoff = 0.5 / ratio.max(1.0);
         let half = ((RESAMPLER_HALF_TAPS as f32) * ratio.max(1.0)).ceil() as usize;
         let half = half.max(RESAMPLER_HALF_TAPS);
         let taps = half * 2 + 1;
@@ -250,10 +259,9 @@ impl ResamplerState {
     }
 
     fn ensure_filter(&mut self, ratio: f32) {
-        let stale = self
-            .filter
-            .as_ref()
-            .is_none_or(|filter| (filter.ratio - ratio).abs() > RESAMPLER_REBUILD_TOLERANCE);
+        let stale = self.filter.as_ref().is_none_or(|filter| {
+            (filter.ratio - ratio).abs() > RESAMPLER_REBUILD_TOLERANCE * filter.ratio.max(1.0)
+        });
         if !stale {
             return;
         }
@@ -288,8 +296,8 @@ fn render_into(shared: &Shared, out: &mut [i16]) {
         f32::from_bits(shared.volume.load(Ordering::Relaxed))
     };
     let requested = f32::from_bits(shared.playback_speed.load(Ordering::Relaxed));
-    let speed = if requested.is_finite() && requested > 1.0 {
-        requested.min(MAX_PLAYBACK_SPEED)
+    let speed = if requested.is_finite() && requested > 0.0 {
+        requested.clamp(MIN_PLAYBACK_SPEED, MAX_PLAYBACK_SPEED)
     } else {
         1.0
     };
@@ -309,9 +317,10 @@ fn render_into(shared: &Shared, out: &mut [i16]) {
         return;
     }
 
-    // Panel-locked normal playback and fast-forward: resample the source at
-    // `speed` frames per output frame with a ratio-scaled band-limited kernel
-    // so music and effects follow emulation speed without aliasing.
+    // Panel-locked normal playback, measured slow-down and fast-forward:
+    // resample the source at `speed` frames per output frame with a
+    // ratio-scaled band-limited kernel so music and effects follow the actual
+    // emulation rate, without aliasing when speeding up.
     let available = queue.len() / CHANNELS;
     let total_out = out.len() / CHANNELS;
     if total_out == 0 {
@@ -860,15 +869,19 @@ impl AudioOutput {
 
     /// Set how many source frames the audio thread consumes per output frame.
     ///
-    /// `1.0` is normal bit-exact playback; any value above it (including the
-    /// ~1.0046 panel-lock correction, fast-forward 2.0..=10.0 and its
-    /// correction) resamples faster so music and effects follow the actual
-    /// emulation rate instead of accumulating in the queue. Lower or non-finite
-    /// values clamp to `1.0`; the maximum is [`MAX_PLAYBACK_SPEED`] (12.0).
-    /// Takes effect on the next rendered device buffer.
+    /// `1.0` is normal bit-exact playback. Other values resample with the
+    /// windowed-sinc kernel: above 1.0 (the ~1.0046 panel-lock correction,
+    /// fast-forward 2.0..=10.0 and its correction) the source is low-passed and
+    /// played faster; below 1.0 (e.g. a measured emulation rate under the
+    /// native 59.7275 Hz, or a 58–59 Hz panel) it is interpolated slower so
+    /// pitch and tempo still track the emulation rate and the queue stays
+    /// balanced. Finite positive speeds clamp to
+    /// [`MIN_PLAYBACK_SPEED`]..=[`MAX_PLAYBACK_SPEED`] (0.25..=12.0); zero,
+    /// negative and non-finite values fall back to `1.0`. Takes effect on the
+    /// next rendered device buffer.
     pub fn set_playback_speed(&self, speed: f32) {
-        let speed = if speed.is_finite() {
-            speed.clamp(1.0, MAX_PLAYBACK_SPEED)
+        let speed = if speed.is_finite() && speed > 0.0 {
+            speed.clamp(MIN_PLAYBACK_SPEED, MAX_PLAYBACK_SPEED)
         } else {
             1.0
         };
@@ -1377,14 +1390,27 @@ mod tests {
     #[test]
     fn playback_speed_clamps_and_applies_volume_mute() {
         let audio = test_sink(DEFAULT_SAMPLE_RATE);
-        // Values below 1 and non-finite speeds fall back to normal (1.0) playback.
-        for speed in [0.5f32, 0.0, -2.0, f32::NAN, f32::INFINITY] {
+        // Non-positive and non-finite speeds fall back to normal (1.0) playback.
+        for speed in [0.0f32, -2.0, f32::NAN, f32::INFINITY] {
             audio.set_playback_speed(speed);
             audio.push_interleaved(&[1000, -1000, 2000, -2000]);
             let mut out = [0i16; 4];
             render_into(&audio.shared, &mut out);
             assert_eq!(out, [1000, -1000, 2000, -2000], "speed {speed}");
         }
+        // Finite positive speeds below 1.0 are NOT clamped to 1.0: the
+        // resampler interpolates slower so audio still follows an emulation
+        // rate under the native 59.7275 Hz. They clamp at MIN_PLAYBACK_SPEED.
+        audio.set_playback_speed(0.5);
+        let half = f32::from_bits(audio.shared.playback_speed.load(Ordering::Relaxed));
+        assert_eq!(half, 0.5);
+        audio.set_playback_speed(0.01);
+        let floor = f32::from_bits(audio.shared.playback_speed.load(Ordering::Relaxed));
+        assert_eq!(floor, MIN_PLAYBACK_SPEED);
+        // A measured rate of ~50 fps (ratio 50 / 59.7275 = 0.837) is accepted.
+        audio.set_playback_speed(50.0 / 59.7275);
+        let measured = f32::from_bits(audio.shared.playback_speed.load(Ordering::Relaxed));
+        assert!((measured - 50.0 / 59.7275).abs() < 1.0e-6);
         // Gain and mute still apply to the band-limited output. Use a long DC
         // input so the filter's start-up transient is outside the checked span.
         audio.set_playback_speed(2.0);
@@ -1412,5 +1438,267 @@ mod tests {
         audio.set_playback_speed(10.0 * 60.0 / 59.7275);
         let ten_x = f32::from_bits(audio.shared.playback_speed.load(Ordering::Relaxed));
         assert!((ten_x - 10.046).abs() < 0.01);
+    }
+
+    /// Interpolated upward-zero-crossing frequency (Hz) of a mono signal.
+    fn upward_zero_crossing_hz(samples: &[i16], rate: f64) -> f64 {
+        let mut first_t = None;
+        let mut last_t = 0.0f64;
+        let mut intervals = 0usize;
+        for i in 1..samples.len() {
+            let a = f64::from(samples[i - 1]);
+            let b = f64::from(samples[i]);
+            if a < 0.0 && b >= 0.0 {
+                let frac = if b == a { 0.0 } else { -a / (b - a) };
+                let t = (i - 1) as f64 + frac;
+                if first_t.is_some() {
+                    last_t = t;
+                    intervals += 1;
+                } else {
+                    first_t = Some(t);
+                }
+            }
+        }
+        let first = first_t.expect("a tone should cross zero upward");
+        assert!(intervals > 0 && last_t > first);
+        intervals as f64 * rate / (last_t - first)
+    }
+
+    /// Feed a continuous source sine to the sink the way the UI feeds the audio
+    /// thread: in device-buffer-sized bursts, keeping a small look-ahead queue.
+    /// Returns the rendered left channel and the number of queued source frames.
+    fn render_tone_stream(
+        audio: &AudioOutput,
+        tone_hz: f64,
+        speed: f32,
+        renders: usize,
+    ) -> (Vec<i16>, usize) {
+        let rate = f64::from(DEFAULT_SAMPLE_RATE);
+        let buffer_frames = frames_per_buffer(DEFAULT_SAMPLE_RATE);
+        let chunk_frames = (buffer_frames as f64 * f64::from(speed)).ceil() as usize;
+        let mut source_index = 0usize;
+        let push_chunk = |audio: &AudioOutput, source_index: &mut usize| {
+            let mut chunk = Vec::with_capacity(chunk_frames * 2);
+            for j in 0..chunk_frames {
+                let i = *source_index + j;
+                let sample =
+                    ((std::f64::consts::TAU * tone_hz * i as f64 / rate).sin() * 12_000.0) as i16;
+                chunk.extend_from_slice(&[sample, sample]);
+            }
+            *source_index += chunk_frames;
+            audio.push_interleaved(&chunk);
+        };
+        // Two buffers of look-ahead keep the right half of the kernel supplied.
+        push_chunk(audio, &mut source_index);
+        push_chunk(audio, &mut source_index);
+        let mut buf = vec![0i16; buffer_frames * 2];
+        let mut left = Vec::with_capacity(renders * buffer_frames);
+        for render in 0..renders {
+            render_into(&audio.shared, &mut buf);
+            left.extend(buf.chunks_exact(2).map(|frame| frame[0]));
+            if render + 1 < renders {
+                push_chunk(audio, &mut source_index);
+            }
+        }
+        let queued = audio.queued_frames();
+        (left, queued)
+    }
+
+    #[test]
+    fn resampler_handles_short_queues_speed_changes_and_clears() {
+        // Deterministic pseudo-random stress over sample rates, ratios (including
+        // sub-unity and the maximum), tiny queues and odd buffer lengths. This
+        // exercises the history/phase slicing whenever a render underruns or a
+        // speed change resizes the kernel.
+        let mut state = 0x1234_5678u32;
+        let mut next = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state
+        };
+        let speeds = [
+            1.0f32, 0.25, 0.5, 0.99, 1.004_56, 2.0, 3.0, 10.0, 10.0456, 12.0,
+        ];
+        for rate in [8_000u32, 44_100, 48_000, 192_000] {
+            let audio = test_sink(rate);
+            let max = audio.shared.max_samples;
+            for _ in 0..2_000 {
+                match next() % 6 {
+                    0 => audio.set_playback_speed(speeds[(next() as usize) % speeds.len()]),
+                    1 => audio.clear(),
+                    2 => {
+                        let frames = (next() as usize % 64).max(1);
+                        let samples: Vec<i16> = (0..frames * 2)
+                            .map(|i| ((i as i32 * 37) % 2001 - 1000) as i16)
+                            .collect();
+                        audio.push_interleaved(&samples);
+                    }
+                    3 => {
+                        let frames = next() as usize % (max / 2 + 1);
+                        let samples: Vec<i16> = (0..frames * 2)
+                            .map(|i| ((i as i32 * 53) % 4001 - 2000) as i16)
+                            .collect();
+                        audio.push_interleaved(&samples);
+                    }
+                    4 => {
+                        let len = (next() as usize % 1024).max(1);
+                        let mut out = vec![-3i16; len];
+                        render_into(&audio.shared, &mut out);
+                    }
+                    _ => {
+                        let frames = (next() as usize % 400).max(1);
+                        let mut out = vec![7i16; frames * 2];
+                        render_into(&audio.shared, &mut out);
+                    }
+                }
+                let queued = audio.queued_frames();
+                assert!(queued * 2 <= max, "queue must never exceed its bound");
+                let resampler = audio.shared.lock_resampler();
+                if let Some(filter) = resampler.filter.as_ref() {
+                    assert_eq!(resampler.history.len(), filter.half * CHANNELS);
+                }
+                assert!(
+                    resampler.phase >= 0.0 && resampler.phase < 1.0,
+                    "phase out of range: {}",
+                    resampler.phase
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sine_pitch_and_tempo_follow_playback_speed() {
+        let rate = f64::from(DEFAULT_SAMPLE_RATE);
+        let tone_hz = 440.0f64;
+        let renders = 60usize;
+        let buffer_frames = frames_per_buffer(DEFAULT_SAMPLE_RATE);
+        let steady_start = buffer_frames * 4;
+        // Slow-downs (measured rates below native), exact 1x, 2x, 3x and 10x
+        // fast-forward, and the real 60 Hz panel-locked rates that app.rs feeds
+        // through playback_ratio() (speed * 60 / 59.7275).
+        for (speed, label) in [
+            (0.25f32, "0.25x slow-down"),
+            (0.5, "0.5x slow-down"),
+            (50.0 / 59.7275, "0.837x measured slow-down (50 fps)"),
+            (60.0 / 59.7275, "1x panel-locked"),
+            (2.0f32, "2x"),
+            (2.0 * 60.0 / 59.7275, "2x panel-locked"),
+            (3.0, "3x"),
+            (3.0 * 60.0 / 59.7275, "3x panel-locked"),
+            (10.0, "10x"),
+            (10.0 * 60.0 / 59.7275, "10x panel-locked"),
+        ] {
+            let audio = test_sink(DEFAULT_SAMPLE_RATE);
+            audio.set_playback_speed(speed);
+            let (left, queued) = render_tone_stream(&audio, tone_hz, speed, renders);
+            let measured = upward_zero_crossing_hz(&left[steady_start..], rate);
+            let expected = tone_hz * f64::from(speed);
+            eprintln!(
+                "{label}: expected {expected:.1} Hz, measured {measured:.1} Hz, queued {queued}"
+            );
+            assert!(
+                (measured - expected).abs() < expected * 0.004,
+                "{label}: pitch should follow playback speed: expected {expected:.1} Hz, measured {measured:.1} Hz"
+            );
+            // Tempo: the resampler must consume speed source frames per output
+            // frame, i.e. the audio plays speed times faster.
+            let chunk_frames = (buffer_frames as f64 * f64::from(speed)).ceil() as usize;
+            let pushed = (renders + 1) * chunk_frames;
+            let consumed = (pushed - queued) as f64;
+            let consumed_ratio = consumed / (renders * buffer_frames) as f64;
+            assert!(
+                (consumed_ratio - f64::from(speed)).abs() < 0.01,
+                "{label}: consumed {consumed_ratio:.4} source frames per output frame, expected {speed}"
+            );
+        }
+    }
+
+    #[test]
+    fn pitch_follows_mid_stream_speed_changes() {
+        // Toggling fast-forward (or a measured-rate change) swaps ratios while
+        // the queue already holds audio and the resampler carries phase/history.
+        // Each segment must emit the tone at that segment's own rate.
+        let rate = f64::from(DEFAULT_SAMPLE_RATE);
+        let tone_hz = 440.0f64;
+        let buffer_frames = frames_per_buffer(DEFAULT_SAMPLE_RATE);
+        let audio = test_sink(DEFAULT_SAMPLE_RATE);
+        let mut source_index = 0usize;
+        let push_chunk = |audio: &AudioOutput, speed: f32, source_index: &mut usize| {
+            let frames = (buffer_frames as f64 * f64::from(speed)).ceil() as usize;
+            let mut chunk = Vec::with_capacity(frames * 2);
+            for j in 0..frames {
+                let i = *source_index + j;
+                let sample =
+                    ((std::f64::consts::TAU * tone_hz * i as f64 / rate).sin() * 12_000.0) as i16;
+                chunk.extend_from_slice(&[sample, sample]);
+            }
+            *source_index += frames;
+            audio.push_interleaved(&chunk);
+        };
+        let first_speed = 60.0 / 59.7275;
+        audio.set_playback_speed(first_speed);
+        push_chunk(&audio, first_speed, &mut source_index);
+        push_chunk(&audio, first_speed, &mut source_index);
+        let mut buf = vec![0i16; buffer_frames * 2];
+        for (speed, label) in [
+            (first_speed, "1x panel-locked"),
+            (10.0, "10x"),
+            (2.0, "2x"),
+            (3.0, "3x"),
+            (1.0, "1x native"),
+        ] {
+            audio.set_playback_speed(speed);
+            // The previous segment's last push was sized for its speed; top up
+            // once for the new rate before rendering so the queue stays fed.
+            push_chunk(&audio, speed, &mut source_index);
+            let mut left = Vec::with_capacity(20 * buffer_frames);
+            for render in 0..20 {
+                render_into(&audio.shared, &mut buf);
+                left.extend(buf.chunks_exact(2).map(|frame| frame[0]));
+                if render + 1 < 20 {
+                    push_chunk(&audio, speed, &mut source_index);
+                }
+            }
+            let measured = upward_zero_crossing_hz(&left[buffer_frames * 4..], rate);
+            let expected = tone_hz * f64::from(speed);
+            eprintln!("{label}: expected {expected:.1} Hz, measured {measured:.1} Hz");
+            assert!(
+                (measured - expected).abs() < expected * 0.004,
+                "{label} after speed change: expected {expected:.1} Hz, measured {measured:.1} Hz"
+            );
+        }
+    }
+
+    #[test]
+    fn small_measured_rate_wobble_keeps_the_kernel() {
+        // Measured-fps feedback wobbles by a fraction of a percent between
+        // 0.5 s windows. At 10x an absolute 0.01 tolerance made a 0.1% change
+        // look like a new ratio, reallocating the 64 KiB / 481-tap table on the
+        // audio thread. The tolerance is relative to the ratio instead.
+        let audio = test_sink(DEFAULT_SAMPLE_RATE);
+        let mut out = vec![0i16; frames_per_buffer(DEFAULT_SAMPLE_RATE) * 2];
+        let fill = vec![0i16; 30_000 * 2];
+        audio.push_interleaved(&fill);
+        audio.set_playback_speed(10.0);
+        render_into(&audio.shared, &mut out);
+        assert_eq!(
+            audio.shared.lock_resampler().filter.as_ref().unwrap().ratio,
+            10.0
+        );
+        audio.push_interleaved(&fill);
+        audio.set_playback_speed(10.05);
+        render_into(&audio.shared, &mut out);
+        assert_eq!(
+            audio.shared.lock_resampler().filter.as_ref().unwrap().ratio,
+            10.0,
+            "a 0.5% wobble must reuse the existing kernel"
+        );
+        audio.push_interleaved(&fill);
+        audio.set_playback_speed(10.2);
+        render_into(&audio.shared, &mut out);
+        assert_eq!(
+            audio.shared.lock_resampler().filter.as_ref().unwrap().ratio,
+            10.2,
+            "a 2% change must rebuild the kernel for the new cutoff"
+        );
     }
 }

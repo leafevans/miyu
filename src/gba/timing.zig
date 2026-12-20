@@ -121,6 +121,18 @@ pub fn refill(timing: *Timing, pc: u32, width: u32, reuse_ok: bool) u8 {
     return first + second - 2 + ahead_penalty;
 }
 
+/// Cost of the next instruction fetch at `pc` from the current fetch state,
+/// without consuming it. An IRQ accepted from running code pays this for the
+/// abandoned fetch at its return address before the BIOS vector is fetched.
+pub fn nextFetchCost(timing: *const Timing, pc: u32, width: u32) u8 {
+    var t = timing.*;
+    const ahead = pc +% (2 * width);
+    if (t.pipeline_active and t.next_fetch != null and t.next_fetch != ahead) t.flush();
+    const fetch_pc = if (t.pipeline_active) ahead else pc;
+    if (t.prefetch_credit == 0 and fetch_pc >> 24 == 3) return 1;
+    return t.fetch(fetch_pc, width);
+}
+
 /// CPU cycles for a `width`-byte access at `addr`: Game Pak banks use first or
 /// sequential wait (32-bit pays both); save accesses pay one SRAM wait.
 pub inline fn cost(timing: *const Timing, addr: u32, width: u32, sequential: bool) u8 {
