@@ -3,7 +3,7 @@
 name = "miyu-desktop"
 version = "0.1.0"
 edition = "2024"
-description = "Miyu desktop frontend on CPUI 0.4: CPU-rendered UI with full-window RGBA game blit"
+description = "Miyu desktop frontend built with GPUI"
 license = "MPL-2.0"
 publish = false
 
@@ -15,21 +15,25 @@ path = "src/lib.rs"
 name = "miyu-desktop"
 path = "src/main.rs"
 
-[features]
-default = ["embedded-fonts"]
-# Embed Miyu's bundled fonts (HarmonyOS Sans SC, Maple Mono NF CN, Instrument Serif)
-# directly in the binary via CPUI's FontSpec::Bytes. The include path is
-# ../../desktop/assets/fonts from src/fonts.rs, which resolves to <repo>/desktop/assets both
-# (the crate itself is desktop/). Build with
-# --no-default-features to fall back to system fonts.
-embedded-fonts = []
-
 [dependencies]
-cpui = "0.4.0"
-cpui-render = "0.4.0"
+anyhow = "1"
+gpui = "0.3.0"
+gpui_platform = "0.3.0"
+image = { version = "0.25.10", default-features = false, features = ["png"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
-[profile.release]
-opt-level = 3
-debug = 1
+[profile.dev]
+opt-level = 0
+
+[profile.dev.package.gpui]
+opt-level = 2
+
+[profile.dev.package.gpui_platform]
+opt-level = 2
+
+[profile.dev.package.gpui_platform_windows]
+opt-level = 2
+
+[profile.dev.package.gpui_renderer_d3d11]
+opt-level = 2

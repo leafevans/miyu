@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MPL-2.0
-# Rustfmt configuration for the CPUI desktop frontend in desktop/.
+# Rustfmt configuration for the GPUI desktop frontend in desktop/.
 # Run `cargo fmt` from desktop/ (or `cargo fmt --manifest-path desktop/Cargo.toml`).
 edition = "2024"
 style_edition = "2024"

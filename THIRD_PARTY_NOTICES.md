@@ -2,23 +2,18 @@
 
 The `miyu-core` module has no external runtime dependencies beyond the Zig toolchain and standard library. The `miyu` module links the vendored Lua 5.4.8 runtime for optional scripting.
 
-## CPUI / cpui-render (desktop UI)
-
-The `desktop/` frontend is built on **CPUI 0.4.0** and **cpui-render 0.4.0** by DEEIX AI / Chenyme, licensed under the Apache License 2.0 (<https://github.com/DEEIX-AI/cpui>). The crate sources and their transitive dependencies are resolved through Cargo and recorded in `desktop/Cargo.lock`; the licence text is available from the upstream repository (<https://github.com/DEEIX-AI/cpui/blob/dev/LICENSE>). CPUI's built-in `cpui-icons` geometry is used by its widgets; the former Lucide SVG icon set and the GPUI 0.3 desktop framework are no longer bundled or linked by the current frontend. The text of the Apache License, Version 2.0 is available at <https://www.apache.org/licenses/LICENSE-2.0>.
-
 ## Local validation only
 
 [dmg-acid2](https://github.com/mattcurrie/dmg-acid2) and [cgb-acid2](https://github.com/mattcurrie/cgb-acid2) by Matt Currie are local validation ROMs. Neither ROMs nor reference images are distributed with Miyu.
 
 ## Lucide Icons
 
-The former GPUI desktop frontend bundled unmodified SVG files from
+The desktop frontend icons under `desktop/assets/icons/` are unmodified SVG files from
 [Lucide](https://lucide.dev) `lucide-static` **v1.94.0** (npm package `lucide-static@1.94.0`),
-distributed under the ISC License, under `desktop/assets/icons/`. The current CPUI
-frontend no longer ships those SVGs (its icons come from CPUI's built-in `cpui-icons`); this
-notice and the licence texts below are retained for attribution of the historical assets.
-Lucide is a community-run fork of Feather Icons; the icons listed as Feather-derived below
-are also covered by the MIT License. Upstream source: <https://github.com/lucide-icons/lucide>.
+distributed under the ISC License. Lucide is a community-run fork of Feather Icons; the
+icons listed as Feather-derived below are also covered by the MIT License. The vendored
+license and logical-name mapping are in `desktop/assets/icons/LICENSE` and
+`desktop/assets/icons/README.md`. Upstream source: <https://github.com/lucide-icons/lucide>.
 
 ISC License
 

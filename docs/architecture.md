@@ -23,7 +23,7 @@ Miyu is layered: hardware models sit at the bottom, host-facing features and too
 | `src/cli/` | Headless argument parsing, cheat preparation, persistence helpers and benchmark/regression/suite runners. |
 | `src/tests/` | Cross-module regression tests that use the public package entry. |
 | `vendor/lua/` | Unmodified Lua 5.4.8 sources, linked only by `miyu`, never by `miyu-core`. |
-| `desktop/` | Standalone Rust/**CPUI 0.4** desktop frontend over the C ABI (Windows-only, x86_64): dynamic `miyu.dll` bridge, CPU-rendered immediate-mode UI, full-window nearest-neighbour RGBA blit, emulation/audio/input worker thread, WinMM audio + 0.25×–12× windowed-sinc resampling, settings/library, ten-language i18n, embedded HarmonyOS Sans SC + Maple Mono + Instrument Serif fonts, native file dialogs, responsive views. No GPUI/D3D dependency; not part of `zig build`; no Zig module imports it; README carries the screenshots. |
+| `desktop/` | Standalone Rust/GPUI 0.3 desktop frontend over the C ABI (Windows-only, x86_64): dynamic `miyu.dll` bridge, WinMM audio, settings/library, ten-language i18n, bundled HarmonyOS Sans SC + Maple Mono fonts, Lucide icons, responsive layout and GPUI motion, views. Not part of `zig build`; no Zig module imports it; README carries the screenshots. |
 
 ## Ownership and dependency direction
 
