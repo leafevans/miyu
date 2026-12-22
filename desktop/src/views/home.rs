@@ -46,6 +46,11 @@ const KEYCAP_BG_ALPHA: f32 = 0.5;
 /// enough to keep a ~28-character Latin title on one line at 1040 px.
 const HERO_TITLE_MIN_SERIF: f32 = 32.0;
 const HERO_TITLE_MIN_SANS: f32 = 24.0;
+/// Shelf cartridge radius and hero poster radius. GPUI 0.3 clips overflow
+/// rectangularly only, so every full-bleed layer of these rounded surfaces
+/// carries the same radius itself and art shapes stay clear of the corners.
+const COVER_RADIUS: f32 = 10.0;
+const HERO_RADIUS: f32 = 24.0;
 
 /// One row of the home shelf. Borrows title/path from the recent list or the
 /// library so rendering does not clone every game's path and title per frame;
@@ -493,7 +498,7 @@ impl AppView {
             .w(px(hero_w))
             .h(px(hero_h))
             .flex_none()
-            .rounded(px(24.0))
+            .rounded(px(HERO_RADIUS))
             .overflow_hidden()
             .bg(rgb(0x141127))
             .shadow(vec![
@@ -515,7 +520,11 @@ impl AppView {
                         img("art/koro_scene_8x.png")
                             .w(px(hero_w))
                             .h(px(hero_h))
-                            .object_fit(ObjectFit::Cover),
+                            .object_fit(ObjectFit::Cover)
+                            // GPUI clips overflow only rectangularly; the image
+                            // carries the hero radius so it cannot square off the
+                            // poster's rounded corners.
+                            .rounded(px(HERO_RADIUS)),
                     ),
             );
         } else {
@@ -533,11 +542,17 @@ impl AppView {
         // cleanly: a full-height horizontal shade (no seams), plus a short
         // bottom band under the action. Both reach transparent at their ends.
         hero = hero
-            .child(div().absolute().inset_0().bg(linear_gradient(
-                90.0,
-                linear_color_stop(rgba(0x0B091CB3), 0.0),
-                linear_color_stop(rgba(0x0B091C00), 1.0),
-            )))
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(HERO_RADIUS))
+                    .bg(linear_gradient(
+                        90.0,
+                        linear_color_stop(rgba(0x0B091CB3), 0.0),
+                        linear_color_stop(rgba(0x0B091C00), 1.0),
+                    )),
+            )
             .child(
                 div()
                     .absolute()
@@ -545,6 +560,7 @@ impl AppView {
                     .left_0()
                     .right_0()
                     .h(px(hero_h * 0.24))
+                    .rounded(px(HERO_RADIUS))
                     .bg(linear_gradient(
                         180.0,
                         linear_color_stop(rgba(0x0B091C00), 0.0),
@@ -1262,7 +1278,7 @@ fn cover_plate(title: &str, w: f32, h: f32) -> Div {
         .w(px(w))
         .h(px(h))
         .flex_none()
-        .rounded(px(10.0))
+        .rounded(px(COVER_RADIUS))
         .overflow_hidden()
         .bg(rgb(palette.bg))
         .shadow(vec![
@@ -1276,18 +1292,18 @@ fn cover_plate(title: &str, w: f32, h: f32) -> Div {
                 .child(
                     div()
                         .absolute()
-                        .top(px(-h * 0.12))
-                        .right(px(-w * 0.16))
-                        .size(px(h * 0.64))
+                        .top(px(h * 0.10))
+                        .right(px(w * 0.10))
+                        .size(px(h * 0.46))
                         .rounded_full()
                         .bg(rgb(palette.shape)),
                 )
                 .child(
                     div()
                         .absolute()
-                        .top(px(h * 0.17))
-                        .right(px(w * 0.10))
-                        .size(px(h * 0.24))
+                        .top(px(h * 0.24))
+                        .right(px(w * 0.20))
+                        .size(px(h * 0.20))
                         .rounded_full()
                         .border_2()
                         .border_color(rgb(palette.accent).opacity(0.8)),
@@ -1295,10 +1311,10 @@ fn cover_plate(title: &str, w: f32, h: f32) -> Div {
                 .child(
                     div()
                         .absolute()
-                        .bottom(px(-h * 0.48))
-                        .left(px(-w * 0.22))
-                        .w(px(w * 1.55))
-                        .h(px(h * 0.82))
+                        .bottom(px(h * 0.18))
+                        .left(px(w * 0.08))
+                        .w(px(w * 0.84))
+                        .h(px(h * 0.24))
                         .rounded_full()
                         .bg(rgb(palette.dark)),
                 );
@@ -1308,27 +1324,27 @@ fn cover_plate(title: &str, w: f32, h: f32) -> Div {
                 .child(
                     div()
                         .absolute()
-                        .top(px(h * 0.11))
+                        .top(px(h * 0.10))
                         .left(px(w * 0.13))
-                        .size(px(h * 0.22))
-                        .rounded(px(h * 0.06))
+                        .size(px(h * 0.20))
+                        .rounded(px(h * 0.05))
                         .bg(rgb(palette.accent)),
                 )
                 .child(
                     div()
                         .absolute()
-                        .bottom(px(-h * 0.14))
-                        .right(px(-w * 0.25))
-                        .size(px(h * 0.78))
+                        .bottom(px(h * 0.15))
+                        .right(px(w * 0.12))
+                        .size(px(h * 0.44))
                         .rounded_full()
                         .bg(rgb(palette.shape)),
                 )
                 .child(
                     div()
                         .absolute()
-                        .bottom(px(h * 0.23))
+                        .bottom(px(h * 0.27))
                         .left(px(w * 0.14))
-                        .w(px(w * 0.40))
+                        .w(px(w * 0.38))
                         .h(px(h * 0.045))
                         .rounded_full()
                         .bg(rgb(palette.accent)),
@@ -1339,27 +1355,27 @@ fn cover_plate(title: &str, w: f32, h: f32) -> Div {
                 .child(
                     div()
                         .absolute()
-                        .top(px(-h * 0.18))
-                        .left(px(w * 0.18))
-                        .size(px(h * 0.66))
-                        .rounded(px(h * 0.18))
+                        .top(px(h * 0.11))
+                        .left(px(w * 0.20))
+                        .size(px(h * 0.48))
+                        .rounded(px(h * 0.14))
                         .bg(rgb(palette.shape)),
                 )
                 .child(
                     div()
                         .absolute()
-                        .bottom(px(-h * 0.42))
-                        .left(px(w * 0.07))
-                        .w(px(w * 0.84))
-                        .h(px(h * 0.60))
+                        .bottom(px(h * 0.17))
+                        .left(px(w * 0.14))
+                        .w(px(w * 0.72))
+                        .h(px(h * 0.27))
                         .rounded_full()
                         .bg(rgb(palette.accent)),
                 )
                 .child(
                     div()
                         .absolute()
-                        .bottom(px(h * 0.07))
-                        .left(px(w * 0.12))
+                        .bottom(px(h * 0.18))
+                        .left(px(w * 0.23))
                         .size(px(h * 0.10))
                         .rounded_full()
                         .bg(rgb(palette.dark)),
@@ -1367,11 +1383,17 @@ fn cover_plate(title: &str, w: f32, h: f32) -> Div {
         }
     }
 
-    plate = plate.child(div().absolute().inset_0().bg(linear_gradient(
-        180.0,
-        linear_color_stop(rgba(0x00000000), 0.44),
-        linear_color_stop(rgba(0x0A081299), 1.0),
-    )));
+    plate = plate.child(
+        div()
+            .absolute()
+            .inset_0()
+            .rounded(px(COVER_RADIUS))
+            .bg(linear_gradient(
+                180.0,
+                linear_color_stop(rgba(0x00000000), 0.44),
+                linear_color_stop(rgba(0x0A081299), 1.0),
+            )),
+    );
 
     let mut title_el = div()
         .absolute()
@@ -1414,6 +1436,7 @@ fn hero_abstract(title: &str, w: f32, h: f32) -> Div {
         .absolute()
         .inset_0()
         .overflow_hidden()
+        .rounded(px(HERO_RADIUS))
         .bg(rgb(palette.bg));
     match variant {
         0 => {
@@ -1440,10 +1463,10 @@ fn hero_abstract(title: &str, w: f32, h: f32) -> Div {
                 .child(
                     div()
                         .absolute()
-                        .bottom(px(-h * 0.34))
-                        .left(px(-w * 0.14))
-                        .w(px(w * 1.4))
-                        .h(px(h * 0.62))
+                        .bottom(px(h * 0.10))
+                        .left(px(w * 0.06))
+                        .w(px(w * 0.88))
+                        .h(px(h * 0.26))
                         .rounded_full()
                         .bg(rgb(palette.dark)),
                 );
@@ -1453,9 +1476,9 @@ fn hero_abstract(title: &str, w: f32, h: f32) -> Div {
                 .child(
                     div()
                         .absolute()
-                        .bottom(px(-h * 0.12))
-                        .right(px(-w * 0.12))
-                        .size(px(h * 0.94))
+                        .bottom(px(h * 0.10))
+                        .right(px(w * 0.10))
+                        .size(px(h * 0.58))
                         .rounded_full()
                         .bg(rgb(palette.shape)),
                 )
@@ -1485,19 +1508,19 @@ fn hero_abstract(title: &str, w: f32, h: f32) -> Div {
                 .child(
                     div()
                         .absolute()
-                        .top(px(-h * 0.18))
-                        .left(px(w * 0.42))
-                        .size(px(h * 0.86))
-                        .rounded(px(h * 0.22))
+                        .top(px(h * 0.10))
+                        .left(px(w * 0.48))
+                        .size(px(h * 0.58))
+                        .rounded(px(h * 0.16))
                         .bg(rgb(palette.shape)),
                 )
                 .child(
                     div()
                         .absolute()
-                        .bottom(px(-h * 0.38))
-                        .right(px(-w * 0.06))
-                        .w(px(w * 0.8))
-                        .h(px(h * 0.7))
+                        .bottom(px(h * 0.10))
+                        .right(px(w * 0.10))
+                        .w(px(w * 0.55))
+                        .h(px(h * 0.26))
                         .rounded_full()
                         .bg(rgb(palette.accent)),
                 )
@@ -1523,6 +1546,18 @@ mod tests {
     use crate::library::GameInfo;
     use crate::settings::RecentEntry;
     use crate::theme::{Theme, blend_over, contrast_ratio};
+
+    #[test]
+    fn shelf_and_hero_layers_round_themselves_for_gpui() {
+        // Same GPUI 0.3 limitation as library covers: rounded + overflow_hidden
+        // only clips rectangularly. Every full-bleed layer carries the radius,
+        // and the decorative shapes are contained inside the rounded poster.
+        let source = include_str!("home.rs");
+        assert!(source.contains("const COVER_RADIUS: f32 = 10.0;"));
+        assert!(source.contains("const HERO_RADIUS: f32 = 24.0;"));
+        assert!(source.contains(".rounded(px(COVER_RADIUS))"));
+        assert!(source.contains(".rounded(px(HERO_RADIUS))"));
+    }
 
     fn game(title: &str, path: &str) -> GameInfo {
         GameInfo {

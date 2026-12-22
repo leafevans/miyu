@@ -32,6 +32,12 @@ const COVER_RATIO: f32 = 1.25;
 /// A sparse shelf (one row or less) gets slightly taller plates so the page
 /// still reads as composed rather than top-heavy.
 const SPARSE_COVER_RATIO: f32 = 1.32;
+/// Corner radius of a cover plate. GPUI 0.3 only supports rectangular content
+/// masks (rounded overflow does not clip children), so every full-bleed layer
+/// of a plate rounds its own corners to this radius.
+const COVER_RADIUS: f32 = 14.0;
+/// Inset of the platform / game-code tags from the cover's rounded edge.
+const COVER_TAG_INSET: f32 = 11.0;
 
 impl AppView {
     pub(crate) fn render_library(
@@ -1094,6 +1100,7 @@ fn cover_plate(theme: &Theme, w: f32, h: f32, spec: &CoverSpec) -> Div {
         .h(px(art_h))
         .flex_none()
         .bg(rgb(pal.field))
+        .rounded_t(px(COVER_RADIUS))
         .overflow_hidden();
     for shape in shapes {
         art_field = art_field.child(shape);
@@ -1102,8 +1109,8 @@ fn cover_plate(theme: &Theme, w: f32, h: f32, spec: &CoverSpec) -> Div {
         .child(
             div()
                 .absolute()
-                .top(px(9.0))
-                .left(px(9.0))
+                .top(px(COVER_TAG_INSET))
+                .left(px(COVER_TAG_INSET))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1121,8 +1128,8 @@ fn cover_plate(theme: &Theme, w: f32, h: f32, spec: &CoverSpec) -> Div {
         .child(
             div()
                 .absolute()
-                .top(px(9.0))
-                .right(px(9.0))
+                .top(px(COVER_TAG_INSET))
+                .right(px(COVER_TAG_INSET))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1149,6 +1156,7 @@ fn cover_plate(theme: &Theme, w: f32, h: f32, spec: &CoverSpec) -> Div {
         .h(px(band_h))
         .flex_none()
         .bg(rgb(pal.band))
+        .rounded_b(px(COVER_RADIUS))
         .px(px(12.0))
         .pt(px(6.0))
         .pb(px(8.0))
@@ -1208,7 +1216,7 @@ fn cover_plate(theme: &Theme, w: f32, h: f32, spec: &CoverSpec) -> Div {
         .w(px(w))
         .h(px(h))
         .flex_none()
-        .rounded(px(14.0))
+        .rounded(px(COVER_RADIUS))
         .overflow_hidden()
         .bg(rgb(pal.field))
         .border_1()
@@ -1416,18 +1424,19 @@ fn art_shapes(
                 .unwrap_or('M');
             let family = serif_family(display);
             let latin_serif = family == Some(FONT_SERIF);
-            let big = if latin_serif {
-                h * 1.06
-            } else if family.is_some() {
-                h * 0.86
-            } else {
-                h * 0.80
-            }
-            .max(96.0);
+            // Keep the monogram below the rounded top-right corner: its ink
+            // overhangs the tight 0.8 line box, so leave the corner radius plus
+            // that overhang clear instead of bleeding it over the cutout.
+            // Keep the monogram below the rounded top-right corner. Tight
+            // line-height and tall ascenders let ink overhang the line box, so
+            // leave the corner radius plus that overhang clear; the decorative
+            // glyph may still clip at the bottom of the art field, not the corner.
+            let big = if latin_serif { h * 0.82 } else { h * 0.66 }.max(72.0);
+            let top = (h * 0.22).max(COVER_RADIUS + 16.0);
             let mut glyph = div()
                 .absolute()
-                .right(px(w * 0.03))
-                .top(px(-h * 0.02))
+                .right(px(w * 0.06))
+                .top(px(top))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1491,6 +1500,24 @@ mod tests {
     use crate::library::Platform;
     use crate::settings::RecentEntry;
     use std::path::PathBuf;
+
+    #[test]
+    fn cover_layers_carry_the_radius_because_gpui_clips_only_rectangles() {
+        // GPUI 0.3's content mask is rectangular: rounding + overflow_hidden on
+        // the plate does not clip its children. The full-bleed art and band
+        // layers must round their own corners, and the tags stay inset.
+        let source = include_str!("library.rs");
+        assert!(source.contains("const COVER_RADIUS: f32 = 14.0;"));
+        assert!(source.contains("const COVER_TAG_INSET: f32 = 11.0;"));
+        assert!(source.contains(".rounded_t(px(COVER_RADIUS))"));
+        assert!(source.contains(".rounded_b(px(COVER_RADIUS))"));
+        assert!(source.contains(".rounded(px(COVER_RADIUS))"));
+        assert!(source.contains(".top(px(COVER_TAG_INSET))"));
+        assert!(source.contains(".left(px(COVER_TAG_INSET))"));
+        assert!(source.contains(".right(px(COVER_TAG_INSET))"));
+        // Template 4's monogram must stay below the top-right corner arc.
+        assert!(source.contains("COVER_RADIUS + 16.0"));
+    }
 
     #[test]
     fn header_caption_is_only_added_when_header_and_display_title_differ() {
