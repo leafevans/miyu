@@ -22,15 +22,15 @@ The desktop UI embeds four font families so the intended typography does not dep
 
 - Files: `fraunces/Fraunces-Regular.ttf` and `fraunces/Fraunces-Italic.ttf` (about 73 KB and 89 KB).
 - Family: **Fraunces** (one Regular and one Italic static face). Used for Latin/extended-Latin display type: home hero and shelf game names, library cards and cover titles, player title, editorial page headings and file-browser headings.
-- Instance: generated from the Google Fonts variable `Fraunces[SOFT,WONK,opsz,wght].ttf` with `opsz=72`, `wght=500`, `SOFT=50`, `WONK=0`; the `wght` axis is pinned so the file is a static face, family names are normalised to `Fraunces`, and OS/2 weight is placed at the regular slot requested by the app's `FontWeight::NORMAL` display styles.
+- Instance: generated from the Google Fonts variable `Fraunces[SOFT,WONK,opsz,wght].ttf` with `opsz=72`, `wght=400`, `SOFT=50`, `WONK=0`; the `wght` axis is pinned so the file is a static face, family names are normalised to `Fraunces`, and OS/2 weight is placed at the regular slot requested by the app's `FontWeight::NORMAL` display styles. `wght=400` (not 500) keeps Latin display strokes visually matched to the Noto Serif SC 600 companion; at the same nominal 500 the English titles read noticeably heavier than the Chinese ones.
 - Source: Google Fonts `ofl/fraunces` (<https://github.com/google/fonts/tree/main/ofl/fraunces>).
 - Licence: SIL Open Font License 1.1, Copyright 2018 The Fraunces Project Authors. See `fraunces/OFL.txt` (and `THIRD_PARTY_NOTICES.md`).
 
 ## Noto Serif SC — Chinese/Japanese display pair
 
 - File: `noto-serif-sc/NotoSerifSC-Regular.ttf` (about 14.9 MB).
-- Family: **Noto Serif SC** (one Regular static face, 500 design weight placed at the regular slot). Paired with Fraunces: chosen whenever display copy contains CJK ideographs, kana or CJK/full-width punctuation (mixed Latin + CJK uses this face, which also covers Latin). Chinese and Japanese mastheads switch to it; Russian stays on the UI sans. It also covers Traditional Chinese, kana and Cyrillic.
-- Instance: generated from the Google Fonts variable `NotoSerifSC[wght].ttf` with `wght=500`, family names normalised to `Noto Serif SC`, OS/2 weight at the regular slot.
+- Family: **Noto Serif SC** (one Regular static face, 600 design weight placed at the regular slot). Paired with Fraunces: chosen whenever display copy contains CJK ideographs, kana or CJK/full-width punctuation (mixed Latin + CJK uses this face, which also covers Latin). Chinese and Japanese mastheads switch to it; Russian stays on the UI sans. It also covers Traditional Chinese, kana and Cyrillic.
+- Instance: generated from the Google Fonts variable `NotoSerifSC[wght].ttf` with `wght=600`, family names normalised to `Noto Serif SC`, OS/2 weight at the regular slot. The 600 weight balances the thinner-stemmed Noto Song strokes against Fraunces 400 in mixed Latin/CJK shelves and headings.
 - Source: Google Fonts `ofl/notoserifsc` (<https://github.com/google/fonts/tree/main/ofl/notoserifsc>).
 - Licence: SIL Open Font License 1.1, Copyright 2012 Google Inc. See `noto-serif-sc/OFL.txt` (and `THIRD_PARTY_NOTICES.md`).
 
