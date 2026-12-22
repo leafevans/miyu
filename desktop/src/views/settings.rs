@@ -25,7 +25,7 @@ use crate::components::{
 use crate::i18n::{self, Language};
 use crate::icons::{self, icon_c};
 use crate::settings::{FillMode, GameButton, ThemeMode, pretty_key};
-use crate::theme::{FONT_MONO, FONT_SANS, FONT_SERIF, Theme};
+use crate::theme::{FONT_MONO, FONT_SANS, Theme};
 
 /// Sections listed in the editorial index: appearance, audio, controls, library
 /// folders and about. Each one is a direct child of the scrolling panel, so the
@@ -624,15 +624,15 @@ impl AppView {
 
         // ---- Left editorial column ----------------------------------------
         let heading_text: &'static str = lang.t("Settings");
-        // The serif display face covers the Latin languages; CJK and Cyrillic
-        // fall back to the bold UI face. Either way the masthead is fitted to
+        // Fraunces covers Latin languages and Noto Serif SC covers Chinese and
+        // Japanese; Russian keeps the bold UI sans. The masthead is fitted to
         // the editorial column so long translations cannot overlap the panel.
         let heading_serif = i18n::lang_uses_serif(lang);
         let heading_size = heading_font_size(heading_text, side_w, heading_serif);
         let heading = if heading_serif {
             div()
                 .mt(px(14.0))
-                .font_family(FONT_SERIF)
+                .font_family(i18n::serif_font(lang))
                 .font_weight(FontWeight::NORMAL)
                 .text_size(px(heading_size))
                 .line_height(relative(0.96))
@@ -1651,11 +1651,11 @@ impl AppView {
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| lang.t("miyu.dll not found").to_string());
         // The localised notice credits the HarmonyOS and Maple Mono families.
-        // Instrument Serif (the editorial display face) is appended in English
-        // so the third bundled family carries its OFL attribution in every UI
-        // language without adding a new translation key.
+        // Fraunces and Noto Serif SC (the display pair) are appended in English
+        // so both OFL families carry attribution in every UI language without
+        // adding a new translation key.
         let fonts_notice = format!(
-            "{} Instrument Serif © 2022 The Instrument Serif Project Authors (SIL OFL 1.1).",
+            "{} Fraunces © 2018 The Fraunces Project Authors (SIL OFL 1.1). Noto Serif SC © 2012 Google Inc. (SIL OFL 1.1).",
             lang.t(
                 "HarmonyOS Sans Fonts are used in this application (© Huawei Device Co., Ltd., HarmonyOS Sans Fonts License Agreement). Maple Mono © 2022 The Maple Mono Project Authors (SIL OFL 1.1)."
             )

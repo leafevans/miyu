@@ -17,7 +17,7 @@ use gpui::{
 
 use super::{
     contains_ignore_ascii_case, cover_label, display_title, platform_upper, rel_time_at, same_rom,
-    uses_serif,
+    serif_family, uses_latin_serif,
 };
 use crate::app::{AppView, MAIN_PAD_BOTTOM, MAIN_PAD_X, Page, SIDEBAR_WIDTH, TITLEBAR_HEIGHT};
 use crate::browser::BrowserMode;
@@ -428,11 +428,16 @@ impl AppView {
                 Some(lang.t("Choose a ROM and press start").to_string()),
             ),
         };
-        // Latin extended titles use the serif face (as on the Library grid);
-        // CJK and Cyrillic fall back to the UI sans.
-        let hero_serif = featured.is_none() || uses_serif(&hero_title);
+        // Game titles use the paired display serif: Fraunces for Latin copy,
+        // Noto Serif SC for Chinese/Japanese; Cyrillic stays on the UI sans.
+        let hero_family = if featured.is_none() {
+            Some(FONT_SERIF)
+        } else {
+            serif_family(&hero_title)
+        };
+        let hero_latin = featured.is_none() || uses_latin_serif(&hero_title);
         let hero_title_size =
-            hero_title_size(hero_w, hero_pad, hero_serif, hero_title.chars().count());
+            hero_title_size(hero_w, hero_pad, hero_latin, hero_title.chars().count());
         let use_scene = featured.as_ref().is_none_or(|entry| is_koro(&entry.title));
 
         // ---- Error strip (above the poster, does not overlay the art). ----
@@ -556,19 +561,23 @@ impl AppView {
             .text_ellipsis()
             .text_color(rgb(HERO_CREAM))
             .child(hero_title);
-        title_el = if hero_serif {
-            title_el
-                .font_family(FONT_SERIF)
+        title_el = match hero_family {
+            Some(family) if family == FONT_SERIF => title_el
+                .font_family(family)
                 .italic()
                 .font_weight(FontWeight::NORMAL)
                 .text_size(px(hero_title_size))
-                .line_height(relative(0.82))
-        } else {
-            title_el
+                .line_height(relative(0.82)),
+            Some(family) => title_el
+                .font_family(family)
+                .font_weight(FontWeight::NORMAL)
+                .text_size(px(hero_title_size))
+                .line_height(relative(1.04)),
+            None => title_el
                 .font_family(FONT_SANS)
                 .font_weight(FontWeight::BOLD)
                 .text_size(px(hero_title_size))
-                .line_height(relative(1.02))
+                .line_height(relative(1.02)),
         };
 
         let mut meta_row = div()
@@ -857,7 +866,7 @@ impl AppView {
             for (index, item) in shelf_items.into_iter().enumerate() {
                 let path = item.path.to_path_buf();
                 let shown_title = display_title(item.title);
-                let title_serif = uses_serif(&shown_title);
+                let title_family = serif_family(&shown_title);
                 let cover = cover_plate(item.title, cover_w, cover_h);
                 let mut name = div()
                     .w_full()
@@ -866,16 +875,22 @@ impl AppView {
                     .text_ellipsis()
                     .text_color(rgb(theme.text))
                     .child(shown_title);
-                name = if title_serif {
-                    name.font_family(FONT_SERIF)
+                name = match title_family {
+                    Some(family) if family == FONT_SERIF => name
+                        .font_family(family)
                         .font_weight(FontWeight::NORMAL)
                         .text_size(px(row_title))
-                        .line_height(relative(1.04))
-                } else {
-                    name.font_family(FONT_SANS)
+                        .line_height(relative(1.04)),
+                    Some(family) => name
+                        .font_family(family)
+                        .font_weight(FontWeight::NORMAL)
+                        .text_size(px(row_title * 0.76))
+                        .line_height(relative(1.08)),
+                    None => name
+                        .font_family(FONT_SANS)
                         .font_weight(FontWeight::BOLD)
                         .text_size(px(row_title * 0.68))
-                        .line_height(relative(1.16))
+                        .line_height(relative(1.16)),
                 };
                 let mut meta = div()
                     .mt(px(8.0))
@@ -1227,8 +1242,8 @@ fn cover_plate(title: &str, w: f32, h: f32) -> Div {
     let label = cover_label(title);
     let (_, variant) = plate_style(title);
     let palette = poster_palette(title);
-    let ascii = uses_serif(&label);
-    let italic = ascii && !contains_ignore_ascii_case(&label, "KORO");
+    let family = serif_family(&label);
+    let italic = uses_latin_serif(&label) && !contains_ignore_ascii_case(&label, "KORO");
     let font_size = {
         let base = (h * 0.255).clamp(15.0, 26.0);
         if label.chars().count() > 9 {
@@ -1368,19 +1383,25 @@ fn cover_plate(title: &str, w: f32, h: f32) -> Div {
         .text_ellipsis()
         .text_color(rgb(palette.text))
         .child(label);
-    title_el = if ascii {
-        let el = title_el
-            .font_family(FONT_SERIF)
+    title_el = match family {
+        Some(FONT_SERIF) => {
+            let el = title_el
+                .font_family(FONT_SERIF)
+                .font_weight(FontWeight::NORMAL)
+                .text_size(px(font_size))
+                .line_height(relative(0.9));
+            if italic { el.italic() } else { el }
+        }
+        Some(family) => title_el
+            .font_family(family)
             .font_weight(FontWeight::NORMAL)
-            .text_size(px(font_size))
-            .line_height(relative(0.9));
-        if italic { el.italic() } else { el }
-    } else {
-        title_el
+            .text_size(px(font_size * 0.82))
+            .line_height(relative(1.05)),
+        None => title_el
             .font_family(FONT_SANS)
             .font_weight(FontWeight::BOLD)
             .text_size(px(font_size * 0.68))
-            .line_height(relative(1.05))
+            .line_height(relative(1.05)),
     };
     plate.child(title_el)
 }
@@ -1507,6 +1528,7 @@ mod tests {
         GameInfo {
             path: PathBuf::from(path),
             title: title.to_string(),
+            rom_title: title.to_string(),
             platform: Platform::Gba,
             size: 8 * 1024 * 1024,
             game_code: None,

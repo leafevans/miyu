@@ -1,6 +1,6 @@
 # Bundled fonts
 
-The desktop UI embeds three font families so the intended typography does not depend on fonts installed on the machine. Files are copied **unmodified** from the packages supplied for this project; licence texts live next to them.
+The desktop UI embeds four font families so the intended typography does not depend on fonts installed on the machine. HarmonyOS Sans SC and Maple Mono NF CN are copied unmodified from their upstream packages; Fraunces and Noto Serif SC are static display instances generated from the upstream OFL variable fonts (details below). Licence texts live next to the files.
 
 ## HarmonyOS Sans SC — UI (sans-serif)
 
@@ -18,15 +18,26 @@ The desktop UI embeds three font families so the intended typography does not de
 - The NF CN build includes CJK glyphs as well, so Chinese strings that use the mono style (shortcuts, stats, save slots) stay in Maple Mono rather than falling back to another system font.
 - Licence: SIL Open Font License 1.1, © 2022 The Maple Mono Project Authors. See `maple-mono/LICENSE.txt` (and THIRD_PARTY_NOTICES.md).
 
-## Instrument Serif — editorial display face
+## Fraunces — Latin editorial display face
 
-- Files: `instrument-serif/InstrumentSerif-Regular.ttf` and `instrument-serif/InstrumentSerif-Italic.ttf` (about 64 KB and 62 KB).
-- Family: **Instrument Serif** (400 Regular / Italic). Used only for editorial display type: the home hero game title, shelf game names, player title and similar Latin display accents. Chinese, Cyrillic and body/UI text stay on HarmonyOS Sans or Maple Mono, so all ten UI languages keep full coverage.
-- Source: the `Instrument Serif` family in Google Fonts (<https://github.com/google/fonts/tree/main/ofl/instrumentserif>), downloaded from the Google Fonts CSS API. The original download directory is not kept in the repository.
-- Licence: SIL Open Font License 1.1, © 2022 The Instrument Serif Project Authors (<https://github.com/Instrument/instrument-serif>). See `instrument-serif/OFL.txt` (and `THIRD_PARTY_NOTICES.md`). The in-app notice is under Settings → About → Fonts.
+- Files: `fraunces/Fraunces-Regular.ttf` and `fraunces/Fraunces-Italic.ttf` (about 73 KB and 89 KB).
+- Family: **Fraunces** (one Regular and one Italic static face). Used for Latin/extended-Latin display type: home hero and shelf game names, library cards and cover titles, player title, editorial page headings and file-browser headings.
+- Instance: generated from the Google Fonts variable `Fraunces[SOFT,WONK,opsz,wght].ttf` with `opsz=72`, `wght=500`, `SOFT=50`, `WONK=0`; the `wght` axis is pinned so the file is a static face, family names are normalised to `Fraunces`, and OS/2 weight is placed at the regular slot requested by the app's `FontWeight::NORMAL` display styles.
+- Source: Google Fonts `ofl/fraunces` (<https://github.com/google/fonts/tree/main/ofl/fraunces>).
+- Licence: SIL Open Font License 1.1, Copyright 2018 The Fraunces Project Authors. See `fraunces/OFL.txt` (and `THIRD_PARTY_NOTICES.md`).
+
+## Noto Serif SC — Chinese/Japanese display pair
+
+- File: `noto-serif-sc/NotoSerifSC-Regular.ttf` (about 14.9 MB).
+- Family: **Noto Serif SC** (one Regular static face, 500 design weight placed at the regular slot). Paired with Fraunces: chosen whenever display copy contains CJK ideographs, kana or CJK/full-width punctuation (mixed Latin + CJK uses this face, which also covers Latin). Chinese and Japanese mastheads switch to it; Russian stays on the UI sans. It also covers Traditional Chinese, kana and Cyrillic.
+- Instance: generated from the Google Fonts variable `NotoSerifSC[wght].ttf` with `wght=500`, family names normalised to `Noto Serif SC`, OS/2 weight at the regular slot.
+- Source: Google Fonts `ofl/notoserifsc` (<https://github.com/google/fonts/tree/main/ofl/notoserifsc>).
+- Licence: SIL Open Font License 1.1, Copyright 2012 Google Inc. See `noto-serif-sc/OFL.txt` (and `THIRD_PARTY_NOTICES.md`).
 
 ## Loading
 
-`src/fonts.rs` embeds the five files with `include_bytes!` and registers them at startup through `cx.text_system().add_fonts(...)` (GPUI 0.3 on Windows uses an in-memory DirectWrite font collection). `src/theme.rs` sets `FONT_SANS = "HarmonyOS Sans SC"`, `FONT_MONO = "Maple Mono NF CN"` and `FONT_SERIF = "Instrument Serif"`.
+`src/fonts.rs` embeds the six files with `include_bytes!` and registers them at startup through `cx.text_system().add_fonts(...)` (GPUI 0.3 on Windows uses an in-memory DirectWrite font collection). `src/theme.rs` sets `FONT_SANS = "HarmonyOS Sans SC"`, `FONT_MONO = "Maple Mono NF CN"`, `FONT_SERIF = "Fraunces"` and `FONT_SERIF_CJK = "Noto Serif SC"`.
 
-Total embedded font payload: about 61.8 MB, which is why the release executable is larger than the icon-only build.
+The display pair is selected per string (`views::serif_family`): Fraunces for Latin/extended Latin, Noto Serif SC for CJK, and UI sans for Cyrillic/unsupported scripts. Both headings (`i18n::lang_uses_serif`/`serif_font`) and game titles use the same pair. The in-app notice is under Settings → About → Fonts.
+
+Total embedded font payload: about 76 MB, which is why the release executable is larger than the icon-only build.

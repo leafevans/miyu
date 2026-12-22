@@ -847,6 +847,7 @@ mod tests {
         GameInfo {
             path: PathBuf::from(path),
             title: title.to_string(),
+            rom_title: title.to_string(),
             platform,
             size: 4096,
             game_code: None,

@@ -265,11 +265,21 @@ pub fn tr(lang: Lang, en: &'static str) -> &'static str {
     }
 }
 
-/// Latin-script display copy uses Instrument Serif; CJK and Cyrillic copy falls
-/// back to the UI sans so the bundled display face never renders tofu. Shared
-/// by the library and file-browser views.
+/// Display copy uses the bundled serif pair: Fraunces for Latin languages and
+/// Noto Serif SC for Chinese/Japanese. Russian keeps the UI sans. Shared by the
+/// library, home, settings and file-browser views.
 pub fn lang_uses_serif(lang: Lang) -> bool {
-    !matches!(lang, Lang::ZhHans | Lang::ZhHant | Lang::Ja | Lang::Ru)
+    !matches!(lang, Lang::Ru)
+}
+
+/// Font family for editorial display copy in `lang`: the Latin display face,
+/// the paired CJK serif, or the UI sans for languages outside the pair.
+pub fn serif_font(lang: Lang) -> &'static str {
+    match lang {
+        Lang::ZhHans | Lang::ZhHant | Lang::Ja => crate::theme::FONT_SERIF_CJK,
+        Lang::Ru => crate::theme::FONT_SANS,
+        _ => crate::theme::FONT_SERIF,
+    }
 }
 
 /// Translate a template and substitute `{0}`, `{1}`, … in order.

@@ -19,7 +19,7 @@ use crate::browser::BrowserMode;
 use crate::i18n::{self, Lang};
 use crate::icons::{self, icon_c};
 use crate::library::{Platform, format_size};
-use crate::theme::{FONT_MONO, FONT_SANS, FONT_SERIF};
+use crate::theme::{FONT_MONO, FONT_SANS};
 
 impl AppView {
     pub(crate) fn render_file_browser(
@@ -191,7 +191,7 @@ impl AppView {
                                 div()
                                     .text_size(px(title_size))
                                     .line_height(relative(1.02))
-                                    .font_family(if serif { FONT_SERIF } else { FONT_SANS })
+                                    .font_family(i18n::serif_font(lang))
                                     .font_weight(if serif {
                                         FontWeight::NORMAL
                                     } else {

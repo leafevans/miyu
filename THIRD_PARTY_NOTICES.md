@@ -196,13 +196,9 @@ DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
 OTHER DEALINGS IN THE FONT SOFTWARE.
 
-## Instrument Serif
+## Fraunces and Noto Serif SC
 
-The desktop frontend bundles the unmodified `InstrumentSerif-Regular.ttf` and `InstrumentSerif-Italic.ttf` files from `desktop/assets/fonts/instrument-serif/`. Instrument Serif is © 2022 The Instrument Serif Project Authors (<https://github.com/Instrument/instrument-serif>) and is licensed under the SIL Open Font License, Version 1.1. The full licence is retained in `desktop/assets/fonts/instrument-serif/OFL.txt` and reproduced below; the application also attributes it under Settings → About → Fonts.
-
-Copyright 2022 The Instrument Serif Project Authors (https://github.com/Instrument/instrument-serif)
-
-This Font Software is licensed under the SIL Open Font License, Version 1.1. The full SIL Open Font License Version 1.1 text is reproduced in the Maple Mono section above and in `desktop/assets/fonts/instrument-serif/OFL.txt`.
+The desktop frontend bundles `Fraunces-Regular.ttf`, `Fraunces-Italic.ttf` and `NotoSerifSC-Regular.ttf` from `desktop/assets/fonts/fraunces/` and `desktop/assets/fonts/noto-serif-sc/`. They are static display instances generated for Miyu from the upstream Google Fonts variable fonts: Fraunces is instantiated at opsz 72 / wght 500 / SOFT 50 / WONK 0 (Copyright 2018 The Fraunces Project Authors, <https://github.com/undercasetype/Fraunces>), and Noto Serif SC at wght 500 (Copyright 2012 Google Inc., <https://github.com/google/fonts/tree/main/ofl/notoserifsc>). Family names and the regular weight slot were normalised for GPUI/DirectWrite; the OFL permits modification and embedding. Both are licensed under the SIL Open Font License, Version 1.1; the full licence text is reproduced in the Maple Mono section above and retained in `desktop/assets/fonts/fraunces/OFL.txt` and `desktop/assets/fonts/noto-serif-sc/OFL.txt`. The application attributes both families under Settings → About → Fonts.
 
 ## Lua 5.4.8
 

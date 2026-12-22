@@ -14,7 +14,7 @@ use gpui::{
     SharedString, Styled, Window, div, px, relative, rgb, rgba,
 };
 
-use super::{cover_label, display_title, rel_time_at, same_rom, uses_serif};
+use super::{cover_label, display_title, rel_time_at, same_rom, serif_family, uses_latin_serif};
 use crate::app::{AppView, MAIN_PAD_BOTTOM, MAIN_PAD_X, SIDEBAR_WIDTH};
 use crate::browser::BrowserMode;
 use crate::components::status_dot;
@@ -139,7 +139,7 @@ impl AppView {
                 div()
                     .text_size(px(heading_size))
                     .line_height(relative(if serif_head { 0.94 } else { 1.08 }))
-                    .font_family(if serif_head { FONT_SERIF } else { FONT_SANS })
+                    .font_family(i18n::serif_font(lang))
                     .font_weight(if serif_head {
                         FontWeight::NORMAL
                     } else {
@@ -372,9 +372,16 @@ fn library_tile(
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let rom_title = game.rom_title.trim();
+    let caption = if !rom_title.is_empty() && !same_loose_title(rom_title, &game.title) {
+        format!("ROM · {rom_title}")
+    } else {
+        filename
+    };
     let size = format_size(game.size);
     let platform = game.platform;
-    let title_serif = uses_serif(&title);
+    let title_family = serif_family(&title);
+    let title_latin = uses_latin_serif(&title);
     let last_played = last_played_for(recent, &game.path);
     let hover_shadow = vec![
         BoxShadow::new(px(0.0), px(18.0), Hsla::from(rgba(theme.shadow))).blur_radius(px(30.0)),
@@ -422,13 +429,19 @@ fn library_tile(
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .text_ellipsis()
-                                .font_family(if title_serif { FONT_SERIF } else { FONT_SANS })
-                                .font_weight(if title_serif {
+                                .font_family(title_family.unwrap_or(FONT_SANS))
+                                .font_weight(if title_family.is_some() {
                                     FontWeight::NORMAL
                                 } else {
                                     FontWeight::SEMIBOLD
                                 })
-                                .text_size(px(if title_serif { 24.0 } else { 16.0 }))
+                                .text_size(px(if title_latin {
+                                    24.0
+                                } else if title_family.is_some() {
+                                    22.0
+                                } else {
+                                    16.0
+                                }))
                                 .line_height(relative(1.05))
                                 .text_color(rgb(theme.text))
                                 .group_hover(group_title, move |style| {
@@ -509,7 +522,7 @@ fn library_tile(
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
-                        .child(filename),
+                        .child(caption),
                 ),
         )
 }
@@ -690,7 +703,7 @@ fn library_empty(theme: &Theme, lang: Lang, cx: &mut Context<AppView>) -> impl I
                             div()
                                 .text_size(px(heading_size))
                                 .line_height(relative(if serif { 0.98 } else { 1.14 }))
-                                .font_family(if serif { FONT_SERIF } else { FONT_SANS })
+                                .font_family(i18n::serif_font(lang))
                                 .font_weight(if serif {
                                     FontWeight::NORMAL
                                 } else {
@@ -966,7 +979,7 @@ impl CoverSpec {
     fn for_game(game: &GameInfo, index: usize) -> Self {
         let hash = hash_game(game);
         let display = cover_label(&game.title);
-        let serif = uses_serif(&display);
+        let serif = uses_latin_serif(&display);
         let corner = game
             .game_code
             .clone()
@@ -982,6 +995,18 @@ impl CoverSpec {
             serif,
         }
     }
+}
+
+/// Loose title comparison (alphanumeric, case-insensitive) used to decide
+/// whether the header title adds information beyond the display name.
+fn same_loose_title(a: &str, b: &str) -> bool {
+    let key = |text: &str| -> String {
+        text.chars()
+            .filter(|ch| ch.is_alphanumeric())
+            .flat_map(|ch| ch.to_lowercase())
+            .collect()
+    };
+    key(a) == key(b)
 }
 
 /// FNV-1a over the title and path: stable across launches and platforms.
@@ -1149,8 +1174,8 @@ fn cover_plate(theme: &Theme, w: f32, h: f32, spec: &CoverSpec) -> Div {
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
-                        .font_family(if spec.serif { FONT_SERIF } else { FONT_SANS })
-                        .font_weight(if spec.serif {
+                        .font_family(serif_family(&spec.display).unwrap_or(FONT_SANS))
+                        .font_weight(if serif_family(&spec.display).is_some() {
                             FontWeight::NORMAL
                         } else {
                             FontWeight::SEMIBOLD
@@ -1269,7 +1294,7 @@ fn art_shapes(
     pal: &CoverPalette,
     rng: &mut CoverRng,
     display: &str,
-    serif: bool,
+    _serif: bool,
 ) -> Vec<Div> {
     let mut shapes: Vec<Div> = Vec::new();
     let star_count = 3 + (rng.next() % 3) as usize;
@@ -1389,7 +1414,16 @@ fn art_shapes(
                 .chars()
                 .find(|ch| ch.is_alphanumeric())
                 .unwrap_or('M');
-            let big = if serif { h * 1.06 } else { h * 0.80 }.max(96.0);
+            let family = serif_family(display);
+            let latin_serif = family == Some(FONT_SERIF);
+            let big = if latin_serif {
+                h * 1.06
+            } else if family.is_some() {
+                h * 0.86
+            } else {
+                h * 0.80
+            }
+            .max(96.0);
             let mut glyph = div()
                 .absolute()
                 .right(px(w * 0.03))
@@ -1397,8 +1431,8 @@ fn art_shapes(
                 .flex()
                 .items_center()
                 .justify_center()
-                .font_family(if serif { FONT_SERIF } else { FONT_SANS })
-                .font_weight(if serif {
+                .font_family(family.unwrap_or(FONT_SANS))
+                .font_weight(if family.is_some() {
                     FontWeight::NORMAL
                 } else {
                     FontWeight::BOLD
@@ -1407,7 +1441,7 @@ fn art_shapes(
                 .line_height(relative(0.8))
                 .text_color(rgb(pal.accent))
                 .child(initial.to_string());
-            if serif {
+            if latin_serif {
                 glyph = glyph.italic();
             }
             shapes.push(glyph);
@@ -1458,10 +1492,23 @@ mod tests {
     use crate::settings::RecentEntry;
     use std::path::PathBuf;
 
+    #[test]
+    fn header_caption_is_only_added_when_header_and_display_title_differ() {
+        let mut hack = game("宝可梦水银", r"C:\Games\宝可梦水银.gba", Some("BPRE"));
+        hack.rom_title = "POKEMON FIRE".to_string();
+        assert!(!same_loose_title(&hack.rom_title, &hack.title));
+
+        let retail = game("POKEMON FIRE", r"C:\Games\pokemon-fire.gba", Some("BPRE"));
+        assert!(same_loose_title(&retail.rom_title, &retail.title));
+        assert!(same_loose_title("Pokemon Fire", "POKEMON FIRE"));
+        assert!(!same_loose_title("宝可梦水银", "POKEMON FIRE"));
+    }
+
     fn game(title: &str, path: &str, game_code: Option<&str>) -> GameInfo {
         GameInfo {
             path: PathBuf::from(path),
             title: title.to_string(),
+            rom_title: title.to_string(),
             platform: Platform::Gba,
             size: 16 * 1024 * 1024,
             game_code: game_code.map(str::to_string),

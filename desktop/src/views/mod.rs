@@ -21,7 +21,7 @@ use crate::app::{AppView, Page, ToastKind};
 use crate::i18n::{self, Lang};
 use crate::icons::{self, icon_c};
 use crate::library::Platform;
-use crate::theme::FONT_SANS;
+use crate::theme::{FONT_SANS, FONT_SERIF, FONT_SERIF_CJK};
 
 impl AppView {
     pub(crate) fn render_main(
@@ -295,15 +295,50 @@ pub(crate) fn same_rom(a: &Path, b: &Path) -> bool {
     lexical_path_key(a) == lexical_path_key(b)
 }
 
-/// Latin-script display copy uses Instrument Serif; CJK and Cyrillic copy falls
-/// back to the UI sans so the bundled display face never renders tofu.
-pub(crate) fn uses_serif(text: &str) -> bool {
+/// CJK ideographs, kana and CJK/full-width punctuation covered by the paired
+/// Noto Serif SC display face.
+fn is_cjk_display(ch: char) -> bool {
+    matches!(ch as u32,
+        0x3000..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF | 0x20000..=0x2FA1F
+    )
+}
+
+/// Whether display copy is Latin-only and therefore uses Fraunces (and its
+/// italic/metrics); CJK copy uses Noto Serif SC instead.
+pub(crate) fn uses_latin_serif(text: &str) -> bool {
     !text.is_empty()
         && text.chars().all(|ch| {
             ch.is_ascii()
                 || ('\u{00A0}'..='\u{024F}').contains(&ch)
                 || ('\u{2000}'..='\u{206F}').contains(&ch)
         })
+}
+
+/// Font family for editorial display copy: Fraunces for Latin/extended Latin,
+/// Noto Serif SC for Chinese/Japanese, and `None` (UI sans) for Cyrillic and
+/// other scripts outside the bundled display pair.
+pub(crate) fn serif_family(text: &str) -> Option<&'static str> {
+    if text.is_empty() {
+        return None;
+    }
+    let mut cjk = false;
+    for ch in text.chars() {
+        if is_cjk_display(ch) {
+            cjk = true;
+        } else if ch.is_ascii()
+            || ('\u{00A0}'..='\u{024F}').contains(&ch)
+            || ('\u{2000}'..='\u{206F}').contains(&ch)
+        {
+        } else {
+            return None;
+        }
+    }
+    Some(if cjk { FONT_SERIF_CJK } else { FONT_SERIF })
+}
+
+/// Whether display copy is eligible for one of the bundled serif faces.
+pub(crate) fn uses_serif(text: &str) -> bool {
+    serif_family(text).is_some()
 }
 
 /// ROM headers and file stems sometimes arrive as lowercase slugs. Present them
@@ -440,9 +475,10 @@ mod tests {
         assert_eq!(cover_label("Super Mario World"), "World");
         assert_eq!(cover_label("Tetris"), "Tetris");
         assert_eq!(cover_label("   "), "?");
-        // CJK titles are never title-cased and are clipped to six glyphs.
+        // CJK titles are never title-cased and stay in the paired Noto Serif
+        // display face instead of being clipped to six glyphs.
         assert_eq!(cover_label("宝可梦水银"), "宝可梦水银");
-        assert_eq!(cover_label("星之卡比梦之泉"), "星之卡比梦之…");
+        assert_eq!(cover_label("星之卡比梦之泉"), "星之卡比梦之泉");
     }
 
     #[test]
@@ -454,12 +490,30 @@ mod tests {
     }
 
     #[test]
-    fn serif_detection_accepts_latin_extended_and_rejects_cjk_cyrillic() {
-        assert!(uses_serif("Pokémon Fire"));
-        assert!(uses_serif("Café"));
-        assert!(!uses_serif("宝可梦"));
+    fn serif_pair_picks_fraunces_for_latin_and_noto_for_cjk() {
+        assert_eq!(serif_family("Pokémon Fire"), Some(FONT_SERIF));
+        assert_eq!(serif_family("Café"), Some(FONT_SERIF));
+        assert_eq!(serif_family("宝可梦水银"), Some(FONT_SERIF_CJK));
+        assert_eq!(serif_family("星之卡比 梦之泉"), Some(FONT_SERIF_CJK));
+        // Mixed Latin + CJK copy falls into the CJK face (which covers Latin).
+        assert_eq!(serif_family("POKEMON 水银"), Some(FONT_SERIF_CJK));
+        assert_eq!(serif_family("Покемон"), None);
+        assert_eq!(serif_family(""), None);
+        assert!(uses_serif("宝可梦"));
+        assert!(uses_latin_serif("Pokémon Fire"));
+        assert!(!uses_latin_serif("宝可梦"));
         assert!(!uses_serif("Покемон"));
-        assert!(!uses_serif(""));
+    }
+
+    #[test]
+    fn serif_language_pair_uses_noto_for_chinese_and_japanese_only() {
+        assert_eq!(i18n::serif_font(Lang::En), FONT_SERIF);
+        assert_eq!(i18n::serif_font(Lang::ZhHans), FONT_SERIF_CJK);
+        assert_eq!(i18n::serif_font(Lang::ZhHant), FONT_SERIF_CJK);
+        assert_eq!(i18n::serif_font(Lang::Ja), FONT_SERIF_CJK);
+        assert_eq!(i18n::serif_font(Lang::Ru), FONT_SANS);
+        assert!(i18n::lang_uses_serif(Lang::ZhHans));
+        assert!(!i18n::lang_uses_serif(Lang::Ru));
     }
 
     #[test]

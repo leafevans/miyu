@@ -117,8 +117,14 @@ impl std::fmt::Display for Platform {
 pub struct GameInfo {
     /// Path of the ROM file. Stored as provided to [`inspect_rom`].
     pub path: PathBuf,
-    /// Title from the ROM header, or the file stem when the header has none.
+    /// Display title. Derived from the cleaned file name, because hacks and
+    /// translations often leave the cartridge header stale; when the cleaned
+    /// name agrees with the header (or is generic) the header title is used.
     pub title: String,
+    /// Raw title decoded from the ROM header (empty when the header has none).
+    /// Kept so views can show which base ROM a renamed hack is built on.
+    #[serde(default)]
+    pub rom_title: String,
     /// Hardware family detected from the extension and header flags.
     pub platform: Platform,
     /// File size in bytes.
@@ -154,7 +160,9 @@ fn has_extension(path: &Path, wanted: &str) -> bool {
 ///   `.gbc` files are always GBC; `.gba` files are always GBA.
 ///
 /// Header titles are trimmed of NULs, surrounding whitespace and non-printable
-/// bytes; an empty title falls back to the file stem.
+/// bytes. The display title prefers the cleaned file name so modified editions
+/// (whose cartridge header still carries the retail title) are named as their
+/// authors distributed them; matching or generic names fall back to the header.
 pub fn inspect_rom(path: &Path) -> Option<GameInfo> {
     if !is_rom_path(path) {
         return None;
@@ -199,10 +207,8 @@ pub fn inspect_rom(path: &Path) -> Option<GameInfo> {
     } else {
         (GB_TITLE, None)
     };
-    let mut title = decode_header(&header[title_range]);
-    if title.is_empty() {
-        title = fallback_title(path);
-    }
+    let rom_title = decode_header(&header[title_range]);
+    let title = resolve_title(path, &rom_title);
     let game_code = code_range.and_then(|range| {
         let code = decode_header(&header[range]);
         if code.is_empty() { None } else { Some(code) }
@@ -211,6 +217,7 @@ pub fn inspect_rom(path: &Path) -> Option<GameInfo> {
     Some(GameInfo {
         path: path.to_path_buf(),
         title,
+        rom_title,
         platform,
         size: metadata.len(),
         game_code,
@@ -399,6 +406,143 @@ fn fallback_title(path: &Path) -> String {
         .map(|stem| stem.to_string_lossy().trim().to_string())
         .filter(|stem| !stem.is_empty())
         .unwrap_or_else(|| display_filename(path))
+}
+
+fn title_key(text: &str) -> String {
+    text.chars()
+        .filter(|ch| ch.is_alphanumeric())
+        .flat_map(|ch| ch.to_lowercase())
+        .collect()
+}
+
+fn is_platform_token(token: &str) -> bool {
+    matches!(
+        token,
+        "gb" | "gbc"
+            | "gba"
+            | "sgb"
+            | "sgb2"
+            | "gbcolor"
+            | "gameboy"
+            | "gameboycolor"
+            | "gameboyadvance"
+    )
+}
+
+fn is_region_token(token: &str) -> bool {
+    matches!(
+        token,
+        "usa"
+            | "us"
+            | "eu"
+            | "eur"
+            | "europe"
+            | "jp"
+            | "japan"
+            | "world"
+            | "cn"
+            | "china"
+            | "chs"
+            | "cht"
+            | "hk"
+            | "tw"
+            | "kr"
+            | "korea"
+            | "aus"
+            | "de"
+            | "fr"
+            | "es"
+            | "it"
+    )
+}
+
+fn is_version_token(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    (bytes.first().is_some_and(|b| *b == b'v' || *b == b'V')
+        && bytes.get(1).is_some_and(u8::is_ascii_digit))
+        || token.starts_with("rev")
+        || token.starts_with("ver")
+        || token == "version"
+}
+
+/// Clean a file stem into a shelf title: strip bracketed dump/region/version
+/// tags, split slug separators, drop trailing platform/region/version tokens and
+/// upper-case Latin names. CJK names are preserved verbatim.
+fn filename_title(path: &Path) -> String {
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut cleaned = String::with_capacity(stem.len());
+    let mut depth = 0i32;
+    for ch in stem.chars() {
+        match ch {
+            '(' | '[' | '{' => {
+                depth += 1;
+                cleaned.push(' ');
+            }
+            ')' | ']' | '}' => {
+                if depth > 0 {
+                    depth -= 1;
+                }
+                cleaned.push(' ');
+            }
+            _ if depth == 0 => cleaned.push(if ch == '-' || ch == '_' { ' ' } else { ch }),
+            _ => {}
+        }
+    }
+    let mut tokens: Vec<&str> = cleaned.split_whitespace().collect();
+    while let Some(last) = tokens.last().copied() {
+        let key = last.to_ascii_lowercase();
+        if is_platform_token(&key) || is_region_token(&key) || is_version_token(&key) {
+            tokens.pop();
+        } else {
+            break;
+        }
+    }
+    let joined = tokens.join(" ");
+    let joined = joined.trim();
+    if joined.is_empty() {
+        return stem.trim().to_string();
+    }
+    if joined.is_ascii() {
+        joined.to_ascii_uppercase()
+    } else {
+        joined.to_string()
+    }
+}
+
+/// Pick the displayed name for a ROM: filename first (hacks/translations often
+/// leave the header untouched), header only when the cleaned name agrees or is
+/// a generic placeholder.
+fn resolve_title(path: &Path, rom_title: &str) -> String {
+    let from_file = filename_title(path);
+    let file_key = title_key(&from_file);
+    if rom_title.is_empty() {
+        return if from_file.is_empty() {
+            fallback_title(path)
+        } else {
+            from_file
+        };
+    }
+    let header_key = title_key(rom_title);
+    let generic = matches!(
+        file_key.as_str(),
+        "" | "game"
+            | "rom"
+            | "file"
+            | "unknown"
+            | "untitled"
+            | "test"
+            | "output"
+            | "download"
+            | "miyu"
+    );
+    if file_key == header_key || generic || file_key.chars().count() < 3 || from_file.is_empty() {
+        rom_title.to_string()
+    } else {
+        from_file
+    }
 }
 
 /// Absolute path, lowercased, with any Windows verbatim prefix removed.
@@ -655,12 +799,16 @@ mod tests {
         let dir = TempDir::new("inspect-gba-trim");
         let spaced = dir.write("spaced.gba", &gba_fixture(b"  ZELDA  \0\0\0", b"AZLE"));
         let info = inspect_rom(&spaced).unwrap();
-        assert_eq!(info.title, "ZELDA");
+        // The file name wins when it disagrees with a stale cartridge header;
+        // the decoded header is still available as `rom_title`.
+        assert_eq!(info.title, "SPACED");
+        assert_eq!(info.rom_title, "ZELDA");
         assert_eq!(info.game_code.as_deref(), Some("AZLE"));
 
         let blank = dir.write("My Homebrew.gba", &gba_fixture(b"\0\0\0\0", b"    "));
         let info = inspect_rom(&blank).unwrap();
-        assert_eq!(info.title, "My Homebrew");
+        assert_eq!(info.title, "MY HOMEBREW");
+        assert_eq!(info.rom_title, "");
         assert_eq!(info.game_code, None);
         assert_eq!(info.platform, Platform::Gba);
     }
@@ -712,13 +860,46 @@ mod tests {
     }
 
     #[test]
+    fn file_name_names_hacks_while_header_stays_available() {
+        let dir = TempDir::new("title-resolution");
+        let hack = dir.write("宝可梦水银.gba", &gba_fixture(b"POKEMON FIRE", b"BPRE"));
+        let info = inspect_rom(&hack).unwrap();
+        assert_eq!(info.title, "宝可梦水银");
+        assert_eq!(info.rom_title, "POKEMON FIRE");
+
+        // A slug that agrees with the header keeps the cartridge's own casing.
+        let retail = dir.write("pokemon-fire.gba", &gba_fixture(b"POKEMON FIRE", b"BPRE"));
+        let info = inspect_rom(&retail).unwrap();
+        assert_eq!(info.title, "POKEMON FIRE");
+        assert_eq!(info.rom_title, "POKEMON FIRE");
+
+        // Release/platform/version suffixes are cleaned before display.
+        let slug = dir.write("balatro-gba-v0.3.1.gba", &gba_fixture(b"BALATRO", b"BALA"));
+        assert_eq!(inspect_rom(&slug).unwrap().title, "BALATRO");
+        let dump = dir.write(
+            "Pokemon FireRed (USA) (Rev 1).gba",
+            &gba_fixture(b"POKEMON FIRE", b"BPRE"),
+        );
+        let info = inspect_rom(&dump).unwrap();
+        assert_eq!(info.title, "POKEMON FIRERED");
+        assert_eq!(info.rom_title, "POKEMON FIRE");
+
+        // Generic or one/two-letter stems reveal nothing, so the header wins.
+        let generic = dir.write("game.gba", &gba_fixture(b"ZELDA", b"AZLE"));
+        assert_eq!(inspect_rom(&generic).unwrap().title, "ZELDA");
+        let short = dir.write("A.gb", &gb_fixture(b"ALPHA", 0x00, 0x00));
+        assert_eq!(inspect_rom(&short).unwrap().title, "ALPHA");
+    }
+
+    #[test]
     fn inspect_gb_title_falls_back_to_file_stem() {
         let dir = TempDir::new("inspect-gb-fallback");
         let blank = dir.write("Mystery Quest.gb", &gb_fixture(b"", 0x00, 0x00));
         let info = inspect_rom(&blank).unwrap();
-        assert_eq!(info.title, "Mystery Quest");
+        assert_eq!(info.title, "MYSTERY QUEST");
+        assert_eq!(info.rom_title, "");
         let zeroed = dir.write("Zeros.gbc", &gb_fixture(b"\0\0\0", 0x00, 0x00));
-        assert_eq!(inspect_rom(&zeroed).unwrap().title, "Zeros");
+        assert_eq!(inspect_rom(&zeroed).unwrap().title, "ZEROS");
     }
 
     #[test]
@@ -783,7 +964,7 @@ mod tests {
         root_slash.push(std::path::MAIN_SEPARATOR_STR);
         let scanned = scan_library(&[root.clone(), PathBuf::from(root_slash), root.clone()]);
         let titles: Vec<&str> = scanned.iter().map(|game| game.title.as_str()).collect();
-        assert_eq!(titles, vec!["Alpha", "beta", "FOUR", "ZELDA"]);
+        assert_eq!(titles, vec!["Alpha", "beta", "EXACTLYFOUR", "ZELDA"]);
         let paths: Vec<&Path> = scanned.iter().map(|game| game.path.as_path()).collect();
         assert!(paths.contains(&beta.as_path()));
         assert!(paths.contains(&alpha.as_path()));

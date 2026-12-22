@@ -15,13 +15,35 @@ use image::{Frame, ImageBuffer, Rgba};
 use crate::audio::AudioOutput;
 use crate::browser::{BrowserMode, BrowserState, default_open_dir};
 use crate::i18n::{self, Lang, Language};
-use crate::library::{GameInfo, inspect_rom, scan_library};
+use crate::library::{GameInfo, inspect_rom, scan_library, state_key};
 use crate::runtime::{CoreInfo, Session, core_info, dll_path};
 use crate::settings::{
     APP_NAME, FillMode, GameButton, MAX_FAST_FORWARD_SPEED, RecentEntry, Settings, ThemeMode,
     pretty_key,
 };
 use crate::theme::Theme;
+
+/// Keep stored recent titles in sync with the derived display names from the
+/// library scan (old settings files may still carry a stale cartridge-header
+/// title such as "POKEMON FIRE" for a Chinese hack named 宝可梦水银).
+fn sync_recent_titles(library: &[GameInfo], recent: &mut [RecentEntry]) -> bool {
+    let mut changed = false;
+    for entry in recent.iter_mut() {
+        let key = state_key(&entry.path);
+        let title = library
+            .iter()
+            .find(|game| state_key(&game.path) == key)
+            .map(|game| game.title.clone())
+            .or_else(|| inspect_rom(&entry.path).map(|info| info.title));
+        if let Some(title) = title
+            && entry.title != title
+        {
+            entry.title = title;
+            changed = true;
+        }
+    }
+    changed
+}
 
 /// Width of the dark bookshelf spine that replaces the old wide sidebar.
 pub const SIDEBAR_WIDTH: f32 = 84.0;
@@ -850,7 +872,10 @@ impl AppView {
         audio.set_volume(settings.volume);
         audio.set_muted(settings.muted || !settings.audio_enabled);
         let library = scan_library(&settings.library_dirs);
-        let recent = settings.recent.clone();
+        let mut recent = settings.recent.clone();
+        if sync_recent_titles(&library, &mut recent) {
+            settings.recent = recent.clone();
+        }
         let lang = settings.language.resolve();
         let theme = Theme::from_mode(settings.theme);
         let focus_handle = cx.focus_handle();
@@ -1506,9 +1531,12 @@ impl AppView {
 
     pub fn rescan_library(&mut self, cx: &mut Context<Self>) {
         self.settings.prune_recent();
-        let _ = self.settings.save();
-        self.recent = self.settings.recent.clone();
         self.library = scan_library(&self.settings.library_dirs);
+        let mut recent = self.settings.recent.clone();
+        sync_recent_titles(&self.library, &mut recent);
+        self.settings.recent = recent.clone();
+        self.recent = recent;
+        let _ = self.settings.save();
         self.push_toast(
             i18n::library_refreshed(self.lang, self.library.len()),
             ToastKind::Info,
@@ -3297,6 +3325,39 @@ mod tests {
                 out_mb,
                 out_mb / 1024.0 / new_best
             );
+        }
+    }
+
+    #[test]
+    fn syncing_recent_titles_replaces_stale_cartridge_header_names() {
+        let path = PathBuf::from(r"C:\Games\宝可梦水银.gba");
+        let game = GameInfo {
+            path: path.clone(),
+            title: "宝可梦水银".to_string(),
+            rom_title: "POKEMON FIRE".to_string(),
+            platform: crate::library::Platform::Gba,
+            size: 32 * 1024 * 1024,
+            game_code: Some("BPRE".to_string()),
+        };
+        let mut recent = vec![RecentEntry {
+            path,
+            title: "POKEMON FIRE".to_string(),
+            platform: crate::library::Platform::Gba,
+            last_played: 1,
+        }];
+        assert!(sync_recent_titles(&[game], &mut recent));
+        assert_eq!(recent[0].title, "宝可梦水银");
+        assert!(!sync_recent_titles(&[recent_game()], &mut recent));
+    }
+
+    fn recent_game() -> GameInfo {
+        GameInfo {
+            path: PathBuf::from(r"C:\Games\宝可梦水银.gba"),
+            title: "宝可梦水银".to_string(),
+            rom_title: "POKEMON FIRE".to_string(),
+            platform: crate::library::Platform::Gba,
+            size: 32 * 1024 * 1024,
+            game_code: Some("BPRE".to_string()),
         }
     }
 }

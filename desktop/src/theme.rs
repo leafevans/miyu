@@ -15,9 +15,12 @@ use crate::settings::ThemeMode;
 pub const FONT_SANS: &str = "HarmonyOS Sans SC";
 /// Monospace typeface for labels, counters and keycaps; bundled with the app.
 pub const FONT_MONO: &str = "Maple Mono NF CN";
-/// Editorial display face for game titles and hero typography; bundled with
-/// the app and registered in `fonts::load` (SIL OFL 1.1).
-pub const FONT_SERIF: &str = "Instrument Serif";
+/// Latin editorial display face for game titles and hero typography; bundled
+/// with the app and registered in `fonts::load` (SIL OFL 1.1).
+pub const FONT_SERIF: &str = "Fraunces";
+/// CJK editorial display face paired with Fraunces for Chinese/Japanese
+/// titles and headings; bundled and registered in `fonts::load` (SIL OFL 1.1).
+pub const FONT_SERIF_CJK: &str = "Noto Serif SC";
 
 // ---------------------------------------------------------------------------
 // Ink-rail tokens

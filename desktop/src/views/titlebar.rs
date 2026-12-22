@@ -210,7 +210,7 @@ impl AppView {
         let Some(info) = self.current_game().cloned() else {
             return div().h(px(TITLEBAR_HEIGHT)).into_any_element();
         };
-        let title_is_ascii = info.title.is_ascii();
+        let title_family = super::serif_family(&info.title);
         let panel_open = self.player_panel_open;
         let fps_text = if self.playing {
             format!("{:.1} FPS", self.stats.fps)
@@ -280,19 +280,23 @@ impl AppView {
             .max_w(px(320.0))
             .text_color(rgb(theme.text))
             .child(info.title.clone());
-        title = if title_is_ascii {
-            title
+        title = match title_family {
+            Some(FONT_SERIF) => title
                 .font_family(FONT_SERIF)
                 .font_weight(FontWeight::NORMAL)
                 .italic()
                 .text_size(px(28.0))
-                .line_height(relative(1.0))
-        } else {
-            title
+                .line_height(relative(1.0)),
+            Some(family) => title
+                .font_family(family)
+                .font_weight(FontWeight::NORMAL)
+                .text_size(px(22.0))
+                .line_height(relative(1.12)),
+            None => title
                 .font_family(FONT_SANS)
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_size(px(19.0))
-                .line_height(relative(1.1))
+                .line_height(relative(1.1)),
         };
 
         let platform = div()
