@@ -12,6 +12,7 @@ use gpui::{
     div, ease_in_out, px, relative, rgb, rgba, svg,
 };
 
+use crate::icons::icon_c;
 use crate::theme::{FONT_MONO, FONT_SANS, Theme};
 
 pub fn status_dot(color: impl Into<gpui::Hsla>, size: f32) -> Div {
@@ -52,14 +53,17 @@ pub fn keycap(theme: &Theme, label: impl Into<SharedString>) -> impl IntoElement
 /// the last rendered value per control and hands back a transition: `seq` only
 /// advances when the value really changed, and `from == to` while at rest so a
 /// fresh/remounted animation is visually static on its first frame.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct MotionMemo {
     value: usize,
     seq: u64,
+    /// Cached `motion-{seq}` animation suffix. Rebuilt only when `seq` changes
+    /// instead of formatting + allocating a fresh String on every frame.
+    key: SharedString,
 }
 
 /// A remembered transition for one animated control.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MotionTrack {
     /// Value the control was showing before the change (== `to` at rest).
     pub from: usize,
@@ -67,6 +71,12 @@ pub(crate) struct MotionTrack {
     pub to: usize,
     /// Bumped on every real change; part of the animation's `ElementId`.
     pub seq: u64,
+    /// Cached `motion-{seq}` suffix, shared by every render at rest.
+    key: SharedString,
+}
+
+fn motion_key(seq: u64) -> SharedString {
+    SharedString::from(format!("motion-{seq}"))
 }
 
 impl MotionTrack {
@@ -79,11 +89,7 @@ impl MotionTrack {
     /// Animation `ElementId` keyed by control id + transition sequence. The
     /// control's interactive id stays untouched and stable.
     pub fn key(&self, id: &ElementId) -> ElementId {
-        (
-            id.clone(),
-            SharedString::from(format!("motion-{}", self.seq)),
-        )
-            .into()
+        (id.clone(), self.key.clone()).into()
     }
 }
 
@@ -100,27 +106,75 @@ pub(crate) fn track_motion(id: &ElementId, value: usize) -> MotionTrack {
                 let from = entry.value;
                 entry.value = value;
                 entry.seq = entry.seq.wrapping_add(1);
+                entry.key = motion_key(entry.seq);
                 MotionTrack {
                     from,
                     to: value,
                     seq: entry.seq,
+                    key: entry.key.clone(),
                 }
             }
             Some(entry) => MotionTrack {
                 from: value,
                 to: value,
                 seq: entry.seq,
+                key: entry.key.clone(),
             },
             None => {
-                memo.insert(id.clone(), MotionMemo { value, seq: 0 });
+                let key = motion_key(0);
+                memo.insert(
+                    id.clone(),
+                    MotionMemo {
+                        value,
+                        seq: 0,
+                        key: key.clone(),
+                    },
+                );
                 MotionTrack {
                     from: value,
                     to: value,
                     seq: 0,
+                    key,
                 }
             }
         }
     })
+}
+
+/// A static icon that crossfades to `hover` while `group` is hovered.
+///
+/// GPUI SVGs take an explicit `text_color` and do not inherit a parent's
+/// `hover(...text_color(...))` style, so a hover state that only recolors the
+/// container leaves the glyph muted. A stacked overlay keeps the base glyph
+/// visible at rest and swaps to the hover tint without per-frame state.
+pub fn hover_icon(
+    group: &'static str,
+    path: &'static str,
+    size: f32,
+    base: impl Into<Hsla>,
+    hover: impl Into<Hsla>,
+) -> Div {
+    let base: Hsla = base.into();
+    let hover: Hsla = hover.into();
+    div()
+        .relative()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(size))
+        .flex_none()
+        .child(icon_c(path, size, base))
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .opacity(0.0)
+                .group_hover(group, move |style| style.opacity(1.0))
+                .child(icon_c(path, size, hover)),
+        )
 }
 
 /// Linear interpolation between two opaque RGB colors, clamped to 0..=1.
@@ -527,5 +581,23 @@ mod tests {
         assert_eq!((c.from, c.to, c.seq), (2, 1, 2));
         assert_eq!((d.from, d.to, d.seq), (1, 3, 3));
         assert!(a.seq < b.seq && b.seq < c.seq && c.seq < d.seq);
+    }
+
+    #[test]
+    fn motion_animation_key_matches_the_legacy_format_and_is_cached() {
+        let id = ElementId::from("test-motion-key-format");
+        let first = track_motion(&id, 0);
+        let legacy_first: ElementId = (id.clone(), SharedString::from("motion-0")).into();
+        assert_eq!(first.key(&id), legacy_first);
+        // Reading the key twice returns the same cached suffix (no format!).
+        assert_eq!(first.key.clone(), track_motion(&id, 0).key);
+        let changed = track_motion(&id, 1);
+        let legacy_changed: ElementId = (id.clone(), SharedString::from("motion-1")).into();
+        assert_eq!(changed.key(&id), legacy_changed);
+        assert_eq!(changed.key, SharedString::from("motion-1"));
+        // A rest render keeps the last real transition's key.
+        let steady = track_motion(&id, 1);
+        assert_eq!(steady.key, changed.key);
+        assert_eq!(steady.key(&id), legacy_changed);
     }
 }

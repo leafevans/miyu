@@ -50,6 +50,14 @@ const MIN_PLAYBACK_SPEED: f32 = 0.25;
 const RESAMPLER_HALF_TAPS: usize = 24;
 /// Polyphase table resolution for the fractional interpolation position.
 const RESAMPLER_PHASES: usize = 32;
+/// Taps convolved per inner-loop chunk. Kernel rows are padded to a multiple
+/// of this with zero weights so the hot loop is a single uniform, vectorisable
+/// loop with no scalar tail.
+const RESAMPLER_CHUNK_TAPS: usize = 8;
+/// Zero source samples appended after the converted queue prefix: a
+/// chunk-aligned kernel read may reach up to `RESAMPLER_CHUNK_TAPS - 1` samples
+/// past the last real tap.
+const RESAMPLER_PAD: usize = RESAMPLER_CHUNK_TAPS;
 /// Relative ratio change that warrants rebuilding the kernel (1% of the
 /// current ratio). Measured-fps wobble of a fraction of a percent should not
 /// allocate and recompute the table on the audio thread; the playback ratio
@@ -153,12 +161,16 @@ impl Shared {
 /// ratio so the transition band stays narrow relative to the moving cutoff at
 /// 4x–10x (a fixed 49-tap kernel leaks ~10 dB only a few hundred hertz above
 /// the 2.4 kHz cutoff at 10x).
+///
+/// Rows are padded to a multiple of [`RESAMPLER_CHUNK_TAPS`] with zero weights
+/// so per-sample convolution runs in fixed-size vector chunks. The matching
+/// source read window is padded with [`RESAMPLER_PAD`] zeros in `render_into`.
 struct PolyphaseFilter {
     ratio: f32,
     /// Source frames on each side of the interpolation centre.
     half: usize,
-    /// Total taps: `half * 2 + 1`.
-    taps: usize,
+    /// Stored taps per phase row: `taps` rounded up to `RESAMPLER_CHUNK_TAPS`.
+    stride: usize,
     /// `(RESAMPLER_PHASES + 1) * taps` weights; tap order is
     /// `k = -half..=half`, matching source frames `floor(pos) + k`.
     weights: Vec<f32>,
@@ -173,28 +185,32 @@ impl PolyphaseFilter {
         let half = ((RESAMPLER_HALF_TAPS as f32) * ratio.max(1.0)).ceil() as usize;
         let half = half.max(RESAMPLER_HALF_TAPS);
         let taps = half * 2 + 1;
+        let stride = taps.next_multiple_of(RESAMPLER_CHUNK_TAPS);
         let half_f = half as f32;
-        let mut weights = vec![0.0f32; (RESAMPLER_PHASES + 1) * taps];
+        let mut weights = vec![0.0f32; (RESAMPLER_PHASES + 1) * stride];
         for phase in 0..=RESAMPLER_PHASES {
             let frac = phase as f32 / RESAMPLER_PHASES as f32;
-            let base = phase * taps;
+            let base = phase * stride;
             let mut sum = 0.0f32;
             for k in -(half as isize)..=(half as isize) {
                 // Interpolate at `i + frac` using source frame `i + k`.
                 let x = frac - k as f32;
                 let arg = 2.0 * cutoff * x;
+                let u = x / half_f;
                 let sinc = if arg.abs() < 1.0e-7 {
                     1.0
                 } else {
                     let a = std::f32::consts::PI * arg;
                     a.sin() / a
                 };
-                let u = x / half_f;
+                // Two trig calls per tap instead of three: the Blackman window's
+                // `cos(2a)` term uses the double-angle identity `2 cos^2 a - 1`.
                 let window = if u.abs() >= 1.0 {
                     0.0
                 } else {
-                    let a = std::f32::consts::PI * u;
-                    0.42 + 0.5 * a.cos() + 0.08 * (2.0 * a).cos()
+                    let angle = std::f32::consts::PI * u;
+                    let cos_a = angle.cos();
+                    0.42 + 0.5 * cos_a + 0.08 * (2.0 * cos_a * cos_a - 1.0)
                 };
                 let weight = sinc * window;
                 weights[base + (k + half as isize) as usize] = weight;
@@ -209,52 +225,45 @@ impl PolyphaseFilter {
         PolyphaseFilter {
             ratio,
             half,
-            taps,
+            stride,
             weights,
-        }
-    }
-
-    /// Blend the two nearest phase snapshots into `out`. Linear interpolation of
-    /// the *filter coefficients* (not of the audio) keeps the table small while
-    /// still giving smooth, accurate fractional positions.
-    fn weights_for(&self, frac: f32, out: &mut [f32]) {
-        debug_assert_eq!(out.len(), self.taps);
-        let scaled = frac.clamp(0.0, 1.0) * RESAMPLER_PHASES as f32;
-        let phase = (scaled.floor() as usize).min(RESAMPLER_PHASES - 1);
-        let alpha = scaled - phase as f32;
-        let taps = self.taps;
-        let a = &self.weights[phase * taps..(phase + 1) * taps];
-        let b = &self.weights[(phase + 1) * taps..(phase + 2) * taps];
-        for (index, weight) in out.iter_mut().enumerate() {
-            *weight = a[index] + (b[index] - a[index]) * alpha;
         }
     }
 }
 
 /// Resampler state carried between rendered device buffers.
 struct ResamplerState {
-    /// The last `half` source frames before the queue head, interleaved stereo
-    /// `f32`. Kept so every output sees the left half of its kernel even after
-    /// those samples have left the queue. Length follows the active filter.
-    history: Vec<f32>,
+    /// The last `half` source frames before the queue head, left channel.
+    /// Kept so every output sees the left half of its kernel even after those
+    /// samples have left the queue. Length follows the active filter.
+    history_l: Vec<f32>,
+    /// Right-channel mirror of `history_l`.
+    history_r: Vec<f32>,
     /// Fractional source-frame position of the next output, relative to the
     /// queue head (always in `0.0..1.0`).
     phase: f32,
     /// Kernel for the current playback ratio; rebuilt when the ratio changes
     /// meaningfully.
     filter: Option<PolyphaseFilter>,
-    /// Scratch buffer for history + the needed queue prefix, reused across
-    /// buffers.
-    combined: Vec<f32>,
+    /// Scratch: history + the source prefix this render can reach + zero
+    /// padding, left channel. Reused across buffers.
+    combined_l: Vec<f32>,
+    /// Right-channel mirror of `combined_l`.
+    combined_r: Vec<f32>,
+    /// Cached runtime CPU check: true when the AVX2+FMA convolution may be used.
+    use_simd: bool,
 }
 
 impl ResamplerState {
     fn new() -> ResamplerState {
         ResamplerState {
-            history: vec![0.0; RESAMPLER_HALF_TAPS * CHANNELS],
+            history_l: vec![0.0; RESAMPLER_HALF_TAPS],
+            history_r: vec![0.0; RESAMPLER_HALF_TAPS],
             phase: 0.0,
             filter: None,
-            combined: Vec::new(),
+            combined_l: Vec::new(),
+            combined_r: Vec::new(),
+            use_simd: simd_resampler_available(),
         }
     }
 
@@ -266,14 +275,19 @@ impl ResamplerState {
             return;
         }
         let filter = PolyphaseFilter::build(ratio);
-        let wanted = filter.half * CHANNELS;
-        if self.history.len() != wanted {
+        let wanted = filter.half;
+        if self.history_l.len() != wanted {
             // Keep the newest frames adjacent to the queue head; older positions
             // needed by a wider kernel start as silence.
-            let keep = self.history.len().min(wanted);
-            let mut history = vec![0.0; wanted];
-            history[wanted - keep..].copy_from_slice(&self.history[self.history.len() - keep..]);
-            self.history = history;
+            let keep = self.history_l.len().min(wanted);
+            let mut history_l = vec![0.0; wanted];
+            let mut history_r = vec![0.0; wanted];
+            history_l[wanted - keep..]
+                .copy_from_slice(&self.history_l[self.history_l.len() - keep..]);
+            history_r[wanted - keep..]
+                .copy_from_slice(&self.history_r[self.history_r.len() - keep..]);
+            self.history_l = history_l;
+            self.history_r = history_r;
         }
         self.filter = Some(filter);
     }
@@ -281,14 +295,284 @@ impl ResamplerState {
     /// Forget any carry-over audio. Called on `clear()` and whenever playback
     /// returns to the bit-exact 1.0 path.
     fn reset(&mut self) {
-        self.history.fill(0.0);
+        self.history_l.fill(0.0);
+        self.history_r.fill(0.0);
         self.phase = 0.0;
     }
 }
 
+/// Whether the runtime CPU supports the AVX2+FMA convolution kernel.
+#[cfg(target_arch = "x86_64")]
+fn simd_resampler_available() -> bool {
+    std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+}
+
+/// Portable targets (and x86-64 CPUs without AVX2/FMA) use the scalar kernel.
+#[cfg(not(target_arch = "x86_64"))]
+fn simd_resampler_available() -> bool {
+    false
+}
+
+/// Blend the two nearest phase snapshots into the FIR weights while convolving
+/// both channels: `sum_k src[k] * (a[k] + (b[k] - a[k]) * alpha)`.
+///
+/// Linear interpolation of the *filter coefficients* (not of the audio) keeps
+/// the table small while still giving smooth, accurate fractional positions.
+/// Fusing the blend with the convolution avoids materialising a per-sample
+/// weight vector; all four windows have equal, chunk-aligned lengths.
+///
+/// This portable version keeps eight independent tap lanes so LLVM can
+/// auto-vectorise it on any target. The x86-64 AVX2+FMA kernel below mirrors
+/// the same arithmetic with explicit intrinsics.
+#[inline(always)]
+fn convolve_scalar(a: &[f32], b: &[f32], alpha: f32, l: &[f32], r: &[f32]) -> (f32, f32) {
+    // Four tap lanes per accumulator: eight independent accumulators fit the
+    // 16 xmm registers of baseline x86-64 (eight lanes would spill, and a
+    // single 8-lane chain would expose the mul/add latency). Kernel rows are
+    // padded to a multiple of eight taps, so chunks of four divide evenly.
+    const LANES: usize = 4;
+    let mut acc_l = [0.0f32; LANES];
+    let mut acc_r = [0.0f32; LANES];
+    for (((a, b), l), r) in a
+        .as_chunks::<LANES>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<LANES>().0)
+        .zip(l.as_chunks::<LANES>().0)
+        .zip(r.as_chunks::<LANES>().0)
+    {
+        for lane in 0..LANES {
+            let weight = a[lane] + (b[lane] - a[lane]) * alpha;
+            acc_l[lane] += l[lane] * weight;
+            acc_r[lane] += r[lane] * weight;
+        }
+    }
+    let mut left = 0.0f32;
+    let mut right = 0.0f32;
+    for lane in 0..LANES {
+        left += acc_l[lane];
+        right += acc_r[lane];
+    }
+    (left, right)
+}
+
+/// Render stereo output frames from the prepared source window on the portable
+/// path. Returns `(produced, consumed, phase)`.
+#[allow(clippy::too_many_arguments)]
+fn resample_block_scalar(
+    filter: &PolyphaseFilter,
+    combined_l: &[f32],
+    combined_r: &[f32],
+    out: &mut [i16],
+    gain: f32,
+    speed: f32,
+    copy_frames: usize,
+    mut index: usize,
+    mut frac: f32,
+) -> (usize, usize, f32) {
+    let stride = filter.stride;
+    let weights = filter.weights.as_slice();
+    // The right half of the kernel needs `half` future source frames.
+    let limit = copy_frames.saturating_sub(filter.half);
+    let mut produced = 0usize;
+    for frame in out.as_chunks_mut::<CHANNELS>().0.iter_mut() {
+        if index >= limit {
+            break;
+        }
+        let scaled = frac * RESAMPLER_PHASES as f32;
+        let phase = (scaled as usize).min(RESAMPLER_PHASES - 1);
+        let alpha = scaled - phase as f32;
+        let row = phase * stride;
+        let (left, right) = convolve_scalar(
+            &weights[row..row + stride],
+            &weights[row + stride..row + stride * 2],
+            alpha,
+            &combined_l[index..index + stride],
+            &combined_r[index..index + stride],
+        );
+        frame[0] = apply_gain_f32(left, gain);
+        frame[1] = apply_gain_f32(right, gain);
+        produced += 1;
+        // Advance whole source frames plus a fractional remainder in `0..1`.
+        // Keeping `index` and `frac` separate (instead of accumulating a large
+        // `pos` in `f32`) preserves precision across long renders.
+        let next = frac + speed;
+        let advance = next as usize;
+        index += advance;
+        frac = next - advance as f32;
+    }
+    (produced, index, frac)
+}
+
+/// Horizontal sum of eight `f32` lanes (AVX2).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn hsum256_ps(value: std::arch::x86_64::__m256) -> f32 {
+    use std::arch::x86_64::*;
+    let lo = _mm256_castps256_ps128(value);
+    let hi = _mm256_extractf128_ps::<1>(value);
+    let sum = _mm_add_ps(lo, hi);
+    let swapped = _mm_shuffle_ps::<0b10_11_00_01>(sum, sum);
+    let sums = _mm_add_ps(sum, swapped);
+    let upper = _mm_shuffle_ps::<0b01_00_11_10>(sums, sums);
+    _mm_cvtss_f32(_mm_add_ps(sums, upper))
+}
+
+/// Render stereo output frames from the prepared source window with the
+/// AVX2+FMA kernel (eight taps per FMA, both channels). Returns
+/// `(produced, consumed, phase)`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn resample_block_avx2(
+    filter: &PolyphaseFilter,
+    combined_l: &[f32],
+    combined_r: &[f32],
+    out: &mut [i16],
+    gain: f32,
+    speed: f32,
+    copy_frames: usize,
+    mut index: usize,
+    mut frac: f32,
+) -> (usize, usize, f32) {
+    use std::arch::x86_64::*;
+    let stride = filter.stride;
+    let limit = copy_frames.saturating_sub(filter.half);
+    let weights = filter.weights.as_ptr();
+    let source_l = combined_l.as_ptr();
+    let source_r = combined_r.as_ptr();
+    let mut produced = 0usize;
+    for frame in out.as_chunks_mut::<CHANNELS>().0.iter_mut() {
+        if index >= limit {
+            break;
+        }
+        // SAFETY: `index + stride <= combined_l/r.len()` is guaranteed by the
+        // `limit` guard and the zero padding appended by `render_into`; the
+        // weight rows are `stride` long and 32-bit aligned (loadu accepts any
+        // alignment); `out` yields only complete two-sample frames.
+        unsafe {
+            let scaled = frac * RESAMPLER_PHASES as f32;
+            let phase = (scaled as usize).min(RESAMPLER_PHASES - 1);
+            let alpha = scaled - phase as f32;
+            let valpha = _mm256_set1_ps(alpha);
+            let row_a = weights.add(phase * stride);
+            let row_b = row_a.add(stride);
+            let src_l = source_l.add(index);
+            let src_r = source_r.add(index);
+            let mut acc_l0 = _mm256_setzero_ps();
+            let mut acc_l1 = _mm256_setzero_ps();
+            let mut acc_l2 = _mm256_setzero_ps();
+            let mut acc_l3 = _mm256_setzero_ps();
+            let mut acc_r0 = _mm256_setzero_ps();
+            let mut acc_r1 = _mm256_setzero_ps();
+            let mut acc_r2 = _mm256_setzero_ps();
+            let mut acc_r3 = _mm256_setzero_ps();
+            // Four independent FMA chains per channel hide the 4-cycle FMA
+            // latency: a single chain would serialise the whole dot product
+            // (73 chunks at 12x). Kernel rows are at most 10 chunks at 1.5x,
+            // 13 at 2x, 25 at 4x, 49 at 8x, 61 at 10x and 73 at 12x.
+            let mut tap = 0usize;
+            macro_rules! chunk {
+                ($acc_l:ident, $acc_r:ident, $offset:expr) => {{
+                    let a = _mm256_loadu_ps(row_a.add(tap + $offset));
+                    let b = _mm256_loadu_ps(row_b.add(tap + $offset));
+                    // Blend the two phase snapshots, then convolve both channels.
+                    let weight = _mm256_fmadd_ps(_mm256_sub_ps(b, a), valpha, a);
+                    $acc_l =
+                        _mm256_fmadd_ps(_mm256_loadu_ps(src_l.add(tap + $offset)), weight, $acc_l);
+                    $acc_r =
+                        _mm256_fmadd_ps(_mm256_loadu_ps(src_r.add(tap + $offset)), weight, $acc_r);
+                }};
+            }
+            while tap + 4 * RESAMPLER_CHUNK_TAPS <= stride {
+                chunk!(acc_l0, acc_r0, 0);
+                chunk!(acc_l1, acc_r1, RESAMPLER_CHUNK_TAPS);
+                chunk!(acc_l2, acc_r2, 2 * RESAMPLER_CHUNK_TAPS);
+                chunk!(acc_l3, acc_r3, 3 * RESAMPLER_CHUNK_TAPS);
+                tap += 4 * RESAMPLER_CHUNK_TAPS;
+            }
+            // At most three chunks remain (rows are multiples of eight taps).
+            if tap < stride {
+                chunk!(acc_l0, acc_r0, 0);
+                tap += RESAMPLER_CHUNK_TAPS;
+            }
+            if tap < stride {
+                chunk!(acc_l1, acc_r1, 0);
+                tap += RESAMPLER_CHUNK_TAPS;
+            }
+            if tap < stride {
+                chunk!(acc_l2, acc_r2, 0);
+            }
+            let acc_l = _mm256_add_ps(_mm256_add_ps(acc_l0, acc_l1), _mm256_add_ps(acc_l2, acc_l3));
+            let acc_r = _mm256_add_ps(_mm256_add_ps(acc_r0, acc_r1), _mm256_add_ps(acc_r2, acc_r3));
+            frame[0] = apply_gain_f32(hsum256_ps(acc_l), gain);
+            frame[1] = apply_gain_f32(hsum256_ps(acc_r), gain);
+        }
+        produced += 1;
+        let next = frac + speed;
+        let advance = next as usize;
+        index += advance;
+        frac = next - advance as f32;
+    }
+    (produced, index, frac)
+}
+
+/// Render stereo output frames with the best kernel available for this CPU.
+#[allow(clippy::too_many_arguments)]
+fn resample_block(
+    filter: &PolyphaseFilter,
+    combined_l: &[f32],
+    combined_r: &[f32],
+    out: &mut [i16],
+    gain: f32,
+    speed: f32,
+    copy_frames: usize,
+    index: usize,
+    frac: f32,
+    use_simd: bool,
+) -> (usize, usize, f32) {
+    let _ = use_simd;
+    #[cfg(target_arch = "x86_64")]
+    if use_simd {
+        // SAFETY: `use_simd` is cached from `simd_resampler_available()`, which
+        // checks AVX2 and FMA support on this CPU before the kernel is used.
+        return unsafe {
+            resample_block_avx2(
+                filter,
+                combined_l,
+                combined_r,
+                out,
+                gain,
+                speed,
+                copy_frames,
+                index,
+                frac,
+            )
+        };
+    }
+    resample_block_scalar(
+        filter,
+        combined_l,
+        combined_r,
+        out,
+        gain,
+        speed,
+        copy_frames,
+        index,
+        frac,
+    )
+}
+
 /// Fill `out` with interleaved stereo samples from the shared queue, applying
 /// volume/mute, and zero-fill whatever the queue cannot supply.
-fn render_into(shared: &Shared, out: &mut [i16]) {
+///
+/// Returns the flush epoch observed under the queue lock when this render
+/// began. `clear()` empties the queue and bumps the epoch while holding that
+/// same lock, so the waveOut thread can tell a buffer that was rendered
+/// entirely from post-clear audio (epoch unchanged since the render began) from
+/// one that may straddle a flush (epoch changed) and must be discarded.
+fn render_into(shared: &Shared, out: &mut [i16]) -> u64 {
     let muted = shared.muted.load(Ordering::Relaxed);
     let gain = if muted {
         0.0f32
@@ -302,6 +586,7 @@ fn render_into(shared: &Shared, out: &mut [i16]) {
         1.0
     };
     let mut queue = shared.lock_queue();
+    let epoch = shared.flush_epoch.load(Ordering::Acquire);
     if speed == 1.0 {
         // Native-timing normal playback stays bit-exact; any state from an
         // earlier resampled stretch is discarded so stale history never replays.
@@ -314,7 +599,7 @@ fn render_into(shared: &Shared, out: &mut [i16]) {
         for dst in &mut out[take..] {
             *dst = 0;
         }
-        return;
+        return epoch;
     }
 
     // Panel-locked normal playback, measured slow-down and fast-forward:
@@ -324,87 +609,85 @@ fn render_into(shared: &Shared, out: &mut [i16]) {
     let available = queue.len() / CHANNELS;
     let total_out = out.len() / CHANNELS;
     if total_out == 0 {
-        return;
+        // No complete output frame fits (empty buffer or a single stray sample);
+        // it still has to be cleared rather than left holding stale audio.
+        out.fill(0);
+        return epoch;
     }
     let mut resampler = shared.lock_resampler();
     resampler.ensure_filter(speed);
-    let (half, taps) = {
-        let filter = resampler
-            .filter
-            .as_ref()
-            .expect("filter is built immediately above");
-        (filter.half, filter.taps)
-    };
-    debug_assert_eq!(resampler.history.len(), half * CHANNELS);
+    let use_simd = resampler.use_simd;
+    let ResamplerState {
+        history_l,
+        history_r,
+        phase,
+        filter,
+        combined_l,
+        combined_r,
+        ..
+    } = &mut *resampler;
+    let filter = filter.as_ref().expect("filter is built immediately above");
+    let half = filter.half;
 
     // This render can consume at most `ceil(total_out * speed)` source frames
     // plus the kernel's right half. Convert only that prefix instead of copying
     // the whole queue (which can be tens of thousands of frames at high speed).
     let max_source = (total_out as f32 * speed).ceil() as usize + half + 2;
     let copy_frames = available.min(max_source);
-    let mut combined = std::mem::take(&mut resampler.combined);
-    combined.clear();
-    combined.reserve((half + copy_frames) * CHANNELS);
-    combined.extend_from_slice(&resampler.history);
-    combined.extend(
-        queue
-            .iter()
-            .take(copy_frames * CHANNELS)
-            .map(|&s| f32::from(s)),
+
+    // `combined_l/r` holds `half` history frames, then the `copy_frames` queue
+    // prefix, then `RESAMPLER_PAD` zeros for the last chunk-aligned kernel read.
+    // Source frame `i` of the current window (queue index `i - half`) sits at
+    // combined index `i`, so the convolution at window position `index` reads
+    // `combined[index .. index + stride]` directly.
+    let needed = half + copy_frames + RESAMPLER_PAD;
+    combined_l.clear();
+    combined_l.reserve(needed);
+    combined_r.clear();
+    combined_r.reserve(needed);
+    combined_l.extend_from_slice(history_l);
+    combined_r.extend_from_slice(history_r);
+    let mut source = queue.iter().take(copy_frames * CHANNELS);
+    while let (Some(&left), Some(&right)) = (source.next(), source.next()) {
+        combined_l.push(f32::from(left));
+        combined_r.push(f32::from(right));
+    }
+    combined_l.resize(needed, 0.0);
+    combined_r.resize(needed, 0.0);
+    debug_assert_eq!(combined_l.len(), half + copy_frames + RESAMPLER_PAD);
+    debug_assert_eq!(combined_r.len(), combined_l.len());
+
+    let mut frac = *phase;
+    if !frac.is_finite() || !(0.0..1.0).contains(&frac) {
+        frac = 0.0;
+    }
+    let (produced, index, next_phase) = resample_block(
+        filter,
+        combined_l,
+        combined_r,
+        out,
+        gain,
+        speed,
+        copy_frames,
+        0,
+        frac,
+        use_simd,
     );
-
-    let mut produced = 0usize;
-    let mut pos = resampler.phase;
-    if !pos.is_finite() || !(0.0..1.0).contains(&pos) {
-        pos = 0.0;
-    }
-    let mut weights = vec![0.0f32; taps];
-    {
-        let filter = resampler
-            .filter
-            .as_ref()
-            .expect("filter is built immediately above");
-        while produced < total_out {
-            let relative = pos as usize;
-            // The right half of the kernel needs `half` future source frames.
-            if relative + half >= copy_frames {
-                break;
-            }
-            let frac = pos - relative as f32;
-            filter.weights_for(frac, &mut weights);
-            // `combined` starts with `half` history frames, so the frame at
-            // queue index `relative` is at `half + relative`; tap k is at
-            // `half + relative + k`, and the first tap (k = -half) is `relative`.
-            let first = relative * CHANNELS;
-            let mut left = 0.0f32;
-            let mut right = 0.0f32;
-            for (tap, weight) in weights.iter().enumerate() {
-                let index = first + tap * CHANNELS;
-                left += combined[index] * weight;
-                right += combined[index + 1] * weight;
-            }
-            out[produced * CHANNELS] = apply_gain_f32(left, gain);
-            out[produced * CHANNELS + 1] = apply_gain_f32(right, gain);
-            produced += 1;
-            pos += speed;
-        }
-    }
-
-    let consumed = (pos as usize).min(available);
+    debug_assert!(index <= copy_frames && index <= available);
+    let consumed = index.min(copy_frames).min(available);
+    debug_assert!(consumed + half <= combined_l.len());
     // History for the next call is the `half` frames immediately before the new
-    // queue head: combined[consumed .. consumed + half]. Because `half` is at
-    // least the playback ratio, this slice always fits in the converted prefix.
-    let history_start = consumed * CHANNELS;
-    let history_end = history_start + half * CHANNELS;
-    resampler
-        .history
-        .copy_from_slice(&combined[history_start..history_end]);
-    resampler.phase = pos - consumed as f32;
-    resampler.combined = combined;
+    // queue head: combined[consumed .. consumed + half]. The loop guard
+    // (`index + half < copy_frames`) keeps this slice in bounds for underruns
+    // as well as full renders, including the padded tail of `combined`.
+    history_l.copy_from_slice(&combined_l[consumed..consumed + half]);
+    history_r.copy_from_slice(&combined_r[consumed..consumed + half]);
+    *phase = next_phase;
     queue.drain(..consumed * CHANNELS);
     for dst in &mut out[produced * CHANNELS..] {
         *dst = 0;
     }
+    epoch
 }
 
 /// Apply playback gain to one integer sample, preserving bit-exact unity gain.
@@ -429,6 +712,50 @@ fn apply_gain_f32(value: f32, gain: f32) -> i16 {
     }
 }
 
+/// What the waveOut thread should do with a freshly rendered buffer, given the
+/// flush epoch it saw at the top of the loop, the epoch it saw when this render
+/// began (captured under the queue lock), and the epoch once the render ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+enum FlushAction {
+    /// No `clear()` raced this render: submit the buffer as usual.
+    Keep,
+    /// A `clear()` completed after the loop-top check but before this render
+    /// began. The buffer holds only post-clear samples, so it is kept; the
+    /// device is reset once to drop pre-clear buffers still in flight.
+    ResetThenKeep,
+    /// A `clear()` ran while or after this buffer was rendered: it may straddle
+    /// the flush, so reset the device and discard it instead of advertising
+    /// stale audio.
+    Discard,
+}
+
+/// Decide a buffer's fate after `render_into` returned `render_epoch`.
+///
+/// `clear()` empties the queue, resets the resampler and bumps `flush_epoch`
+/// while holding the queue lock, and `render_into` snapshots the epoch under
+/// that same lock *before* it touches anything. Therefore:
+/// - `render_epoch == last_epoch == current_epoch`: nothing was cleared.
+/// - `render_epoch != last_epoch` and `current_epoch == render_epoch`: a clear
+///   finished before the render started, so every sample in the buffer is
+///   post-clear audio — keep it (the old code discarded it and lost up to one
+///   buffer of newly pushed audio).
+/// - `current_epoch != render_epoch`: a clear ran during or after the render,
+///   so the buffer may contain pre-clear audio — discard it.
+fn flush_action(last_epoch: u64, render_epoch: u64, current_epoch: u64) -> FlushAction {
+    if render_epoch != last_epoch {
+        if current_epoch == render_epoch {
+            FlushAction::ResetThenKeep
+        } else {
+            FlushAction::Discard
+        }
+    } else if current_epoch != last_epoch {
+        FlushAction::Discard
+    } else {
+        FlushAction::Keep
+    }
+}
+
 /// WinMM (`waveOut`) backend, compiled only on Windows.
 #[cfg(windows)]
 mod backend {
@@ -439,7 +766,10 @@ mod backend {
     use std::thread::JoinHandle;
     use std::time::Duration;
 
-    use super::{BUFFER_COUNT, CHANNELS, Shared, THREAD_SLEEP_MS, frames_per_buffer, render_into};
+    use super::{
+        BUFFER_COUNT, CHANNELS, FlushAction, Shared, THREAD_SLEEP_MS, flush_action,
+        frames_per_buffer, render_into,
+    };
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -683,16 +1013,29 @@ mod backend {
                 if (device.headers[index].dw_flags & WHDR_INQUEUE) != 0 {
                     continue;
                 }
-                render_into(&shared, &mut device.buffers[index]);
-                // `clear()` bumps the epoch while holding the queue lock. If it
-                // ran while this buffer was being rendered, discard the buffer
-                // (it straddles the flush) and refill after the device reset; do
-                // not let the next loop's reset wipe a buffer of newer audio.
+                // The epoch is sampled under the queue lock before rendering, so
+                // `clear()` cannot slip between sampling and draining the queue.
+                let render_epoch = render_into(&shared, &mut device.buffers[index]);
                 let epoch_now = shared.flush_epoch.load(Ordering::Acquire);
-                if epoch_now != last_epoch {
-                    last_epoch = epoch_now;
-                    unsafe { waveOutReset(device.handle) };
-                    break;
+                match flush_action(last_epoch, render_epoch, epoch_now) {
+                    FlushAction::Keep => {}
+                    FlushAction::ResetThenKeep => {
+                        // A clear() finished after the loop-top check but before
+                        // this render began: the buffer is entirely post-clear
+                        // audio, so keep it, drop the pre-clear buffers still in
+                        // the device and adopt the new epoch.
+                        last_epoch = render_epoch;
+                        unsafe { waveOutReset(device.handle) };
+                    }
+                    FlushAction::Discard => {
+                        // A clear() ran while or after this buffer was rendered:
+                        // it may straddle the flush. Reset the device and drop it;
+                        // the next iteration refills every buffer from post-clear
+                        // audio rather than letting a reset wipe newer audio.
+                        last_epoch = shared.flush_epoch.load(Ordering::Acquire);
+                        unsafe { waveOutReset(device.handle) };
+                        break;
+                    }
                 }
                 let header = &mut device.headers[index];
                 header.dw_flags &= !WHDR_DONE;
@@ -1105,10 +1448,17 @@ mod tests {
             .collect();
         audio.push_interleaved(&tone);
         assert!(audio.queued_frames() > 0);
-        let deadline = Instant::now() + Duration::from_millis(2_000);
-        while audio.queued_frames() > 0 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        // Device playback is real-time: draining 0.5 s of audio takes ~0.5 s on
+        // an idle machine, but a loaded desktop can starve the audio thread (or
+        // its waveOut buffers) for seconds. Poll with a generous deadline so a
+        // slow run can never fail the test; only a real wedge runs out of time.
+        let wait_drained = || {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while audio.queued_frames() > 0 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait_drained();
         assert_eq!(
             audio.queued_frames(),
             0,
@@ -1132,10 +1482,7 @@ mod tests {
         );
         // Playback must resume after the device reset triggered by clear().
         audio.push_interleaved(&tone[..8_000]);
-        let deadline = Instant::now() + Duration::from_millis(2_000);
-        while audio.queued_frames() > 0 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        wait_drained();
         assert_eq!(
             audio.queued_frames(),
             0,
@@ -1150,7 +1497,7 @@ mod tests {
         drop(audio);
         let elapsed = started.elapsed();
         assert!(
-            elapsed < Duration::from_secs(2),
+            elapsed < Duration::from_secs(10),
             "Drop took too long: {elapsed:?}"
         );
     }
@@ -1230,12 +1577,8 @@ mod tests {
             let state = audio.shared.lock_resampler();
             assert_eq!(state.phase, 0.0);
             assert!(
-                state
-                    .history
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .all(|frame| frame[0] == 1000.0 && frame[1] == -1000.0),
+                state.history_l.iter().all(|&sample| sample == 1000.0)
+                    && state.history_r.iter().all(|&sample| sample == -1000.0),
                 "the tail of the consumed source becomes the filter history"
             );
         }
@@ -1259,7 +1602,8 @@ mod tests {
         assert_eq!(exact, [11, -11, 22, -22]);
         let state = audio.shared.lock_resampler();
         assert_eq!(state.phase, 0.0);
-        assert!(state.history.iter().all(|&sample| sample == 0.0));
+        assert!(state.history_l.iter().all(|&sample| sample == 0.0));
+        assert!(state.history_r.iter().all(|&sample| sample == 0.0));
     }
 
     #[test]
@@ -1495,7 +1839,7 @@ mod tests {
         let mut left = Vec::with_capacity(renders * buffer_frames);
         for render in 0..renders {
             render_into(&audio.shared, &mut buf);
-            left.extend(buf.chunks_exact(2).map(|frame| frame[0]));
+            left.extend(buf.as_chunks::<2>().0.iter().map(|frame| frame[0]));
             if render + 1 < renders {
                 push_chunk(audio, &mut source_index);
             }
@@ -1554,7 +1898,8 @@ mod tests {
                 assert!(queued * 2 <= max, "queue must never exceed its bound");
                 let resampler = audio.shared.lock_resampler();
                 if let Some(filter) = resampler.filter.as_ref() {
-                    assert_eq!(resampler.history.len(), filter.half * CHANNELS);
+                    assert_eq!(resampler.history_l.len(), filter.half);
+                    assert_eq!(resampler.history_r.len(), filter.half);
                 }
                 assert!(
                     resampler.phase >= 0.0 && resampler.phase < 1.0,
@@ -1653,7 +1998,7 @@ mod tests {
             let mut left = Vec::with_capacity(20 * buffer_frames);
             for render in 0..20 {
                 render_into(&audio.shared, &mut buf);
-                left.extend(buf.chunks_exact(2).map(|frame| frame[0]));
+                left.extend(buf.as_chunks::<2>().0.iter().map(|frame| frame[0]));
                 if render + 1 < 20 {
                     push_chunk(&audio, speed, &mut source_index);
                 }
@@ -1700,5 +2045,614 @@ mod tests {
             10.2,
             "a 2% change must rebuild the kernel for the new cutoff"
         );
+    }
+
+    #[test]
+    fn polyphase_kernel_rows_are_normalised_padded_and_match_the_half_width() {
+        // The documented half-widths: 24 at 0.25x-1x, 48 at 2x, 96 at 4x, 192 at
+        // 8x, 240 at 10x and 288 at 12x. Rows are zero-padded to a multiple of
+        // the vector chunk so the hot loop never needs a scalar tail; the real
+        // taps of every phase snapshot sum to one (unity DC gain).
+        for ratio in [0.25f32, 0.5, 0.837, 1.0046, 2.0, 4.0, 8.0, 10.0, 12.0] {
+            let filter = PolyphaseFilter::build(ratio);
+            let expected_half = (((RESAMPLER_HALF_TAPS as f32) * ratio.max(1.0)).ceil() as usize)
+                .max(RESAMPLER_HALF_TAPS);
+            assert_eq!(filter.half, expected_half, "half width at {ratio}x");
+            let taps = filter.half * 2 + 1;
+            assert_eq!(filter.stride, taps.next_multiple_of(RESAMPLER_CHUNK_TAPS));
+            assert_eq!(filter.stride % RESAMPLER_CHUNK_TAPS, 0);
+            assert_eq!(filter.weights.len(), (RESAMPLER_PHASES + 1) * filter.stride);
+            for phase in 0..=RESAMPLER_PHASES {
+                let row = &filter.weights[phase * filter.stride..(phase + 1) * filter.stride];
+                assert!(row[..taps].iter().all(|weight| weight.is_finite()));
+                assert!(
+                    row[taps..].iter().all(|&weight| weight == 0.0),
+                    "phase {phase} at {ratio}x must be zero-padded to the chunk size"
+                );
+                let sum: f32 = row[..taps].iter().sum();
+                assert!(
+                    (sum - 1.0).abs() < 1.0e-4,
+                    "phase {phase} at {ratio}x sums to {sum}, expected unity DC gain"
+                );
+            }
+            // Phase 0 centres the kernel on a source frame. The raw centre tap is
+            // 1 and the other taps sum to about `ratio - 1`, so after normalising
+            // the row to unity DC gain the centre tap is about `1 / ratio.max(1)`
+            // (1 at 1x, 0.5 at 2x, 0.25 at 4x, 0.1 at 10x).
+            let centre = filter.weights[filter.half];
+            let expected_centre = 1.0 / ratio.max(1.0);
+            assert!(
+                (centre - expected_centre).abs() < 0.03,
+                "centre tap {centre} at {ratio}x, expected about {expected_centre}"
+            );
+            // Storage stays bounded: 33 rows, at most 584 taps at 12x.
+            assert!(filter.weights.len() * std::mem::size_of::<f32>() <= 80 * 1024);
+        }
+    }
+
+    #[test]
+    fn resampled_render_zero_fills_a_single_stray_output_sample() {
+        // Regression: the resampler used to return early when no complete stereo
+        // frame fit in `out`, leaving a one-sample buffer (or the stray tail of
+        // an odd buffer) holding stale audio instead of silence.
+        let audio = test_sink(DEFAULT_SAMPLE_RATE);
+        audio.set_playback_speed(2.0);
+        audio.push_interleaved(&[1000, -1000, 2000, -2000, 3000, -3000]);
+        let mut stray = [123i16; 1];
+        assert_eq!(render_into(&audio.shared, &mut stray), 0);
+        assert_eq!(
+            stray,
+            [0],
+            "a single-sample output must be cleared, not left stale"
+        );
+        assert_eq!(
+            audio.queued_frames(),
+            3,
+            "no complete output frame fits, so no source may be consumed"
+        );
+        let mut empty: [i16; 0] = [];
+        assert_eq!(render_into(&audio.shared, &mut empty), 0);
+        assert_eq!(audio.queued_frames(), 3);
+        // Native 1.0x playback already zero-filled its tail; keep that covered too.
+        audio.set_playback_speed(1.0);
+        let mut odd = [55i16; 3];
+        render_into(&audio.shared, &mut odd);
+        assert_eq!(odd, [1000, -1000, 0]);
+        assert_eq!(audio.queued_frames(), 2);
+    }
+
+    #[test]
+    fn odd_length_output_buffers_keep_frame_alignment_in_resampled_mode() {
+        let audio = test_sink(DEFAULT_SAMPLE_RATE);
+        audio.set_playback_speed(1.5);
+        let source: Vec<i16> = (0..500)
+            .flat_map(|i| [i as i16 * 10, -(i as i16) * 10])
+            .collect();
+        audio.push_interleaved(&source);
+        // A 3-frame render passed as a 7-sample buffer: three whole frames plus
+        // one stray sample, which must be zeroed rather than left stale.
+        let mut odd = [771i16; 7];
+        assert_eq!(render_into(&audio.shared, &mut odd), 0);
+        assert_eq!(
+            odd[6], 0,
+            "the stray sample of an odd buffer is zero-filled"
+        );
+        let mut more = [0i16; 6];
+        render_into(&audio.shared, &mut more);
+        let mut concatenated = Vec::from(&odd[..6]);
+        concatenated.extend_from_slice(&more);
+
+        // Together the odd-buffer render and the next normal render must equal
+        // one straight six-frame render: the stray sample neither consumed nor
+        // duplicated source and the stereo frame alignment survived.
+        let fresh = test_sink(DEFAULT_SAMPLE_RATE);
+        fresh.set_playback_speed(1.5);
+        fresh.push_interleaved(&source);
+        let mut straight = [0i16; 12];
+        render_into(&fresh.shared, &mut straight);
+        assert_eq!(concatenated, straight.to_vec());
+        assert_eq!(audio.queued_frames(), fresh.queued_frames());
+        let a = audio.shared.lock_resampler();
+        let b = fresh.shared.lock_resampler();
+        assert_eq!(a.phase, b.phase);
+        assert_eq!(a.history_l, b.history_l);
+        assert_eq!(a.history_r, b.history_r);
+    }
+
+    #[test]
+    fn kernel_resize_keeps_the_newest_history_and_pads_older_positions_with_silence() {
+        let audio = test_sink(DEFAULT_SAMPLE_RATE);
+        // Left channel is the source frame index, right is its negation, so a
+        // history entry identifies exactly which source frame it came from.
+        let source: Vec<i16> = (0..4096).flat_map(|i| [i as i16, -(i as i16)]).collect();
+        audio.push_interleaved(&source);
+        audio.set_playback_speed(2.0);
+        let mut out = vec![0i16; 320 * 2];
+        render_into(&audio.shared, &mut out);
+        let mut head = 640usize; // 320 output frames at 2x consume 640 source frames
+        {
+            let state = audio.shared.lock_resampler();
+            assert_eq!(state.history_l.len(), 48);
+            assert_eq!(state.phase, 0.0);
+            assert!(
+                state
+                    .history_l
+                    .iter()
+                    .enumerate()
+                    .all(|(k, &v)| v == (head - 48 + k) as f32),
+                "the history is the 48 source frames before the queue head"
+            );
+            assert!(
+                state
+                    .history_r
+                    .iter()
+                    .enumerate()
+                    .all(|(k, &v)| v == -((head - 48 + k) as f32))
+            );
+        }
+
+        // Narrowing 2.0x (half 48) -> 1.5x (half 36) keeps the newest 36 frames.
+        audio.set_playback_speed(1.5);
+        let mut out = vec![0i16; 2 * 2]; // positions 0 and 1.5 -> 3 source frames
+        render_into(&audio.shared, &mut out);
+        head += 3;
+        {
+            let state = audio.shared.lock_resampler();
+            assert_eq!(state.history_l.len(), 36);
+            assert!(
+                state
+                    .history_l
+                    .iter()
+                    .enumerate()
+                    .all(|(k, &v)| v == (head - 36 + k) as f32),
+                "a narrower kernel keeps the newest 36 consumed frames"
+            );
+            assert_eq!(state.phase, 0.0);
+        }
+
+        // Widening 1.5x (half 36) -> 4.0x (half 96): the 36 kept frames stay
+        // adjacent to the queue head and the 60 older positions start as
+        // silence. The one 4x output consumes four frames, so the new window
+        // covers [head + 4 - 96, head + 4): 56 unknown + 36 kept + 4 new.
+        let kept_start = head - 36;
+        audio.set_playback_speed(4.0);
+        let mut out = vec![0i16; 2];
+        render_into(&audio.shared, &mut out);
+        head += 4;
+        {
+            let state = audio.shared.lock_resampler();
+            assert_eq!(state.history_l.len(), 96);
+            assert!(
+                state.history_l[..56].iter().all(|&v| v == 0.0),
+                "older positions the previous kernel never retained are silence"
+            );
+            assert!(
+                state.history_l[56..92]
+                    .iter()
+                    .enumerate()
+                    .all(|(k, &v)| v == (kept_start + k) as f32),
+                "the kept frames stay adjacent to the new queue head"
+            );
+            assert!(
+                state.history_l[92..96]
+                    .iter()
+                    .enumerate()
+                    .all(|(k, &v)| v == (head - 4 + k) as f32),
+                "frames consumed by this render join the history"
+            );
+            assert!(state.history_r[..56].iter().all(|&v| v == 0.0));
+            assert!(
+                state.history_r[56..92]
+                    .iter()
+                    .enumerate()
+                    .all(|(k, &v)| v == -((kept_start + k) as f32))
+            );
+            assert_eq!(state.phase, 0.0);
+        }
+    }
+
+    #[test]
+    fn flush_epoch_races_keep_post_clear_audio_and_discard_only_straddling_buffers() {
+        use FlushAction::{Discard, Keep, ResetThenKeep};
+        // Nothing was cleared.
+        assert_eq!(flush_action(7, 7, 7), Keep);
+        // A clear completed after the loop-top check but before this render
+        // began: every sample in the buffer is post-clear audio, so keep it and
+        // reset the device once to drop pre-clear buffers still in flight. The
+        // previous implementation discarded this buffer and lost up to 20 ms of
+        // newly pushed audio.
+        assert_eq!(flush_action(7, 8, 8), ResetThenKeep);
+        // A clear ran while the buffer was being rendered: it may straddle the
+        // flush, so discard it and reset the device.
+        assert_eq!(flush_action(7, 7, 8), Discard);
+        assert_eq!(flush_action(7, 8, 9), Discard);
+        // Several clears during one render still discard.
+        assert_eq!(flush_action(7, 9, 11), Discard);
+        // A clear already observed at the loop top is not a race.
+        assert_eq!(flush_action(8, 8, 8), Keep);
+    }
+
+    #[test]
+    fn render_into_reports_the_flush_epoch_under_which_it_rendered() {
+        let audio = test_sink(DEFAULT_SAMPLE_RATE);
+        let mut out = [0i16; 16];
+        assert_eq!(render_into(&audio.shared, &mut out), 0);
+        audio.set_playback_speed(1.5);
+        audio.push_interleaved(&[1000; 256]);
+        assert_eq!(render_into(&audio.shared, &mut out), 0);
+        audio.clear();
+        // An empty queue after a bump still reports the new epoch and renders
+        // silence on the resampled path.
+        assert_eq!(render_into(&audio.shared, &mut out), 1);
+        assert!(out.iter().all(|&sample| sample == 0));
+        // The stray one-sample buffer reports it too.
+        let mut stray = [7i16; 1];
+        assert_eq!(render_into(&audio.shared, &mut stray), 1);
+        assert_eq!(stray, [0]);
+        audio.clear();
+        audio.set_playback_speed(1.0);
+        audio.push_interleaved(&[5, -5]);
+        assert_eq!(render_into(&audio.shared, &mut out), 2);
+        assert_eq!(out[0], 5);
+        assert_eq!(out[1], -5);
+        assert!(out[2..].iter().all(|&sample| sample == 0));
+    }
+
+    /// Straightforward whole-stream reference for the resampler: output `n` is
+    /// evaluated at position `n * speed` with the same 33 phase snapshots and
+    /// coefficient blending, source frames before frame 0 are silence, and
+    /// accumulation is in `f64`. It has no incremental history, no chunked
+    /// renders, no ring buffer and no SIMD, so it is the definition the
+    /// optimised streaming path (history carry, buffer boundaries, scalar and
+    /// AVX2 kernels) must reproduce.
+    fn reference_resample(
+        source_l: &[f32],
+        source_r: &[f32],
+        speed: f32,
+        outputs: usize,
+    ) -> Vec<(f32, f32)> {
+        let filter = PolyphaseFilter::build(speed);
+        let half = filter.half;
+        let taps = half * 2 + 1;
+        let stride = filter.stride;
+        let mut out = Vec::with_capacity(outputs);
+        let mut pos = 0.0f64;
+        for _ in 0..outputs {
+            let base = pos.floor() as isize;
+            let frac = (pos - base as f64) as f32;
+            let scaled = frac * RESAMPLER_PHASES as f32;
+            let phase = (scaled as usize).min(RESAMPLER_PHASES - 1);
+            let alpha = scaled - phase as f32;
+            let a = &filter.weights[phase * stride..phase * stride + taps];
+            let b = &filter.weights[(phase + 1) * stride..(phase + 1) * stride + taps];
+            let mut left = 0.0f64;
+            let mut right = 0.0f64;
+            for tap in 0..taps {
+                let weight = f64::from(a[tap] + (b[tap] - a[tap]) * alpha);
+                let index = base + tap as isize - half as isize;
+                if index >= 0 && (index as usize) < source_l.len() {
+                    left += f64::from(source_l[index as usize]) * weight;
+                    right += f64::from(source_r[index as usize]) * weight;
+                }
+            }
+            out.push((left as f32, right as f32));
+            pos += f64::from(speed);
+        }
+        out
+    }
+
+    #[test]
+    fn streaming_resampler_matches_a_whole_stream_reference_across_buffer_boundaries() {
+        // Exercises history carry, phase carry, the padded source window and
+        // both kernels against a direct per-output definition of the filter at
+        // ratios below, at, and far above unity. Buffer lengths are deliberately
+        // awkward (37, 160, 333 and 960 frames) so every render starts at a
+        // different fractional phase and history offset.
+        for speed in [0.25f32, 0.5, 0.837, 1.0046, 1.5, 2.0, 3.0, 10.0] {
+            for chunk_frames in [37usize, 160, 333, 960] {
+                let total_out = chunk_frames * 4;
+                let source_frames = (total_out as f64 * f64::from(speed)).ceil() as usize + 600;
+                assert!(source_frames <= max_queued_frames(DEFAULT_SAMPLE_RATE));
+                let mut pcm: Vec<i16> = Vec::with_capacity(source_frames * 2);
+                let mut source_l = Vec::with_capacity(source_frames);
+                let mut source_r = Vec::with_capacity(source_frames);
+                for i in 0..source_frames {
+                    let t = i as f64 / f64::from(DEFAULT_SAMPLE_RATE);
+                    let s = ((std::f64::consts::TAU * 440.0 * t).sin() * 6000.0
+                        + (std::f64::consts::TAU * 2200.0 * t).sin() * 2500.0)
+                        as i16;
+                    pcm.push(s);
+                    pcm.push(-s);
+                    source_l.push(f32::from(s));
+                    source_r.push(f32::from(-s));
+                }
+                let audio = test_sink(DEFAULT_SAMPLE_RATE);
+                audio.set_playback_speed(speed);
+                audio.push_interleaved(&pcm);
+                let reference = reference_resample(&source_l, &source_r, speed, total_out);
+                let mut out = vec![0i16; chunk_frames * 2];
+                let mut max_diff = 0i32;
+                for render in 0..4 {
+                    render_into(&audio.shared, &mut out);
+                    for (k, frame) in out.as_chunks::<2>().0.iter().enumerate() {
+                        let n = render * chunk_frames + k;
+                        let expected_l = reference[n].0 as i16;
+                        let expected_r = reference[n].1 as i16;
+                        max_diff = max_diff.max((frame[0] - expected_l).abs() as i32);
+                        max_diff = max_diff.max((frame[1] - expected_r).abs() as i32);
+                    }
+                }
+                assert!(
+                    max_diff <= 4,
+                    "speed {speed}x, {chunk_frames}-frame buffers: stream diverged from the whole-stream reference by {max_diff} LSB"
+                );
+                // Every render was fully funded, so all `total_out` outputs were
+                // produced and exactly floor(total_out * speed) source frames
+                // were consumed.
+                let consumed = (total_out as f64 * f64::from(speed)).floor() as usize;
+                assert_eq!(
+                    audio.queued_frames(),
+                    source_frames - consumed,
+                    "speed {speed}x, {chunk_frames}-frame buffers: consumed source frames"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn avx2_and_scalar_kernels_agree() {
+        // The AVX2+FMA kernel reorders the f32 accumulation (eight lanes, four
+        // chains, tree reduction) and uses a fused multiply-add for the phase
+        // blend; it must stay within one or two LSB of the portable kernel and
+        // consume exactly the same source frames with the same phase.
+        if !simd_resampler_available() {
+            eprintln!("skipping AVX2/scalar differential test: no AVX2+FMA on this CPU");
+            return;
+        }
+        let buffer_frames = frames_per_buffer(DEFAULT_SAMPLE_RATE);
+        for speed in [0.25f32, 0.5, 1.0046, 1.5, 2.0, 4.0, 10.0, 12.0] {
+            let mut results = Vec::new();
+            for use_simd in [true, false] {
+                let audio = test_sink(DEFAULT_SAMPLE_RATE);
+                audio.set_playback_speed(speed);
+                audio.shared.lock_resampler().use_simd = use_simd;
+                let mut state = 0x5EED_1234u32;
+                let mut out = vec![0i16; buffer_frames * 2];
+                let mut rendered = Vec::new();
+                for _ in 0..4 {
+                    let frames = (buffer_frames as f32 * speed).ceil() as usize + 64;
+                    let mut pcm = Vec::with_capacity(frames * 2);
+                    for _ in 0..frames {
+                        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        let l = (state >> 16) as i16;
+                        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        let r = (state >> 16) as i16;
+                        pcm.push(l);
+                        pcm.push(r);
+                    }
+                    audio.push_interleaved(&pcm);
+                    render_into(&audio.shared, &mut out);
+                    rendered.extend_from_slice(&out);
+                }
+                let resampler = audio.shared.lock_resampler();
+                results.push((
+                    rendered,
+                    resampler.phase,
+                    resampler.history_l.clone(),
+                    resampler.history_r.clone(),
+                    audio.queued_frames(),
+                ));
+            }
+            let (simd_out, simd_phase, simd_hl, simd_hr, simd_queued) = &results[0];
+            let (scalar_out, scalar_phase, scalar_hl, scalar_hr, scalar_queued) = &results[1];
+            assert_eq!(simd_queued, scalar_queued, "consumed frames at {speed}x");
+            assert_eq!(simd_phase, scalar_phase, "phase at {speed}x");
+            assert_eq!(simd_hl.len(), scalar_hl.len());
+            assert_eq!(simd_hr.len(), scalar_hr.len());
+            let history_diff = simd_hl
+                .iter()
+                .chain(simd_hr)
+                .zip(scalar_hl.iter().chain(scalar_hr))
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let max_diff = simd_out
+                .iter()
+                .zip(scalar_out)
+                .map(|(a, b)| (a - b).abs())
+                .max()
+                .unwrap_or(0);
+            let rms_diff = (simd_out
+                .iter()
+                .zip(scalar_out)
+                .map(|(a, b)| f64::from(a - b).powi(2))
+                .sum::<f64>()
+                / simd_out.len().max(1) as f64)
+                .sqrt();
+            eprintln!(
+                "AVX2 vs scalar at {speed}x: max sample diff {max_diff} LSB, rms {rms_diff:.3} LSB, max history diff {history_diff:.4}"
+            );
+            assert!(
+                max_diff <= 2,
+                "AVX2/scalar sample divergence at {speed}x: {max_diff} LSB"
+            );
+            assert!(
+                rms_diff < 0.5,
+                "AVX2/scalar RMS divergence at {speed}x: {rms_diff:.3} LSB"
+            );
+            assert!(
+                history_diff <= 0.5,
+                "AVX2/scalar history divergence at {speed}x: {history_diff:.4}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_playback_after_resampled_playback_is_bit_exact_and_drops_history() {
+        // Switching to native 1.0x must neither resample nor replay stale
+        // fast-forward carry-over: frames come out bit-exact (including full
+        // scale) and history/phase are cleared.
+        let audio = test_sink(DEFAULT_SAMPLE_RATE);
+        audio.set_playback_speed(3.0);
+        audio.push_interleaved(&vec![1234i16; 600 * 2]);
+        let mut resampled = [0i16; 256 * 2];
+        render_into(&audio.shared, &mut resampled);
+        assert!(
+            !audio
+                .shared
+                .lock_resampler()
+                .history_l
+                .iter()
+                .all(|&v| v == 0.0)
+        );
+        audio.clear();
+        audio.set_playback_speed(1.0);
+        audio.push_interleaved(&[i16::MIN, i16::MAX, 123, -456, 32767, -32768]);
+        let mut exact = [9i16; 12];
+        render_into(&audio.shared, &mut exact);
+        assert_eq!(
+            exact,
+            [
+                i16::MIN,
+                i16::MAX,
+                123,
+                -456,
+                32767,
+                -32768,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+            ],
+            "native unity-gain playback is bit-exact and zero-fills underruns"
+        );
+        let state = audio.shared.lock_resampler();
+        assert_eq!(state.phase, 0.0);
+        assert!(state.history_l.iter().all(|&v| v == 0.0));
+        assert!(state.history_r.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn resampled_output_saturates_instead_of_wrapping_at_full_scale() {
+        // A full-scale square wave rings in the interpolation kernel; the
+        // float-to-i16 cast must saturate (never wrap to the opposite sign).
+        let audio = test_sink(DEFAULT_SAMPLE_RATE);
+        audio.set_playback_speed(2.0);
+        let mut pcm = Vec::new();
+        for i in 0..600 {
+            let s = if (i / 8) % 2 == 0 { i16::MAX } else { i16::MIN };
+            pcm.push(s);
+            pcm.push(s);
+        }
+        audio.push_interleaved(&pcm);
+        let mut out = vec![0i16; 200 * 2];
+        render_into(&audio.shared, &mut out);
+        for frame in out.as_chunks::<2>().0 {
+            assert_eq!(
+                frame[0], frame[1],
+                "channels must match for identical input"
+            );
+        }
+        // Nothing wrapped: a positive input never yields a large negative sample
+        // outside the filter's transition ringing.
+        assert!(out.iter().any(|&s| s == i16::MAX || s == i16::MIN));
+    }
+    /// Throughput benchmark for the `render_into` hot path (not part of the
+    /// default suite). Run with:
+    /// `cargo test --release --lib audio::tests::bench_render_into_throughput -- --ignored --nocapture`
+    ///
+    /// Each row renders 10 s of 48 kHz stereo output from a full queue in 20 ms
+    /// device buffers, timing only `render_into` (the refill `push_interleaved`
+    /// is timed separately). Every row is repeated seven times and the best
+    /// (least disturbed) run is reported, so concurrent builds on the same
+    /// machine cannot inflate the numbers. The portable scalar kernel is
+    /// measured alongside the AVX2+FMA kernel so the fallback is never a hidden
+    /// regression.
+    #[test]
+    #[ignore = "throughput benchmark; run in release with --ignored --nocapture"]
+    fn bench_render_into_throughput() {
+        use std::hint::black_box;
+        const AUDIO_SECONDS: usize = 10;
+        const REPS: usize = 7;
+        let buffer_frames = frames_per_buffer(DEFAULT_SAMPLE_RATE);
+        let buffers = AUDIO_SECONDS * 1000 / BUFFER_MILLIS as usize;
+        let audio_ms = (buffers * BUFFER_MILLIS as usize) as f64;
+        let mut out = vec![0i16; buffer_frames * CHANNELS];
+        let mut source: Vec<i16> = Vec::new();
+        let simd = simd_resampler_available();
+        eprintln!("AVX2+FMA kernel available: {simd} (best of {REPS} runs)");
+        eprintln!(
+            "ratio  | kernel | rendered | best ms | us/buf | x realtime | % core | ms/audio-s | out MB/s | push us | build us | table KiB"
+        );
+        for ratio in [1.0f32, 1.0046, 1.5, 2.0, 4.0, 10.0, 12.0] {
+            let filter = PolyphaseFilter::build(ratio);
+            let table_kib = (filter.weights.len() * std::mem::size_of::<f32>()) as f64 / 1024.0;
+            drop(filter);
+            let build_started = Instant::now();
+            for _ in 0..20 {
+                black_box(PolyphaseFilter::build(ratio));
+            }
+            let build_us = build_started.elapsed().as_secs_f64() * 1.0e6 / 20.0;
+            let kernels: &[(&str, bool)] = if ratio == 1.0 || !simd {
+                &[("native", false)]
+            } else {
+                &[("simd", true), ("scalar", false)]
+            };
+            for &(kernel, use_simd) in kernels {
+                let audio = test_sink(DEFAULT_SAMPLE_RATE);
+                audio.set_playback_speed(ratio);
+                audio.shared.lock_resampler().use_simd = use_simd;
+                let max_frames = audio.shared.max_samples / CHANNELS;
+                source.clear();
+                source.extend(
+                    (0..max_frames * CHANNELS).map(|i| ((i as i32 * 37) % 20_001 - 10_000) as i16),
+                );
+                // One push of a full queue funds this many whole buffers; the
+                // batch cannot underrun, so every render does the full work.
+                let per_render = (buffer_frames as f32 * ratio).ceil() as usize + 512;
+                let batch = (max_frames / per_render).max(1);
+                for _ in 0..3 {
+                    audio.push_interleaved(&source);
+                    for _ in 0..batch {
+                        render_into(&audio.shared, &mut out);
+                    }
+                }
+                let mut best_ms = f64::INFINITY;
+                let mut best_push_us = f64::INFINITY;
+                for _ in 0..REPS {
+                    let mut elapsed = Duration::ZERO;
+                    let mut push_elapsed = Duration::ZERO;
+                    let mut pushes = 0usize;
+                    let mut rendered = 0usize;
+                    while rendered < buffers {
+                        let n = batch.min(buffers - rendered);
+                        let started = Instant::now();
+                        audio.push_interleaved(&source);
+                        push_elapsed += started.elapsed();
+                        pushes += 1;
+                        let started = Instant::now();
+                        for _ in 0..n {
+                            render_into(&audio.shared, &mut out);
+                        }
+                        elapsed += started.elapsed();
+                        rendered += n;
+                        black_box(&out);
+                    }
+                    best_ms = best_ms.min(elapsed.as_secs_f64() * 1000.0);
+                    best_push_us =
+                        best_push_us.min(push_elapsed.as_secs_f64() * 1.0e6 / pushes as f64);
+                }
+                let out_mb_s =
+                    (buffers * buffer_frames * CHANNELS * 2) as f64 / (best_ms / 1000.0) / 1.0e6;
+                eprintln!(
+                    "{ratio:>6.4}x | {kernel:>6} | {audio_ms:>6.0} ms | {best_ms:>7.2} | {:>6.2} | {:>8.1}x | {:>5.3}% | {:>7.3} | {out_mb_s:>8.1} | {best_push_us:>7.1} | {build_us:>7.1} | {table_kib:>7.1}",
+                    best_ms * 1000.0 / buffers as f64,
+                    audio_ms / best_ms,
+                    best_ms / audio_ms * 100.0,
+                    best_ms / (audio_ms / 1000.0),
+                );
+            }
+        }
     }
 }

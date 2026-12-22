@@ -95,7 +95,6 @@ pub const GameBoy = Machine(Sm83, Gb, 456 * 154);
 /// per frame.
 pub const GameBoyAdvance = Machine(Arm7tdmi, Gba, 1232 * 228);
 
-/// Pairs a CPU with its bus in lockstep; `period` is the nominal dots per frame.
 /// Host-only callback invoked before every machine step. `context` is opaque to
 /// the core; errors must be handled by the host (the callback returns void).
 pub const StepHook = struct {
@@ -103,6 +102,7 @@ pub const StepHook = struct {
     callback: *const fn (*anyopaque, *Core) void,
 };
 
+/// Pairs a CPU with its bus in lockstep; `period` is the nominal dots per frame.
 fn Machine(comptime Cpu: type, comptime Bus: type, comptime period: u32) type {
     return struct {
         cpu: Cpu,

@@ -19,6 +19,36 @@ pub const FONT_MONO: &str = "Maple Mono NF CN";
 /// the app and registered in `fonts::load` (SIL OFL 1.1).
 pub const FONT_SERIF: &str = "Instrument Serif";
 
+// ---------------------------------------------------------------------------
+// Ink-rail tokens
+// ---------------------------------------------------------------------------
+//
+// The 84 px navigation spine stays dark in both themes, so it does not vary
+// with `Theme`. These tokens live here (rather than as private literals in
+// `views::sidebar`) so the WCAG AA tests below can assert every rail label,
+// icon and status dot against both rail backgrounds.
+
+/// Rail in the warm-paper (light) theme.
+pub const RAIL_LIGHT: u32 = 0x171512;
+/// Rail in the warm-ink (dark) theme.
+pub const RAIL_DARK: u32 = 0x090807;
+/// Active/primary rail type ("miyu", selected destination, hovered label).
+pub const RAIL_TEXT: u32 = 0xF4EFE5;
+/// Inactive destination label (96.8% of the rail type contrast, still AA).
+pub const RAIL_MUTED: u32 = 0x9B9387;
+/// Inactive destination icon.
+pub const RAIL_ICON: u32 = 0x8F887D;
+/// Tiny "CORE READY/OFFLINE" caption at the rail foot.
+pub const RAIL_STATUS_TEXT: u32 = 0x8C857A;
+/// Single burnt-vermilion accent on the rail.
+pub const RAIL_ACCENT: u32 = 0xFF7A4B;
+/// Core-online status dot.
+pub const RAIL_OK: u32 = 0x7ED7A2;
+/// Core-offline status dot.
+pub const RAIL_WARN: u32 = 0xF3C987;
+/// White wash behind a hovered destination (0xFFFFFF at 5.9% alpha).
+pub const RAIL_HOVER: u32 = 0xFFFFFF0F;
+
 /// Semantic color palette. Colors are stored as 0xRRGGBB (or 0xRRGGBBAA).
 ///
 /// Field names are shared by the views and components that read these tokens.
@@ -48,6 +78,10 @@ pub struct Theme {
     pub danger_soft: u32,
     pub overlay: u32,
     pub shadow: u32,
+    /// Background of the always-dark navigation spine. Blended by `lerp` so
+    /// the rail crossfades with the rest of the shell instead of snapping at
+    /// the midpoint when `dark` flips.
+    pub rail_bg: u32,
 }
 
 impl Theme {
@@ -85,6 +119,7 @@ impl Theme {
             danger_soft: 0x2A1719,
             overlay: 0x050406D9,
             shadow: 0x000000AA,
+            rail_bg: RAIL_DARK,
         }
     }
 
@@ -116,6 +151,7 @@ impl Theme {
             danger_soft: 0xFBE7E1,
             overlay: 0x1E1812B3,
             shadow: 0x00000040,
+            rail_bg: RAIL_LIGHT,
         }
     }
 
@@ -170,8 +206,44 @@ impl Theme {
             danger_soft: mix(self.danger_soft, other.danger_soft),
             overlay: mix(self.overlay, other.overlay),
             shadow: mix(self.shadow, other.shadow),
+            rail_bg: mix(self.rail_bg, other.rail_bg),
         }
     }
+}
+
+/// WCAG 2.x relative luminance of an opaque `0xRRGGBB` token.
+#[cfg(test)]
+pub(crate) fn relative_luminance(color: u32) -> f32 {
+    let channel = |shift: u32| {
+        let c = ((color >> shift) & 0xFF) as f32 / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+}
+
+/// WCAG 2.x contrast ratio between two opaque `0xRRGGBB` tokens.
+#[cfg(test)]
+pub(crate) fn contrast_ratio(a: u32, b: u32) -> f32 {
+    let (x, y) = (relative_luminance(a), relative_luminance(b));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
+}
+
+/// Composite a translucent foreground token over an opaque background, as the
+/// renderer does for hover washes and half-opacity keycaps. Used by the tests
+/// that verify small text still clears AA on those blended surfaces.
+#[cfg(test)]
+pub(crate) fn blend_over(fg: u32, bg: u32, alpha: f32) -> u32 {
+    let alpha = alpha.clamp(0.0, 1.0);
+    let mix = |shift: u32| {
+        let f = ((fg >> shift) & 0xFF) as f32;
+        let b = ((bg >> shift) & 0xFF) as f32;
+        (f * alpha + b * (1.0 - alpha)).round().clamp(0.0, 255.0) as u32
+    };
+    (mix(16) << 16) | (mix(8) << 8) | mix(0)
 }
 
 #[cfg(test)]
@@ -188,10 +260,24 @@ mod tests {
         assert_eq!(a.text, dark.text);
         assert_eq!(a.overlay, dark.overlay);
         assert_eq!(a.accent, dark.accent);
+        assert_eq!(a.rail_bg, RAIL_DARK);
         assert_eq!(b.bg, light.bg);
         assert_eq!(b.text, light.text);
         assert_eq!(b.shadow, light.shadow);
         assert_eq!(b.accent, light.accent);
+        assert_eq!(b.rail_bg, RAIL_LIGHT);
+        // The rail blends with the palette rather than snapping at t = 0.5.
+        let mid_rail = dark.lerp(light, 0.5).rail_bg;
+        for shift in [16u32, 8, 0] {
+            let low = (RAIL_DARK >> shift) & 0xFF;
+            let high = (RAIL_LIGHT >> shift) & 0xFF;
+            let channel = (mid_rail >> shift) & 0xFF;
+            assert!((low.min(high)..=low.max(high)).contains(&channel));
+            assert!(
+                channel != low && channel != high,
+                "rail jumped instead of blending"
+            );
+        }
         assert!(a.dark);
         assert!(!b.dark);
     }
@@ -255,21 +341,6 @@ mod tests {
 
     #[test]
     fn paper_and_ink_text_pairings_stay_wcag_aa() {
-        fn luminance(color: u32) -> f32 {
-            let channel = |shift: u32| {
-                let c = ((color >> shift) & 0xFF) as f32 / 255.0;
-                if c <= 0.04045 {
-                    c / 12.92
-                } else {
-                    ((c + 0.055) / 1.055).powf(2.4)
-                }
-            };
-            0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
-        }
-        fn contrast(a: u32, b: u32) -> f32 {
-            let (x, y) = (luminance(a), luminance(b));
-            (x.max(y) + 0.05) / (x.min(y) + 0.05)
-        }
         for theme in [Theme::dark(), Theme::light()] {
             for (name, fg) in [
                 ("text", theme.text),
@@ -280,7 +351,7 @@ mod tests {
                 ("warning", theme.warning),
                 ("danger", theme.danger),
             ] {
-                let ratio = contrast(theme.bg, fg);
+                let ratio = contrast_ratio(theme.bg, fg);
                 assert!(
                     ratio >= 4.5,
                     "{name} on bg has contrast {ratio:.2} in dark={}",
@@ -288,8 +359,62 @@ mod tests {
                 );
             }
             // Accent-bed labels (selected controls, badges) also stay legible.
-            assert!(contrast(theme.accent, theme.accent_text) >= 4.5);
-            assert!(contrast(theme.primary, theme.primary_text) >= 4.5);
+            assert!(contrast_ratio(theme.accent, theme.accent_text) >= 4.5);
+            assert!(contrast_ratio(theme.primary, theme.primary_text) >= 4.5);
+        }
+    }
+
+    #[test]
+    fn rail_tokens_stay_wcag_aa_on_both_rail_backgrounds() {
+        for rail in [RAIL_LIGHT, RAIL_DARK] {
+            for (name, fg) in [
+                ("text", RAIL_TEXT),
+                ("muted nav label", RAIL_MUTED),
+                ("inactive icon", RAIL_ICON),
+                ("status caption", RAIL_STATUS_TEXT),
+                ("accent", RAIL_ACCENT),
+                ("core ok", RAIL_OK),
+                ("core warn", RAIL_WARN),
+            ] {
+                let ratio = contrast_ratio(rail, fg);
+                assert!(
+                    ratio >= 4.5,
+                    "rail {name} has contrast {ratio:.2} on {rail:#08X}"
+                );
+            }
+            // A hovered destination lightens the rail by 5.9% white; the
+            // inactive label must still clear AA on that wash, and the icon
+            // (a non-text graphic) stays above 3:1.
+            let hovered = blend_over(0xFFFFFF, rail, 0x0F as f32 / 255.0);
+            let label = contrast_ratio(RAIL_MUTED, hovered);
+            assert!(
+                label >= 4.5,
+                "rail muted nav label has contrast {label:.2} on hovered {rail:#08X}"
+            );
+            let icon = contrast_ratio(RAIL_ICON, hovered);
+            assert!(
+                icon >= 3.0,
+                "rail icon has contrast {icon:.2} on hovered {rail:#08X}"
+            );
+        }
+    }
+
+    #[test]
+    fn interactive_surfaces_and_toasts_keep_text_legible() {
+        for theme in [Theme::dark(), Theme::light()] {
+            // Labels on cards/surfaces and on a fully hovered control.
+            assert!(contrast_ratio(theme.text_muted, theme.surface) >= 4.5);
+            assert!(contrast_ratio(theme.text_muted, theme.surface_raised) >= 4.5);
+            assert!(contrast_ratio(theme.text, theme.surface_hover) >= 4.5);
+            // Toast copy: info on surface_raised, success on accent_soft (the
+            // icon is success on accent_soft, a 3:1 non-text graphic), error on
+            // danger_soft.
+            assert!(contrast_ratio(theme.text, theme.surface_raised) >= 4.5);
+            assert!(contrast_ratio(theme.text, theme.accent_soft) >= 4.5);
+            assert!(contrast_ratio(theme.success, theme.accent_soft) >= 3.0);
+            assert!(contrast_ratio(theme.danger, theme.danger_soft) >= 4.5);
+            // The theme button's hovered icon is a non-text graphic: 3:1.
+            assert!(contrast_ratio(theme.text_muted, theme.surface_hover) >= 3.0);
         }
     }
 }

@@ -21,7 +21,8 @@ const Self = @This();
 core: *Core,
 /// Optional ELF symbol table, borrowed.
 symbols: ?*const Symbols = null,
-/// Logical PC breakpoints in insertion order; `count` entries are live.
+/// Logical PC breakpoints; `count` entries are live. `removeBreakpoint` swaps
+/// the last entry into the freed slot, so order is not preserved.
 points: [32]u32 = undefined,
 count: usize = 0,
 /// Condition per breakpoint slot; empty means unconditional.
@@ -97,35 +98,34 @@ pub fn symbolAt(self: *const Self, addr: u32) ?[]const u8 {
     return symbols.nameAt(addr);
 }
 
-/// Copy of either CPU's register file, tagged with the active model.
+/// Copy of either CPU's register file; see `registers.Registers`.
 pub const Registers = regs.Registers;
 
-/// Snapshot of the active CPU's registers by value; no reference into the core.
+/// Snapshot of the active CPU's registers; see `registers.snapshot`.
 pub fn registers(self: *const Self) Registers {
     return regs.snapshot(self.core);
 }
 
-/// Reads a named CPU register (ARM `r0`-`r15`/`ip`/`sp`/`lr`/`pc`/`cpsr`; SM83
-/// `a`/`b`/`c`/`d`/`e`/`f`/`h`/`l`/`af`/`bc`/`de`/`hl`/`pc`/`sp`), ASCII
-/// case-insensitive. Returns null for an unknown name.
+/// Reads a named CPU register, or null for an unknown name; register names and
+/// case rules are documented on `registers.read`.
 pub fn readRegister(self: *const Self, name: []const u8) ?i32 {
     return regs.read(self.core, name);
 }
 
-/// Writes a named CPU register; false for an unknown name. Values are masked
-/// like the hardware fields (8-bit SM83 registers, 16-bit pairs, CPSR as given).
+/// Writes a named CPU register; false for an unknown name. See `registers.write`
+/// for how values are masked.
 pub fn writeRegister(self: *Self, name: []const u8, value: i32) bool {
     return regs.write(self.core, name, value);
 }
 
-/// Current CPU byte map (GB access restrictions, 16-bit wrap). Avoid GBA
-/// halfword reads: they can clock EEPROM or RTC GPIO. See `memory.peek`.
+/// Reads one byte through the CPU byte map; see `memory.peek` (including why
+/// GBA halfword reads must be avoided).
 pub fn peek(self: *const Self, addr: u32) u8 {
     return memory.peek(self.core, addr);
 }
 
-/// Writes one byte through the CPU byte map; GBA IO/save side effects apply.
-/// This is a debugger poke, not a raw memory write. See `memory.poke`.
+/// Writes one byte through the CPU byte map; see `memory.poke` (a debugger
+/// poke, not a raw memory write).
 pub fn poke(self: *Self, addr: u32, value: u8) void {
     memory.poke(self.core, addr, value);
 }
@@ -191,10 +191,8 @@ fn validateWatchRange(self: *const Self, addr: u32, length: u8) !void {
     if (end > @as(u64, 1) << 32) return error.InvalidAddress;
 }
 
-/// Adds a write watchpoint: stops after any CPU write touching
-/// `addr..addr+length`, including a store of the same value. `length` is 1..32
-/// bytes and the range must stay in the active address space. Errors:
-/// `InvalidWatchpointLength`, `InvalidAddress`, `WatchpointsFull`.
+/// Adds a write watchpoint (`Z2`) over `addr..addr+length`, including a store
+/// of the same value. Errors are those of `addWatchpointKind`.
 pub fn addWatchpoint(self: *Self, addr: u32, length: u8) !void {
     return self.addWatchpointKind(addr, length, .write);
 }
@@ -478,30 +476,14 @@ pub fn runTraced(self: *Self, budget: usize, out: []Trace) !Stop {
 /// Fixed-size heuristic stack frame; see `stack.Frame`.
 pub const Frame = stack.Frame;
 
-/// Maximum number of stack words one heuristic scan inspects (GBA 64 words =
-/// 256 bytes, GB 64 words = 128 bytes). Bounds false positives and work;
-/// deeper callers are not reported.
+/// Maximum number of stack words one heuristic scan inspects; see
+/// `stack.max_scan_words`.
 pub const max_stack_scan_words = stack.max_scan_words;
 
 /// Fills `out` with the current frame first, then caller frames found by a
 /// bounded, allocation-free heuristic; returns how many were written (at most
-/// `out.len`). The current frame is `(pc, sp)` from the live registers. On
-/// GBA the immediate caller comes from LR when it looks like code, then stack
-/// words from SP are scanned for return addresses. On SM83 only stack words
-/// from SP are scanned (little-endian); LR does not exist there.
-///
-/// This is not a DWARF or frame-pointer unwinder. A stack word is accepted when
-/// it lands in a valid code region after masking bit 0 (GBA: ROM 0x08000000-
-/// 0x0E000000 or EWRAM/IWRAM 0x02000000-0x04000000, with alignment checked;
-/// GB: ROM 0x0001-0x7fff). Words that do not look like return addresses are
-/// skipped: on ARM they are usually saved registers, on SM83 locals or pushed
-/// data. A candidate that repeats a frame already in `out` ends the scan to
-/// avoid cycles; the scan also stops at `out.len`, after `max_stack_scan_words`
-/// words, or at the end of the plausible stack area. False positives (a data
-/// word that looks like code) and false negatives (return addresses outside
-/// the accepted regions, deep stacks, or code running from other memory) are
-/// possible. `finish` uses the same candidate rules through `stack.returnAddress`.
-/// `symbol` is filled from the attached symbol table via `symbolAt`.
+/// `out.len`). Candidate rules, their limitations and how `symbol` is filled
+/// are documented on `stack.trace`.
 pub fn stackTrace(self: *const Self, out: []Frame) usize {
     return stack.trace(self.core, self.symbols, out);
 }
@@ -656,14 +638,12 @@ pub fn finish(self: *Self, budget: usize) !Stop {
 /// Instruction set selected from the current CPU mode; see `disasm.Isa`.
 pub const Isa = disasm.Isa;
 
-/// One decoded instruction: fetch address, ISA, width and formatted text.
-/// The inline buffer survives copies; `text()` borrows the value and is
-/// invalidated on re-decode.
+/// One decoded instruction; see `disasm.Instruction` for fields and buffer
+/// lifetime.
 pub const Instruction = disasm.Instruction;
 
-/// Decodes one instruction in the current CPU mode using only byte reads of the
-/// CPU map (`peek`; no save/GPIO clocking), so it has no side effects. Coverage
-/// and syntax are documented on `disasm.disassemble`.
+/// Decodes one instruction in the current CPU mode without side effects (byte
+/// reads only); coverage and syntax are documented on `disasm.disassemble`.
 pub fn disassemble(self: *const Self, addr: u32) Instruction {
     return disasm.disassemble(self.core, addr);
 }

@@ -12,6 +12,37 @@ const cache = @import("cache.zig");
 /// (lowest), and `semi` marks a mode-1 semi-transparent object.
 pub const Pixel = struct { color: u16, priority: u2, semi: bool };
 
+/// One scanline's winning object pixels, packed four bytes per column: bit 15
+/// marks a present pixel, bits 0-14 hold its BGR555 color, bits 16-17 its
+/// priority and bit 18 the semi-transparency flag. Packing keeps the hot
+/// merge loops free of optionals and tags presence in the color's unused top bit.
+pub const present_bit: u32 = 0x8000;
+pub const color_mask: u32 = 0x7fff;
+const priority_shift = 16;
+const semi_shift = 18;
+
+pub inline fn pack(pixel: Pixel) u32 {
+    return present_bit | @as(u32, pixel.color & 0x7fff) |
+        (@as(u32, pixel.priority) << priority_shift) |
+        (@as(u32, @intFromBool(pixel.semi)) << semi_shift);
+}
+
+pub inline fn priorityOf(word: u32) u2 {
+    return @truncate(word >> priority_shift);
+}
+
+pub inline fn colorOf(word: u32) u16 {
+    return @truncate(word & color_mask);
+}
+
+pub inline fn semiOf(word: u32) bool {
+    return word & (@as(u32, 1) << semi_shift) != 0;
+}
+
+pub inline fn unpack(word: u32) ?Pixel {
+    if (word & present_bit == 0) return null;
+    return .{ .color = colorOf(word), .priority = priorityOf(word), .semi = semiOf(word) };
+}
 // Sprite dimensions in pixels by shape (square, horizontal, vertical) and size.
 const sprite_sizes = [3][4][2]i32{
     .{ .{ 8, 8 }, .{ 16, 16 }, .{ 32, 32 }, .{ 64, 64 } },
@@ -60,17 +91,19 @@ const ObjectTiles = struct {
 /// Only the highest-priority object per column is kept: the lower priority
 /// number wins and equal priorities keep the earlier OAM entry. `sprites` and
 /// `window` are caller-owned arrays of 240 entries that this function writes
-/// but does not clear; initialize them to null/false before the call. The
+/// but does not clear; initialize them to zero/false before the call. The
 /// caller also enables the OBJ layer in DISPCNT. OBJ-window entries are skipped
 /// unless DISPCNT bit 15 is set, and entries are dropped once the per-line
-/// cycle budget is spent.
-pub fn draw(bus: anytype, y: usize, sprites: *[240]?Pixel, window: *[240]bool) void {
+/// cycle budget is spent. Returns true when at least one visible sprite pixel
+/// was written, so callers can skip the sprite merge on empty lines.
+pub fn draw(bus: anytype, y: usize, sprites: *[240]u32, window: *[240]bool) bool {
     const control = half(&bus.io, 0);
     const linear = control & 0x40 != 0;
     const obj_mosaic = bus.io[0x4d];
     // OAM search charges two cycles per entry, including skipped ones; the
     // budget is checked before each entry, but a started OBJ always finishes.
     var cycles: i32 = if (control & 0x20 != 0) hblank_free_budget else normal_budget;
+    var any = false;
     for (0..128) |i| {
         if (i != 0) cycles -= 2;
         if (cycles <= 0) break;
@@ -119,9 +152,8 @@ pub fn draw(bus: anytype, y: usize, sprites: *[240]?Pixel, window: *[240]bool) v
             // Earlier OAM entries win equal-priority ties, and OBJ-window
             // entries are tracked separately from visible pixels.
             if (mode != 2) {
-                if (sprites[out]) |old| {
-                    if (old.priority <= priority) continue;
-                }
+                const old = sprites[out];
+                if (old & present_bit != 0 and priorityOf(old) <= priority) continue;
             }
             var u: i32 = if (mosaic_x == 1) x - left else @max(0, x - left - @mod(x, mosaic_x));
             var v: i32 = row;
@@ -140,14 +172,16 @@ pub fn draw(bus: anytype, y: usize, sprites: *[240]?Pixel, window: *[240]bool) v
             if (mode == 2) {
                 window[out] = true;
             } else {
-                sprites[out] = .{
+                sprites[out] = pack(.{
                     .color = cache.color(bus, 256 + index),
                     .priority = priority,
                     .semi = mode == 1,
-                };
+                });
+                any = true;
             }
         }
     }
+    return any;
 }
 
 const Fixture = struct {
@@ -155,7 +189,7 @@ const Fixture = struct {
     palette: [1024]u8 = @splat(0),
     io: [1024]u8 = @splat(0),
     vram: [0x18000]u8 = @splat(0),
-    pixels: [240]?Pixel = @splat(null),
+    pixels: [240]u32 = @splat(0),
     window: [240]bool = @splat(false),
 
     fn init() Fixture {
@@ -168,9 +202,9 @@ const Fixture = struct {
     }
 
     fn render(f: *Fixture, y: usize) void {
-        f.pixels = @splat(null);
+        f.pixels = @splat(0);
         f.window = @splat(false);
-        draw(f, y, &f.pixels, &f.window);
+        _ = draw(f, y, &f.pixels, &f.window);
     }
 };
 
@@ -180,13 +214,13 @@ test "transparent OBJ consume time and HBlank interval free reduces the budget" 
     f.oam[120..126].* = .{ 0, 0, 128, 0, 16, 0 };
     f.vram[0x10200] = 1;
     f.render(0);
-    try std.testing.expect(f.pixels[128] != null);
+    try std.testing.expect(unpack(f.pixels[128]) != null);
     f.io[0] = 0x20;
     f.render(0);
-    try std.testing.expect(f.pixels[128] == null);
+    try std.testing.expect(unpack(f.pixels[128]) == null);
     f.oam[0] = 1; // One large sprite leaves this scanline.
     f.render(0);
-    try std.testing.expect(f.pixels[128] != null);
+    try std.testing.expect(unpack(f.pixels[128]) != null);
 }
 
 test "affine double-size OBJ charge expanded width and OAM search includes skipped entries" {
@@ -195,10 +229,10 @@ test "affine double-size OBJ charge expanded width and OAM search includes skipp
     f.oam[77 * 8 ..][0..6].* = .{ 0, 0, 128, 0, 16, 0 };
     f.vram[0x10200] = 1;
     f.render(0); // 4 * 264 + 77 * 2 = 1210
-    try std.testing.expect(f.pixels[128] == null);
+    try std.testing.expect(unpack(f.pixels[128]) == null);
     f.oam[76 * 8 ..][0..6].* = f.oam[77 * 8 ..][0..6].*;
     f.render(0);
-    try std.testing.expect(f.pixels[128] != null);
+    try std.testing.expect(unpack(f.pixels[128]) != null);
 }
 
 test "4bpp flips, wrapped coordinates, palette bank and semi-transparent priority" {
@@ -207,8 +241,8 @@ test "4bpp flips, wrapped coordinates, palette bank and semi-transparent priorit
     f.vram[0x10000 + 27] = 3;
     f.palette[0x246] = 42;
     f.render(0);
-    try std.testing.expectEqual(Pixel{ .color = 42, .priority = 2, .semi = true }, f.pixels[0].?);
-    try std.testing.expect(f.pixels[1] == null);
+    try std.testing.expectEqual(Pixel{ .color = 42, .priority = 2, .semi = true }, unpack(f.pixels[0]).?);
+    try std.testing.expect(unpack(f.pixels[1]) == null);
 }
 
 test "8bpp 2D aligns odd base, 1D retains it and uses sprite stride" {
@@ -219,13 +253,13 @@ test "8bpp 2D aligns odd base, 1D retains it and uses sprite stride" {
     f.palette[0x202] = 17;
     f.palette[0x204] = 18;
     f.render(8);
-    try std.testing.expectEqual(17, f.pixels[0].?.color);
+    try std.testing.expectEqual(17, unpack(f.pixels[0]).?.color);
     f.io[0] = 0x40;
     f.render(8);
-    try std.testing.expectEqual(18, f.pixels[0].?.color);
+    try std.testing.expectEqual(18, unpack(f.pixels[0]).?.color);
     f.io[0] |= 3;
     f.render(8);
-    try std.testing.expect(f.pixels[0] == null);
+    try std.testing.expect(unpack(f.pixels[0]) == null);
 }
 
 test "1D 8bpp last odd tile wraps within OBJ VRAM" {
@@ -234,7 +268,7 @@ test "1D 8bpp last odd tile wraps within OBJ VRAM" {
     f.oam[0..6].* = .{ 0, 0x20, 0, 0, 255, 3 };
     f.vram[0x10000] = 1;
     f.render(4);
-    try std.testing.expect(f.pixels[0] != null);
+    try std.testing.expect(unpack(f.pixels[0]) != null);
 }
 
 test "affine double size rotates around expanded center using signed coefficients" {
@@ -244,7 +278,7 @@ test "affine double size rotates around expanded center using signed coefficient
     f.oam[23] = 0xff;
     f.vram[0x10000] = 1;
     f.render(4);
-    try std.testing.expect(f.pixels[12] != null and f.pixels[11] == null);
+    try std.testing.expect(unpack(f.pixels[12]) != null and unpack(f.pixels[11]) == null);
 }
 
 test "OBJ window respects display enable, transparent texels and both mosaic axes" {
@@ -257,5 +291,5 @@ test "OBJ window respects display enable, transparent texels and both mosaic axe
     f.io[1] |= 0x80;
     f.render(1);
     try std.testing.expect(f.window[0] and f.window[1] and !f.window[2]);
-    try std.testing.expect(f.pixels[0] == null);
+    try std.testing.expect(unpack(f.pixels[0]) == null);
 }

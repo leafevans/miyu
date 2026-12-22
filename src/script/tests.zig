@@ -641,6 +641,25 @@ test "Lua emu:reset contains errors raised by reset callbacks" {
     try testing.expectEqual(@as(u8, 0x12), core.gba.bus.ewram[0]);
 }
 
+test "Lua emu:reset returns false when the event dispatcher is missing or raises" {
+    var rom: [0x150]u8 = @splat(0);
+    var core = try Core.init(.gb, &rom);
+    var script = try Script.init(&core);
+    defer script.deinit();
+    try expectLua(
+        &script,
+        "emu:write8(0xc000, 0x5a)\n" ++
+            "__miyu_dispatch_event = nil\n" ++
+            "assert(emu:reset(0) == false)\n" ++
+            "assert(emu:read8(0xc000) == 0)\n" ++
+            "__miyu_dispatch_event = function(name) if name ~= 'reset' then error('bad event') end end\n" ++
+            "assert(emu:reset(0) == true)\n" ++
+            "__miyu_dispatch_event = function() error('dispatch boom') end\n" ++
+            "assert(emu:reset(0) == false)\n",
+        "reset_dispatcher_failure",
+    );
+}
+
 test "Lua stdlib exposes C constants, system metadata and bitmask helpers" {
     var rom: [0x200]u8 = @splat(0);
     var core = try Core.init(.gba, &rom);

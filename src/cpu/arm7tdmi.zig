@@ -244,7 +244,13 @@ fn userRegister(s: *Cpu, d: usize) *u32 {
 /// user-bank value.
 inline fn glitchReg(s: *const Cpu, d: usize) u32 {
     const value = s.r[d];
-    if (!s.ldm_glitch_read) return value;
+    if (s.ldm_glitch_read) return glitchRegSlow(s, d, value);
+    return value;
+}
+
+/// Cold half of `glitchReg`: only LDM^/STM^ instructions arm `ldm_glitch_read`,
+/// so keep the banked-register OR out of the inline hot paths.
+noinline fn glitchRegSlow(s: *const Cpu, d: usize, value: u32) u32 {
     if (d >= 8 and d <= 12 and (s.cpsr & 31) == 0x11) return value | s.inactive_high[d - 8];
     if (d == 13) return value | s.banks[0][0];
     if (d == 14) return value | s.banks[0][1];
@@ -427,7 +433,10 @@ inline fn arm(s: *Cpu, bus: anytype, o: u32, pc: u32) !u8 {
         const rn = o >> 16 & 15;
         const a = if (rn == 15) pc else glitchReg(s, rn);
         const addr = a +% (((o >> 4) & 0xf0) | (o & 15));
-        return s.transfer(bus, if (bit(o, 20)) @as(u3, 5) else @as(u3, 1), dn, addr);
+        // Keep the transfer code a compile-time constant so the generic
+        // kind switch folds away (store is the common case).
+        if (bit(o, 20)) return s.transfer(bus, 5, dn, addr);
+        return s.transfer(bus, 1, dn, addr);
     }
     if ((o & 0x0fe00000) == 0x05800000) {
         const dn = o >> 12 & 15;
@@ -486,6 +495,46 @@ inline fn arm(s: *Cpu, bus: anytype, o: u32, pc: u32) !u8 {
             return if (reg) 4 else 3;
         }
         s.r[d] = result;
+        return if (reg) 2 else 1;
+    }
+    // Hot lane for flag-setting data processing with a non-PC destination.
+    // These mirror the generic S=1 path exactly: no SPSR restore or bank switch
+    // is reachable when Rd != 15, and group 0's 0x90 nibble is excluded so no
+    // multiply, swap or halfword encoding can enter. Keeping this before the
+    // generic decoder avoids the multiply/BX/MRS/MSR probes and restore
+    // bookkeeping that dominate flag-setting ALU code.
+    if (set and d != 15 and (group == 1 or (group == 0 and (o & 0x90) != 0x90))) {
+        const reg = group == 0 and bit(o, 4);
+        const a = if (n == 15) pc else glitchReg(s, n);
+        const lhs = if (reg and n == 15) a +% 4 else a;
+        const logic = k < 2 or (k >= 8 and k <= 9) or k >= 12;
+        const x = if (group == 1)
+            ror(o & 255, @truncate((o >> 8 & 15) * 2))
+        else blk: {
+            const mm = o & 15;
+            const b = if (mm == 15) pc else glitchReg(s, mm);
+            const rsx = o >> 8 & 15;
+            const amount = if (reg) (if (rsx == 15) pc else glitchReg(s, rsx)) & 255 else o >> 7 & 31;
+            break :blk s.shift(if (reg and mm == 15) b +% 4 else b, @truncate(o >> 5), amount, reg, logic);
+        };
+        if (group == 1 and (o >> 8 & 15) != 0 and logic) s.flag(C, x & N != 0);
+        const carry = s.cpsr & C != 0;
+        const result = switch (k) {
+            0, 8 => lhs & x,
+            1, 9 => lhs ^ x,
+            2, 10 => s.add(lhs, ~x, true, true),
+            3 => s.add(x, ~lhs, true, true),
+            4, 11 => s.add(lhs, x, false, true),
+            5 => s.add(lhs, x, carry, true),
+            6 => s.add(lhs, ~x, carry, true),
+            7 => s.add(x, ~lhs, carry, true),
+            12 => lhs | x,
+            13 => x,
+            14 => lhs & ~x,
+            15 => ~x,
+        };
+        if (logic) _ = s.nz(result);
+        if (k < 8 or k >= 12) s.r[d] = result;
         return if (reg) 2 else 1;
     }
     const m = o & 15;
@@ -880,6 +929,40 @@ pub inline fn thumbHiOp(s: *Cpu, dest: u32, src: u32, kind: u32, pc_arg: u32) vo
         2 => s.r[dest] = b,
         else => unreachable,
     }
+}
+
+/// Thumb block transfer with writeback (push/pop, LDMIA/STMIA) for the cached
+/// executor. Mirrors `block()` with `special = false` and a Thumb caller: no
+/// user-bank or SPSR paths are reachable, and the base is never r15. Returns
+/// the same cycle count as `block()`, with every access charged through `bus`.
+pub inline fn thumbBlockOp(s: *Cpu, bus: anytype, n: u32, list_in: u16, load: bool, up: bool, pre: bool, wb: bool) u8 {
+    // Empty lists transfer just PC but address and write back as 64 bytes.
+    const list: u16 = if (list_in == 0) 0x8000 else list_in;
+    const count: u8 = @popCount(list);
+    const size: u32 = if (list_in == 0) 64 else @as(u32, count) * 4;
+    const base = s.r[n];
+    const end = if (up) base +% size else base -% size;
+    var a = if (up) base else end;
+    if (pre == up) a +%= 4;
+    var left = list;
+    const pc_offset: u32 = if (s.cpsr & T != 0) 4 else 8;
+    while (left != 0) : (left &= left - 1) {
+        const d = @ctz(left);
+        if (load) {
+            s.r[d] = bus.read32(a & 0xfffffffc);
+        } else {
+            const value = if (d == 15) s.r[15] +% pc_offset else if (wb and d == n and left != list) end else s.r[d];
+            bus.write32(a & 0xfffffffc, value);
+        }
+        a +%= 4;
+    }
+    const loads_base = load and bit(list, @truncate(n));
+    if (wb and !loads_base) s.r[n] = end;
+    if (load and bit(list, 15)) {
+        s.r[15] &= 0xfffffffe;
+        return count + 4;
+    }
+    return count + @as(u8, if (load) 2 else 1);
 }
 
 /// Executes one instruction in the current instruction set, returning its cost
@@ -1460,5 +1543,102 @@ test "long multiply S takes C from the Booth carry-save adder" {
         try std.testing.expectEqual(v.carry, s.cpsr & C != 0);
         try std.testing.expect(s.cpsr & V == 0);
         try std.testing.expectEqual(v.hi, s.r[3]);
+    }
+}
+
+test "ARM S=1 data processing fast lane: arithmetic flags, shifter carry and test ops" {
+    var s: Cpu = .{};
+    var bus: TestBus = .{};
+    // adds r0, r1, r2: signed overflow without carry out.
+    s.r[1] = 0x7fffffff;
+    s.r[2] = 1;
+    bus.write32(0, 0xe0910002);
+    _ = try s.step(&bus);
+    try std.testing.expectEqual(@as(u32, 0x80000000), s.r[0]);
+    try std.testing.expect(s.cpsr & (N | Z | C | V) == N | V);
+    // adds r0, r1, r2, lsl #1: the adder produces zero and replaces the shifter
+    // carry with its own carry-out, so C is clear (Z only).
+    s.r[1] = 0;
+    s.r[2] = 0x80000000;
+    bus.write32(4, 0xe0910082);
+    _ = try s.step(&bus);
+    try std.testing.expectEqual(@as(u32, 0), s.r[0]);
+    try std.testing.expect(s.cpsr & (N | Z | C | V) == Z);
+    // movs r0, #0xff, ror #2 -> 0xc000003f; rotated-immediate carry sets N|C.
+    bus.write32(8, 0xe3b001ff);
+    _ = try s.step(&bus);
+    try std.testing.expectEqual(@as(u32, 0xc000003f), s.r[0]);
+    try std.testing.expect(s.cpsr & (N | Z | C | V) == N | C);
+    // subs r3, r4, r5, lsr #1 with r4=0, r5=1: shift carry makes 0 - 0 with C=1.
+    s.r[4] = 0;
+    s.r[5] = 1;
+    bus.write32(12, 0xe05430a1);
+    _ = try s.step(&bus);
+    try std.testing.expectEqual(@as(u32, 0), s.r[3]);
+    try std.testing.expect(s.cpsr & (N | Z | C | V) == Z | C);
+    // tst r1, r2, lsr r3 with r3=32 shifts out all bits and leaves the last
+    // shifted-out bit (bit 31) in C. TST discards the result and does not write Rd.
+    s.r[1] = 0;
+    s.r[2] = 0x80000000;
+    s.r[3] = 32;
+    bus.write32(16, 0xe1110332);
+    _ = try s.step(&bus);
+    try std.testing.expectEqual(@as(u32, 0xc000003f), s.r[0]);
+    try std.testing.expect(s.cpsr & (N | Z | C | V) == Z | C);
+    // adds r0, pc, #4 at instruction address 0x08000014 reads the pipelined
+    // PC (0x0800001c) and writes 0x08000020.
+    bus.write32(20, 0xe29f0004);
+    _ = try s.step(&bus);
+    try std.testing.expectEqual(@as(u32, 0x08000020), s.r[0]);
+    try std.testing.expect(s.cpsr & (N | Z | C | V) == 0);
+    // movs r4, r2, lsl #1: r4 = 0 sets Z, and the logical shift's carry-out
+    // (bit 31 of r2) lands in C.
+    s.r[2] = 0x80000000;
+    bus.write32(24, 0xe1b04082);
+    _ = try s.step(&bus);
+    try std.testing.expectEqual(@as(u32, 0), s.r[4]);
+    try std.testing.expect(s.cpsr & (N | Z | C | V) == Z | C);
+    // adcs r0, r1, r4 consumes that carry: 0 + 0 + 1 = 1, all flags clear.
+    s.r[1] = 0;
+    bus.write32(28, 0xe0b10004);
+    _ = try s.step(&bus);
+    try std.testing.expectEqual(@as(u32, 1), s.r[0]);
+    try std.testing.expect(s.cpsr & (N | Z | C | V) == 0);
+}
+
+test "cached Thumb block helper matches block() for push, pop, LDM and STM" {
+    const Case = struct { list: u16, load: bool, up: bool, pre: bool, wb: bool, n: u32 };
+    const cases = [_]Case{
+        .{ .list = 0x4005, .load = false, .up = false, .pre = true, .wb = true, .n = 13 }, // push {r0,r2,lr}
+        .{ .list = 0x8012, .load = true, .up = true, .pre = false, .wb = true, .n = 13 }, // pop {r1,r4,pc}
+        .{ .list = 0x0009, .load = true, .up = true, .pre = false, .wb = true, .n = 1 }, // ldmia r1!, {r0,r3}
+        .{ .list = 0x0009, .load = false, .up = true, .pre = false, .wb = true, .n = 1 }, // stmia r1!, {r0,r3}
+        .{ .list = 0x0000, .load = false, .up = false, .pre = true, .wb = true, .n = 13 }, // empty push -> PC
+        .{ .list = 0x0000, .load = true, .up = true, .pre = false, .wb = true, .n = 13 }, // empty pop -> PC
+    };
+    for (cases) |v| {
+        var a: Cpu = .{};
+        var b: Cpu = .{};
+        var ba: TestBus = .{};
+        var bb: TestBus = .{};
+        a.cpsr |= T;
+        a.r[0] = 0x11;
+        a.r[1] = 0x60;
+        a.r[2] = 0x22;
+        a.r[3] = 0x33;
+        a.r[4] = 0x44;
+        a.r[13] = 0xc0;
+        a.r[14] = 0x08000008;
+        a.r[15] = 0x08000020;
+        b.r = a.r;
+        b.cpsr = a.cpsr;
+        for (0..256) |i| ba.data[i] = @truncate(i * 3 + 1);
+        bb.data = ba.data;
+        const ca = try a.block(&ba, v.n, v.list, v.load, v.up, v.pre, v.wb, false);
+        const cb = b.thumbBlockOp(&bb, v.n, v.list, v.load, v.up, v.pre, v.wb);
+        try std.testing.expectEqual(ca, cb);
+        try std.testing.expectEqualSlices(u32, a.r[0..], b.r[0..]);
+        try std.testing.expectEqual(a.cpsr, b.cpsr);
+        try std.testing.expectEqualSlices(u8, ba.data[0..], bb.data[0..]);
     }
 }

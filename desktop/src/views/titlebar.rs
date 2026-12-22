@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use crate::app::{AppView, MAIN_PAD_X, Page, TITLEBAR_HEIGHT};
 use crate::browser::BrowserMode;
+use crate::components::hover_icon;
 use crate::icons::{self, icon_c};
 use crate::theme::{FONT_MONO, FONT_SANS, FONT_SERIF, Theme};
 
@@ -31,13 +32,19 @@ impl AppView {
             self.theme()
         };
         if playing_screen {
-            return self.render_player_bar(&theme, cx, floating);
+            return self.render_player_bar(&theme, window.is_maximized(), cx, floating);
         }
         let vp_w = f32::from(window.viewport_size().width);
-        self.render_page_bar(&theme, vp_w, cx)
+        self.render_page_bar(&theme, vp_w, window.is_maximized(), cx)
     }
 
-    fn render_page_bar(&mut self, theme: &Theme, vp_w: f32, cx: &mut Context<Self>) -> AnyElement {
+    fn render_page_bar(
+        &mut self,
+        theme: &Theme,
+        vp_w: f32,
+        maximized: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = *theme;
         let lang = self.lang;
         let page = self.page;
@@ -50,6 +57,7 @@ impl AppView {
 
         let theme_button = div()
             .id("theme-toggle")
+            .group("theme-toggle")
             .flex()
             .items_center()
             .justify_center()
@@ -61,14 +69,16 @@ impl AppView {
             .bg(rgb(theme.surface))
             .text_color(rgb(theme.text_muted))
             .cursor_pointer()
-            .hover(move |style| {
-                style
-                    .bg(rgb(theme.surface_hover))
-                    .text_color(rgb(theme.text))
-            })
+            .hover(move |style| style.bg(rgb(theme.surface_hover)))
             .active(|style| style.opacity(0.75))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_theme(cx)))
-            .child(icon_c(theme_icon, 16.0, rgb(theme.text_muted)));
+            .child(hover_icon(
+                "theme-toggle",
+                theme_icon,
+                16.0,
+                rgb(theme.text_muted),
+                rgb(theme.text),
+            ));
 
         let mut open_button = div()
             .id("topbar-open-rom")
@@ -114,7 +124,7 @@ impl AppView {
             );
         }
 
-        let controls = window_controls(&theme, "page", false);
+        let controls = window_controls(&theme, "page", false, maximized);
 
         let left = div()
             .flex()
@@ -190,6 +200,7 @@ impl AppView {
     fn render_player_bar(
         &mut self,
         theme: &Theme,
+        maximized: bool,
         cx: &mut Context<Self>,
         floating: bool,
     ) -> AnyElement {
@@ -222,6 +233,7 @@ impl AppView {
 
         let back = div()
             .id("player-back")
+            .group("player-back")
             .flex()
             .items_center()
             .gap(px(5.0))
@@ -238,7 +250,13 @@ impl AppView {
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 this.go_page(Page::Library, window, cx)
             }))
-            .child(icon_c(icons::CHEVRON_LEFT, 15.0, rgb(theme.text_muted)))
+            .child(hover_icon(
+                "player-back",
+                icons::CHEVRON_LEFT,
+                15.0,
+                rgb(theme.text_muted),
+                rgb(theme.text),
+            ))
             .child(
                 div()
                     .text_size(px(12.0))
@@ -319,6 +337,7 @@ impl AppView {
 
         let info_button = div()
             .id("player-panel-toggle")
+            .group("player-info")
             .flex()
             .items_center()
             .justify_center()
@@ -349,7 +368,8 @@ impl AppView {
             })
             .active(|style| style.opacity(0.75))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_player_panel(cx)))
-            .child(icon_c(
+            .child(hover_icon(
+                "player-info",
                 icons::SETTINGS,
                 17.0,
                 rgb(if panel_open {
@@ -357,9 +377,10 @@ impl AppView {
                 } else {
                     theme.text_muted
                 }),
+                rgb(if panel_open { theme.accent } else { theme.text }),
             ));
 
-        let controls = window_controls(&theme, "player", true);
+        let controls = window_controls(&theme, "player", true, maximized);
 
         let bar = div()
             .flex()
@@ -433,7 +454,16 @@ impl AppView {
 
 /// Native window buttons. player switches the neutral tones to the dark
 /// theater palette; the close button keeps the only danger hint.
-fn window_controls(theme: &Theme, id_prefix: &'static str, player: bool) -> impl IntoElement {
+///
+/// `maximized` comes from the platform window at render time, so the middle
+/// button shows the overlapping-window restore glyph while the window is
+/// maximized and returns to the single-square maximize glyph otherwise.
+fn window_controls(
+    theme: &Theme,
+    id_prefix: &'static str,
+    player: bool,
+    maximized: bool,
+) -> impl IntoElement {
     let theme = *theme;
     let button = |id: &'static str, path: &'static str, area: WindowControlArea, danger: bool| {
         let hover_bg = if danger {
@@ -481,7 +511,7 @@ fn window_controls(theme: &Theme, id_prefix: &'static str, player: bool) -> impl
         ))
         .child(button(
             "win-max",
-            icons::MAXIMIZE,
+            maximize_icon(maximized),
             WindowControlArea::Max,
             false,
         ))
@@ -491,4 +521,25 @@ fn window_controls(theme: &Theme, id_prefix: &'static str, player: bool) -> impl
             WindowControlArea::Close,
             true,
         ))
+}
+
+/// Glyph for the middle window control: overlapping squares while maximized.
+fn maximize_icon(maximized: bool) -> &'static str {
+    if maximized {
+        icons::RESTORE
+    } else {
+        icons::MAXIMIZE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maximize_control_shows_restore_glyph_only_while_maximized() {
+        assert_eq!(maximize_icon(false), icons::MAXIMIZE);
+        assert_eq!(maximize_icon(true), icons::RESTORE);
+        assert_eq!(icons::RESTORE, "icons/copy.svg");
+    }
 }

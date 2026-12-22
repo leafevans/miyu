@@ -24,14 +24,20 @@ pub const MAX_LIBRARY_ENTRIES: usize = 2000;
 /// Bytes needed to read every GBA header field used here (title + game code).
 const GBA_HEADER_LEN: usize = 0xB0;
 /// Bytes needed to read every GB/GBC/SGB header field used here
-/// (title, CGB flag at `0x143`, SGB flag at `0x146`).
-const GB_HEADER_LEN: usize = 0x147;
+/// (title, CGB flag at `0x143`, SGB flag at `0x146` and the old licensee
+/// code at `0x14B` that qualifies an SGB title).
+const GB_HEADER_LEN: usize = 0x14C;
 
 const GBA_TITLE: Range<usize> = 0x0A0..0x0AC;
 const GBA_CODE: Range<usize> = 0x0AC..0x0B0;
 const GB_TITLE: Range<usize> = 0x134..0x143;
 const CGB_FLAG_OFFSET: usize = 0x143;
 const SGB_FLAG_OFFSET: usize = 0x146;
+const SGB_LICENSEE_OFFSET: usize = 0x14B;
+/// Old licensee code carried by real Super Game Boy titles (Pan Docs: an SGB
+/// flag only selects SGB together with licensee code `0x33`; this matches the
+/// core's `autoModelForRom`).
+const SGB_LICENSEE_CODE: u8 = 0x33;
 
 const FNV1A_64_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_64_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -127,12 +133,13 @@ pub struct GameInfo {
 /// not a ROM extension: Super Game Boy support is detected from the header
 /// flag inside `.gb` files.
 pub fn is_rom_path(path: &Path) -> bool {
-    matches!(
-        path.extension().and_then(|ext| ext.to_str()),
-        Some(ext) if ext.eq_ignore_ascii_case("gb")
-            || ext.eq_ignore_ascii_case("gbc")
-            || ext.eq_ignore_ascii_case("gba")
-    )
+    has_extension(path, "gb") || has_extension(path, "gbc") || has_extension(path, "gba")
+}
+
+fn has_extension(path: &Path, wanted: &str) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(wanted))
 }
 
 /// Read the header of a ROM file and return its metadata.
@@ -142,7 +149,8 @@ pub fn is_rom_path(path: &Path) -> bool {
 ///
 /// * GBA (`.gba`): title at `0x0A0..0x0AC`, game code at `0x0AC..0x0B0`.
 /// * GB family: title at `0x134..0x143`; the CGB flag at `0x143` (`0x80` or
-///   `0xC0`) selects GBC and the SGB flag at `0x146` (`0x03`) selects SGB.
+///   `0xC0`) selects GBC and the SGB flag at `0x146` (`0x03`) together with
+///   the old licensee code `0x33` at `0x14B` selects SGB.
 ///   `.gbc` files are always GBC; `.gba` files are always GBA.
 ///
 /// Header titles are trimmed of NULs, surrounding whitespace and non-printable
@@ -151,33 +159,38 @@ pub fn inspect_rom(path: &Path) -> Option<GameInfo> {
     if !is_rom_path(path) {
         return None;
     }
-    let metadata = std::fs::metadata(path).ok()?;
-    if !metadata.is_file() {
-        return None;
-    }
-    let ext = extension_lower(path).unwrap_or_default();
-    let is_gba = ext == "gba";
+    let is_gba = has_extension(path, "gba");
     let header_len = if is_gba {
         GBA_HEADER_LEN
     } else {
         GB_HEADER_LEN
     };
-    let mut header = vec![0u8; header_len];
-    File::open(path).ok()?.read_exact(&mut header).ok()?;
+    // Open once and read the header + size from the same handle instead of
+    // stat-by-path followed by a second open. The header buffer lives on the
+    // stack: scanning thousands of ROMs no longer allocates per file.
+    let mut file = File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    // GB_HEADER_LEN (0x14C) is the larger of the two header windows.
+    let mut header = [0u8; GB_HEADER_LEN];
+    file.read_exact(&mut header[..header_len]).ok()?;
 
-    let platform = match ext.as_str() {
-        "gba" => Platform::Gba,
-        "gbc" => Platform::Gbc,
-        _ => {
-            let cgb_flag = header[CGB_FLAG_OFFSET];
-            let sgb_flag = header[SGB_FLAG_OFFSET];
-            if cgb_flag == 0x80 || cgb_flag == 0xC0 {
-                Platform::Gbc
-            } else if sgb_flag == 0x03 {
-                Platform::Sgb
-            } else {
-                Platform::Gb
-            }
+    let platform = if is_gba {
+        Platform::Gba
+    } else if has_extension(path, "gbc") {
+        Platform::Gbc
+    } else {
+        let cgb_flag = header[CGB_FLAG_OFFSET];
+        if cgb_flag == 0x80 || cgb_flag == 0xC0 {
+            Platform::Gbc
+        } else if header[SGB_FLAG_OFFSET] == 0x03
+            && header[SGB_LICENSEE_OFFSET] == SGB_LICENSEE_CODE
+        {
+            Platform::Sgb
+        } else {
+            Platform::Gb
         }
     };
 
@@ -212,6 +225,8 @@ pub fn inspect_rom(path: &Path) -> Option<GameInfo> {
 ///   Windows system directories `$RECYCLE.BIN` and `System Volume Information`.
 /// * At most [`MAX_LIBRARY_ENTRIES`] ROMs are collected; unreadable
 ///   directories and files are skipped silently.
+/// * A directory already visited through an earlier root is not read again
+///   (overlapping or repeated roots cost one scan).
 /// * ROMs are deduplicated by [`state_key`] (case-insensitive absolute path),
 ///   so overlapping or repeated roots do not produce duplicates.
 /// * The result is sorted by title (case-insensitive) with the path as a
@@ -219,18 +234,31 @@ pub fn inspect_rom(path: &Path) -> Option<GameInfo> {
 pub fn scan_library(dirs: &[PathBuf]) -> Vec<GameInfo> {
     let mut games = Vec::new();
     let mut seen = HashSet::new();
+    // Directories already read, keyed by normalized absolute path. Repeated
+    // or overlapping roots (parent + child, trailing separator, case
+    // variants) no longer re-read the same directory or re-stat every file.
+    let mut visited_dirs = HashSet::new();
     for dir in dirs {
         if games.len() >= MAX_LIBRARY_ENTRIES {
             break;
         }
-        scan_dir(dir, 0, &mut games, &mut seen);
+        scan_dir(dir, 0, &mut games, &mut seen, &mut visited_dirs);
     }
     games.sort_by_cached_key(|game| (game.title.to_lowercase(), game.path.clone()));
     games
 }
 
-fn scan_dir(dir: &Path, depth: usize, games: &mut Vec<GameInfo>, seen: &mut HashSet<String>) {
+fn scan_dir(
+    dir: &Path,
+    depth: usize,
+    games: &mut Vec<GameInfo>,
+    seen: &mut HashSet<String>,
+    visited_dirs: &mut HashSet<String>,
+) {
     if games.len() >= MAX_LIBRARY_ENTRIES {
+        return;
+    }
+    if !visited_dirs.insert(normalize_path_key(dir)) {
         return;
     }
     let Ok(read_dir) = std::fs::read_dir(dir) else {
@@ -251,7 +279,7 @@ fn scan_dir(dir: &Path, depth: usize, games: &mut Vec<GameInfo>, seen: &mut Hash
             if depth >= MAX_SCAN_DEPTH || is_skipped_dir(&entry.file_name().to_string_lossy()) {
                 continue;
             }
-            scan_dir(&path, depth + 1, games, seen);
+            scan_dir(&path, depth + 1, games, seen, visited_dirs);
         } else if file_type.is_file() {
             if !is_rom_path(&path) {
                 continue;
@@ -472,6 +500,9 @@ mod tests {
         rom[GB_TITLE.start..GB_TITLE.start + title.len()].copy_from_slice(title);
         rom[CGB_FLAG_OFFSET] = cgb_flag;
         rom[SGB_FLAG_OFFSET] = sgb_flag;
+        if sgb_flag == 0x03 {
+            rom[SGB_LICENSEE_OFFSET] = SGB_LICENSEE_CODE;
+        }
         rom
     }
 
@@ -659,6 +690,14 @@ mod tests {
         assert_eq!(info.title, "SUPER");
         assert_eq!(info.platform, Platform::Sgb);
 
+        // An SGB flag alone (old licensee not 0x33) is not a Super Game Boy
+        // title; the core's AUTO detection boots it as plain GB, so the badge
+        // must agree.
+        let mut flag_only = gb_fixture(b"FLAGONLY", 0x00, 0x03);
+        flag_only[SGB_LICENSEE_OFFSET] = 0x01;
+        let flag_only = dir.write("FlagOnly.gb", &flag_only);
+        assert_eq!(inspect_rom(&flag_only).unwrap().platform, Platform::Gb);
+
         // CGB wins over SGB when a cartridge advertises both.
         let both = dir.write("Both.gb", &gb_fixture(b"BOTH", 0x80, 0x03));
         assert_eq!(inspect_rom(&both).unwrap().platform, Platform::Gbc);
@@ -695,6 +734,18 @@ mod tests {
         assert!(inspect_rom(&short_gba).is_none());
         let short_gb = dir.write("short.gb", &[0u8; 0x100]);
         assert!(inspect_rom(&short_gb).is_none());
+        // The GB header now extends through the old licensee byte at 0x14B,
+        // so a file one byte short of that is rejected while the exact
+        // minimum length still works (title + platform from the header).
+        let one_short = dir.write("one-short.gb", &vec![0u8; GB_HEADER_LEN - 1]);
+        assert!(inspect_rom(&one_short).is_none());
+        let mut exact_bytes = vec![0u8; GB_HEADER_LEN];
+        exact_bytes[GB_TITLE.start..GB_TITLE.start + 5].copy_from_slice(b"EXACT");
+        let exact = dir.write("exact.gb", &exact_bytes);
+        let info = inspect_rom(&exact).unwrap();
+        assert_eq!(info.title, "EXACT");
+        assert_eq!(info.platform, Platform::Gb);
+        assert_eq!(info.size, GB_HEADER_LEN as u64);
         // A directory with a ROM extension is not a ROM file.
         let dir_named_gba = dir.path().join("folder.gba");
         std::fs::create_dir_all(&dir_named_gba).unwrap();
@@ -740,6 +791,10 @@ mod tests {
         assert!(paths.contains(&depth4.as_path()));
         // Sorted case-insensitively by title.
         assert_eq!(scanned.len(), 4);
+        // Starting from an overlapping child root does not duplicate or drop
+        // entries; the directory already visited is skipped.
+        let nested_first = scan_library(&[root.join("sub"), root.clone()]);
+        assert_eq!(nested_first, scanned);
         let alpha_info = scanned.iter().find(|g| g.title == "Alpha").unwrap();
         assert_eq!(alpha_info.platform, Platform::Gbc);
         let beta_info = scanned.iter().find(|g| g.title == "beta").unwrap();

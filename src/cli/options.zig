@@ -121,7 +121,7 @@ pub const Options = struct {
             } else if (std.mem.eql(u8, option, "--mp4")) {
                 opts.mp4_path = value;
             } else if (std.mem.eql(u8, option, "--mp4-preset")) {
-                if (!isMp4Preset(value)) return error.InvalidMp4Preset;
+                if (!miyu.MovieRecorder.isMp4Preset(value)) return error.InvalidMp4Preset;
                 opts.mp4_preset = value;
             } else if (std.mem.eql(u8, option, "--mp4-crf")) {
                 const crf = std.fmt.parseInt(u8, value, 10) catch return error.InvalidMp4Crf;
@@ -204,13 +204,6 @@ pub const Options = struct {
     }
 };
 
-fn isMp4Preset(value: []const u8) bool {
-    for (miyu.MovieRecorder.mp4_presets) |preset| {
-        if (std.mem.eql(u8, value, preset)) return true;
-    }
-    return false;
-}
-
 /// Validates a `--input FRAME:KEYS,...` schedule: every event needs a decimal
 /// frame index, a `:` and a hexadecimal key mask, and frames must be
 /// non-decreasing. Checked before the run starts so a malformed schedule can
@@ -232,7 +225,7 @@ fn validateInput(text: []const u8) !void {
 /// value is not a decimal integer in the encoder's accepted range.
 fn parseAudioBitrate(value: []const u8) ?u16 {
     const bitrate = std.fmt.parseInt(u16, value, 10) catch return null;
-    if (bitrate < miyu.MovieRecorder.min_audio_bitrate_kbps or bitrate > miyu.MovieRecorder.max_audio_bitrate_kbps) return null;
+    if (!miyu.MovieRecorder.isValidAudioBitrate(bitrate)) return null;
     return bitrate;
 }
 

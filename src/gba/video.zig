@@ -144,11 +144,12 @@ fn compose(bus: anytype, y: usize, io: []const u8, mode: u8, active: u8, row: *[
         if (mode >= 3 and background.bitmapRow(bus, mode, y, row, backdrop.color)) return;
     }
 
-    var sprites: [240]?object.Pixel = @splat(null);
+    var sprites: [240]u32 = @splat(0);
     const obj_window = io[dispcnt_hi] & 0x80 != 0;
     var window: [240]bool = undefined;
     if (obj_window) @memset(&window, false);
-    if (io[dispcnt_hi] & effects.obj_bit != 0) object.draw(bus, y, &sprites, &window);
+    var sprite_any = false;
+    if (io[dispcnt_hi] & effects.obj_bit != 0) sprite_any = object.draw(bus, y, &sprites, &window);
     const uniform_mask = effects.uniformMask(io, y);
     const no_effects = effects.disabled(io);
 
@@ -159,7 +160,7 @@ fn compose(bus: anytype, y: usize, io: []const u8, mode: u8, active: u8, row: *[
     if (no_effects and (mode == 0 or (mode == 1 and active & 0x0c == 0))) {
         if (uniform_mask) |mask| {
             if (mask & effects.layer_bits == effects.layer_bits and
-                composeText(bus, io, mode, active, y, row, &sprites, backdrop.color)) return;
+                composeText(bus, io, mode, active, y, row, &sprites, sprite_any, backdrop.color)) return;
         }
     }
 
@@ -199,13 +200,13 @@ fn compose(bus: anytype, y: usize, io: []const u8, mode: u8, active: u8, row: *[
                     const sprite = sprites[x];
                     pixel.* = blk: {
                         for (layers[0..count]) |layer| {
-                            if (sprite) |s| {
-                                if (s.priority <= layer.priority) break :blk s.color;
+                            if (sprite & object.present_bit != 0) {
+                                if (object.priorityOf(sprite) <= layer.priority) break :blk object.colorOf(sprite);
                             }
                             const color = layerColor(bus, mode, layer, x, y) orelse continue;
                             break :blk color;
                         }
-                        if (sprite) |s| break :blk s.color;
+                        if (sprite & object.present_bit != 0) break :blk object.colorOf(sprite);
                         break :blk backdrop.color;
                     };
                 }
@@ -214,17 +215,17 @@ fn compose(bus: anytype, y: usize, io: []const u8, mode: u8, active: u8, row: *[
         }
         for (row, 0..) |*pixel, x| {
             const mask = uniform_mask orelse masks[x];
-            const sprite = if (mask & effects.obj_bit != 0) sprites[x] else null;
+            const sprite: u32 = if (mask & effects.obj_bit != 0) sprites[x] else 0;
             pixel.* = blk: {
                 for (layers[0..count]) |layer| {
-                    if (sprite) |s| {
-                        if (s.priority <= layer.priority) break :blk s.color;
+                    if (sprite & object.present_bit != 0) {
+                        if (object.priorityOf(sprite) <= layer.priority) break :blk object.colorOf(sprite);
                     }
                     if (mask & (@as(u8, 1) << layer.id) == 0) continue;
                     const color = layerColor(bus, mode, layer, x, y) orelse continue;
                     break :blk color;
                 }
-                if (sprite) |s| break :blk s.color;
+                if (sprite & object.present_bit != 0) break :blk object.colorOf(sprite);
                 break :blk backdrop.color;
             };
         }
@@ -232,7 +233,7 @@ fn compose(bus: anytype, y: usize, io: []const u8, mode: u8, active: u8, row: *[
     }
     for (row, 0..) |*pixel, x| {
         const mask = uniform_mask orelse masks[x];
-        var sprite = if (mask & effects.obj_bit != 0) sprites[x] else null;
+        var sprite = if (mask & effects.obj_bit != 0) object.unpack(sprites[x]) else null;
         var pair = [2]effects.Layer{ backdrop, backdrop };
         var used: usize = 0;
         for (layers[0..count]) |layer| {
@@ -270,7 +271,8 @@ fn composeText(
     active: u8,
     y: usize,
     row: *[240]u16,
-    sprites: *const [240]?object.Pixel,
+    sprites: *const [240]u32,
+    sprite_any: bool,
     backdrop: u16,
 ) bool {
     var layers: [4]BgLayer = undefined;
@@ -282,7 +284,14 @@ fn composeText(
         insertLayer(&layers, &count, .{ .id = @intCast(id), .priority = @truncate(control) });
     }
     if (count == 0) {
-        for (row, 0..) |*pixel, x| pixel.* = if (sprites[x]) |s| s.color else backdrop;
+        if (!sprite_any) {
+            @memset(row, backdrop);
+            return true;
+        }
+        for (row, 0..) |*pixel, x| {
+            const s = sprites[x];
+            pixel.* = if (s & object.present_bit != 0) object.colorOf(s) else backdrop;
+        }
         return true;
     }
     var text: [240]u16 = @splat(0);
@@ -293,12 +302,20 @@ fn composeText(
         const layer = layers[0];
         _ = background.textRow(bus, mode, layer.id, y, &text);
         const priority: u3 = layer.priority;
+        if (!sprite_any) {
+            for (row, 0..) |*pixel, x| {
+                const bg_color = text[x];
+                pixel.* = if (bg_color & cache.opaque_tag != 0) bg_color & cache.color_mask else backdrop;
+            }
+            return true;
+        }
         for (row, 0..) |*pixel, x| {
             const bg_color = text[x];
             const is_opaque = bg_color & cache.opaque_tag != 0;
             var color = if (is_opaque) bg_color & cache.color_mask else backdrop;
-            if (sprites[x]) |s| {
-                if (!is_opaque or @as(u3, s.priority) <= priority) color = s.color;
+            const s = sprites[x];
+            if (s & object.present_bit != 0) {
+                if (!is_opaque or @as(u3, object.priorityOf(s)) <= priority) color = object.colorOf(s);
             }
             pixel.* = color;
         }
@@ -306,13 +323,21 @@ fn composeText(
     }
     var priorities: [240]u8 = undefined;
     for (layers[0..count]) |layer| _ = background.overlayTextRow(bus, mode, layer.id, y, &text, &priorities, layer.priority);
+    if (!sprite_any) {
+        for (row, 0..) |*pixel, x| {
+            const bg_color = text[x];
+            pixel.* = if (bg_color & cache.opaque_tag != 0) bg_color & cache.color_mask else backdrop;
+        }
+        return true;
+    }
     for (row, 0..) |*pixel, x| {
         const bg_color = text[x];
         const is_opaque = bg_color & cache.opaque_tag != 0;
         var color = if (is_opaque) bg_color & cache.color_mask else backdrop;
-        const priority: u3 = if (is_opaque) @intCast(priorities[x]) else 4;
-        if (sprites[x]) |s| {
-            if (@as(u3, s.priority) <= priority) color = s.color;
+        const s = sprites[x];
+        if (s & object.present_bit != 0) {
+            const priority: u3 = if (is_opaque) @intCast(priorities[x]) else 4;
+            if (@as(u3, object.priorityOf(s)) <= priority) color = object.colorOf(s);
         }
         pixel.* = color;
     }

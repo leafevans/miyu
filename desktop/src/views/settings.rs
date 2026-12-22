@@ -10,9 +10,9 @@ use std::time::Duration;
 use gpui::prelude::*;
 use gpui::{
     Anchor, Animation, AnimationExt as _, AnyElement, Bounds, BoxShadow, ClickEvent, Context, Div,
-    ElementId, FontWeight, Hsla, IntoElement, MouseButton, MouseDownEvent, ParentElement, Rgba,
-    ScrollEvent, ScrollHandle, SharedString, Stateful, Styled, Window, anchored, deferred, div,
-    ease_out_quint, point, px, relative, rgb, rgba, size,
+    ElementId, FontWeight, Hsla, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Rgba, ScrollEvent, ScrollHandle, SharedString, Stateful, Styled,
+    Window, anchored, deferred, div, ease_out_quint, point, px, relative, rgb, rgba, size,
 };
 
 use crate::app::{
@@ -69,6 +69,185 @@ const LANG_OPTION_W: f32 = 206.0;
 const LANG_OPTION_H: f32 = 38.0;
 /// Id of the zero-paint canvas probe that records the trigger's bounds.
 const LANG_ANCHOR_ID: &str = "language-anchor";
+/// Height of the volume track's pointer target. The rail is only 3 px tall, so
+/// the hit box is padded vertically to keep the slider comfortable to grab.
+const VOLUME_TRACK_H: f32 = 32.0;
+/// Distance from the meter's edge to the knob centre at 0 % / 100 %; the rail
+/// itself is inset by the same amount on both sides.
+const VOLUME_TRACK_INSET: f32 = 7.0;
+/// Knob diameter.
+const VOLUME_KNOB: f32 = 13.0;
+/// Id of the zero-paint probe that records the volume track's bounds.
+const VOLUME_ANCHOR_ID: &str = "volume-track-anchor";
+/// Group names used to lift a binding label to full text contrast while its row
+/// is hovered. Static so hovering never allocates.
+const BINDING_HOVER_GROUPS: [&str; 10] = [
+    "binding-hover-0",
+    "binding-hover-1",
+    "binding-hover-2",
+    "binding-hover-3",
+    "binding-hover-4",
+    "binding-hover-5",
+    "binding-hover-6",
+    "binding-hover-7",
+    "binding-hover-8",
+    "binding-hover-9",
+];
+
+/// One jump requested from the section index: the section to emphasise and the
+/// scroll offset (negative or zero, in pixels) that landing on its top produces
+/// after the panel's own clamp. Kept so a later layout change can be told apart
+/// from the jump itself.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SectionJump {
+    index: usize,
+    target_y: f32,
+}
+
+/// Scroll offset that puts `item_top` at `panel_top`, clamped to the scrollable
+/// range `-max_y..=0`. GPUI reports `max_offset()` as a positive extent while
+/// the live offset is negative (or zero).
+fn scroll_target_y(panel_top: f32, item_top: f32, max_y: f32) -> f32 {
+    let max_y = if max_y.is_finite() {
+        max_y.max(0.0)
+    } else {
+        0.0
+    };
+    let target = panel_top - item_top;
+    if target.is_finite() {
+        target.clamp(-max_y, 0.0)
+    } else {
+        0.0
+    }
+}
+
+/// Section highlighted by the index for a given scroll position.
+///
+/// `top_item` is the first section intersecting the top of the panel. The last
+/// section is shorter than the viewport, so it can never reach the top: when
+/// the panel is scrolled all the way to its end it wins instead. `max_y` is the
+/// positive scroll extent and `offset_y` is <= 0, hence the negated bound.
+fn section_for_scroll(top_item: usize, offset_y: f32, max_y: f32) -> usize {
+    let last = SECTION_COUNT - 1;
+    let max_y = if max_y.is_finite() {
+        max_y.max(0.0)
+    } else {
+        0.0
+    };
+    if max_y > 0.5 && offset_y.is_finite() && offset_y <= -max_y + 2.0 {
+        last
+    } else {
+        top_item.min(last)
+    }
+}
+
+/// A click jump stays in force only while the layout still lands where the
+/// click expected. A window resize, a folder-list change or a language switch
+/// moves the target, and the highlight returns to following the real scroll.
+fn validate_section_jump(
+    jump: Option<SectionJump>,
+    current_target: impl Fn(usize) -> Option<f32>,
+) -> Option<SectionJump> {
+    let jump = jump?;
+    if jump.index >= SECTION_COUNT {
+        return None;
+    }
+    let target = current_target(jump.index)?;
+    ((target - jump.target_y).abs() <= 1.5).then_some(jump)
+}
+
+/// True for scripts whose glyphs occupy a full em (CJK, full-width forms).
+fn is_wide_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x1100..=0x115F
+            | 0x2E80..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE30..=0xFE4F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x20000..=0x3FFFD
+    )
+}
+
+/// Rough advance width, in em, of a heading. CJK glyphs are one em wide. Latin
+/// copy uses the narrow serif display face (about 0.42 em on average); the
+/// bold sans fallback used by Cyrillic is wider (about 0.62 em). Deliberately
+/// generous so a fitted heading never overflows its column.
+fn heading_em_width(text: &str, serif: bool) -> f32 {
+    let narrow = if serif { 0.42 } else { 0.62 };
+    text.chars()
+        .map(|c| if is_wide_char(c) { 1.0 } else { narrow })
+        .sum()
+}
+
+/// Heading size for the editorial column: 60 px at most for the serif Latin
+/// masthead, 46 px at most for the bold sans fallback. Long translations shrink
+/// to stay inside the column: German "Einstellungen" and Italian
+/// "Impostazioni" at 60 px, or Russian "Настройки" at 46 px, are wider than the
+/// 204 px narrow column and would otherwise run into the settings panel.
+fn heading_font_size(text: &str, side_w: f32, serif: bool) -> f32 {
+    let max = if serif { 60.0 } else { 46.0 };
+    let em = heading_em_width(text, serif);
+    if em <= 0.0 {
+        return max;
+    }
+    (side_w / em).clamp(16.0, max)
+}
+
+fn clamp_volume(volume: f32) -> f32 {
+    if volume.is_nan() {
+        0.0
+    } else {
+        volume.clamp(0.0, 1.0)
+    }
+}
+
+/// Snap a volume to the 5 % steps the settings model stores, matching
+/// `AppView::set_volume`, so a drag only saves when the value really changes.
+fn quantize_volume(volume: f32) -> f32 {
+    (clamp_volume(volume) * 20.0).round() / 20.0
+}
+
+/// Display geometry for the master-volume track, derived from one finite,
+/// clamped fraction so the fill, knob and percentage can never disagree or
+/// produce a NaN size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct VolumeGeometry {
+    fill_w: f32,
+    knob_left: f32,
+    percent: i32,
+}
+
+fn volume_geometry(volume: f32, track_w: f32) -> VolumeGeometry {
+    let fraction = clamp_volume(volume);
+    let inner_w = (track_w - 2.0 * VOLUME_TRACK_INSET).max(0.0);
+    VolumeGeometry {
+        fill_w: inner_w * fraction,
+        knob_left: VOLUME_TRACK_INSET + inner_w * fraction - VOLUME_KNOB / 2.0,
+        percent: (fraction * 100.0).round() as i32,
+    }
+}
+
+/// Fraction under a pointer at `pointer_x`, given the track's window-space
+/// bounds. Uses the same inner rail as [`volume_geometry`], so a click on the
+/// knob centre yields the knob's current value.
+fn volume_fraction_at(pointer_x: f32, track_left: f32, track_w: f32) -> f32 {
+    let inner_w = track_w - 2.0 * VOLUME_TRACK_INSET;
+    if !inner_w.is_finite() || inner_w <= 0.0 || !pointer_x.is_finite() || !track_left.is_finite() {
+        return 0.0;
+    }
+    ((pointer_x - track_left - VOLUME_TRACK_INSET) / inner_w).clamp(0.0, 1.0)
+}
+
+/// Size of one fast-forward segment so nine speed pills always leave room for
+/// the row's title and description, even at the narrowest supported window.
+fn fast_forward_segment_width(panel_w: f32) -> f32 {
+    let text_floor = 140.0;
+    let count = FAST_FORWARD_SPEEDS.len() as f32;
+    ((panel_w - 24.0 - text_floor - 8.0) / count).clamp(28.0, 40.0)
+}
 
 thread_local! {
     /// Scroll state of the settings panel. `ScrollHandle` is `Rc`-backed and not
@@ -78,7 +257,10 @@ thread_local! {
     /// target here so the highlight moves at once (the scroll offset is applied
     /// on the next prepaint); the next wheel scroll clears it and the highlight
     /// follows the scroll position again.
-    static SETTINGS_JUMP: Cell<Option<usize>> = const { Cell::new(None) };
+    static SETTINGS_JUMP: Cell<Option<SectionJump>> = const { Cell::new(None) };
+    /// True between pressing on the volume track and releasing the button; a
+    /// mouse-up outside the track clears it through `on_mouse_up_out`.
+    static VOLUME_DRAG: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Animated opacity of the popover's drop shadow. GPUI multiplies element
@@ -142,12 +324,21 @@ fn language_option(
             cx.listener(|this, _: &MouseDownEvent, window, cx| {
                 // Keep keyboard focus on the app root so Esc can dismiss the
                 // popover, and stop the root's click-outside handler from
-                // closing it before the option's click fires.
+                // closing it before the option's click fires. Stopping that
+                // handler must not leak the binding row's waiting state.
                 window.focus(&this.focus_handle, cx);
+                if this.rebind.take().is_some() {
+                    cx.notify();
+                }
                 cx.stop_propagation();
             }),
         )
-        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_language(language, cx)))
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            // Switching language re-flows the page, so a pending index jump
+            // no longer describes where the click would land.
+            SETTINGS_JUMP.with(|jump| jump.set(None));
+            this.set_language(language, cx)
+        }))
         .child(
             div()
                 .flex()
@@ -172,7 +363,9 @@ fn language_option(
                             .text_size(px(11.5))
                             .line_height(relative(1.2))
                             .font_family(FONT_SANS)
-                            .text_color(rgb(theme.text_faint))
+                            // Inherit the row colour: muted at rest, full text on
+                            // hover and on the selected accent bed, which keeps
+                            // the hint at WCAG AA in every state.
                             .child(format!("· {resolved_native}")),
                     )
                 }),
@@ -371,6 +564,25 @@ fn meta_value(text: String, color: u32, max_w: f32) -> Div {
 }
 
 impl AppView {
+    /// Map a pointer x position to a volume step while the track is being
+    /// clicked or dragged. The anchor probe recorded the track's window-space
+    /// bounds on the previous frame; the track does not move during a drag.
+    fn volume_from_pointer(&mut self, pointer_x: f32, cx: &mut Context<Self>) {
+        let Some(bounds) = anchor_bounds(&ElementId::from(VOLUME_ANCHOR_ID)) else {
+            return;
+        };
+        let fraction = volume_fraction_at(
+            pointer_x,
+            f32::from(bounds.left()),
+            f32::from(bounds.size.width),
+        );
+        let target = quantize_volume(fraction);
+        let current = self.settings.volume;
+        if !current.is_finite() || (target - clamp_volume(current)).abs() > 1e-4 {
+            self.set_volume(target, cx);
+        }
+    }
+
     pub(crate) fn render_settings(
         &mut self,
         window: &mut Window,
@@ -378,15 +590,16 @@ impl AppView {
     ) -> impl IntoElement {
         let theme = self.theme();
         let lang = self.lang;
-        let settings = self.settings.clone();
-        let core_info = self.core_info.clone();
-        let dll_path = self.dll_path.clone();
+        // Borrow the settings instead of cloning the keymap, recent list and
+        // library folders on every repaint; only the handful of values captured
+        // by listeners below need to be copied.
+        let settings = &self.settings;
+        let core_info = &self.core_info;
+        let dll_path = &self.dll_path;
         let audio_available = self.audio.available();
         let audio_error = self.audio.error();
-        let library_dirs = settings.library_dirs.clone();
         let rebind = self.rebind;
-        let volume = settings.volume;
-        let volume_percent = (volume * 100.0).round() as i32;
+        let volume = clamp_volume(settings.volume);
 
         // ---- Responsive geometry -----------------------------------------
         // The view sits to the right of the 84 px rail, below the top bar, so
@@ -405,17 +618,23 @@ impl AppView {
         let bind_w = ((panel_w - 25.0) / 2.0).max(160.0);
         let volume_track_w = if panel_w >= 760.0 { 150.0 } else { 104.0 };
         let about_meta_w = (panel_w * 0.42).clamp(220.0, 400.0);
+        let ff_seg_w = fast_forward_segment_width(panel_w);
 
         let scroll = SETTINGS_SCROLL.with(|handle| handle.clone());
 
         // ---- Left editorial column ----------------------------------------
         let heading_text: &'static str = lang.t("Settings");
-        let heading = if heading_text.is_ascii() {
+        // The serif display face covers the Latin languages; CJK and Cyrillic
+        // fall back to the bold UI face. Either way the masthead is fitted to
+        // the editorial column so long translations cannot overlap the panel.
+        let heading_serif = i18n::lang_uses_serif(lang);
+        let heading_size = heading_font_size(heading_text, side_w, heading_serif);
+        let heading = if heading_serif {
             div()
                 .mt(px(14.0))
                 .font_family(FONT_SERIF)
                 .font_weight(FontWeight::NORMAL)
-                .text_size(px(60.0))
+                .text_size(px(heading_size))
                 .line_height(relative(0.96))
                 .text_color(rgb(theme.text))
                 .child(heading_text)
@@ -424,7 +643,7 @@ impl AppView {
                 .mt(px(16.0))
                 .font_family(FONT_SANS)
                 .font_weight(FontWeight::BOLD)
-                .text_size(px(46.0))
+                .text_size(px(heading_size))
                 .line_height(relative(1.08))
                 .text_color(rgb(theme.text))
                 .child(heading_text)
@@ -446,21 +665,22 @@ impl AppView {
             .child(lang.t("Make Miyu feel like yours. Changes save automatically."));
 
         // Which section the index should emphasise: a pending click wins until
-        // the next wheel scroll, otherwise the scroll position decides.
-        let active_section = match SETTINGS_JUMP.with(|jump| jump.get()) {
-            Some(index) => index.min(SECTION_COUNT - 1),
-            None => {
-                let top = scroll.top_item().min(SECTION_COUNT - 1);
-                let offset_y = f32::from(scroll.offset().y);
-                let max_y = f32::from(scroll.max_offset().y);
-                // The last section is short, so it can never reach the top of
-                // the viewport; when the panel is scrolled to its end, it wins.
-                if max_y < -0.5 && offset_y <= max_y + 2.0 {
-                    SECTION_COUNT - 1
-                } else {
-                    top
-                }
-            }
+        // the next wheel scroll (or until the layout moves its target), otherwise
+        // the scroll position decides. `top_item`/the section tops come from the
+        // last prepaint; the click applies its scroll in the next one.
+        let panel_top = f32::from(scroll.bounds().top());
+        let max_y = f32::from(scroll.max_offset().y);
+        let requested_jump = SETTINGS_JUMP.with(|jump| jump.get());
+        let jump = validate_section_jump(requested_jump, |index| {
+            let item = scroll.bounds_for_item(index)?;
+            Some(scroll_target_y(panel_top, f32::from(item.top()), max_y))
+        });
+        if requested_jump.is_some() && jump.is_none() {
+            SETTINGS_JUMP.with(|jump| jump.set(None));
+        }
+        let active_section = match jump {
+            Some(jump) => jump.index,
+            None => section_for_scroll(scroll.top_item(), f32::from(scroll.offset().y), max_y),
         };
         let index_labels: [&'static str; SECTION_COUNT] = [
             lang.t("Appearance"),
@@ -495,7 +715,19 @@ impl AppView {
                 .text_color(rgb(if active { theme.text } else { theme.text_muted }))
                 .hover(move |style| style.text_color(rgb(hover_text)))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    SETTINGS_JUMP.with(|jump| jump.set(Some(index)));
+                    // Remember where this jump should land after the panel's
+                    // clamp so a later resize/content change can drop it.
+                    let target_y = target_scroll
+                        .bounds_for_item(index)
+                        .map(|item| {
+                            scroll_target_y(
+                                f32::from(target_scroll.bounds().top()),
+                                f32::from(item.top()),
+                                f32::from(target_scroll.max_offset().y),
+                            )
+                        })
+                        .unwrap_or(0.0);
+                    SETTINGS_JUMP.with(|jump| jump.set(Some(SectionJump { index, target_y })));
                     target_scroll.scroll_to_top_of_item(index);
                     this.close_language_menu(cx);
                     cx.notify();
@@ -649,7 +881,12 @@ impl AppView {
                 cx.listener(|this, _: &MouseDownEvent, window, cx| {
                     // Same as the options: keep root focus (Esc) and let the
                     // click toggle the menu instead of click-outside closing it.
+                    // The root handler that normally disarms a waiting binding
+                    // row is bypassed here, so clear it explicitly.
                     window.focus(&this.focus_handle, cx);
+                    if this.rebind.take().is_some() {
+                        cx.notify();
+                    }
                     cx.stop_propagation();
                 }),
             )
@@ -719,6 +956,9 @@ impl AppView {
                     MouseButton::Left,
                     cx.listener(|this, _: &MouseDownEvent, window, cx| {
                         window.focus(&this.focus_handle, cx);
+                        if this.rebind.take().is_some() {
+                            cx.notify();
+                        }
                         cx.stop_propagation();
                     }),
                 )
@@ -829,8 +1069,13 @@ impl AppView {
                 cx.listener(move |this, _: &ClickEvent, _, cx| this.set_ff_speed(speed, cx)),
             ));
         }
-        let ff_control =
-            animated_segments("ff-speed-segments", ff_segments, ff_active, 40.0, &theme);
+        let ff_control = animated_segments(
+            "ff-speed-segments",
+            ff_segments,
+            ff_active,
+            ff_seg_w,
+            &theme,
+        );
 
         let appearance = section(&theme, true)
             .child(section_header(
@@ -923,28 +1168,50 @@ impl AppView {
         } else {
             theme.border_strong
         };
-        let track_inner_w = volume_track_w - 14.0;
-        let fraction = volume.clamp(0.0, 1.0);
-        let fill_w = track_inner_w * fraction;
-        let knob_left = 7.0 + track_inner_w * fraction - 6.5;
+        let geometry = volume_geometry(volume, volume_track_w);
+        // Vertical centre of the 32 px pointer target; the 3 px rail and the
+        // 13 px knob are both centred on it.
+        let track_mid = VOLUME_TRACK_H / 2.0;
         let volume_meter = div()
+            .id("volume-track")
             .relative()
             .flex_none()
             .w(px(volume_track_w))
-            .h(px(20.0))
+            .h(px(VOLUME_TRACK_H))
+            .rounded(px(8.0))
+            .cursor_pointer()
+            .hover(move |style| style.bg(rgb(theme.surface_hover)))
+            // Click-to-seek and drag: the whole padded track is the pointer
+            // target, and the value is quantised to the model's 5 % steps so a
+            // drag only persists when the step really changes.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                    VOLUME_DRAG.set(true);
+                    this.volume_from_pointer(f32::from(event.position.x), cx);
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|_, _: &MouseUpEvent, _, _| VOLUME_DRAG.set(false)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|_, _: &MouseUpEvent, _, _| VOLUME_DRAG.set(false)),
+            )
             .child(
                 div()
                     .absolute()
-                    .left(px(7.0))
-                    .right(px(7.0))
-                    .top(px(8.5))
+                    .left(px(VOLUME_TRACK_INSET))
+                    .right(px(VOLUME_TRACK_INSET))
+                    .top(px(track_mid - 1.5))
                     .h(px(3.0))
                     .rounded_full()
                     .bg(meter_track)
                     .child(
                         div()
                             .h_full()
-                            .w(px(fill_w))
+                            .w(px(geometry.fill_w))
                             .rounded_full()
                             .bg(rgb(meter_fill)),
                     ),
@@ -952,9 +1219,9 @@ impl AppView {
             .child(
                 div()
                     .absolute()
-                    .top(px(3.0))
-                    .left(px(knob_left))
-                    .size(px(13.0))
+                    .top(px(track_mid - VOLUME_KNOB / 2.0))
+                    .left(px(geometry.knob_left))
+                    .size(px(VOLUME_KNOB))
                     .rounded_full()
                     .bg(rgb(theme.surface_raised))
                     .border_1()
@@ -963,7 +1230,11 @@ impl AppView {
                         BoxShadow::new(px(0.0), px(2.0), Hsla::from(rgba(theme.shadow)))
                             .blur_radius(px(4.0)),
                     ]),
-            );
+            )
+            // Zero-paint probe: records the track's window-space bounds for the
+            // pointer handlers above. It is the last child so it never shifts
+            // the rail or knob.
+            .child(anchor_probe(ElementId::from(VOLUME_ANCHOR_ID)));
         let volume_button = |id: &'static str, icon_path: &'static str| -> Stateful<Div> {
             div()
                 .id(id)
@@ -1008,7 +1279,7 @@ impl AppView {
                         theme.text_faint
                     }))
                     .text_right()
-                    .child(format!("{volume_percent}%")),
+                    .child(format!("{}%", geometry.percent)),
             )
             .child(volume_plus);
 
@@ -1222,7 +1493,7 @@ impl AppView {
 
         // ---- Library folders ---------------------------------------------
         let mut folders_body = div().flex().flex_col().w_full().pt(px(2.0));
-        if library_dirs.is_empty() {
+        if settings.library_dirs.is_empty() {
             folders_body = folders_body.child(
                 div()
                     .flex()
@@ -1240,10 +1511,14 @@ impl AppView {
             );
         } else {
             let mut list = div().flex().flex_col().w_full().pt(px(4.0));
-            for (index, dir) in library_dirs.iter().enumerate() {
+            for (index, dir) in settings.library_dirs.iter().enumerate() {
                 let label = crate::app::display_path(dir);
                 let del_path = dir.clone();
-                let is_last = index + 1 == library_dirs.len();
+                let is_last = index + 1 == settings.library_dirs.len();
+                // Lift the muted path to full text while its row is hovered:
+                // muted-on-hover dips under 4.5:1 in the light palette.
+                let hover_group = SharedString::from(format!("lib-row-hover-{index}"));
+                let hover_group_path = hover_group.clone();
                 let del_btn = div()
                     .id(("remove-lib", index))
                     .flex()
@@ -1256,6 +1531,9 @@ impl AppView {
                     .hover(move |style| style.bg(rgb(theme.danger_soft)))
                     .active(|style| style.opacity(0.7))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        // Removing a row changes the content height, so a
+                        // pending index jump no longer describes the layout.
+                        SETTINGS_JUMP.with(|jump| jump.set(None));
                         this.remove_library_dir(&del_path, cx)
                     }))
                     .child(icon_c(icons::TRASH, 14.0, rgb(theme.text_faint)));
@@ -1266,6 +1544,7 @@ impl AppView {
                 entry = entry.child(
                     div()
                         .id(("lib-row", index))
+                        .group(hover_group)
                         .flex()
                         .flex_row()
                         .items_center()
@@ -1284,6 +1563,9 @@ impl AppView {
                                 .line_height(relative(1.3))
                                 .font_family(FONT_MONO)
                                 .text_color(rgb(theme.text_muted))
+                                .group_hover(hover_group_path, move |style| {
+                                    style.text_color(rgb(theme.text))
+                                })
                                 .overflow_hidden()
                                 .text_ellipsis()
                                 .child(label),
@@ -1317,6 +1599,10 @@ impl AppView {
             .hover(move |style| style.bg(rgb(theme.primary_hover)))
             .active(|style| style.opacity(0.86))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                // The browser may add a folder row before the settings page is
+                // shown again; drop a pending index jump so the highlight
+                // re-derives from the scroll position afterwards.
+                SETTINGS_JUMP.with(|jump| jump.set(None));
                 this.open_browser(BrowserMode::AddFolder, cx)
             }))
             .child(icon_c(icons::PLUS, 14.0, rgb(theme.primary_text)))
@@ -1528,6 +1814,30 @@ impl AppView {
             .pt(px(20.0))
             .pb(px(MAIN_PAD_BOTTOM))
             .gap(px(col_gap))
+            // Volume drag tracking lives on the page, not on the 32 px track:
+            // GPUI only invokes a `on_mouse_move` listener while its own hitbox
+            // is hovered, so a pointer that drifts above/below the track or
+            // past either end would freeze the value. The page stays hovered
+            // for the whole drag, and `volume_from_pointer` clamps to 0..=1.
+            // A capture-phase mouse-down disarms any stale drag before the
+            // track's own bubble-phase handler can arm a new one.
+            .capture_any_mouse_down(cx.listener(|_, _: &MouseDownEvent, _, _| {
+                VOLUME_DRAG.set(false);
+            }))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
+                if !VOLUME_DRAG.get() {
+                    return;
+                }
+                if !event.dragging() {
+                    VOLUME_DRAG.set(false);
+                    return;
+                }
+                this.volume_from_pointer(f32::from(event.position.x), cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|_, _: &MouseUpEvent, _, _| VOLUME_DRAG.set(false)),
+            )
             .child(side)
             .child(panel)
             // Window-level overlay layer: a deferred, anchored, absolute sibling
@@ -1558,12 +1868,17 @@ fn binding_rows(
         GameButton::Select,
     ];
     let mut rows = Vec::new();
+    let hover_text = theme.text;
     for (index, button) in order.into_iter().enumerate() {
         let waiting = rebind == Some(button);
         let key = pretty_key(keymap.get(button));
         let last_row = index + 2 >= order.len();
+        let hover_group = BINDING_HOVER_GROUPS[index];
+        // Waiting rows sit on `accent_soft`; accent text on that bed is only
+        // 4.30:1 in the light palette, so the waiting prompt uses full text
+        // colour and the accent is carried by the border and fill instead.
         let label_color = if waiting {
-            theme.accent
+            theme.text
         } else {
             theme.text_muted
         };
@@ -1573,8 +1888,8 @@ fn binding_rows(
                 .text_size(px(11.5))
                 .line_height(relative(1.0))
                 .font_family(FONT_MONO)
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(theme.accent))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(theme.text))
                 .child(lang.t("Press a key…"))
                 .into_any_element()
         } else {
@@ -1589,6 +1904,7 @@ fn binding_rows(
         slot = slot.child(
             div()
                 .id(("binding", button as usize))
+                .group(hover_group)
                 .flex()
                 .items_center()
                 .justify_between()
@@ -1620,6 +1936,9 @@ fn binding_rows(
                         .font_family(FONT_SANS)
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(label_color))
+                        // Hovering the row lifts muted text to full contrast;
+                        // muted-on-hover is 4.35:1 in the light palette.
+                        .group_hover(hover_group, move |style| style.text_color(rgb(hover_text)))
                         .child(i18n::button_label(lang, button)),
                 )
                 .child(control),
@@ -1627,4 +1946,192 @@ fn binding_rows(
         rows.push(slot.into_any_element());
     }
     rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scroll_extent_is_positive_and_the_last_section_wins_at_the_end() {
+        // GPUI's `ScrollHandle::max_offset()` is a positive extent while the
+        // live offset is <= 0. The old check compared it against a negative
+        // bound and never fired, so About could not light up at the bottom.
+        assert_eq!(section_for_scroll(3, -1500.0, 1500.0), 4);
+        assert_eq!(section_for_scroll(3, -1498.2, 1500.0), 4);
+        assert_eq!(section_for_scroll(3, -1400.0, 1500.0), 3);
+
+        // Mid-page: the first section touching the top wins.
+        assert_eq!(section_for_scroll(0, 0.0, 1500.0), 0);
+        assert_eq!(section_for_scroll(1, -120.0, 1500.0), 1);
+        assert_eq!(section_for_scroll(2, -700.0, 1500.0), 2);
+        assert_eq!(section_for_scroll(4, -1500.0, 1500.0), 4);
+
+        // No overflow: the page sits at the top and never jumps to About.
+        assert_eq!(section_for_scroll(0, 0.0, 0.0), 0);
+        assert_eq!(section_for_scroll(0, 0.0, 0.3), 0);
+
+        // Defensive: bogus values from an unlaid-out handle stay in range.
+        assert_eq!(section_for_scroll(99, 0.0, 0.0), 4);
+        assert_eq!(section_for_scroll(1, f32::NAN, f32::NAN), 1);
+        assert_eq!(section_for_scroll(1, -50.0, f32::NAN), 1);
+        assert_eq!(section_for_scroll(1, -50.0, f32::INFINITY), 1);
+    }
+
+    #[test]
+    fn scroll_target_matches_the_clamped_jump() {
+        assert_eq!(scroll_target_y(100.0, 92.0, 800.0), 0.0);
+        assert_eq!(scroll_target_y(100.0, 300.0, 800.0), -200.0);
+        // The short last section cannot reach the top: clamp to the end.
+        assert_eq!(scroll_target_y(100.0, 5000.0, 1200.0), -1200.0);
+        // No scroll range, negative/NaN extents and NaN positions are safe.
+        assert_eq!(scroll_target_y(100.0, 300.0, 0.0), 0.0);
+        assert_eq!(scroll_target_y(100.0, 300.0, -50.0), 0.0);
+        assert_eq!(scroll_target_y(100.0, 300.0, f32::NAN), 0.0);
+        assert_eq!(scroll_target_y(f32::NAN, 300.0, 500.0), 0.0);
+        assert_eq!(scroll_target_y(100.0, f32::NAN, 500.0), 0.0);
+    }
+
+    #[test]
+    fn pending_jump_survives_only_while_its_target_is_unchanged() {
+        let jump = Some(SectionJump {
+            index: 2,
+            target_y: -500.0,
+        });
+        assert_eq!(validate_section_jump(jump, |_| Some(-500.0)), jump);
+        // Sub-pixel layout rounding still counts as the same target.
+        assert_eq!(validate_section_jump(jump, |_| Some(-500.8)), jump);
+        // A resize or content change moves the target: fall back to scroll.
+        assert_eq!(validate_section_jump(jump, |_| Some(-450.0)), None);
+        assert_eq!(validate_section_jump(jump, |_| Some(-700.0)), None);
+        assert_eq!(validate_section_jump(jump, |_| None), None);
+        assert_eq!(validate_section_jump(None, |_| Some(0.0)), None);
+        // Out-of-range indices are never trusted.
+        let bad = Some(SectionJump {
+            index: SECTION_COUNT,
+            target_y: 0.0,
+        });
+        assert_eq!(validate_section_jump(bad, |_| Some(0.0)), None);
+    }
+
+    #[test]
+    fn volume_geometry_is_finite_at_endpoints_and_for_nan() {
+        let zero = volume_geometry(0.0, 104.0);
+        assert_eq!((zero.fill_w, zero.knob_left, zero.percent), (0.0, 0.5, 0));
+
+        let full = volume_geometry(1.0, 104.0);
+        assert_eq!(full.fill_w, 90.0);
+        assert_eq!(full.knob_left, 90.5);
+        assert_eq!(full.percent, 100);
+        assert!(
+            full.knob_left + VOLUME_KNOB <= 104.0,
+            "knob stays in the hit box"
+        );
+
+        let mid = volume_geometry(0.8, 104.0);
+        assert_eq!(mid.fill_w, 72.0);
+        assert_eq!(mid.knob_left, 72.5);
+        assert_eq!(mid.percent, 80);
+        // Fill and knob centre agree for every finite value.
+        for step in 0..=20 {
+            let fraction = step as f32 / 20.0;
+            let geometry = volume_geometry(fraction, 104.0);
+            let centre = geometry.knob_left + VOLUME_KNOB / 2.0;
+            assert!((centre - (VOLUME_TRACK_INSET + geometry.fill_w)).abs() < 1e-4);
+            assert_eq!(geometry.percent, step * 5);
+            assert!(geometry.fill_w.is_finite() && geometry.knob_left.is_finite());
+        }
+        // NaN, infinities and out-of-range values fold into the rail.
+        for (volume, expected) in [
+            (f32::NAN, zero),
+            (f32::INFINITY, full),
+            (f32::NEG_INFINITY, zero),
+            (-2.0, zero),
+            (3.0, full),
+        ] {
+            let geometry = volume_geometry(volume, 104.0);
+            assert_eq!(geometry, expected, "volume {volume}");
+            assert!(geometry.fill_w.is_finite());
+            assert!(geometry.knob_left.is_finite());
+        }
+        // A degenerate track width still yields finite geometry.
+        let tiny = volume_geometry(0.5, 2.0);
+        assert_eq!(tiny.fill_w, 0.0);
+        assert!(tiny.knob_left.is_finite());
+    }
+
+    #[test]
+    fn pointer_fraction_matches_the_knob_rail_and_quantises_to_steps() {
+        // Track at x = 100..204: the rail runs from 107 to 197.
+        assert_eq!(volume_fraction_at(107.0, 100.0, 104.0), 0.0);
+        assert_eq!(volume_fraction_at(152.0, 100.0, 104.0), 0.5);
+        assert_eq!(volume_fraction_at(197.0, 100.0, 104.0), 1.0);
+        assert_eq!(volume_fraction_at(100.0, 100.0, 104.0), 0.0);
+        assert_eq!(volume_fraction_at(107.5 - 6.5, 100.0, 104.0), 0.0);
+        assert_eq!(volume_fraction_at(500.0, 100.0, 104.0), 1.0);
+        assert_eq!(volume_fraction_at(f32::NAN, 100.0, 104.0), 0.0);
+        assert_eq!(volume_fraction_at(150.0, f32::NAN, 104.0), 0.0);
+        assert_eq!(volume_fraction_at(150.0, 100.0, 2.0), 0.0);
+
+        // Clicking the centre of a knob reproduces that knob's volume step.
+        for step in 0..=20 {
+            let fraction = step as f32 / 20.0;
+            let geometry = volume_geometry(fraction, 150.0);
+            let pointer = 100.0 + geometry.knob_left + VOLUME_KNOB / 2.0;
+            let hit = quantize_volume(volume_fraction_at(pointer, 100.0, 150.0));
+            assert!((hit - fraction).abs() < 1e-4, "step {step}: hit {hit}");
+        }
+        assert_eq!(quantize_volume(0.83), 0.85);
+        assert_eq!(quantize_volume(0.82), 0.8);
+        assert_eq!(quantize_volume(-1.0), 0.0);
+        assert_eq!(quantize_volume(2.0), 1.0);
+        assert_eq!(quantize_volume(f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn every_translated_heading_fits_the_editorial_column() {
+        for language in Language::ALL {
+            let lang = language.resolve();
+            let text = lang.t("Settings");
+            let serif = i18n::lang_uses_serif(lang);
+            for side_w in [SIDE_W_NARROW, SIDE_W_WIDE] {
+                let size = heading_font_size(text, side_w, serif);
+                assert!((16.0..=60.0).contains(&size), "{text}: {size}");
+                let width = heading_em_width(text, serif) * size;
+                assert!(
+                    width <= side_w + 0.05,
+                    "{text} at {size}px is ~{width:.1}px wide in a {side_w}px column"
+                );
+            }
+        }
+        // English keeps the 60 px serif masthead at both supported widths.
+        assert_eq!(heading_font_size("Settings", SIDE_W_NARROW, true), 60.0);
+        assert_eq!(heading_font_size("Settings", SIDE_W_WIDE, true), 60.0);
+        // The long German, Italian and Portuguese labels really do shrink at
+        // 1040 px, while the two-glyph CJK headings keep the full 46 px size.
+        assert!(heading_font_size("Einstellungen", SIDE_W_NARROW, true) < 40.0);
+        assert!(heading_font_size("Impostazioni", SIDE_W_NARROW, true) < 46.0);
+        assert!(heading_font_size("Configurações", SIDE_W_NARROW, true) < 46.0);
+        assert!(heading_font_size("Настройки", SIDE_W_NARROW, false) < 46.0);
+        assert_eq!(heading_font_size("设置", SIDE_W_NARROW, false), 46.0);
+        assert_eq!(heading_font_size("設定", SIDE_W_NARROW, false), 46.0);
+    }
+
+    #[test]
+    fn fast_forward_pills_leave_room_for_the_row_copy() {
+        let count = FAST_FORWARD_SPEEDS.len() as f32;
+        for panel_w in [428.0, 480.0, 636.0, 700.0, 896.0] {
+            let seg_w = fast_forward_segment_width(panel_w);
+            assert!((28.0..=40.0).contains(&seg_w), "{panel_w}: {seg_w}");
+            let control_w = count * seg_w + 8.0;
+            let copy_w = panel_w - 24.0 - control_w;
+            assert!(
+                copy_w >= 140.0 - 1e-3,
+                "{panel_w}: nine pills leave only {copy_w:.1}px for copy"
+            );
+        }
+        // At the supported minimum the pills keep their full size.
+        assert_eq!(fast_forward_segment_width(636.0), 40.0);
+        assert_eq!(fast_forward_segment_width(896.0), 40.0);
+    }
 }

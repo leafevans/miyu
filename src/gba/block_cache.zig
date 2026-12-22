@@ -44,6 +44,11 @@ pub const Tag = enum(u8) {
     b_uncond,
     bl_prefix,
     bl_suffix,
+    // Thumb ops added for the extended cached executor (see gba.zig).
+    sp_adjust,
+    block,
+    bx,
+    hi_pc,
 };
 
 /// One pre-decoded operation. Branch targets and static addresses are absolute.
@@ -142,7 +147,7 @@ pub const Cache = struct {
 
 pub inline fn isBranch(tag: Tag) bool {
     return switch (tag) {
-        .b_cond, .b_uncond, .bl_suffix => true,
+        .b_cond, .b_uncond, .bl_suffix, .bx, .hi_pc => true,
         else => false,
     };
 }
@@ -168,9 +173,12 @@ pub fn decodeThumb(pc: u32, o: u16) ?Op {
             if ((o >> 10) & 1 != 0) {
                 const src = (o >> 3) & 15;
                 const kind = (o >> 8) & 3;
-                if (kind == 3) return null; // BX / undefined BLX register
+                if (kind == 3) {
+                    if (o & 0x07 != 0) return null; // BLX register form: undefined on ARM7TDMI
+                    return .{ .tag = .bx, .a = @intCast(src) };
+                }
                 const dest = d | ((o >> 4) & 8);
-                if (dest == 15) return null; // high-register PC write: control flow
+                if (dest == 15) return .{ .tag = .hi_pc, .a = @intCast(src), .b = @intCast(kind) };
                 return .{ .tag = .hi, .a = @intCast(dest), .b = @intCast(src), .imm = kind };
             }
             return .{ .tag = .alu8, .a = @intCast(d), .b = @intCast(n), .imm = (o >> 6) & 15 };
@@ -196,7 +204,19 @@ pub fn decodeThumb(pc: u32, o: u16) ?Op {
         18, 19 => return .{ .tag = .mem_sp, .a = if (group == 18) 0 else 4, .b = @intCast(h), .imm = @as(u32, imm8) * 4 },
         20 => return .{ .tag = .load_addr_pc, .a = @intCast(h), .imm = ((pc +% 4) & 0xfffffffc) +% (@as(u32, imm8) * 4) },
         21 => return .{ .tag = .load_addr_sp, .a = @intCast(h), .imm = @as(u32, imm8) * 4 },
-        22...25 => return null, // push/pop/LDM/STM
+        22, 23 => {
+            if (o & 0xff00 == 0xb000) {
+                // ADD/SUB SP, #imm: a = 1 for subtract, imm = byte delta.
+                return .{ .tag = .sp_adjust, .a = @intCast((o >> 7) & 1), .imm = (@as(u32, o & 127)) * 4 };
+            }
+            if (o & 0xf600 != 0xb400) return null; // undefined encoding
+            const pop = (o >> 11) & 1;
+            var list: u32 = imm8;
+            if ((o >> 8) & 1 != 0) list |= if (pop != 0) @as(u32, 0x8000) else @as(u32, 0x4000);
+            // push: no load, up=0, pre=1, writeback; pop: load, up=1, pre=0, writeback.
+            return .{ .tag = .block, .a = 13, .b = @intCast(pop), .c = if (pop != 0) @as(u8, 5) else @as(u8, 6), .imm = list };
+        },
+        24, 25 => return .{ .tag = .block, .a = @intCast(h), .b = @intCast((o >> 11) & 1), .c = 5, .imm = imm8 },
         26, 27 => {
             const k = (o >> 8) & 15;
             if (k >= 14) return null; // undefined / SWI
@@ -214,9 +234,41 @@ test "Thumb decode covers the common ALU, memory and branch forms" {
     try eq(Tag.shift_imm, decodeThumb(0x03000000, 0x0080).?.tag);
     try eq(@as(u32, 0x03000000 + 4 + 2 * @as(i32, -8)), decodeThumb(0x03000000, 0xd1f8).?.imm);
     try eq(@as(u32, 0x03000000 + 4 + 2 * @as(i32, -4)), decodeThumb(0x03000000, 0xd9fc).?.imm);
-    try eq(null, decodeThumb(0x03000000, 0xb500)); // push
     try eq(null, decodeThumb(0x03000000, 0xdf00)); // swi
-    try eq(null, decodeThumb(0x03000000, 0x4770)); // bx lr
+    // push {lr}: block a=13, store, up=0/pre=1/wb=1, list = LR.
+    const push = decodeThumb(0x03000000, 0xb500).?;
+    try eq(Tag.block, push.tag);
+    try eq(@as(u8, 13), push.a);
+    try eq(@as(u8, 0), push.b);
+    try eq(@as(u8, 6), push.c);
+    try eq(@as(u32, 0x4000), push.imm);
+    // pop {r4, pc}: load, up=1/pre=0/wb=1, list = 0x8010.
+    const pop = decodeThumb(0x03000000, 0xbd10).?;
+    try eq(Tag.block, pop.tag);
+    try eq(@as(u8, 1), pop.b);
+    try eq(@as(u8, 5), pop.c);
+    try eq(@as(u32, 0x8010), pop.imm);
+    // sp adjust: sub sp, #16.
+    const adj = decodeThumb(0x03000000, 0xb084).?;
+    try eq(Tag.sp_adjust, adj.tag);
+    try eq(@as(u8, 1), adj.a);
+    try eq(@as(u32, 16), adj.imm);
+    // BX lr: a = 14; high-register mov pc, r3 is a PC-writing hi_pc.
+    const bxop = decodeThumb(0x03000000, 0x4770).?;
+    try eq(Tag.bx, bxop.tag);
+    try eq(@as(u8, 14), bxop.a);
+    const movpc = decodeThumb(0x03000000, 0x469f).?; // mov pc, r3
+    try eq(Tag.hi_pc, movpc.tag);
+    try eq(@as(u8, 3), movpc.a);
+    try eq(@as(u8, 2), movpc.b);
+    try eq(Tag.hi_pc, decodeThumb(0x03000000, 0x449f).?.tag); // add pc, r3
+    // LDMIA r1!, {r0, r2}: block a=1, load, up=1/pre=0/wb=1.
+    const ldm = decodeThumb(0x03000000, 0xc905).?;
+    try eq(Tag.block, ldm.tag);
+    try eq(@as(u8, 1), ldm.a);
+    try eq(@as(u8, 1), ldm.b);
+    try eq(@as(u8, 5), ldm.c);
+    try eq(@as(u32, 5), ldm.imm);
 }
 
 test "invalidateRom drops ROM blocks and keeps RAM block generations" {

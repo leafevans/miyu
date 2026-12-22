@@ -24,9 +24,8 @@ const Fifo = struct {
     io_word: u32 = 0,
 
     fn words(self: *const Fifo) u8 {
-        const w: u8 = self.write;
-        const r: u8 = self.read;
-        return if (w >= r) w - r else 8 - r + w;
+        // Both indices are 3-bit, so the wrapped difference is the ring fill.
+        return self.write -% self.read;
     }
 
     fn pushWord(self: *Fifo, word: u32) void {
@@ -36,24 +35,24 @@ const Fifo = struct {
 
     // One timer overflow consumes one byte. A fresh word pops only once the
     // previous one is exhausted; an empty FIFO feeds silence.
+    inline fn consumeOne(self: *Fifo) void {
+        if (self.remaining == 0) {
+            if (self.write == self.read) {
+                self.sample = 0;
+                return;
+            }
+            self.internal = self.data[self.read];
+            self.read +%= 1;
+            self.remaining = 4;
+        }
+        self.sample = @bitCast(@as(u8, @truncate(self.internal)));
+        self.internal >>= 8;
+        self.remaining -= 1;
+    }
+
     fn consume(self: *Fifo, count: u32) void {
         var n = count;
-        while (n != 0) : (n -= 1) {
-            if (self.remaining == 0) {
-                if (self.words() == 0) {
-                    // The internal word shifts to zero after its fourth byte;
-                    // a dry FIFO thus feeds silence, not the last sample.
-                    self.sample = 0;
-                    return;
-                }
-                self.internal = self.data[self.read];
-                self.read +%= 1;
-                self.remaining = 4;
-            }
-            self.sample = @bitCast(@as(u8, @truncate(self.internal)));
-            self.internal >>= 8;
-            self.remaining -= 1;
-        }
+        while (n != 0) : (n -= 1) self.consumeOne();
     }
 };
 
@@ -227,31 +226,39 @@ pub fn write(self: *Self, offset: u16, v: u8) void {
 /// Applies `count` timer 0/1 overflows: each FIFO routed to that timer consumes
 /// one byte per overflow, and the returned mask (bit 0 A, bit 1 B) marks FIFOs
 /// requesting a DMA refill — fired when fewer than four unread words remain.
-pub fn overflow(self: *Self, timer: usize, count: u32) u2 {
+pub inline fn overflow(self: *Self, timer: usize, count: u32) u2 {
     if (!self.enabled or timer > 1 or count == 0) return 0;
-    var requests: u2 = 0;
     // Spans usually end at the first timer overflow; handle the single-byte
-    // case without the per-channel counter loop.
-    if (count == 1) {
-        inline for (0..2) |i| {
-            const route = self.routing >> @intCast(i * 4);
-            // Output routing only mutes the mixer; timer overflows always pop a
-            // FIFO byte and request a DMA refill while the FIFO is low.
-            if ((route >> 2) & 1 == timer) {
-                const channel = &self.fifo[i];
-                if (channel.words() < 4) requests |= @as(u2, 1) << @intCast(i);
-                channel.consume(1);
-            }
-        }
-        return requests;
+    // case inline without the per-channel counter loop.
+    if (count != 1) return self.overflowMany(timer, count);
+    // Route bits 2 (FIFO A) and 6 (FIFO B) select the timer; flip them for
+    // timer 0 so a set bit always means "this FIFO consumes on this timer".
+    const timing = self.routing ^ @as(u8, if (timer == 0) 0x44 else 0);
+    var requests: u2 = 0;
+    if (timing & 0x04 != 0) {
+        const channel = &self.fifo[0];
+        if (channel.words() < 4) requests |= 1;
+        channel.consumeOne();
     }
+    if (timing & 0x40 != 0) {
+        const channel = &self.fifo[1];
+        if (channel.words() < 4) requests |= 2;
+        channel.consumeOne();
+    }
+    return requests;
+}
+
+noinline fn overflowMany(self: *Self, timer: usize, count: u32) u2 {
+    var requests: u2 = 0;
     for (&self.fifo, 0..) |*channel, i| {
         const route = self.routing >> @intCast(i * 4);
+        // Output routing only mutes the mixer; timer overflows always pop a
+        // FIFO byte and request a DMA refill while the FIFO is low.
         if ((route >> 2) & 1 != timer) continue;
         var n = count;
         while (n != 0) : (n -= 1) {
             if (channel.words() < 4) requests |= @as(u2, 1) << @intCast(i);
-            channel.consume(1);
+            channel.consumeOne();
         }
     }
     return requests;
@@ -290,16 +297,19 @@ pub inline fn tick(self: *Self, cycles: u16) void {
     }
     // Most bus ticks cross no sample / DAC grid / frame edge; accumulate
     // inline and enter the mixer only when a real boundary is due.
-    if (self.psg.advanceGbaIfIdle(@as(u32, dots) * 2, &self.dac)) return;
+    const units: u32 = @as(u32, dots) * 2;
+    if (self.psg.advanceGbaIfIdle(units, &self.dac)) return;
     // FIFO bytes change only on timer overflows between ticks, so the mixed
     // Direct Sound value is needed only at a DAC grid point or the initial sample.
     var pcm: [2]i32 = .{ 0, 0 };
     if (!self.dac.dac_valid or
-        @as(u32, self.dac.dac_phase) + (@as(u32, dots) << 1) >= self.dac.sampleInterval())
+        @as(u32, self.dac.dac_phase) + units >= self.dac.sampleInterval())
     {
         pcm = self.mix();
     }
-    self.psg.tickGba(dots, pcm[0], pcm[1], &self.dac);
+    // `advanceGbaIfIdle` already rejected the fast path for this span, so the
+    // boundary loop can run without repeating that check.
+    self.psg.tickGbaActive(units, pcm[0], pcm[1], &self.dac);
 }
 
 /// Copies queued stereo frames into `out` (oldest first); returns count.

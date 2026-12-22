@@ -11,12 +11,10 @@ use gpui::{
 
 use crate::app::{AppView, Page, SIDEBAR_WIDTH};
 use crate::icons::{self, icon_c};
-use crate::theme::{FONT_MONO, FONT_SANS, FONT_SERIF};
-
-const RAIL_LIGHT: u32 = 0x171512;
-const RAIL_DARK: u32 = 0x090807;
-const RAIL_TEXT: u32 = 0xF4EFE5;
-const RAIL_ACCENT: u32 = 0xFF7A4B;
+use crate::theme::{
+    FONT_MONO, FONT_SANS, FONT_SERIF, RAIL_ACCENT, RAIL_HOVER, RAIL_ICON, RAIL_MUTED, RAIL_OK,
+    RAIL_STATUS_TEXT, RAIL_TEXT, RAIL_WARN,
+};
 
 impl AppView {
     pub(crate) fn render_sidebar(
@@ -27,7 +25,9 @@ impl AppView {
         let theme = self.theme();
         let lang = self.lang;
         let page = self.page;
-        let rail_bg = if theme.dark { RAIL_DARK } else { RAIL_LIGHT };
+        // rail_bg is lerped with the palette so the spine crossfades along
+        // with the rest of the shell during a theme switch.
+        let rail_bg = theme.rail_bg;
         let core_ok = self.core_info.is_ok();
 
         let brand =
@@ -59,7 +59,7 @@ impl AppView {
 
         let nav_item = |target: Page, icon_path: &'static str, label: &'static str| {
             let active = page == target;
-            let text_color = if active { RAIL_TEXT } else { 0x8F887D };
+            let icon_color = if active { RAIL_ACCENT } else { RAIL_ICON };
             div()
                 .id(("rail-nav", target as usize))
                 .relative()
@@ -73,7 +73,7 @@ impl AppView {
                 .flex_none()
                 .rounded(px(16.0))
                 .cursor_pointer()
-                .text_color(rgb(text_color))
+                .text_color(rgb(if active { RAIL_TEXT } else { RAIL_MUTED }))
                 .hover(move |style| style.bg(rgba_hover()))
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.go_page(target, window, cx)
@@ -97,11 +97,7 @@ impl AppView {
                         .items_center()
                         .justify_center()
                         .size(px(22.0))
-                        .child(icon_c(
-                            icon_path,
-                            20.0,
-                            rgb(if active { RAIL_ACCENT } else { 0x8F887D }),
-                        )),
+                        .child(icon_c(icon_path, 20.0, rgb(icon_color))),
                 )
                 .child(
                     div()
@@ -118,7 +114,7 @@ impl AppView {
                         } else {
                             FontWeight::NORMAL
                         })
-                        .text_color(rgb(if active { RAIL_TEXT } else { 0x9B9387 }))
+                        .text_color(rgb(if active { RAIL_TEXT } else { RAIL_MUTED }))
                         .child(label),
                 )
         };
@@ -139,7 +135,7 @@ impl AppView {
                 lang.t("Settings"),
             ));
 
-        let status_color = if core_ok { 0x7ED7A2 } else { 0xF3C987 };
+        let status_color = if core_ok { RAIL_OK } else { RAIL_WARN };
         let status_label = if core_ok {
             "CORE READY"
         } else {
@@ -175,7 +171,7 @@ impl AppView {
                     .font_weight(FontWeight::MEDIUM)
                     .text_size(px(8.0))
                     .line_height(relative(1.0))
-                    .text_color(rgb(0x8C857A))
+                    .text_color(rgb(RAIL_STATUS_TEXT))
                     .child(status_label),
             );
 
@@ -195,5 +191,5 @@ impl AppView {
 }
 
 fn rgba_hover() -> gpui::Hsla {
-    gpui::Hsla::from(gpui::rgba(0xFFFFFF0F))
+    gpui::Hsla::from(gpui::rgba(RAIL_HOVER))
 }

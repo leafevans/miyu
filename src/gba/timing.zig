@@ -114,9 +114,15 @@ pub fn refill(timing: *Timing, pc: u32, width: u32, reuse_ok: bool) u8 {
             }
         }
     }
-    timing.flush();
-    const first = timing.fetch(pc, width);
-    const second = timing.fetch(pc +% width, width);
+    // Restart the fetch pipeline: the first two fetches are non-sequential and
+    // the second already continues the stream, so no prefetch credit applies.
+    timing.next_fetch = null;
+    timing.prefetch_credit = 0;
+    timing.pipeline_active = false;
+    const first = timing.cost(pc, width, false);
+    const second_addr = pc +% width;
+    const second = timing.cost(second_addr, width, second_addr & 0x1ffff != 0);
+    timing.next_fetch = second_addr +% width;
     timing.pipeline_active = true;
     return first + second - 2 + ahead_penalty;
 }
@@ -320,12 +326,37 @@ pub fn View(comptime Bus: type) type {
             return value;
         }
 
+        /// Sequential ARM fetch from Game Pak ROM served from the live Batch
+        /// while the pipeline already tracks `addr + 8`. Mirrors the hot path
+        /// of `beginFetch`/`beginPipe`/`timing.fetch` for the non-pipeable ROM
+        /// banks: no pipe latches, no region/cost switch, one Batch load.
+        inline fn fastRomArm(self: *Self, addr: u32) ?u32 {
+            const bus = self.bus;
+            const ahead = addr +% 8;
+            const region = ahead >> 24;
+            if (region < 8 or region > 13 or (ahead & 0x1ffff) == 0) return null;
+            const timing = &bus.timing;
+            if (!timing.pipeline_active or timing.prefetch_credit != 0 or timing.next_fetch != ahead) return null;
+            if (bus.dma.takeover_valid or bus.fetch_pipe.valid) return null;
+            const batch = self.batch orelse return null;
+            const value = batch.load(bus, u32, addr) orelse return null;
+            self.fallthrough = addr +% 4;
+            bus.cpu_fallthrough = self.fallthrough;
+            self.thumb = false;
+            bus.cpu_thumb = false;
+            timing.next_fetch = ahead +% 4;
+            self.extra = @as(u32, timing.seq_wait[(region - 8) >> 1]) * 2 - 1;
+            self.branch = isBranch(value, false);
+            return value;
+        }
+
         /// Fetches `T` from `addr` and charges bus cost. A `Batch` mapping
         /// serves most fetches; IO returns the register value (even for
         /// write-only lanes) because DMA needs it.
         pub inline fn fetch(self: *Self, comptime T: type, addr: u32) T {
             if (T == u32 and comptime @hasField(@TypeOf(self.bus.*), "fetch_pipe")) {
                 if (self.fastIwramArm(addr)) |value| return value;
+                if (self.fastRomArm(addr)) |value| return value;
             }
             self.beginFetch(addr, @sizeOf(T));
             const value: T = if (self.has_fetched)

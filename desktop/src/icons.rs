@@ -32,6 +32,8 @@ pub const ARROW_UP: &str = "icons/arrow-up.svg";
 pub const X: &str = "icons/x.svg";
 pub const MINUS: &str = "icons/minus.svg";
 pub const MAXIMIZE: &str = "icons/square.svg";
+/// Overlapping-window glyph shown while the window is maximized.
+pub const RESTORE: &str = "icons/copy.svg";
 pub const SUN: &str = "icons/sun.svg";
 pub const MOON: &str = "icons/moon.svg";
 pub const KEYBOARD: &str = "icons/keyboard.svg";

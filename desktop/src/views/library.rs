@@ -6,12 +6,15 @@
 //! composition derived deterministically from the game's title and path, so
 //! there is no generic gradient placeholder art anywhere in the shelf.
 
+use std::path::Path;
+
 use gpui::prelude::*;
 use gpui::{
     BoxShadow, ClickEvent, Context, Div, FontWeight, Hsla, IntoElement, ParentElement,
     SharedString, Styled, Window, div, px, relative, rgb, rgba,
 };
 
+use super::{cover_label, display_title, rel_time_at, same_rom, uses_serif};
 use crate::app::{AppView, MAIN_PAD_BOTTOM, MAIN_PAD_X, SIDEBAR_WIDTH};
 use crate::browser::BrowserMode;
 use crate::components::status_dot;
@@ -38,9 +41,13 @@ impl AppView {
     ) -> impl IntoElement {
         let theme = self.theme();
         let lang = self.lang;
-        let library = self.library.clone();
+        // Borrow the library + recent list for this render; cloning both per
+        // frame copied every path, title and game code just to paint them.
+        let library = &self.library;
         let folder_count = self.settings.library_dirs.len();
-        let recent = self.recent.clone();
+        let recent = &self.recent;
+        // One clock read for all relative-time labels in this frame.
+        let now = crate::app::now_unix();
         let vp = window.viewport_size();
         let main_w = (f32::from(vp.width) - SIDEBAR_WIDTH - 2.0 * MAIN_PAD_X).max(320.0);
         let (cols, cover_w, cover_h) = shelf_metrics(main_w);
@@ -263,7 +270,8 @@ impl AppView {
                     index,
                     game,
                     (cover_w, cover_h),
-                    &recent,
+                    now,
+                    recent,
                     cx,
                 ));
             }
@@ -327,6 +335,18 @@ fn shelf_metrics(main_w: f32) -> (usize, f32, f32) {
     (cols, cover_w, cover_h)
 }
 
+/// Last-played timestamp for a library game: exact path match first, then the
+/// normalized comparison `same_rom` applies (case, separators, verbatim
+/// prefix), so a game opened under a differently-cased path still shows its
+/// "played Nm ago" marker on the card.
+fn last_played_for(recent: &[crate::settings::RecentEntry], path: &Path) -> Option<u64> {
+    recent
+        .iter()
+        .find(|entry| entry.path == path)
+        .or_else(|| recent.iter().find(|entry| same_rom(&entry.path, path)))
+        .map(|entry| entry.last_played)
+}
+
 // ---------------------------------------------------------------------------
 // Game tile
 // ---------------------------------------------------------------------------
@@ -337,6 +357,7 @@ fn library_tile(
     index: usize,
     game: &GameInfo,
     cover: (f32, f32),
+    now: u64,
     recent: &[crate::settings::RecentEntry],
     cx: &mut Context<AppView>,
 ) -> impl IntoElement {
@@ -354,10 +375,7 @@ fn library_tile(
     let size = format_size(game.size);
     let platform = game.platform;
     let title_serif = uses_serif(&title);
-    let last_played = recent
-        .iter()
-        .find(|entry| entry.path == game.path)
-        .map(|entry| entry.last_played);
+    let last_played = last_played_for(recent, &game.path);
     let hover_shadow = vec![
         BoxShadow::new(px(0.0), px(18.0), Hsla::from(rgba(theme.shadow))).blur_radius(px(30.0)),
     ];
@@ -477,7 +495,7 @@ fn library_tile(
                                     .line_height(relative(1.2))
                                     .font_family(FONT_SANS)
                                     .text_color(rgb(theme.text_muted))
-                                    .child(super::rel_time(lang, ts)),
+                                    .child(rel_time_at(lang, now, ts)),
                             )
                         }),
                 )
@@ -1005,102 +1023,6 @@ impl CoverRng {
     }
 }
 
-/// Latin-script copy uses Instrument Serif; CJK and Cyrillic copy falls back to
-/// the UI sans so the bundled display face never renders tofu.
-fn uses_serif(text: &str) -> bool {
-    !text.is_empty()
-        && text.chars().all(|ch| {
-            ch.is_ascii()
-                || ('\u{00A0}'..='\u{024F}').contains(&ch)
-                || ('\u{2000}'..='\u{206F}').contains(&ch)
-        })
-}
-
-/// ROM headers and file stems sometimes arrive as lowercase slugs. Present
-/// them as shelf titles rather than raw filenames (mirrors the home view).
-fn display_title(title: &str) -> String {
-    let trimmed = title.trim();
-    if trimmed.is_ascii() {
-        let head = trimmed.split('-').next().unwrap_or(trimmed).trim();
-        if trimmed.chars().any(|c| c.is_ascii_lowercase()) || trimmed.contains('-') {
-            return head.to_uppercase();
-        }
-    }
-    trimmed.to_string()
-}
-
-/// The short, title-cased label printed on the cover plate. Known shelf names
-/// keep their cover form ("Balatro", "Fire"); other titles are edited down to
-/// a distinctive word and title-cased so a cover never reads like a slug.
-fn cover_label(title: &str) -> String {
-    let base = display_title(title);
-    let upper = base.to_ascii_uppercase();
-    if upper.contains("KORO") {
-        return "KORO".to_string();
-    }
-    if upper.contains("BALATRO") {
-        return "Balatro".to_string();
-    }
-    if upper.contains("POK") && upper.contains("FIRE") {
-        return "Fire".to_string();
-    }
-    let short = cover_display(&base);
-    if uses_serif(&short) {
-        let mut chars = short.chars();
-        match chars.next() {
-            Some(first) => {
-                let mut out = first.to_uppercase().collect::<String>();
-                out.push_str(&chars.as_str().to_lowercase());
-                out
-            }
-            None => short,
-        }
-    } else {
-        short
-    }
-}
-
-/// The big word on the cover. Short titles show in full; long ones are edited
-/// down to the most distinctive word so the display line stays large instead
-/// of shrinking to fit.
-fn cover_display(title: &str) -> String {
-    let title = title.trim();
-    if title.is_empty() {
-        return "?".to_string();
-    }
-    if !uses_serif(title) {
-        let mut out: String = title.chars().take(6).collect();
-        if title.chars().count() > 6 {
-            out.push('…');
-        }
-        return out;
-    }
-    if title.chars().count() <= 9 {
-        return title.to_string();
-    }
-    const STOPWORDS: [&str; 16] = [
-        "THE", "OF", "AND", "A", "AN", "DE", "LA", "LE", "EL", "EN", "DER", "DIE", "DAS", "IL",
-        "I", "E",
-    ];
-    let words: Vec<&str> = title.split_whitespace().collect();
-    if words.len() > 1 {
-        for word in words.iter().rev() {
-            let clean: String = word
-                .trim_matches(|ch: char| !ch.is_alphanumeric())
-                .to_string();
-            let count = clean.chars().count();
-            if count >= 4
-                && !STOPWORDS
-                    .iter()
-                    .any(|stop| clean.eq_ignore_ascii_case(stop))
-            {
-                return clean.chars().take(11).collect();
-            }
-        }
-    }
-    title.chars().take(11).collect()
-}
-
 fn cover_title_size(display: &str, serif: bool, cover_w: f32) -> f32 {
     let scale = (cover_w / 190.0).clamp(0.74, 1.22);
     let len = display.chars().count();
@@ -1527,4 +1449,142 @@ fn art_shapes(
         }
     }
     shapes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library::Platform;
+    use crate::settings::RecentEntry;
+    use std::path::PathBuf;
+
+    fn game(title: &str, path: &str, game_code: Option<&str>) -> GameInfo {
+        GameInfo {
+            path: PathBuf::from(path),
+            title: title.to_string(),
+            platform: Platform::Gba,
+            size: 16 * 1024 * 1024,
+            game_code: game_code.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn shelf_metrics_match_the_documented_columns_at_1320_and_1040() {
+        // main_w = viewport - 84 px rail - 2 * 40 px page padding.
+        let cases = [
+            (1320.0, 5usize),
+            (1040.0, 4),
+            (1600.0, 6),
+            (1920.0, 7),
+            (1100.0, 4),
+        ];
+        for (vp_w, expected_cols) in cases {
+            let main_w = vp_w - SIDEBAR_WIDTH - 2.0 * MAIN_PAD_X;
+            let (cols, cover_w, cover_h) = shelf_metrics(main_w);
+            assert_eq!(cols, expected_cols, "viewport {vp_w}");
+            let used = cols as f32 * cover_w + GRID_GAP_X * (cols as f32 - 1.0);
+            assert!(
+                used <= main_w + 0.01,
+                "{vp_w}: {cols} * {cover_w} + gaps = {used} > {main_w}"
+            );
+            // Floor division leaves less than one pixel per column unused.
+            assert!((main_w - used) < cols as f32 + 0.01);
+            assert!((140.0..=300.0).contains(&cover_w));
+            assert!((cover_h - (cover_w * COVER_RATIO).round()).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn cover_spec_is_deterministic_per_game_and_path_sensitive() {
+        let a = game("POKEMON FIRE", r"C:\roms\pokemon-fire.gba", Some("BPRE"));
+        let a_again = a.clone();
+        let b = game("POKEMON FIRE", r"D:\backup\pokemon-fire.gba", Some("BPRE"));
+        let sa = CoverSpec::for_game(&a, 0);
+        let sa_again = CoverSpec::for_game(&a_again, 0);
+        assert_eq!(sa.palette, sa_again.palette);
+        assert_eq!(sa.template, sa_again.template);
+        assert_eq!(sa.seed, sa_again.seed);
+        assert_eq!(sa.display, "Fire");
+        assert!(sa.serif);
+        assert_eq!(sa.corner, "BPRE");
+        // Different path, same title: different hash (seed), as documented.
+        let sb = CoverSpec::for_game(&b, 0);
+        assert_ne!(sa.seed, sb.seed);
+        // The index only fills the fallback corner; palette/template/seed stay
+        // tied to the ROM, so a rescan reordering the shelf keeps the art.
+        let reordered = CoverSpec::for_game(&a, 7);
+        assert_eq!(
+            (reordered.palette, reordered.template, reordered.seed),
+            (sa.palette, sa.template, sa.seed)
+        );
+        let no_code = game("KORO", r"C:\roms\koro.gbc", None);
+        let first = CoverSpec::for_game(&no_code, 0);
+        let later = CoverSpec::for_game(&no_code, 4);
+        assert_eq!(first.corner, "NO. 01");
+        assert_eq!(later.corner, "NO. 05");
+        assert_eq!(first.display, "KORO");
+        assert_eq!(first.palette, later.palette);
+        let empty_code = game("Balatro", r"C:\roms\balatro.gba", Some(""));
+        assert_eq!(CoverSpec::for_game(&empty_code, 2).corner, "NO. 03");
+        assert_eq!(CoverSpec::for_game(&empty_code, 2).display, "Balatro");
+    }
+
+    #[test]
+    fn last_played_for_matches_normalized_paths() {
+        let entries = vec![
+            RecentEntry {
+                path: PathBuf::from(r"C:\roms\Koro.gbc"),
+                title: "KORO".into(),
+                platform: Platform::Gbc,
+                last_played: 1_700_000_000,
+            },
+            RecentEntry {
+                path: PathBuf::from(r"D:\roms\other.gba"),
+                title: "Other".into(),
+                platform: Platform::Gba,
+                last_played: 1_600_000_000,
+            },
+        ];
+        assert_eq!(
+            last_played_for(&entries, Path::new(r"C:\roms\Koro.gbc")),
+            Some(1_700_000_000)
+        );
+        // Case / separator / verbatim differences still find the entry.
+        assert_eq!(
+            last_played_for(&entries, Path::new(r"c:/roms/koro.gbc")),
+            Some(1_700_000_000)
+        );
+        assert_eq!(
+            last_played_for(&entries, Path::new(r"\\?\C:\roms\Koro.gbc")),
+            Some(1_700_000_000)
+        );
+        assert_eq!(
+            last_played_for(&entries, Path::new(r"C:\roms\Koro.gba")),
+            None
+        );
+        assert_eq!(last_played_for(&[], Path::new(r"C:\roms\Koro.gbc")), None);
+    }
+
+    #[test]
+    fn cover_title_size_keeps_long_display_words_readable() {
+        // Short serif words scale up with the plate; long words step down.
+        let short = cover_title_size("Fire", true, 201.0);
+        let long = cover_title_size("Adventure", true, 201.0);
+        assert!(short > long);
+        assert!(long >= 23.0);
+        // Small plates never drop below the 0.74 scale floor: 4-letter words
+        // use the 40 px base, 1–3 letter words the 44 px base.
+        assert_eq!(
+            cover_title_size("KORO", true, 100.0),
+            (40.0f32 * 0.74).round()
+        );
+        assert_eq!(
+            cover_title_size("GB", true, 100.0),
+            (44.0f32 * 0.74).round()
+        );
+        // Sans/CJK labels step down for longer copy too.
+        let sans_short = cover_title_size("宝可梦", false, 201.0);
+        let sans_long = cover_title_size("宝可梦水银", false, 201.0);
+        assert!(sans_short >= sans_long);
+    }
 }

@@ -111,6 +111,64 @@ fn env_path(name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+static PROBE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// True when `dir` exists (or can be created) and a file can actually be
+/// created inside it. `create_dir_all` alone is not enough: a restricted
+/// runner can leave an existing directory that denies file creation, which
+/// would only surface later as failing settings/save-state writes.
+fn prepare_data_dir(dir: &Path) -> bool {
+    if fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(format!(
+        ".miyu-write-probe-{}-{}",
+        std::process::id(),
+        PROBE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let ok = fs::write(&probe, b"ok").is_ok();
+    let _ = fs::remove_file(&probe);
+    ok
+}
+
+/// Resolve and prepare the data directory, falling back to a writable local
+/// folder when the per-user location cannot be written (restricted runner,
+/// read-only profile, ...).
+///
+/// An explicit `MIYU_DESKTOP_DATA_DIR` is always respected (and merely
+/// created on demand by the first save). Otherwise the resolved [`data_dir`]
+/// is probed for write access; on failure `<cwd>/.miyu-desktop` and then
+/// `<temp>/Miyu` are tried, and `MIYU_DESKTOP_DATA_DIR` is pointed at the
+/// first usable fallback. Returns the directory that will be used.
+pub fn ensure_data_dir() -> PathBuf {
+    let default = data_dir();
+    if data_dir_override().is_some() {
+        return default;
+    }
+    if prepare_data_dir(&default) {
+        return default;
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let local = cwd.join(".miyu-desktop");
+    let temp = std::env::temp_dir().join(APP_NAME);
+    for fallback in [local, temp] {
+        if fallback == default || !prepare_data_dir(&fallback) {
+            continue;
+        }
+        eprintln!(
+            "Miyu: cannot write {}; using {} for settings and save states",
+            default.display(),
+            fallback.display()
+        );
+        // SAFETY: called once at startup before any other threads are spawned.
+        unsafe {
+            std::env::set_var(DATA_DIR_ENV, &fallback);
+        }
+        return fallback;
+    }
+    default
+}
+
 /// Colour theme. Serialized as `"dark"` or `"light"`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -586,27 +644,71 @@ impl Settings {
         let mut seen = HashSet::new();
         self.recent
             .retain(|entry| seen.insert(state_key(&entry.path)));
+        // Repeated or spelling-variant library roots (case, trailing
+        // separator, `..`) would otherwise be scanned more than once.
+        let mut seen_dirs = HashSet::new();
+        self.library_dirs
+            .retain(|dir| !dir.as_os_str().is_empty() && seen_dirs.insert(state_key(dir)));
     }
 
     fn load_from(path: &Path) -> Self {
         let Ok(text) = fs::read_to_string(path) else {
             return Self::default();
         };
-        match serde_json::from_str::<Settings>(&text) {
-            Ok(mut settings) => {
-                settings.normalize();
-                settings
-            }
+        let value: serde_json::Value = match serde_json::from_str(&text) {
+            Ok(value) => value,
             Err(_) => {
                 // Keep the unreadable file instead of letting the next save
                 // overwrite the user's only copy with defaults. The app starts
                 // with defaults and writes a fresh settings.json on next save.
-                let backup = path.with_extension("json.bak");
-                let _ = fs::remove_file(&backup);
-                let _ = fs::rename(path, backup);
-                Self::default()
+                backup_corrupt(path);
+                return Self::default();
             }
+        };
+        let Some(object) = value.as_object() else {
+            backup_corrupt(path);
+            return Self::default();
+        };
+
+        // Merge field by field: one corrupt value (for example
+        // `"volume": "loud"`) used to discard every other valid preference in
+        // the file. Each known key is decoded independently and falls back to
+        // its default when it is missing or has the wrong type; unknown keys
+        // are ignored for forward compatibility.
+        let mut settings = Self::default();
+        let mut rejected = false;
+        macro_rules! merge_field {
+            ($name:literal, $field:ident) => {
+                if let Some(raw) = object.get($name) {
+                    match serde_json::from_value(raw.clone()) {
+                        Ok(parsed) => settings.$field = parsed,
+                        Err(_) => rejected = true,
+                    }
+                }
+            };
         }
+        merge_field!("theme", theme);
+        merge_field!("language", language);
+        merge_field!("volume", volume);
+        merge_field!("muted", muted);
+        merge_field!("audio_enabled", audio_enabled);
+        merge_field!("integer_scale", integer_scale);
+        merge_field!("fill_window", fill_window);
+        merge_field!("fill_mode", fill_mode);
+        merge_field!("fast_forward_speed", fast_forward_speed);
+        merge_field!("keymap", keymap);
+        merge_field!("recent", recent);
+        merge_field!("library_dirs", library_dirs);
+        merge_field!("last_dir", last_dir);
+        settings.normalize();
+        if rejected {
+            // Preserve the original bytes (including the bad field) for
+            // inspection before the next save replaces them with the
+            // recovered values.
+            let backup = path.with_extension("json.bak");
+            let _ = fs::copy(path, &backup);
+        }
+        settings
     }
 
     fn save_to(&self, path: &Path) -> io::Result<()> {
@@ -622,14 +724,15 @@ impl Settings {
         // Write a sibling temp file, flush it to disk, then atomically rename
         // over the config: a crash mid-write can no longer truncate settings.
         let mut temp_name = path.as_os_str().to_os_string();
-        temp_name.push(format!(".tmp.{}", std::process::id()));
+        let nonce = SAVE_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        temp_name.push(format!(".tmp.{}.{nonce}", std::process::id()));
         let temp_path = PathBuf::from(temp_name);
         let result = (|| -> io::Result<()> {
             let mut file = fs::File::create(&temp_path)?;
             file.write_all(json.as_bytes())?;
             file.sync_all()?;
             drop(file);
-            fs::rename(&temp_path, path)?;
+            replace_file(&temp_path, path)?;
             Ok(())
         })();
         if result.is_err() {
@@ -637,6 +740,50 @@ impl Settings {
         }
         result
     }
+}
+
+static SAVE_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Move `from` over `to`, retrying briefly on Windows when the destination is
+/// transiently held open (indexer, antivirus, another instance saving). On
+/// Windows renaming over a file whose handle lacks `FILE_SHARE_DELETE` fails
+/// with a sharing violation even though the replace is valid.
+pub(crate) fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        let mut last = None;
+        for attempt in 0..5u64 {
+            match fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    let retryable = matches!(
+                        err.kind(),
+                        io::ErrorKind::PermissionDenied
+                            | io::ErrorKind::AlreadyExists
+                            | io::ErrorKind::WouldBlock
+                    );
+                    last = Some(err);
+                    if !retryable || attempt == 4 {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10 * (attempt + 1)));
+                }
+            }
+        }
+        Err(last.unwrap_or_else(|| io::Error::other("rename failed")))
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(from, to)
+    }
+}
+
+/// Preserve an unparseable settings file as `<name>.json.bak` and let the next
+/// save start fresh.
+fn backup_corrupt(path: &Path) {
+    let backup = path.with_extension("json.bak");
+    let _ = fs::remove_file(&backup);
+    let _ = fs::rename(path, backup);
 }
 
 fn sanitize_volume(volume: f32) -> f32 {
@@ -1278,5 +1425,127 @@ mod tests {
             Settings::load_from(&path).fast_forward_speed,
             MIN_FAST_FORWARD_SPEED
         );
+    }
+
+    #[test]
+    fn load_from_salvages_valid_fields_and_backs_up_the_original() {
+        let dir = TempDir::new("salvage");
+        let path = dir.path().join("settings.json");
+        let original = br#"{
+            "theme": "light",
+            "volume": "loud",
+            "muted": true,
+            "fill_mode": "bogus",
+            "fast_forward_speed": 99,
+            "keymap": {"a": "q"},
+            "last_dir": "C:/Games",
+            "library_dirs": "not-a-list",
+            "some_future_option": 7
+        }"#;
+        std::fs::write(&path, original).unwrap();
+        let loaded = Settings::load_from(&path);
+        // Valid fields survive even though three other values were corrupt.
+        assert_eq!(loaded.theme, ThemeMode::Light);
+        assert!(loaded.muted);
+        assert_eq!(loaded.last_dir, Some(PathBuf::from("C:/Games")));
+        assert_eq!(loaded.keymap.a, "q");
+        assert_eq!(loaded.keymap.b, "z", "missing keymap fields keep defaults");
+        // Corrupt fields fall back to their defaults and are then normalized.
+        assert_eq!(loaded.volume, DEFAULT_VOLUME);
+        assert_eq!(loaded.fill_mode, FillMode::Fit);
+        assert_eq!(loaded.fast_forward_speed, MAX_FAST_FORWARD_SPEED);
+        assert!(loaded.library_dirs.is_empty());
+        // The original file is still there and a copy with the bad values is
+        // kept alongside it.
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let backup = path.with_extension("json.bak");
+        assert_eq!(std::fs::read(&backup).unwrap(), original);
+
+        // A non-object document is treated like unparseable JSON.
+        let array = dir.path().join("array.json");
+        std::fs::write(&array, b"[]").unwrap();
+        assert_eq!(Settings::load_from(&array), Settings::default());
+        assert!(!array.exists());
+        assert_eq!(
+            std::fs::read(array.with_extension("json.bak")).unwrap(),
+            b"[]"
+        );
+    }
+
+    #[test]
+    fn load_from_dedupes_library_dirs_and_drops_empty_roots() {
+        let dir = TempDir::new("dirs-dedupe");
+        let root = dir.path().join("roms");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut with_separator = root.clone().into_os_string();
+        with_separator.push(std::path::MAIN_SEPARATOR_STR);
+        let mut variants = vec![root.clone(), PathBuf::from(with_separator), PathBuf::new()];
+        #[cfg(windows)]
+        variants.push(PathBuf::from(root.to_string_lossy().to_uppercase()));
+        let raw = Settings {
+            library_dirs: variants,
+            ..Settings::default()
+        };
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, serde_json::to_string(&raw).unwrap()).unwrap();
+        let loaded = Settings::load_from(&path);
+        assert_eq!(
+            loaded.library_dirs,
+            vec![root],
+            "spelling variants of one folder must collapse to a single root"
+        );
+    }
+
+    #[test]
+    fn prepare_data_dir_probes_write_access() {
+        let dir = TempDir::new("prepare");
+        let nested = dir.path().join("a").join("b");
+        assert!(prepare_data_dir(&nested));
+        assert!(nested.is_dir());
+        // A regular file occupying the path is not a usable data directory.
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"keep").unwrap();
+        assert!(!prepare_data_dir(&blocker));
+        assert_eq!(std::fs::read(&blocker).unwrap(), b"keep");
+        // The writable probe file is cleaned up again.
+        let leftovers: Vec<_> = std::fs::read_dir(&nested)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".miyu-write-probe")
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "probe file should be removed");
+    }
+
+    #[test]
+    fn save_to_uses_unique_temp_names_and_leaves_no_temp_files() {
+        let dir = TempDir::new("tmp-clean");
+        let path = dir.path().join("settings.json");
+        let first = Settings {
+            volume: 0.25,
+            ..Settings::default()
+        };
+        first.save_to(&path).unwrap();
+        let second = Settings {
+            volume: 0.75,
+            theme: ThemeMode::Light,
+            ..Settings::default()
+        };
+        second.save_to(&path).unwrap();
+        let names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["settings.json".to_string()],
+            "unexpected files: {names:?}"
+        );
+        assert_eq!(Settings::load_from(&path), second);
     }
 }

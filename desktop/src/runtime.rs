@@ -9,6 +9,7 @@
 //! thread at a time to use a handle.
 
 use std::ffi::CStr;
+use std::io::Read;
 use std::os::raw::{c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -17,7 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::audio::DEFAULT_SAMPLE_RATE;
 use crate::library::{GameInfo, inspect_rom, state_key};
-use crate::settings::data_dir;
+use crate::settings::{data_dir, replace_file};
 
 /// ABI version this wrapper was written against (`MIYU_ABI_VERSION` in `miyu.h`).
 pub const SUPPORTED_ABI: u32 = 1;
@@ -28,14 +29,24 @@ pub const STATE_SLOTS: usize = 3;
 /// Shared library file name searched for in each candidate directory.
 const DLL_NAME: &str = "miyu.dll";
 
+/// Seconds between opportunistic battery flushes while frames are running.
+///
+/// A battery is only rewritten when its image differs from the last successful
+/// save, so an idle game costs at most one `write_save` + comparison per
+/// interval and a crash can lose at most this many seconds of save RAM.
+const BATTERY_AUTOSAVE_SECS: i64 = 5;
+
+/// Upper bound on a quick-save file read back from disk. Real snapshots are
+/// around 1 MiB; the cap keeps a corrupt or swapped-in multi-gigabyte file from
+/// being read into memory before the core can reject it.
+const MAX_STATE_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
 // Status codes (ABI-stable, from miyu.h).
 const MIYU_OK: c_int = 0;
 const MIYU_ERROR_BUFFER_TOO_SMALL: c_int = 7;
 const MIYU_ERROR_RTC_UNAVAILABLE: c_int = 11;
 
-// Model / mapper ids (ABI-stable, from miyu.h).
-const MIYU_MODEL_AUTO: c_int = 0;
-const MIYU_MODEL_GBA: c_int = 6;
+// Mapper id (ABI-stable, from miyu.h).
 const MIYU_MAPPER_AUTO: c_int = 0;
 
 /// Library/ABI metadata reported by the loaded `miyu.dll`.
@@ -79,6 +90,7 @@ struct Api {
     load_state: unsafe extern "C" fn(*mut c_void, *const u8, usize) -> c_int,
     set_rtc_host_clock:
         unsafe extern "C" fn(*mut c_void, Option<RtcHostClockFn>, *mut c_void) -> c_int,
+    set_rtc_utc_offset_minutes: unsafe extern "C" fn(*mut c_void, i32) -> c_int,
     set_sgb_border: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
 }
 
@@ -205,6 +217,9 @@ impl Api {
             save_state: unsafe { symbol(module, "miyu_save_state")? },
             load_state: unsafe { symbol(module, "miyu_load_state")? },
             set_rtc_host_clock: unsafe { symbol(module, "miyu_set_rtc_host_clock")? },
+            set_rtc_utc_offset_minutes: unsafe {
+                symbol(module, "miyu_set_rtc_utc_offset_minutes")?
+            },
             set_sgb_border: unsafe { symbol(module, "miyu_set_sgb_border")? },
         })
     }
@@ -334,6 +349,84 @@ fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
+/// Convert Win32 time-zone data to minutes east of UTC, clamped to the range
+/// accepted by `miyu_set_rtc_utc_offset_minutes` (-720..=840).
+///
+/// `bias` is minutes to add to local time to obtain UTC, so the UTC offset is
+/// its negation. `state` is the value returned by `GetTimeZoneInformation`:
+/// 2 selects the daylight bias, 0/1 the standard bias, anything else is
+/// treated as unknown (UTC).
+fn offset_from_timezone(state: u32, bias: i32, standard_bias: i32, daylight_bias: i32) -> i32 {
+    let extra = match state {
+        2 => daylight_bias,
+        0 | 1 => standard_bias,
+        _ => return 0,
+    };
+    let east = bias.saturating_add(extra).saturating_neg();
+    east.clamp(-720, 840)
+}
+
+/// Host-local UTC offset in minutes for GBA RTC carts. The core otherwise
+/// defaults to UTC, which makes in-game clocks wrong for every user outside
+/// UTC. Non-Windows builds report UTC (the core only applies the offset to
+/// GBA RTC anyway).
+#[cfg(windows)]
+fn local_utc_offset_minutes() -> i32 {
+    #[repr(C)]
+    struct TimeZoneInformation {
+        bias: i32,
+        standard_name: [u16; 32],
+        standard_date: [u16; 8],
+        standard_bias: i32,
+        daylight_name: [u16; 32],
+        daylight_date: [u16; 8],
+        daylight_bias: i32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetTimeZoneInformation(time_zone: *mut TimeZoneInformation) -> u32;
+    }
+
+    // SAFETY: plain Win32 query filling a caller-owned, correctly laid-out
+    // TIME_ZONE_INFORMATION; zero-initialised first so no padding is read.
+    unsafe {
+        let mut tz: TimeZoneInformation = std::mem::zeroed();
+        let state = GetTimeZoneInformation(&mut tz);
+        offset_from_timezone(state, tz.bias, tz.standard_bias, tz.daylight_bias)
+    }
+}
+
+#[cfg(not(windows))]
+fn local_utc_offset_minutes() -> i32 {
+    0
+}
+
+/// Expand a 5-bit colour channel to 8 bits (exact bit replication).
+const fn expand5(value: u16) -> u8 {
+    ((value << 3) | (value >> 2)) as u8
+}
+
+/// Lookup table mapping every 15-bit BGR555 pixel to a packed little-endian
+/// BGRA word (`0xAARRGGBB` with alpha 255). 32768 entries = 128 KiB; the hot
+/// per-frame conversion becomes one indexed load per pixel instead of five
+/// shifts, three masks and three table lookups, and the output is written as
+/// whole 32-bit words.
+const fn bgra_lut() -> [u32; 32768] {
+    let mut table = [0u32; 32768];
+    let mut raw = 0usize;
+    while raw < 32768 {
+        let red = expand5((raw & 0x1F) as u16) as u32;
+        let green = expand5(((raw >> 5) & 0x1F) as u16) as u32;
+        let blue = expand5(((raw >> 10) & 0x1F) as u16) as u32;
+        table[raw] = blue | (green << 8) | (red << 16) | 0xFF00_0000;
+        raw += 1;
+    }
+    table
+}
+
+static BGRA_LUT: [u32; 32768] = bgra_lut();
+
 /// RTC host-clock callback: the core samples the real wall clock.
 unsafe extern "C" fn host_clock_now(_context: *mut c_void) -> i64 {
     now_unix()
@@ -370,6 +463,14 @@ pub struct Session {
     rom_path: PathBuf,
     save_path: PathBuf,
     last_error: Option<String>,
+    /// `miyu_model` id the ROM was loaded with (derived from the inspected
+    /// platform, not just the file extension).
+    model: i32,
+    /// Unix seconds at open / at the last opportunistic battery flush.
+    last_flush: i64,
+    /// Last full save image written by `save_battery`, used to skip redundant
+    /// rewrites (flush timer, explicit shutdown save, then `Drop`).
+    last_saved: Option<Vec<u8>>,
 }
 
 impl Session {
@@ -400,15 +501,12 @@ impl Session {
         let rom_path = path.to_path_buf();
         let save_path = rom_path.with_extension("sav");
 
-        let is_gba = path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("gba"));
-        let model = if is_gba {
-            MIYU_MODEL_GBA
-        } else {
-            MIYU_MODEL_AUTO
-        };
+        // Use the same hardware family the library badge reports. Previously
+        // only `.gba` forced a model and everything else passed AUTO, so a
+        // `.gbc` file without the optional CGB header flag was advertised as
+        // GBC but booted as DMG (and a header-detected SGB ROM could differ
+        // from the AUTO detection too).
+        let model = info.platform.model();
         let rate = if audio_rate == 0 {
             DEFAULT_SAMPLE_RATE
         } else {
@@ -450,6 +548,16 @@ impl Session {
                 return Err(status_message(lib, core.ptr, status, "set RTC host clock"));
             }
 
+            // GBA RTC carts otherwise run on UTC. Apply the host's local UTC
+            // offset so in-game clocks match the user's wall clock; every
+            // other cartridge answers RTC_UNAVAILABLE, which is expected.
+            let status = unsafe {
+                (lib.api.set_rtc_utc_offset_minutes)(core.ptr, local_utc_offset_minutes())
+            };
+            if status != MIYU_OK && status != MIYU_ERROR_RTC_UNAVAILABLE {
+                return Err(status_message(lib, core.ptr, status, "set RTC UTC offset"));
+            }
+
             let status = unsafe { (lib.api.set_sgb_border)(core.ptr, 1) };
             if status != MIYU_OK {
                 return Err(status_message(lib, core.ptr, status, "enable SGB border"));
@@ -478,6 +586,9 @@ impl Session {
             rom_path,
             save_path,
             last_error,
+            model,
+            last_flush: now_unix(),
+            last_saved: None,
         })
     }
 
@@ -501,6 +612,13 @@ impl Session {
         unsafe { (self.lib.api.audio_sample_rate)(self.core.ptr) }
     }
 
+    /// `miyu_model` id used to load this ROM (see `miyu.h`): 1 = GB,
+    /// 2 = GBC, 4 = SGB, 6 = GBA. Kept for diagnostics and tests; the library
+    /// badge and the booted hardware are derived from the same inspection.
+    pub fn model(&self) -> i32 {
+        self.model
+    }
+
     /// Full save-image size in bytes (battery plus RTC trailer), or 0 when the
     /// cartridge has no battery.
     pub fn save_size(&self) -> usize {
@@ -513,8 +631,10 @@ impl Session {
         unsafe { (self.lib.api.battery_size)(self.core.ptr) }
     }
 
-    /// Last non-fatal problem: an ignored `run_frame`/`set_keys`/`reset` error or a
-    /// sidecar save that could not be loaded. Cleared by a successful `run_frame`.
+    /// Last non-fatal problem: an ignored `run_frame`/`set_keys`/`reset` error, a
+    /// sidecar save that could not be loaded, or a failed periodic battery
+    /// auto-save. Cleared by a successful `run_frame` (a failed auto-save during
+    /// that frame is recorded again right after).
     pub fn last_error(&self) -> Option<&str> {
         self.last_error.as_deref()
     }
@@ -522,11 +642,15 @@ impl Session {
     /// Advance the emulated machine to the next frame boundary.
     ///
     /// An emulation error is returned as a message (also recorded in
-    /// [`Session::last_error`]); it never panics.
+    /// [`Session::last_error`]); it never panics. A successful frame also
+    /// checks the opportunistic battery auto-save (every few seconds, and only
+    /// when the save image actually changed); a failed auto-save is recorded
+    /// in [`Session::last_error`] but does not turn the frame into an error.
     pub fn run_frame(&mut self) -> Result<(), String> {
         let status = unsafe { (self.lib.api.run_frame)(self.core.ptr) };
         if status == MIYU_OK {
             self.last_error = None;
+            self.autosave_battery_if_due();
             Ok(())
         } else {
             let message = status_message(self.lib, self.core.ptr, status, "run frame");
@@ -551,6 +675,9 @@ impl Session {
         let pixels = (width as usize)
             .checked_mul(height as usize)
             .ok_or_else(|| format!("invalid frame size {width}x{height}"))?;
+        let bytes = pixels
+            .checked_mul(4)
+            .ok_or_else(|| format!("invalid frame size {width}x{height}"))?;
         let src = unsafe { (self.lib.api.frame_bgr555)(self.core.ptr) };
         if src.is_null() {
             return Err(format!(
@@ -561,18 +688,26 @@ impl Session {
         // read it here without touching the core.
         let src = unsafe { std::slice::from_raw_parts(src, pixels) };
         out.clear();
-        out.resize(pixels * 4, 0);
-        let (out_pixels, _) = out.as_chunks_mut::<4>();
-        for (pixel, dst) in src.iter().zip(out_pixels.iter_mut()) {
-            let r5 = pixel & 0x1F;
-            let g5 = (pixel >> 5) & 0x1F;
-            let b5 = (pixel >> 10) & 0x1F;
-            let expand = |value: u16| -> u8 { ((value << 3) | (value >> 2)) as u8 };
-            dst[0] = expand(b5);
-            dst[1] = expand(g5);
-            dst[2] = expand(r5);
-            dst[3] = 0xFF;
+        out.reserve(bytes);
+        // Write directly into the spare capacity (every output byte is
+        // overwritten, so the zero-fill of `resize` would be pure overhead).
+        {
+            let spare = out.spare_capacity_mut();
+            let (chunks, _) = spare.as_chunks_mut::<4>();
+            for (&pixel, chunk) in src.iter().zip(chunks.iter_mut()) {
+                // Mask to 15 bits: the ABI writes BGR555, bit 15 is ignored.
+                let word = BGRA_LUT[usize::from(pixel & 0x7FFF)].to_le_bytes();
+                chunk[0].write(word[0]);
+                chunk[1].write(word[1]);
+                chunk[2].write(word[2]);
+                chunk[3].write(word[3]);
+            }
         }
+        // SAFETY: `reserve(bytes)` guarantees capacity for all `pixels * 4`
+        // bytes, `as_chunks_mut::<4>()` covers every pixel exactly once, and the
+        // loop writes all four bytes of each chunk, so the whole prefix is
+        // initialised (with alpha = 255 from the table).
+        unsafe { out.set_len(bytes) };
         Ok((width, height))
     }
 
@@ -625,11 +760,35 @@ impl Session {
     /// Write the full battery/save image (battery + RTC trailer) to `<rom>.sav`.
     ///
     /// A core with no battery (`save_size == 0`) is a successful no-op. The file is
-    /// written to a temporary sibling and renamed over the target.
+    /// written to a temporary sibling and renamed over the target. When the
+    /// image is byte-identical to the last image this session wrote and the
+    /// file still exists, the rewrite is skipped (so the shutdown save followed
+    /// by `Drop` does not fsync twice); RTC trailers change every second, so
+    /// RTC carts keep refreshing their timestamp as before.
     pub fn save_battery(&mut self) -> Result<(), String> {
+        let image = self.current_save_image()?;
+        if image.is_empty() {
+            return Ok(());
+        }
+        if self.last_saved.as_deref() == Some(image.as_slice()) && self.save_path.is_file() {
+            return Ok(());
+        }
+        write_atomic(&self.save_path, &image).map_err(|err| {
+            format!(
+                "failed to write save file {}: {err}",
+                self.save_path.display()
+            )
+        })?;
+        self.last_saved = Some(image);
+        Ok(())
+    }
+
+    /// Read the full save image (battery + RTC trailer) from the core without
+    /// touching disk. Empty when the cartridge has no battery.
+    fn current_save_image(&self) -> Result<Vec<u8>, String> {
         let size = unsafe { (self.lib.api.save_size)(self.core.ptr) };
         if size == 0 {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let mut image = vec![0u8; size];
         let status = unsafe {
@@ -643,12 +802,39 @@ impl Session {
                 "read battery from core",
             ));
         }
-        write_atomic(&self.save_path, &image).map_err(|err| {
-            format!(
-                "failed to write save file {}: {err}",
-                self.save_path.display()
-            )
-        })
+        Ok(image)
+    }
+
+    /// Opportunity-bounded battery flush: at most once per
+    /// [`BATTERY_AUTOSAVE_SECS`] seconds, and only when the battery bytes
+    /// changed (or the `.sav` is missing).
+    ///
+    /// For RTC carts the trailer's calendar and last-latch timestamp change
+    /// every second; comparing them here would rewrite and fsync 128 KiB on
+    /// the UI thread every interval even while the game is idle. Only the
+    /// non-volatile battery bytes decide whether to flush opportunistically;
+    /// RTC-register changes are still persisted by explicit [`Session::save_battery`]
+    /// (shutdown / `Drop`).
+    fn autosave_battery_if_due(&mut self) {
+        let now = now_unix();
+        if now.saturating_sub(self.last_flush) < BATTERY_AUTOSAVE_SECS {
+            return;
+        }
+        self.last_flush = now;
+        let battery = self.battery_size();
+        if battery == 0 {
+            return;
+        }
+        if self.save_path.is_file()
+            && let Some(previous) = self.last_saved.as_deref()
+            && let Ok(image) = self.current_save_image()
+            && battery_bytes_unchanged(previous, &image, battery)
+        {
+            return;
+        }
+        if let Err(err) = self.save_battery() {
+            self.last_error = Some(err);
+        }
     }
 
     /// Path of quick-save `slot` (`slot1.state`..`slot3.state`) for this ROM:
@@ -719,8 +905,7 @@ impl Session {
     /// empty or the snapshot is rejected; the current state is left intact on failure.
     pub fn load_state(&mut self, slot: usize) -> Result<(), String> {
         let path = self.state_path(slot);
-        let image = std::fs::read(&path)
-            .map_err(|err| format!("failed to read state file {}: {err}", path.display()))?;
+        let image = read_state_file(&path)?;
         let status =
             unsafe { (self.lib.api.load_state)(self.core.ptr, image.as_ptr(), image.len()) };
         if status != MIYU_OK {
@@ -747,6 +932,35 @@ impl Drop for Session {
 /// Clamp a quick-save slot number to the supported range 1..=3.
 fn normalize_slot(slot: usize) -> usize {
     slot.clamp(1, STATE_SLOTS)
+}
+
+/// True when two save images carry the same battery bytes, ignoring any RTC
+/// trailer. Used only by the opportunistic auto-save check.
+fn battery_bytes_unchanged(previous: &[u8], current: &[u8], battery: usize) -> bool {
+    previous.len() == current.len()
+        && battery <= current.len()
+        && previous[..battery] == current[..battery]
+}
+
+/// Read a quick-save file, refusing anything above [`MAX_STATE_FILE_BYTES`].
+///
+/// At most `cap + 1` bytes are read, so a corrupt or swapped-in huge file is
+/// rejected without being allocated in full first.
+fn read_state_file(path: &Path) -> Result<Vec<u8>, String> {
+    let file = std::fs::File::open(path)
+        .map_err(|err| format!("failed to read state file {}: {err}", path.display()))?;
+    let mut image = Vec::new();
+    file.take(MAX_STATE_FILE_BYTES + 1)
+        .read_to_end(&mut image)
+        .map_err(|err| format!("failed to read state file {}: {err}", path.display()))?;
+    if image.len() as u64 > MAX_STATE_FILE_BYTES {
+        return Err(format!(
+            "load state failed: state file {} exceeds the {} byte limit",
+            path.display(),
+            MAX_STATE_FILE_BYTES
+        ));
+    }
+    Ok(image)
 }
 
 /// Attempt to load the `<rom>.sav` sidecar into `core`.
@@ -820,7 +1034,7 @@ fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
         file.write_all(data)?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&temp_path, path)?;
+        replace_file(&temp_path, path)?;
         Ok(())
     })();
     if result.is_err() {
@@ -1429,5 +1643,180 @@ mod tests {
             [1u8, 2, 3, 4, 5],
             "the backup must survive the fresh auto-save"
         );
+    }
+
+    #[test]
+    fn bgra_lut_matches_the_5bit_expansion_for_every_colour() {
+        for raw in 0u32..32768 {
+            let expected = [
+                expand5(((raw >> 10) & 0x1F) as u16),
+                expand5(((raw >> 5) & 0x1F) as u16),
+                expand5((raw & 0x1F) as u16),
+                0xFF,
+            ];
+            assert_eq!(
+                BGRA_LUT[raw as usize].to_le_bytes(),
+                expected,
+                "raw {raw:#06x}"
+            );
+        }
+    }
+
+    #[test]
+    fn utc_offset_from_timezone_uses_east_positive_minutes() {
+        // Windows Bias is minutes to add to local time to get UTC.
+        assert_eq!(offset_from_timezone(1, -480, 0, -60), 480); // UTC+8, standard
+        assert_eq!(offset_from_timezone(2, -480, 0, -60), 540); // UTC+9, daylight
+        assert_eq!(offset_from_timezone(2, 300, 0, -60), -240); // UTC-4, daylight
+        assert_eq!(offset_from_timezone(1, 0, 0, -60), 0);
+        assert_eq!(offset_from_timezone(0, 330, 30, -60), -360);
+        assert_eq!(offset_from_timezone(0xFFFF_FFFF, 0, 0, 0), 0);
+        // Out-of-range zones are clamped to the ABI's -720..=840 window.
+        assert_eq!(offset_from_timezone(1, i32::MIN, 0, 0), 840);
+        assert_eq!(offset_from_timezone(1, i32::MAX, 0, 0), -720);
+        let local = local_utc_offset_minutes();
+        assert!((-720..=840).contains(&local), "host offset {local}");
+    }
+
+    /// A tiny GB ROM that enables MBC1 RAM, stores 0x42 at 0xA000, then loops.
+    fn synthetic_gb_sram_writer() -> Vec<u8> {
+        let mut rom = synthetic_gb_rom();
+        let program = [
+            0x3E, 0x0A, // LD A, 0x0A (RAM enable)
+            0xEA, 0x00, 0x00, // LD (0x0000), A
+            0x3E, 0x42, // LD A, 0x42
+            0xEA, 0x00, 0xA0, // LD (0xA000), A
+            0x18, 0xFE, // JR -2
+        ];
+        rom[0x100..0x100 + program.len()].copy_from_slice(&program);
+        rom
+    }
+
+    #[test]
+    fn battery_autosave_flushes_sram_changes_and_skips_unchanged_rewrites() {
+        if library().is_err() {
+            eprintln!("skipping battery autosave test: miyu.dll not available");
+            return;
+        }
+        let dir = TempDir(temp_test_dir("autosave"));
+        let rom = dir.0.join("autosave.gb");
+        std::fs::write(&rom, synthetic_gb_sram_writer()).expect("write synthetic ROM");
+        let sav = rom.with_extension("sav");
+        let mut session = Session::open(&rom, DEFAULT_SAMPLE_RATE).expect("open synthetic ROM");
+        assert_eq!(session.battery_size(), 8192);
+
+        // Nothing is written before the interval elapses.
+        session.run_frame().expect("run_frame");
+        assert!(
+            !sav.exists(),
+            "fresh session must not write before the interval"
+        );
+
+        // After the interval, the SRAM byte written by the ROM is flushed
+        // without any explicit save_battery call.
+        session.last_flush = now_unix() - BATTERY_AUTOSAVE_SECS - 1;
+        session.run_frame().expect("run_frame triggering flush");
+        let saved = std::fs::read(&sav).expect("auto-saved .sav");
+        assert_eq!(saved.len(), 8192);
+        assert_eq!(
+            saved[0], 0x42,
+            "SRAM byte written by the ROM must be flushed"
+        );
+        assert!(session.last_error().is_none(), "{:?}", session.last_error());
+
+        // An unchanged image is not rewritten while the file still exists:
+        // plant a sentinel and let a due flush run; it must survive.
+        let mut sentinel = saved.clone();
+        sentinel[7] = 0xA5;
+        std::fs::write(&sav, &sentinel).expect("plant sentinel");
+        session.last_flush = now_unix() - BATTERY_AUTOSAVE_SECS - 1;
+        session
+            .run_frame()
+            .expect("run_frame with unchanged battery");
+        assert_eq!(
+            std::fs::read(&sav).expect("read sentinel"),
+            sentinel,
+            "an unchanged battery image must not be rewritten"
+        );
+
+        // A missing file is always recreated.
+        std::fs::remove_file(&sav).expect("remove .sav");
+        session.last_flush = now_unix() - BATTERY_AUTOSAVE_SECS - 1;
+        session.run_frame().expect("run_frame recreating .sav");
+        assert_eq!(std::fs::read(&sav).expect("recreated .sav")[0], 0x42);
+    }
+
+    #[test]
+    fn oversized_state_file_is_rejected_without_loading_it() {
+        let dir = TempDir(temp_test_dir("huge-state"));
+        let path = dir.0.join("slot1.state");
+        // Sparse extension: no need to write 64 MiB of zeros.
+        let file = std::fs::File::create(&path).expect("create oversized state");
+        file.set_len(MAX_STATE_FILE_BYTES + 1)
+            .expect("extend state file");
+        drop(file);
+        let err = read_state_file(&path).expect_err("oversized state file must be rejected");
+        assert!(err.contains("exceeds"), "unexpected error: {err}");
+        assert!(err.contains("load state"), "unexpected error: {err}");
+        // A file of exactly the limit is still read (cap is inclusive).
+        let exact = dir.0.join("slot2.state");
+        let file = std::fs::File::create(&exact).expect("create exact state");
+        file.set_len(MAX_STATE_FILE_BYTES)
+            .expect("extend exact state");
+        drop(file);
+        assert_eq!(
+            read_state_file(&exact)
+                .expect("limit-sized state is read")
+                .len() as u64,
+            MAX_STATE_FILE_BYTES
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&exact);
+    }
+
+    #[test]
+    fn rtc_trailer_churn_does_not_count_as_a_battery_change() {
+        // 16 battery bytes followed by a 16-byte GBA RTC trailer.
+        let mut first = vec![7u8; 16];
+        first.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+        let mut next_second = first.clone();
+        next_second[16] ^= 0x55; // calendar byte
+        next_second[31] = 0xFF; // last-latch timestamp byte
+        assert!(
+            battery_bytes_unchanged(&first, &next_second, 16),
+            "trailer-only churn must not trigger an auto-save"
+        );
+        let mut sram_change = first.clone();
+        sram_change[3] ^= 0x01;
+        assert!(!battery_bytes_unchanged(&first, &sram_change, 16));
+        assert!(!battery_bytes_unchanged(&first, &first[..8], 16));
+    }
+
+    #[test]
+    fn session_model_matches_the_inspected_platform_not_just_the_extension() {
+        if library().is_err() {
+            eprintln!("skipping model test: miyu.dll not available");
+            return;
+        }
+        let dir = TempDir(temp_test_dir("model"));
+        let bytes = synthetic_gb_rom();
+        let as_gb = dir.0.join("plain.gb");
+        let as_gbc = dir.0.join("same-bytes.gbc");
+        let as_gba = dir.0.join("advance.gba");
+        std::fs::write(&as_gb, &bytes).expect("write .gb");
+        std::fs::write(&as_gbc, &bytes).expect("write .gbc");
+        std::fs::write(&as_gba, synthetic_gba_rtc_rom()).expect("write .gba");
+        let gb = Session::open(&as_gb, DEFAULT_SAMPLE_RATE).expect("open .gb");
+        let gbc = Session::open(&as_gbc, DEFAULT_SAMPLE_RATE).expect("open .gbc");
+        let gba = Session::open(&as_gba, DEFAULT_SAMPLE_RATE).expect("open .gba");
+        assert_eq!(gb.info().platform, crate::library::Platform::Gb);
+        assert_eq!(gb.model(), 1, "plain .gb boots DMG");
+        // A .gbc file without the optional CGB header flag used to boot AUTO
+        // (which resolved to DMG) while the library badge said GBC. It must
+        // request the GBC model explicitly.
+        assert_eq!(gbc.info().platform, crate::library::Platform::Gbc);
+        assert_eq!(gbc.model(), 2, ".gbc must request the GBC model");
+        assert_eq!(gba.info().platform, crate::library::Platform::Gba);
+        assert_eq!(gba.model(), 6, ".gba must request the GBA model");
     }
 }

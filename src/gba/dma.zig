@@ -88,6 +88,26 @@ fn base(ch: u2) u32 {
     return 0x04000000 + registers.dma0 + registers.dma_stride * @as(u32, ch);
 }
 
+/// Direct IO halfword read for the DMA control block. On the real bus these
+/// are RAM-backed IO bytes with no read side effects, so the hot FIFO request
+/// path can skip the generic byte-bus fallback; test buses without an `io`
+/// page keep using `read16`.
+inline fn readIo16(bus: anytype, addr: u32) u16 {
+    const B = @TypeOf(bus.*);
+    switch (@typeInfo(B)) {
+        .@"struct" => if (comptime @hasField(B, "io")) {
+            const off: usize = addr & 0x3ff;
+            return @as(u16, bus.io[off]) | (@as(u16, bus.io[off + 1]) << 8);
+        },
+        else => {},
+    }
+    return bus.read16(addr);
+}
+
+inline fn readIo32(bus: anytype, addr: u32) u32 {
+    return @as(u32, readIo16(bus, addr)) | (@as(u32, readIo16(bus, addr + 2)) << 16);
+}
+
 /// A ROM read whose internal source address is the last unit before a 0x20000
 /// boundary makes the channel's next read non-sequential. The address used is
 /// the mode-controlled internal source (fixed/decrement included), not the
@@ -104,10 +124,10 @@ pub fn configure(self: *Dma, bus: anytype, ch: u2, enabled: bool) void {
     if (self.owner == ch) self.owner = null;
     if (!enabled) return;
     const addr = base(ch);
-    const src = bus.read32(addr) & @as(u32, if (ch == 0) 0x07ffffff else 0x0fffffff);
-    const dst = bus.read32(addr + 4) & @as(u32, if (ch == 3) 0x0fffffff else 0x07ffffff);
+    const src = readIo32(bus, addr) & @as(u32, if (ch == 0) 0x07ffffff else 0x0fffffff);
+    const dst = readIo32(bus, addr + 4) & @as(u32, if (ch == 3) 0x0fffffff else 0x07ffffff);
     const limit: u32 = if (ch == 3) 65536 else 16384;
-    const count = bus.read16(addr + 8) & (limit - 1);
+    const count = readIo16(bus, addr + 8) & (limit - 1);
     self.channels[ch] = .{
         .src = src,
         .dst = dst,
@@ -150,28 +170,29 @@ pub fn triggerVideo(self: *Dma, bus: anytype) void {
 /// next frame. A capture that finished its line-161 beat clears its own enable
 /// bit there; a tail still draining at VCOUNT 162 completes normally.
 pub fn endVideo(self: *Dma, bus: anytype) void {
-    const control = bus.read16(base(3) + 10);
+    const control = readIo16(bus, base(3) + 10);
     self.video_active = control & 0x8000 != 0 and (control >> 12) & 3 == @backingInt(Trigger.special);
 }
 
 fn request(self: *Dma, bus: anytype, ch: u2, event: Trigger) void {
     if (self.ready & bit(ch) != 0) return;
     const addr = base(ch);
-    const control = bus.read16(addr + 10);
+    const control = readIo16(bus, addr + 10);
     if (control & 0x8000 == 0 or (control >> 12) & 3 != @backingInt(event)) return;
     const c = &self.channels[ch];
     const limit: u32 = if (ch == 3) 65536 else 16384;
-    // First transfer uses latched count; repeats reload from DMAxCNT_L (may be rewritten).
-    const count = if (c.first) c.start_count else bus.read16(addr + 8) & (limit - 1);
-    c.control = control;
-    c.left = if (count == 0) limit else count;
-    c.first = false;
-    if (ch == 3 and bus.save.isEeprom(c.dst)) bus.save.dmaCount(c.left);
     // DMA1/2 timing 3 = sound FIFO (4×32-bit, fixed dest). DMA3 timing 3 = video capture (normal).
     if (event == .special and ch < 3) {
-        c.left = 4;
         c.control = (control & ~@as(u16, 0x60)) | 0x440;
+        c.left = 4;
+    } else {
+        // First transfer uses latched count; repeats reload from DMAxCNT_L (may be rewritten).
+        const count = if (c.first) c.start_count else readIo16(bus, addr + 8) & (limit - 1);
+        c.control = control;
+        c.left = if (count == 0) limit else count;
     }
+    c.first = false;
+    if (ch == 3 and bus.save.isEeprom(c.dst)) bus.save.dmaCount(c.left);
     c.rom_used = false;
     if (isRomAccess(bus, c.dst)) {
         c.rom_addr = c.dst;

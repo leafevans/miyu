@@ -13,8 +13,7 @@ use gpui::{
 use std::time::Duration;
 
 use crate::app::{
-    AppView, FAST_FORWARD_SPEEDS, TITLEBAR_HEIGHT, centered_offset, effective_speed,
-    player_stage_size,
+    AppView, FAST_FORWARD_SPEEDS, TITLEBAR_HEIGHT, effective_speed, player_stage_size,
 };
 use crate::i18n;
 use crate::icons::{self, icon_c};
@@ -62,33 +61,48 @@ impl AppView {
             160.0 / 144.0
         };
         let (stage_w, stage_h) = player_stage_size(vp_w, vp_h, aspect, fill_window);
-        // The frame scaler reads these to do nearest-neighbour upscaling at the
-        // exact logical stage size.
-        self.viewport_avail = (stage_w, stage_h);
+        // Where the stage sits in the window: the full-window stage is the
+        // whole client area; the framed theater is horizontally centred under
+        // the 76 px title bar, after the column's 8 px top padding. The frame
+        // layout needs the absolute position to mirror GPUI's device-pixel
+        // snap for the painted image quad.
+        let (stage_x, stage_y) = if fill_window {
+            (0.0, 0.0)
+        } else {
+            ((vp_w - stage_w) / 2.0, TITLEBAR_HEIGHT + 8.0)
+        };
+        self.stage_rect = (stage_x, stage_y, stage_w, stage_h);
         // A paused player does not tick, so a resize, fullscreen switch, DPI
         // move or fill-mode change must re-scale the last presented frame here;
         // otherwise the frozen image would keep its old size until resume.
         self.refresh_frame_scaling(window);
         let frame_image = self.frame_image.clone();
-        let display_size = self.frame_display_size;
+        // `(left, top, width, height)` relative to the stage, already aligned
+        // to whole device pixels by `frame_layout`.
+        let display = self.frame_display_rect;
 
         // ---- Stage ---------------------------------------------------------
-        let (image_left, image_top) =
-            centered_offset(stage_w, stage_h, display_size.0, display_size.1);
         let stage_content: AnyElement = match frame_image {
-            Some(image) if display_size.0 > 0.0 && display_size.1 > 0.0 => div()
-                .absolute()
-                .left(px(image_left))
-                .top(px(image_top))
-                .w(px(display_size.0))
-                .h(px(display_size.1))
-                .child(
-                    img(ImageSource::Render(image))
-                        .w(px(display_size.0))
-                        .h(px(display_size.1))
-                        .object_fit(ObjectFit::Fill),
-                )
-                .into_any_element(),
+            Some(image) if display.2 > 0.0 && display.3 > 0.0 => {
+                let mut frame = img(ImageSource::Render(image))
+                    .w(px(display.2))
+                    .h(px(display.3))
+                    .object_fit(ObjectFit::Fill);
+                if !fill_window {
+                    // GPUI only clips children to the parent's rectangle, so a
+                    // full-bleed frame would paint square corners over the
+                    // rounded framed stage. The image carries the radius too.
+                    frame = frame.rounded(px(9.0));
+                }
+                div()
+                    .absolute()
+                    .left(px(display.0))
+                    .top(px(display.1))
+                    .w(px(display.2))
+                    .h(px(display.3))
+                    .child(frame)
+                    .into_any_element()
+            }
             _ => div()
                 .flex()
                 .flex_col()
@@ -121,12 +135,21 @@ impl AppView {
             .bg(rgb(0x07060C))
             .child(stage_content);
         if !fill_window {
-            // Framed theater: the rounded poster stage with border and shadow.
-            stage = stage
-                .rounded(px(9.0))
-                .border_1()
-                .border_color(rgb(theme.text).opacity(0.10))
-                .shadow(theme.popover_shadow());
+            // Framed theater: the rounded poster stage with shadow. The border
+            // is an overlay painted after the frame rather than a `border_1`
+            // on the stage: a border insets absolutely positioned children by
+            // a logical pixel in taffy and the full-bleed frame painted over
+            // the border line anyway, so the outlined rounded stage was never
+            // visible. The overlay keeps the stage's outer size and shadow
+            // untouched and draws the hairline on top of the image.
+            stage = stage.rounded(px(9.0)).shadow(theme.popover_shadow()).child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(9.0))
+                    .border_1()
+                    .border_color(rgb(theme.text).opacity(0.10)),
+            );
         } else {
             // Full-window backdrop: Fit mode letterboxes against a soft warm-ink
             // gradient instead of flat black, so the bars read as part of the

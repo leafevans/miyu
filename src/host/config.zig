@@ -147,7 +147,7 @@ pub const Config = struct {
     }
 
     /// Applies this config's override for cartridge's game code to a GBA core
-    /// before its first step. See free `applyGba` for the full contract.
+    /// before its first step. The per-key contract is in `config/gba.zig`.
     pub fn applyGba(self: *const Config, core: *Core) !gba.GbaApplyResult {
         return gba.apply(self.gba_overrides, core);
     }
@@ -168,65 +168,35 @@ pub const Config = struct {
         return gb.mbcOverride(self.gb_overrides, rom);
     }
 
-    /// Applies this config's GB header-CRC override to a Game Boy core. See
-    /// free `applyGb` for the full contract.
+    /// Applies this config's GB header-CRC override to a Game Boy core. The
+    /// per-key contract is in `config/gb.zig`.
     pub fn applyGb(self: *const Config, core: *Core) !gb.GbApplyResult {
         return gb.apply(self.gb_overrides, core);
     }
 };
 
-/// Applies a GBA game-code override (code read from `core.gba.bus.rom[0xAC..0xB0]`).
-/// Equivalent to `config.applyGba(core)`.
-///
-/// Non-GBA cores, ROMs too short, and codes with no override section are left
-/// untouched (`matched == false`). On a match:
-///  - `savetype` is applied via `Core.setSaveKind` — must run before the first
-///    step; a late call returns `error.InvalidSaveOverride` without touching hardware.
-///  - `hardware` replaces all cartridge flags (`rtc.enabled`, `gpio.solar/gyro/tilt/rumble`,
-///    `reader`) with the selected bits. EREADER makes a fresh reader and calibrates
-///    save (defaulting to 128 KiB flash if no `savetype`). `0` clears all flags,
-///    `0x8000` means no replacement, absent key leaves flags as-is.
-///  - `idleLoop` sets the GBA idle-loop address override (explicit address disables auto-detection).
+/// Free-function form of `Config.applyGba`: applies the override matching the
+/// cartridge's game code to a GBA core. Per-key behaviour and error cases are
+/// documented in `config/gba.zig`.
 pub fn applyGba(config: *const Config, core: *Core) !GbaApplyResult {
     return config.applyGba(core);
 }
 
-/// Returns the `model` configured for `rom`'s 80-byte cartridge-header CRC32
-/// (ROM 0x100..0x150) in a `[gb.override.XXXXXXXX]` section, including `.auto`
-/// when the key is `auto`. Null when the ROM is too short, no section matches
-/// its header CRC, or the matched section has no `model` key. Never applies
-/// anything; use before construction to pick the effective model.
-/// Equivalent to `config.gbModelOverride(rom)`.
+/// Free-function form of `Config.gbModelOverride`; see `config/gb.zig` for the
+/// key and matching rules.
 pub fn gbModelOverride(config: *const Config, rom: []const u8) ?Model {
     return config.gbModelOverride(rom);
 }
 
-/// Returns the `mbc` mapper override configured for `rom`'s 80-byte cartridge
-/// header CRC32 (ROM 0x100..0x150), or null when the ROM is too short, no
-/// section matches its header CRC, or the matched section has no `mbc` key.
-/// Never applies anything; resolve before construction and pass the value to
-/// `Core.initWithMbc` / `initIntoWithMbc` / `bootIntoWithMbc`.
-/// Equivalent to `config.gbMbcOverride(rom)`.
+/// Free-function form of `Config.gbMbcOverride`; see `config/gb.zig` for the
+/// key and matching rules.
 pub fn gbMbcOverride(config: *const Config, rom: []const u8) ?GbMbc {
     return config.gbMbcOverride(rom);
 }
 
-/// Applies a Game Boy `[gb.override.XXXXXXXX]` override (header CRC32 at ROM
-/// 0x100..0x150) to a GB core. Equivalent to `config.applyGb(core)`.
-///
-/// Non-GB cores, short ROMs and unmatched CRCs are left untouched
-/// (`matched == false`). On a match:
-///  - `model` is reported in `GbApplyResult.model` but never applied or checked
-///    against the running core: callers resolve it before construction, and an
-///    explicit model (for example from the CLI) wins. A mismatch is not an error.
-///  - any `pal[i]` replaces the core's whole 12-color palette via
-///    `Core.setDmgColors`. The `i+4`/`i+8` expansions are applied in file order
-///    at parse time, so later keys win; slots never written keep the default DMG
-///    colors. Reported as `palette_applied`.
-///  - `mbc` is reported in `GbApplyResult.mbc` (mapped at parse time) but is
-///    never applied here: callers resolve it with `gbMbcOverride` before
-///    construction and pass it to the Core MBC entry points. A difference from
-///    the running mapper is not an error.
+/// Free-function form of `Config.applyGb`: applies the override matching the
+/// cartridge's header CRC to a Game Boy core. Per-key behaviour is documented
+/// in `config/gb.zig`.
 pub fn applyGb(config: *const Config, core: *Core) !GbApplyResult {
     return config.applyGb(core);
 }

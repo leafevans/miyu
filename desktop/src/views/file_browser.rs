@@ -10,6 +10,9 @@ use gpui::{
     AnyElement, ClickEvent, Context, FontWeight, IntoElement, MouseButton, MouseDownEvent,
     ParentElement, SharedString, Styled, Window, div, px, relative, rgb, rgba,
 };
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::path::Path;
 
 use crate::app::{AppView, Overlay};
 use crate::browser::BrowserMode;
@@ -30,10 +33,13 @@ impl AppView {
             return div().into_any_element();
         };
         let mode = browser.mode;
-        let dir = browser.dir.clone();
-        let entries = browser.entries.clone();
-        let error = browser.error.clone();
-        let spots = browser.quick.clone();
+        // Borrow the directory listing and quick locations instead of cloning
+        // every entry (and its parsed ROM metadata) on each repaint of the
+        // overlay and its 180 ms fade. Listeners only capture cheap copies.
+        let dir = &browser.dir;
+        let entries = &browser.entries;
+        let error = &browser.error;
+        let spots = &browser.quick;
         let serif = i18n::lang_uses_serif(lang);
         let title = if mode == BrowserMode::OpenRom {
             lang.t("Open ROM")
@@ -49,6 +55,11 @@ impl AppView {
         let panel_w = (f32::from(vp.width) - 88.0).clamp(780.0, 980.0);
         let panel_h = (f32::from(vp.height) - 76.0).clamp(560.0, 672.0);
         let can_up = dir.parent().is_some_and(|parent| parent != dir.as_path());
+        // Key the scrolling list by its directory: GPUI keeps a stateful
+        // scroll offset per element id, so a new id starts the next folder at
+        // the top instead of inheriting the previous folder's scroll position
+        // (and drops stale hover/group state from the old rows).
+        let list_key = directory_key(dir);
 
         // ---- header: title, subtitle, close and the current path ---------
         let header_icon = if mode == BrowserMode::OpenRom {
@@ -98,7 +109,14 @@ impl AppView {
                         .border_color(rgb(theme.border_strong))
                 })
                 .active(|style| style.opacity(0.82))
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.browser_up(cx)));
+                // Ignore the second click of a double-click: Up stays under the
+                // pointer across navigation, so repeating it would climb two
+                // levels at once.
+                .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                    if !is_repeat_click(event) {
+                        this.browser_up(cx);
+                    }
+                }));
         } else {
             // At a drive root there is nowhere to go up to; the control rests
             // in a disabled state instead of inviting a dead click.
@@ -124,7 +142,11 @@ impl AppView {
                     .border_color(rgb(theme.border_strong))
             })
             .active(|style| style.opacity(0.82))
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.browser_reload(cx)))
+            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                if !is_repeat_click(event) {
+                    this.browser_reload(cx);
+                }
+            }))
             .child(icon_c(icons::REFRESH, 15.0, rgb(theme.text_muted)));
 
         let title_size = if serif { 34.0 } else { 24.0 };
@@ -276,8 +298,12 @@ impl AppView {
         let mut drives_separator_added = false;
         for (index, (label, path)) in spots.iter().enumerate() {
             let target = path.clone();
-            let active = *path == dir;
+            // Directory comparisons are case-insensitive on Windows so the
+            // active quick location still lights up for differently-cased
+            // paths from settings or read_dir.
+            let active = same_directory(path, dir);
             let hover_bg = theme.surface_hover;
+            let hover_text = theme.text;
             let accent = theme.accent;
             let is_root = path.parent().is_none_or(|parent| parent == path);
             let quick_icon = if *label == "Home" {
@@ -328,10 +354,15 @@ impl AppView {
                         if active {
                             style
                         } else {
-                            style.bg(rgb(hover_bg))
+                            // Muted-on-hover is 4.35:1 in the light palette;
+                            // lift the label to full text contrast on hover.
+                            style.bg(rgb(hover_bg)).text_color(rgb(hover_text))
                         }
                     })
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                        if is_repeat_click(event) {
+                            return;
+                        }
                         this.browser_navigate(target.clone(), cx)
                     }))
                     .when(active, |this| {
@@ -365,7 +396,7 @@ impl AppView {
 
         // ---- clean hairline rows ----------------------------------------
         let mut list = div()
-            .id("browser-list")
+            .id(("browser-list", list_key))
             .flex()
             .flex_col()
             .flex_1()
@@ -373,7 +404,7 @@ impl AppView {
             .w_full()
             .overflow_y_scroll();
 
-        if let Some(err) = &error {
+        if let Some(err) = error {
             list = list.child(
                 div()
                     .flex()
@@ -457,11 +488,23 @@ impl AppView {
             );
         }
 
+        let hover_text = theme.text;
         for (index, entry) in entries.iter().enumerate() {
             let group: SharedString = SharedString::from(format!("browser-row-{index}"));
-            let info = entry.info.clone();
-            let subtitle = info.as_ref().map(|i| i.title.clone()).unwrap_or_default();
-            let platform = info.as_ref().map(|i| i.platform).unwrap_or(Platform::Gb);
+            let group_subtitle = group.clone();
+            // The subtitle is muted at rest: faint text on the raised sheet is
+            // only 4.18:1 in the dark palette. Hovering the row lifts both the
+            // subtitle and the size to full text contrast as well.
+            let subtitle = entry
+                .info
+                .as_ref()
+                .map(|i| i.title.clone())
+                .unwrap_or_default();
+            let platform = entry
+                .info
+                .as_ref()
+                .map(|i| i.platform)
+                .unwrap_or(Platform::Gb);
             let show_subtitle = !entry.is_dir && !subtitle.is_empty() && subtitle != entry.name;
             let size = format_size(entry.size);
             let is_dir = entry.is_dir;
@@ -490,7 +533,10 @@ impl AppView {
                         .text_size(px(11.5))
                         .line_height(relative(1.3))
                         .font_family(FONT_MONO)
-                        .text_color(rgb(theme.text_faint))
+                        .text_color(rgb(theme.text_muted))
+                        .group_hover(group_subtitle, move |style| {
+                            style.text_color(rgb(hover_text))
+                        })
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
@@ -558,6 +604,7 @@ impl AppView {
             } else {
                 let group_button = group.clone();
                 let group_icon = group.clone();
+                let group_size = group.clone();
                 div()
                     .flex()
                     .items_center()
@@ -570,6 +617,7 @@ impl AppView {
                             .line_height(relative(1.0))
                             .font_family(FONT_MONO)
                             .text_color(rgb(theme.text_muted))
+                            .group_hover(group_size, move |style| style.text_color(rgb(hover_text)))
                             .child(size),
                     )
                     .child(
@@ -615,7 +663,14 @@ impl AppView {
                 .flex_none()
                 .cursor_pointer()
                 .hover(move |style| style.bg(rgb(theme.surface_hover)))
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    // A single click already opens the folder or ROM. The second
+                    // click of a double-click would otherwise land on whatever
+                    // row happens to occupy the same position in the new
+                    // directory (and navigate again or open the wrong ROM).
+                    if is_repeat_click(event) {
+                        return;
+                    }
                     this.browser_entry_clicked(index, window, cx)
                 }))
                 .child(left_icon)
@@ -788,4 +843,127 @@ fn localize_browser_error(lang: Lang, error: &str) -> String {
         return i18n::tf(lang, "Cannot open {0}: {1}", &[path, detail]);
     }
     error.to_string()
+}
+
+/// True for the second (or later) click/tap of a multi-click gesture. Rows and
+/// navigation controls act on a single click, so repeating them after the first
+/// click changed the directory would activate a different entry under the
+/// pointer (a double-clicked folder would dive twice or open the wrong ROM).
+fn is_repeat_click(event: &ClickEvent) -> bool {
+    match event {
+        ClickEvent::Mouse(click) => click.down.click_count > 1 || click.up.click_count > 1,
+        ClickEvent::Touch(tap) => tap.tap_count > 1,
+        ClickEvent::Keyboard(_) => false,
+    }
+}
+
+/// Path text with a trailing separator removed, so `C:\Games\` and `C:\Games`
+/// compare equal. A bare root keeps its separator.
+fn trimmed_dir_text(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    let trimmed = text.trim_end_matches(['\\', '/']);
+    if trimmed.is_empty() {
+        text.into_owned()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Whether two paths name the same directory. Windows paths are compared
+/// case-insensitively (the quick-access rail probes a canonical drive letter
+/// while a last-used directory may carry different casing).
+fn same_directory(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        trimmed_dir_text(a).eq_ignore_ascii_case(&trimmed_dir_text(b))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+/// Stable key for the scrolling directory list. Changing it on navigation
+/// gives the new folder's list a fresh stateful scroll offset (top) and drops
+/// the previous folder's hover state.
+fn directory_key(dir: &Path) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    dir.hash(&mut hasher);
+    hasher.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{MouseClickEvent, MouseUpEvent, TouchClickEvent};
+
+    fn mouse_click(click_count: usize) -> ClickEvent {
+        ClickEvent::Mouse(MouseClickEvent {
+            up: MouseUpEvent {
+                click_count,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn repeat_clicks_are_ignored_but_the_first_click_activates() {
+        assert!(!is_repeat_click(&mouse_click(0)));
+        assert!(!is_repeat_click(&mouse_click(1)));
+        assert!(is_repeat_click(&mouse_click(2)));
+        assert!(is_repeat_click(&mouse_click(3)));
+
+        let double_tap = ClickEvent::Touch(TouchClickEvent {
+            tap_count: 2,
+            ..Default::default()
+        });
+        assert!(is_repeat_click(&double_tap));
+        let single_tap = ClickEvent::Touch(TouchClickEvent {
+            tap_count: 1,
+            ..Default::default()
+        });
+        assert!(!is_repeat_click(&single_tap));
+        // Keyboard activation is never a repeated pointer click.
+        assert!(!is_repeat_click(&ClickEvent::Keyboard(Default::default())));
+    }
+
+    #[test]
+    fn quick_access_matches_the_current_directory_across_case_and_slash() {
+        assert!(same_directory(Path::new("C:/Games"), Path::new("C:/Games")));
+        assert!(same_directory(
+            Path::new("C:/Games/"),
+            Path::new("C:/Games")
+        ));
+        assert!(!same_directory(
+            Path::new("C:/Games"),
+            Path::new("C:/Games/Sub")
+        ));
+        assert!(!same_directory(
+            Path::new("C:/Games"),
+            Path::new("D:/Games")
+        ));
+        #[cfg(target_os = "windows")]
+        {
+            assert!(same_directory(
+                Path::new("c:\\users\\player\\Desktop"),
+                Path::new("C:\\Users\\Player\\Desktop")
+            ));
+            assert!(same_directory(Path::new("C:\\"), Path::new("C:/")));
+        }
+    }
+
+    #[test]
+    fn directory_key_changes_on_navigation_and_is_stable_across_repaints() {
+        let a = directory_key(Path::new("C:/Games"));
+        let again = directory_key(Path::new("C:/Games"));
+        let b = directory_key(Path::new("C:/Games/Sub"));
+        let root = directory_key(Path::new("C:/"));
+        assert_eq!(a, again);
+        assert_ne!(a, b);
+        assert_ne!(a, root);
+    }
 }

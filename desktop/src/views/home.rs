@@ -6,7 +6,7 @@
 //! marketing cards or feature strips here. With nothing played yet, the same
 //! poster becomes the first-run invitation.
 
-use std::path::PathBuf;
+use std::path::Path;
 
 use gpui::prelude::*;
 use gpui::{
@@ -15,8 +15,11 @@ use gpui::{
     rgba,
 };
 
-use super::rel_time;
-use crate::app::{AppView, MAIN_PAD_BOTTOM, Page, SIDEBAR_WIDTH, TITLEBAR_HEIGHT};
+use super::{
+    contains_ignore_ascii_case, cover_label, display_title, platform_upper, rel_time_at, same_rom,
+    uses_serif,
+};
+use crate::app::{AppView, MAIN_PAD_BOTTOM, MAIN_PAD_X, Page, SIDEBAR_WIDTH, TITLEBAR_HEIGHT};
 use crate::browser::BrowserMode;
 use crate::icons::{self, icon_c};
 use crate::library::{GameInfo, Platform, format_size};
@@ -25,13 +28,237 @@ use crate::theme::{FONT_MONO, FONT_SANS, FONT_SERIF};
 
 const HERO_CREAM: u32 = 0xFBF4E5;
 const HERO_ORANGE: u32 = 0xFF7A4B;
+/// Quiet keyboard-legend footer height.
+const HOME_FOOTER_H: f32 = 42.0;
+/// Error banner block: 2 px top pad + 40 px strip + 10 px bottom margin.
+const HOME_ERROR_BLOCK_H: f32 = 52.0;
+const HOME_MIN_HERO_W: f32 = 340.0;
+const HOME_MIN_SHELF_W: f32 = 248.0;
+/// Width kept free to the right of the poster for the shelf + gap.
+const HOME_SHELF_RESERVED_W: f32 = 296.0;
+const HERO_ASPECT: f32 = 160.0 / 144.0;
+/// Hover wash on home shelf/add rows: surface_hover composited over bg. Kept
+/// below 0.5 so muted meta copy still clears WCAG AA on the hovered row.
+const SHELF_ROW_HOVER_ALPHA: f32 = 0.42;
+/// Half-opacity keycap bed in the footer hint legend.
+const KEYCAP_BG_ALPHA: f32 = 0.5;
+/// Poster title floors for very long titles: still a headline, but small
+/// enough to keep a ~28-character Latin title on one line at 1040 px.
+const HERO_TITLE_MIN_SERIF: f32 = 32.0;
+const HERO_TITLE_MIN_SANS: f32 = 24.0;
 
+/// One row of the home shelf. Borrows title/path from the recent list or the
+/// library so rendering does not clone every game's path and title per frame;
+/// only the derived meta label is owned.
 #[derive(Clone)]
-struct ShelfItem {
-    path: PathBuf,
-    title: String,
+struct ShelfItem<'a> {
+    path: &'a Path,
+    title: &'a str,
     platform: Platform,
     meta: String,
+}
+
+/// Resolved geometry for the home poster + shelf at one viewport size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct HomeLayout {
+    pad_x: f32,
+    gap: f32,
+    available_h: f32,
+    hero_w: f32,
+    hero_h: f32,
+    hero_pad: f32,
+    shelf_w: f32,
+    row_title: f32,
+    row_h: f32,
+    row_gap: f32,
+    cover_w: f32,
+    cover_h: f32,
+    play_size: f32,
+    show_platform_long: bool,
+}
+
+/// Pure home layout shared by the renderer and its regression tests.
+///
+/// Horizontal padding is the same `MAIN_PAD_X` the title bar, Library and
+/// Settings use at every window width, so the poster, shelf and breadcrumb
+/// share one left edge at the 1040 px minimum (it used to drop to 28 px below
+/// 1160 px while the title bar stayed at 40 px).
+fn home_layout(vp_w: f32, vp_h: f32, has_error: bool, row_count: usize) -> HomeLayout {
+    let pad_x = MAIN_PAD_X;
+    let inner_w = (vp_w - SIDEBAR_WIDTH - 2.0 * pad_x).max(320.0);
+    let error_h = if has_error { HOME_ERROR_BLOCK_H } else { 0.0 };
+    let gap = if inner_w < 1000.0 {
+        24.0
+    } else if inner_w < 1300.0 {
+        34.0
+    } else {
+        38.0
+    };
+    let available_h =
+        (vp_h - TITLEBAR_HEIGHT - MAIN_PAD_BOTTOM - HOME_FOOTER_H - error_h - 18.0).max(340.0);
+    let max_hero_w = (inner_w - gap - HOME_SHELF_RESERVED_W).max(HOME_MIN_HERO_W);
+    let target_h = available_h.min(760.0);
+    let hero_w = (target_h * HERO_ASPECT)
+        .min(max_hero_w)
+        .min(inner_w * 0.62)
+        .max(HOME_MIN_HERO_W);
+    let hero_h = hero_w * 0.9;
+    let shelf_w = (inner_w - gap - hero_w).max(HOME_MIN_SHELF_W);
+    let row_title = if shelf_w < 360.0 {
+        24.0
+    } else if shelf_w < 460.0 {
+        27.0
+    } else {
+        30.0
+    };
+    let hero_pad = (hero_w * 0.047).clamp(22.0, 40.0);
+    let rows_budget = (hero_h - 42.0 - 60.0).max(120.0);
+    let row_h = (rows_budget / row_count.max(1) as f32).clamp(94.0, 148.0);
+    let cover_h = (row_h - 26.0).clamp(62.0, 108.0);
+    let cover_w = (cover_h * 0.8).round();
+    HomeLayout {
+        pad_x,
+        gap,
+        available_h,
+        hero_w,
+        hero_h,
+        hero_pad,
+        shelf_w,
+        row_title,
+        row_h,
+        row_gap: if shelf_w < 360.0 { 11.0 } else { 15.0 },
+        cover_w,
+        cover_h,
+        play_size: if shelf_w < 340.0 { 28.0 } else { 32.0 },
+        show_platform_long: shelf_w >= 440.0,
+    }
+}
+
+/// Single-line poster title size for the available hero width.
+///
+/// Serif Latin copy is estimated at 0.54 em per glyph (the Instrument Serif
+/// caps average measured on the reference poster); CJK/sans copy at 1 em per
+/// glyph. The old fixed 52 px / 38 px floors defeated the fit calculation for
+/// long file-stem titles, which then ellipsized at a monumental size; the
+/// lower floors keep them on one line.
+fn hero_title_size(hero_w: f32, hero_pad: f32, serif: bool, chars: usize) -> f32 {
+    let base = (hero_w * 0.195).clamp(84.0, 160.0);
+    let usable = (hero_w - 2.0 * hero_pad).max(160.0);
+    let chars = chars.max(1) as f32;
+    if serif {
+        base.min(usable / (chars * 0.54)).max(HERO_TITLE_MIN_SERIF)
+    } else {
+        (base * 0.58).min(usable / chars).max(HERO_TITLE_MIN_SANS)
+    }
+}
+
+/// Case-insensitive title order without allocating lowercased copies.
+fn title_less(a: &str, b: &str) -> bool {
+    // Fast path for ASCII titles (nearly all ROM headers): compare lowercased
+    // bytes without building lowercase Strings or walking char iterators.
+    if a.is_ascii() && b.is_ascii() {
+        let (a, b) = (a.as_bytes(), b.as_bytes());
+        let common = a.len().min(b.len());
+        for i in 0..common {
+            let x = a[i].to_ascii_lowercase();
+            let y = b[i].to_ascii_lowercase();
+            if x != y {
+                return x < y;
+            }
+        }
+        return a.len() < b.len();
+    }
+    let mut ai = a.chars().flat_map(char::to_lowercase);
+    let mut bi = b.chars().flat_map(char::to_lowercase);
+    loop {
+        match (ai.next(), bi.next()) {
+            (Some(x), Some(y)) if x == y => continue,
+            (Some(x), Some(y)) => return x < y,
+            (None, Some(_)) => return true,
+            (Some(_), None) | (None, None) => return false,
+        }
+    }
+}
+
+/// One pass of the shelf selection. `fuzzy[i]` enables normalized path
+/// matching for `recent[i]`; `exact_matched[i]` records that a library game
+/// carried that recent entry's exact stored path.
+fn select_library_shelf<'a>(
+    library: &'a [GameInfo],
+    recent: &[RecentEntry],
+    limit: usize,
+    fuzzy: &[bool],
+    exact_matched: &mut [bool],
+) -> Vec<&'a GameInfo> {
+    let mut picked: Vec<&'a GameInfo> = Vec::with_capacity(limit);
+    let insert_sorted = |picked: &mut Vec<&'a GameInfo>, game: &'a GameInfo| {
+        picked.push(game);
+        let mut i = picked.len() - 1;
+        while i > 0 && title_less(&picked[i].title, &picked[i - 1].title) {
+            picked.swap(i, i - 1);
+            i -= 1;
+        }
+    };
+    for game in library {
+        let mut skip = false;
+        for (index, entry) in recent.iter().enumerate() {
+            if entry.path == game.path {
+                exact_matched[index] = true;
+                skip = true;
+                break;
+            }
+            if fuzzy.get(index).copied().unwrap_or(false) && same_rom(&entry.path, &game.path) {
+                skip = true;
+                break;
+            }
+        }
+        if skip {
+            continue;
+        }
+        if picked.len() < limit {
+            insert_sorted(&mut picked, game);
+        } else if picked
+            .last()
+            .is_some_and(|last| title_less(&game.title, &last.title))
+        {
+            picked.pop();
+            insert_sorted(&mut picked, game);
+        }
+    }
+    picked
+}
+
+/// At most `limit` library games that are not already on the shelf, ordered
+/// by case-insensitive title with library order as the tie-break.
+///
+/// One O(n·limit) pass with a tiny insertion-sorted window and exact path
+/// comparison only. The old path cloned the whole library, collected and
+/// sorted every title with a fresh lowercase String per comparison then kept
+/// three. Normalized path matching (for a recent ROM stored under different
+/// casing/separators) is a rare second pass, not per-frame work.
+fn pick_library_shelf<'a>(
+    library: &'a [GameInfo],
+    recent: &[RecentEntry],
+    limit: usize,
+) -> Vec<&'a GameInfo> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    // Exclude *every* recent game already on the shelf (the shelf shows the
+    // newest three), independent of how many filler slots remain. Truncating
+    // this set to `limit` let a recent game fill a filler slot as a duplicate
+    // whenever two recents left one open slot.
+    let recent = &recent[..recent.len().min(3)];
+    let mut exact_matched = vec![false; recent.len()];
+    let picked = select_library_shelf(library, recent, limit, &[], &mut exact_matched);
+    if exact_matched.iter().all(|matched| *matched) {
+        return picked;
+    }
+    // A recent entry is not in the library under its exact stored path (case,
+    // separator or verbatim-prefix difference): redo with normalized matching.
+    let fuzzy = vec![true; recent.len()];
+    let mut ignored = vec![false; recent.len()];
+    select_library_shelf(library, recent, limit, &fuzzy, &mut ignored)
 }
 
 struct PosterPalette {
@@ -52,18 +279,28 @@ fn hash_text(text: &str) -> u64 {
     hash
 }
 
-fn poster_palette(title: &str) -> PosterPalette {
-    let upper = title.to_ascii_uppercase();
-    let idx = if upper.contains("KORO") {
-        0
-    } else if upper.contains("BALATRO") {
-        1
-    } else if upper.contains("POK") || upper.contains("FIRE") {
-        2
+/// Palette + composition for a home cover plate.
+///
+/// Special shelf names keep their reference art; every other plate is derived
+/// from the title alone and never from the row index, so a game keeps its
+/// cover when the recent list reorders it. `POK` alone selects the Pokémon
+/// palette (previously any title containing `FIRE`, e.g. Fire Emblem, inherited
+/// it too).
+fn plate_style(title: &str) -> (usize, usize) {
+    if contains_ignore_ascii_case(title, "KORO") {
+        (0, 0)
+    } else if contains_ignore_ascii_case(title, "BALATRO") {
+        (1, 1)
+    } else if contains_ignore_ascii_case(title, "POK") {
+        (2, 2)
     } else {
-        (hash_text(title) % 6) as usize
-    };
-    match idx {
+        let hash = hash_text(title);
+        ((hash % 6) as usize, (hash % 3) as usize)
+    }
+}
+
+fn poster_palette(title: &str) -> PosterPalette {
+    match plate_style(title).0 {
         0 => PosterPalette {
             bg: 0xE95829,
             shape: 0xFFE4AF,
@@ -110,46 +347,7 @@ fn poster_palette(title: &str) -> PosterPalette {
 }
 
 fn is_koro(title: &str) -> bool {
-    title.to_ascii_uppercase().contains("KORO")
-}
-
-/// ROM headers and file stems sometimes arrive as lowercase slugs. Present
-/// them as shelf titles rather than raw filenames.
-fn display_title(title: &str) -> String {
-    let trimmed = title.trim();
-    if trimmed.is_ascii() {
-        let head = trimmed.split('-').next().unwrap_or(trimmed).trim();
-        if trimmed.chars().any(|c| c.is_ascii_lowercase()) || trimmed.contains('-') {
-            return head.to_uppercase();
-        }
-    }
-    trimmed.to_string()
-}
-
-/// Short label for the typographic cover plate; the full title stays in the
-/// row beside it, so the plate never has to truncate mid-word.
-fn cover_label(title: &str) -> String {
-    let upper = title.to_ascii_uppercase();
-    if upper.contains("KORO") {
-        "KORO".to_string()
-    } else if upper.contains("BALATRO") {
-        "Balatro".to_string()
-    } else if upper.contains("POK") || upper.contains("FIRE") {
-        "Fire".to_string()
-    } else {
-        let display = display_title(title);
-        if display.is_ascii() {
-            let mut chars = display.chars();
-            match chars.next() {
-                Some(first) => {
-                    first.to_uppercase().collect::<String>() + &chars.as_str().to_lowercase()
-                }
-                None => display,
-            }
-        } else {
-            display
-        }
-    }
+    contains_ignore_ascii_case(title, "KORO")
 }
 
 impl AppView {
@@ -160,81 +358,68 @@ impl AppView {
     ) -> impl IntoElement {
         let theme = self.theme();
         let lang = self.lang;
-        let recent = self.recent.clone();
-        let library = self.library.clone();
+        // Borrow the lists for this render instead of cloning the whole
+        // library + recent list every frame; only per-row derived labels and
+        // the clicked path are owned.
+        let recent = &self.recent;
+        let library = &self.library;
         let error = self.error.clone();
+        // One clock read per frame so every relative-time label agrees.
+        let now = crate::app::now_unix();
 
         let vp = window.viewport_size();
         let vp_w = f32::from(vp.width);
         let vp_h = f32::from(vp.height);
-        let pad_x = if vp_w < 1160.0 { 28.0 } else { 40.0 };
-        let inner_w = (vp_w - SIDEBAR_WIDTH - 2.0 * pad_x).max(320.0);
-        let footer_h = 42.0;
-        let error_h = if error.is_some() { 50.0 } else { 0.0 };
-        let gap = if inner_w < 1000.0 {
-            24.0
-        } else if inner_w < 1300.0 {
-            34.0
-        } else {
-            38.0
-        };
-        let available_h =
-            (vp_h - TITLEBAR_HEIGHT - MAIN_PAD_BOTTOM - footer_h - error_h - 18.0).max(340.0);
-        let max_hero_w = (inner_w - gap - 296.0).max(340.0);
-        let target_h = available_h.min(760.0);
-        let hero_w = (target_h * 160.0 / 144.0)
-            .min(max_hero_w)
-            .min(inner_w * 0.62)
-            .max(340.0);
-        let hero_h = hero_w * 0.9;
-        let shelf_w = (inner_w - gap - hero_w).max(248.0);
-        let row_title = if shelf_w < 360.0 {
-            24.0
-        } else if shelf_w < 460.0 {
-            27.0
-        } else {
-            30.0
-        };
-        let hero_pad = (hero_w * 0.047).clamp(22.0, 40.0);
+        let has_error = error.is_some();
 
         // ---- Shelf items: recent games first, then the rest of the library. ----
-        let mut shelf_items: Vec<ShelfItem> = Vec::new();
-        let mut used_paths: Vec<PathBuf> = Vec::new();
-        for entry in recent.iter().take(3) {
-            used_paths.push(entry.path.clone());
-            shelf_items.push(ShelfItem {
-                path: entry.path.clone(),
-                title: entry.title.clone(),
+        let recent_shown = recent.len().min(3);
+        let mut shelf_items: Vec<ShelfItem> = recent
+            .iter()
+            .take(recent_shown)
+            .map(|entry| ShelfItem {
+                path: &entry.path,
+                title: &entry.title,
                 platform: entry.platform,
-                meta: rel_time(lang, entry.last_played),
-            });
-        }
-        if shelf_items.len() < 3 {
-            let mut rest: Vec<&GameInfo> = library
-                .iter()
-                .filter(|game| !used_paths.contains(&game.path))
-                .collect();
-            rest.sort_by_key(|game| game.title.to_lowercase());
-            for game in rest.into_iter().take(3 - shelf_items.len()) {
-                shelf_items.push(ShelfItem {
-                    path: game.path.clone(),
-                    title: game.title.clone(),
+                meta: rel_time_at(lang, now, entry.last_played),
+            })
+            .collect();
+        shelf_items.extend(
+            pick_library_shelf(library, recent, 3 - recent_shown)
+                .into_iter()
+                .map(|game| ShelfItem {
+                    path: &game.path,
+                    title: &game.title,
                     platform: game.platform,
                     meta: format_size(game.size),
-                });
-            }
-        }
+                }),
+        );
+        let layout = home_layout(vp_w, vp_h, has_error, shelf_items.len().max(1));
+        debug_assert!(layout.available_h >= 340.0);
+        let HomeLayout {
+            pad_x,
+            gap,
+            hero_w,
+            hero_h,
+            hero_pad,
+            shelf_w,
+            row_title,
+            row_h,
+            row_gap,
+            cover_w,
+            cover_h,
+            play_size,
+            show_platform_long,
+            ..
+        } = layout;
 
         let featured: Option<RecentEntry> = recent.first().cloned();
-        let title_is_ascii = featured
-            .as_ref()
-            .is_some_and(|entry| entry.title.is_ascii());
         let (kicker, hero_title, meta_platform, meta_text) = match &featured {
             Some(entry) => (
                 format!("{} · SAVE 01", lang.t("Continue playing")),
                 display_title(&entry.title),
                 Some(entry.platform),
-                Some(rel_time(lang, entry.last_played)),
+                Some(rel_time_at(lang, now, entry.last_played)),
             ),
             None => (
                 lang.t("NEW SESSION").to_string(),
@@ -243,21 +428,11 @@ impl AppView {
                 Some(lang.t("Choose a ROM and press start").to_string()),
             ),
         };
-        let hero_ascii = featured.is_none() || hero_title.is_ascii();
-        let base_title_size = (hero_w * 0.195).clamp(84.0, 160.0);
-        let usable_title_w = (hero_w - 2.0 * hero_pad).max(160.0);
-        let title_chars = hero_title.chars().count().max(1) as f32;
-        // Keep short game names monumental, but fit long titles (e.g. POKEMON
-        // FIRE, or six-character CJK names) on a single confident line.
-        let hero_title_size = if hero_ascii {
-            base_title_size
-                .min(usable_title_w / (title_chars * 0.54))
-                .max(52.0)
-        } else {
-            (base_title_size * 0.58)
-                .min(usable_title_w / title_chars)
-                .max(38.0)
-        };
+        // Latin extended titles use the serif face (as on the Library grid);
+        // CJK and Cyrillic fall back to the UI sans.
+        let hero_serif = featured.is_none() || uses_serif(&hero_title);
+        let hero_title_size =
+            hero_title_size(hero_w, hero_pad, hero_serif, hero_title.chars().count());
         let use_scene = featured.as_ref().is_none_or(|entry| is_koro(&entry.title));
 
         // ---- Error strip (above the poster, does not overlay the art). ----
@@ -296,9 +471,9 @@ impl AppView {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .size(px(26.0))
+                        .size(px(32.0))
                         .flex_none()
-                        .rounded(px(7.0))
+                        .rounded(px(8.0))
                         .cursor_pointer()
                         .hover(|style| style.bg(rgba(0xFFFFFF18)))
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.clear_error(cx)))
@@ -381,7 +556,7 @@ impl AppView {
             .text_ellipsis()
             .text_color(rgb(HERO_CREAM))
             .child(hero_title);
-        title_el = if title_is_ascii || featured.is_none() {
+        title_el = if hero_serif {
             title_el
                 .font_family(FONT_SERIF)
                 .italic()
@@ -429,8 +604,7 @@ impl AppView {
             );
         }
         if let Some(text) = meta_text {
-            let platform_name = meta_platform.map(|p| p.long());
-            if let Some(name) = platform_name {
+            if let Some(platform) = meta_platform {
                 meta_row = meta_row.child(
                     div()
                         .text_size(px(11.0))
@@ -438,7 +612,7 @@ impl AppView {
                         .font_family(FONT_MONO)
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgba(0xFFE8BA99))
-                        .child(name.to_uppercase()),
+                        .child(platform_upper(platform)),
                 );
             }
             meta_row = meta_row.child(
@@ -490,9 +664,9 @@ impl AppView {
                     .bg(rgb(HERO_ORANGE))
                     .child(icon_c(icons::CHEVRON_RIGHT, 14.0, rgb(0x1A0D08))),
             );
-        primary = if let Some(entry) = featured.clone() {
+        primary = if let Some(path) = featured.as_ref().map(|entry| entry.path.clone()) {
             primary.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                this.open_rom(entry.path.clone(), window, cx)
+                this.open_rom(path.clone(), window, cx)
             }))
         } else {
             primary.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -599,12 +773,13 @@ impl AppView {
             .child(
                 div()
                     .id("home-view-library")
+                    .group("home-view-link")
                     .flex()
                     .items_center()
                     .gap(px(5.0))
-                    .h(px(28.0))
-                    .px(px(5.0))
-                    .rounded(px(7.0))
+                    .h(px(32.0))
+                    .px(px(8.0))
+                    .rounded(px(8.0))
                     .cursor_pointer()
                     .text_color(rgb(theme.text_muted))
                     .hover(move |style| {
@@ -628,20 +803,16 @@ impl AppView {
                             .font_family(FONT_MONO)
                             .text_size(px(8.5))
                             .line_height(relative(1.0))
-                            .text_color(rgb(theme.text_faint))
+                            .text_color(rgb(theme.text_muted))
+                            .group_hover("home-view-link", move |style| {
+                                style.text_color(rgb(theme.text))
+                            })
                             .child("GAMES"),
                     )
                     .child(icon_c(icons::CHEVRON_RIGHT, 13.0, rgb(theme.text_faint))),
             );
 
         // ---- Shelf rows. ----
-        let row_count = shelf_items.len().max(1);
-        let rows_budget = (hero_h - 42.0 - 60.0).max(120.0);
-        let row_h = (rows_budget / row_count as f32).clamp(94.0, 148.0);
-        let cover_h = (row_h - 26.0).clamp(62.0, 108.0);
-        let cover_w = (cover_h * 0.8).round();
-        let show_platform_long = shelf_w >= 440.0;
-
         let mut shelf = div()
             .flex()
             .flex_col()
@@ -683,11 +854,11 @@ impl AppView {
                     ),
             );
         } else {
-            for (index, item) in shelf_items.iter().enumerate() {
-                let path = item.path.clone();
-                let shown_title = display_title(&item.title);
-                let title_ascii = shown_title.is_ascii();
-                let cover = cover_plate(&item.title, cover_w, cover_h, index);
+            for (index, item) in shelf_items.into_iter().enumerate() {
+                let path = item.path.to_path_buf();
+                let shown_title = display_title(item.title);
+                let title_serif = uses_serif(&shown_title);
+                let cover = cover_plate(item.title, cover_w, cover_h);
                 let mut name = div()
                     .w_full()
                     .overflow_hidden()
@@ -695,7 +866,7 @@ impl AppView {
                     .text_ellipsis()
                     .text_color(rgb(theme.text))
                     .child(shown_title);
-                name = if title_ascii {
+                name = if title_serif {
                     name.font_family(FONT_SERIF)
                         .font_weight(FontWeight::NORMAL)
                         .text_size(px(row_title))
@@ -739,8 +910,10 @@ impl AppView {
                             .font_family(FONT_MONO)
                             .text_size(px(8.0))
                             .line_height(relative(1.0))
-                            .text_color(rgb(theme.text_faint))
-                            .child(item.platform.long().to_uppercase()),
+                            // Muted, not faint: faint on the translucent hover
+                            // wash drops below 4.5:1 in both themes.
+                            .text_color(rgb(theme.text_muted))
+                            .child(platform_upper(item.platform)),
                     );
                 }
                 meta = meta
@@ -761,22 +934,23 @@ impl AppView {
                             .text_size(px(9.0))
                             .line_height(relative(1.0))
                             .text_color(rgb(theme.text_muted))
-                            .child(item.meta.clone()),
+                            .child(item.meta),
                     );
 
-                let play_size = if shelf_w < 340.0 { 28.0 } else { 32.0 };
                 let row = div()
                     .id(("home-shelf-row", index))
                     .flex()
                     .items_center()
-                    .gap(px(if shelf_w < 360.0 { 11.0 } else { 15.0 }))
+                    .gap(px(row_gap))
                     .h(px(row_h))
                     .flex_none()
                     .px(px(10.0))
                     .border_b_1()
                     .border_color(rgb(theme.border))
                     .cursor_pointer()
-                    .hover(move |style| style.bg(rgb(theme.surface_hover).opacity(0.54)))
+                    .hover(move |style| {
+                        style.bg(rgb(theme.surface_hover).opacity(SHELF_ROW_HOVER_ALPHA))
+                    })
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.open_rom(path.clone(), window, cx)
                     }))
@@ -818,18 +992,32 @@ impl AppView {
 
         // ---- Quiet add row, pinned to the shelf foot. ----
         let mut add_row = div()
-            .id("home-add-rom")
             .mt_auto()
             .flex()
             .items_center()
-            .gap(px(11.0))
+            .gap(px(6.0))
             .h(px(60.0))
             .flex_none()
-            .px(px(10.0))
+            .px(px(6.0))
             .pt(px(11.0))
             .border_t_1()
-            .border_color(rgb(theme.border))
+            .border_color(rgb(theme.border));
+        // The "Open a ROM" target and the nested "Add a folder" link are
+        // siblings: GPUI click events bubble, so nesting the link inside a
+        // clickable row made the row's OpenRom handler run after AddFolder and
+        // overwrite the browser mode. Keep them separate click targets.
+        let mut open_area = div()
+            .id("home-add-rom")
+            .flex()
+            .items_center()
+            .gap(px(11.0))
+            .flex_1()
+            .min_w(px(0.0))
+            .h(px(42.0))
+            .px(px(4.0))
+            .rounded(px(10.0))
             .cursor_pointer()
+            .hover(move |style| style.bg(rgb(theme.surface_hover).opacity(SHELF_ROW_HOVER_ALPHA)))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.open_browser(BrowserMode::OpenRom, cx)
             }))
@@ -874,7 +1062,7 @@ impl AppView {
                     ),
             );
         if shelf_w >= 370.0 {
-            add_row = add_row.child(
+            open_area = open_area.child(
                 div()
                     .flex()
                     .items_center()
@@ -893,16 +1081,16 @@ impl AppView {
                     .child("Ctrl O"),
             );
         }
-        add_row = add_row.child(
+        add_row = add_row.child(open_area).child(
             div()
                 .id("home-add-folder-link")
                 .flex()
                 .items_center()
                 .gap(px(4.0))
-                .h(px(28.0))
-                .px(px(5.0))
+                .h(px(32.0))
+                .px(px(6.0))
                 .flex_none()
-                .rounded(px(7.0))
+                .rounded(px(8.0))
                 .cursor_pointer()
                 .text_color(rgb(theme.text_muted))
                 .hover(move |style| {
@@ -937,7 +1125,7 @@ impl AppView {
                 .rounded(px(5.0))
                 .border_1()
                 .border_color(rgb(theme.border_strong))
-                .bg(rgb(theme.surface_raised).opacity(0.5))
+                .bg(rgb(theme.surface_raised).opacity(KEYCAP_BG_ALPHA))
                 .font_family(FONT_MONO)
                 .font_weight(FontWeight::MEDIUM)
                 .text_size(px(8.0))
@@ -964,7 +1152,7 @@ impl AppView {
             .flex()
             .items_center()
             .justify_between()
-            .h(px(footer_h))
+            .h(px(HOME_FOOTER_H))
             .flex_none()
             .mt_auto()
             .border_t_1()
@@ -1026,7 +1214,7 @@ impl AppView {
                     .flex_none()
                     .gap(px(gap))
                     .h(px(hero_h))
-                    .mt(px(if error_h > 0.0 { 0.0 } else { 2.0 }))
+                    .mt(px(if has_error { 0.0 } else { 2.0 }))
                     .child(hero)
                     .child(shelf),
             )
@@ -1035,22 +1223,12 @@ impl AppView {
     }
 }
 
-fn cover_plate(title: &str, w: f32, h: f32, index: usize) -> Div {
+fn cover_plate(title: &str, w: f32, h: f32) -> Div {
     let label = cover_label(title);
+    let (_, variant) = plate_style(title);
     let palette = poster_palette(title);
-    let upper_title = title.to_ascii_uppercase();
-    let variant = if upper_title.contains("KORO") {
-        0
-    } else if upper_title.contains("BALATRO") {
-        1
-    } else if upper_title.contains("POK") || upper_title.contains("FIRE") {
-        2
-    } else {
-        ((hash_text(title) as usize) + index) % 3
-    };
-    let ascii = label.is_ascii();
-    let upper = label.to_ascii_uppercase();
-    let italic = ascii && !upper.contains("KORO");
+    let ascii = uses_serif(&label);
+    let italic = ascii && !contains_ignore_ascii_case(&label, "KORO");
     let font_size = {
         let base = (h * 0.255).clamp(15.0, 26.0);
         if label.chars().count() > 9 {
@@ -1314,4 +1492,277 @@ fn hero_abstract(title: &str, w: f32, h: f32) -> Div {
         }
     }
     art
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    use crate::library::GameInfo;
+    use crate::settings::RecentEntry;
+    use crate::theme::{Theme, blend_over, contrast_ratio};
+
+    fn game(title: &str, path: &str) -> GameInfo {
+        GameInfo {
+            path: PathBuf::from(path),
+            title: title.to_string(),
+            platform: Platform::Gba,
+            size: 8 * 1024 * 1024,
+            game_code: None,
+        }
+    }
+
+    fn recent(title: &str, path: &str, last_played: u64) -> RecentEntry {
+        RecentEntry {
+            path: PathBuf::from(path),
+            title: title.to_string(),
+            platform: Platform::Gba,
+            last_played,
+        }
+    }
+
+    #[test]
+    fn home_layout_fits_both_reference_viewports_with_and_without_error() {
+        for (vp_w, vp_h) in [
+            (1320.0, 800.0),
+            (1040.0, 660.0),
+            (1320.0, 660.0),
+            (1920.0, 1080.0),
+        ] {
+            for has_error in [false, true] {
+                let l = home_layout(vp_w, vp_h, has_error, 3);
+                let inner_w = vp_w - SIDEBAR_WIDTH - 2.0 * MAIN_PAD_X;
+                assert_eq!(l.pad_x, MAIN_PAD_X, "home must share the 40 px content pad");
+                assert!(
+                    (l.hero_w + l.gap + l.shelf_w - inner_w).abs() < 0.05,
+                    "{vp_w}x{vp_h}: hero {} + gap {} + shelf {} != inner {inner_w}",
+                    l.hero_w,
+                    l.gap,
+                    l.shelf_w
+                );
+                assert!(l.hero_w >= HOME_MIN_HERO_W);
+                assert!(l.shelf_w >= HOME_MIN_SHELF_W);
+                assert!((l.hero_h - l.hero_w * 0.9).abs() < 0.01);
+                assert!(l.hero_h <= l.available_h + 0.01);
+                // Whole column (title bar + optional error + poster + footer +
+                // bottom pad) fits inside the viewport without vertical clipping.
+                let error_block = if has_error { HOME_ERROR_BLOCK_H } else { 0.0 };
+                let used =
+                    TITLEBAR_HEIGHT + error_block + l.hero_h + HOME_FOOTER_H + MAIN_PAD_BOTTOM;
+                assert!(
+                    used <= vp_h + 0.01,
+                    "{vp_w}x{vp_h} error={has_error}: used {used} > viewport {vp_h}"
+                );
+                // Each shelf row keeps at least 120 px for title/meta text after
+                // cover, gap, play circle and row padding.
+                let fixed = l.cover_w + l.row_gap + l.play_size + 20.0;
+                assert!(
+                    fixed + 120.0 <= l.shelf_w + 0.01,
+                    "{vp_w}x{vp_h}: row needs {fixed} + 120 px text > shelf {}",
+                    l.shelf_w
+                );
+                assert!((94.0..=148.0).contains(&l.row_h));
+                assert!((62.0..=108.0).contains(&l.cover_h));
+                assert!(l.play_size >= 28.0);
+            }
+        }
+    }
+
+    #[test]
+    fn home_layout_matches_the_reference_geometry() {
+        let wide = home_layout(1320.0, 800.0, false, 3);
+        assert_eq!(wide.pad_x, 40.0);
+        assert_eq!(wide.gap, 34.0);
+        assert!((wide.hero_w - 716.72).abs() < 0.02);
+        assert!((wide.shelf_w - 405.28).abs() < 0.02);
+        assert_eq!(wide.row_h, 148.0);
+        assert_eq!(wide.cover_h, 108.0);
+        assert_eq!(wide.cover_w, 86.0);
+        assert!(!wide.show_platform_long);
+
+        let narrow = home_layout(1040.0, 660.0, false, 3);
+        assert_eq!(narrow.pad_x, 40.0);
+        assert_eq!(narrow.gap, 24.0);
+        assert!((narrow.hero_w - 543.12).abs() < 0.02);
+        assert!((narrow.shelf_w - 308.88).abs() < 0.02);
+        assert_eq!(narrow.row_title, 24.0);
+        assert_eq!(narrow.row_gap, 11.0);
+        assert_eq!(narrow.play_size, 28.0);
+        assert!(!narrow.show_platform_long);
+        // The 1040 layout is the one that previously dropped the left pad to
+        // 28 px while the title bar stayed at 40 px.
+        assert_eq!(narrow.pad_x, MAIN_PAD_X);
+
+        // An error strip takes vertical room from the poster instead of
+        // pushing the footer off-screen.
+        let with_error = home_layout(1040.0, 660.0, true, 3);
+        assert!(with_error.hero_h < narrow.hero_h);
+        assert_eq!(
+            with_error.available_h,
+            narrow.available_h - HOME_ERROR_BLOCK_H
+        );
+
+        // One shelf row gets the full sparse height.
+        let sparse = home_layout(1040.0, 660.0, false, 1);
+        assert_eq!(sparse.row_h, 148.0);
+        assert_eq!(sparse.cover_h, 108.0);
+    }
+
+    #[test]
+    fn hero_title_shrinks_long_titles_onto_one_line_at_the_minimum_window() {
+        let narrow = home_layout(1040.0, 660.0, false, 3);
+        let usable = narrow.hero_w - 2.0 * narrow.hero_pad;
+        let base = (narrow.hero_w * 0.195).clamp(84.0, 160.0);
+        // Short names keep the full monumental size.
+        assert_eq!(
+            hero_title_size(narrow.hero_w, narrow.hero_pad, true, 4),
+            base
+        );
+        // Up to 28 serif characters stay on one line at the minimum window; the
+        // old 52 px floor ellipsized anything past ~18 characters.
+        for chars in [8usize, 12, 18, 24, 28] {
+            let size = hero_title_size(narrow.hero_w, narrow.hero_pad, true, chars);
+            assert!(size >= HERO_TITLE_MIN_SERIF);
+            let estimate = chars as f32 * 0.54 * size;
+            assert!(
+                estimate <= usable + 0.1,
+                "serif {chars} chars at {size:.2} px needs {estimate:.1} > {usable:.1}"
+            );
+        }
+        // CJK/sans titles are estimated at 1 em per glyph; up to 20 fit.
+        for chars in [4usize, 8, 12, 20] {
+            let size = hero_title_size(narrow.hero_w, narrow.hero_pad, false, chars);
+            assert!(size >= HERO_TITLE_MIN_SANS);
+            let estimate = chars as f32 * size;
+            assert!(
+                estimate <= usable + 0.1,
+                "sans {chars} chars at {size:.2} px needs {estimate:.1} > {usable:.1}"
+            );
+        }
+        // At 1320 the 12-character POKEMON FIRE title still fills the poster.
+        let wide = home_layout(1320.0, 800.0, false, 3);
+        let size = hero_title_size(wide.hero_w, wide.hero_pad, true, 12);
+        assert!(
+            size > 90.0,
+            "POKEMON FIRE should stay monumental, got {size}"
+        );
+        assert!(12.0 * 0.54 * size <= wide.hero_w - 2.0 * wide.hero_pad + 0.1);
+    }
+
+    #[test]
+    fn plate_style_is_stable_and_only_pokemon_titles_get_the_fire_palette() {
+        assert_eq!(plate_style("KORO"), (0, 0));
+        assert_eq!(plate_style("koro"), (0, 0));
+        assert_eq!(plate_style("Balatro"), (1, 1));
+        assert_eq!(plate_style("POKEMON FIRE"), (2, 2));
+        assert_eq!(plate_style("Pokemon FireRed"), (2, 2));
+        // A non-Pokémon title containing FIRE falls through to its own hash
+        // palette; old code forced both to the Pokémon blue/orange palette.
+        assert_eq!(plate_style("Fire Emblem"), (1, 1));
+        assert_eq!(plate_style("FIRE EMBLEM"), (3, 0));
+        assert_ne!(plate_style("Fire Emblem").0, 2);
+        assert_ne!(plate_style("FIRE EMBLEM").0, 2);
+        // Derived from the title alone: the same title always gets the same
+        // palette + composition, so reordering the shelf never repaints it.
+        let first = plate_style("The Legend of Zelda");
+        for _ in 0..4 {
+            assert_eq!(plate_style("The Legend of Zelda"), first);
+        }
+        assert_eq!(first, (2, 2));
+    }
+
+    #[test]
+    fn pick_library_shelf_never_duplicates_a_recent_game_in_a_filler_slot() {
+        // Two recents + one open shelf slot: the filler must skip BOTH recent
+        // games. Truncating the exclusion set to `limit` (= 1) picked KORO again.
+        let library = vec![
+            game("KORO", r"C:\roms\Koro.gbc"),
+            game("POKEMON FIRE", r"C:\roms\Pokemon-Fire.gba"),
+            game("Zelda", r"C:\roms\Zelda.gba"),
+            game("Alpha", r"C:\roms\Alpha.gba"),
+        ];
+        let recents = vec![
+            recent("POKEMON FIRE", r"C:\roms\Pokemon-Fire.gba", 200),
+            recent("KORO", r"C:\roms\Koro.gbc", 100),
+        ];
+        let picked = pick_library_shelf(&library, &recents, 1);
+        let titles: Vec<&str> = picked.iter().map(|g| g.title.as_str()).collect();
+        assert_eq!(titles, vec!["Alpha"]);
+        assert!(!titles.contains(&"KORO"));
+        assert!(!titles.contains(&"POKEMON FIRE"));
+
+        // Same shape, but the recent paths differ in case/separators from the
+        // scanned library entries: the normalized fallback pass must exclude
+        // both recents too (no duplicate filler).
+        let fuzzy_recents = vec![
+            recent("POKEMON FIRE", r"c:/roms/pokemon-fire.gba", 200),
+            recent("KORO", r"c:/roms/koro.gbc", 100),
+        ];
+        let picked = pick_library_shelf(&library, &fuzzy_recents, 1);
+        let titles: Vec<&str> = picked.iter().map(|g| g.title.as_str()).collect();
+        assert_eq!(titles, vec!["Alpha"]);
+        // With two open slots both non-recent games come back, sorted.
+        let picked = pick_library_shelf(&library, &recents, 2);
+        let titles: Vec<&str> = picked.iter().map(|g| g.title.as_str()).collect();
+        assert_eq!(titles, vec!["Alpha", "Zelda"]);
+    }
+
+    #[test]
+    fn pick_library_shelf_skips_recent_games_and_keeps_top_titles_in_order() {
+        let library = vec![
+            game("Zelda", r"C:\roms\Zelda.gba"),
+            game("alpha", r"C:\roms\alpha.gba"),
+            game("Mario", r"C:\roms\Mario.gba"),
+            game("Beta", r"C:\roms\Beta.gba"),
+            game("Gamma", r"C:\roms\Gamma.gba"),
+        ];
+        // The recent entry has different case + separators from the scanned
+        // path; normalized matching must still suppress the duplicate.
+        let recents = vec![recent("Zelda", r"c:/roms/zelda.gba", 100)];
+        let picked = pick_library_shelf(&library, &recents, 2);
+        let titles: Vec<&str> = picked.iter().map(|g| g.title.as_str()).collect();
+        assert_eq!(titles, vec!["alpha", "Beta"]);
+        // No duplicate of a recent game even when the shelf has room.
+        let picked = pick_library_shelf(&library, &recents, 3);
+        let titles: Vec<&str> = picked.iter().map(|g| g.title.as_str()).collect();
+        assert_eq!(titles, vec!["alpha", "Beta", "Gamma"]);
+        // Case-insensitive order: alpha < Beta < Gamma < Mario < Zelda.
+        let picked = pick_library_shelf(&library, &[], 5);
+        let titles: Vec<&str> = picked.iter().map(|g| g.title.as_str()).collect();
+        assert_eq!(titles, vec!["alpha", "Beta", "Gamma", "Mario", "Zelda"]);
+        assert!(pick_library_shelf(&library, &recents, 0).is_empty());
+        // Exact-equality fast path: same path string as the scanned library.
+        let exact = vec![recent("Alpha", r"C:\roms\alpha.gba", 1)];
+        let picked = pick_library_shelf(&library, &exact, 2);
+        let titles: Vec<&str> = picked.iter().map(|g| g.title.as_str()).collect();
+        assert_eq!(titles, vec!["Beta", "Gamma"]);
+    }
+
+    #[test]
+    fn shelf_hover_wash_and_keycap_bed_keep_small_text_wcag_aa() {
+        for theme in [Theme::dark(), Theme::light()] {
+            let row_hover = blend_over(theme.surface_hover, theme.bg, SHELF_ROW_HOVER_ALPHA);
+            for (name, fg) in [("text", theme.text), ("muted meta", theme.text_muted)] {
+                let ratio = contrast_ratio(fg, row_hover);
+                assert!(
+                    ratio >= 4.5,
+                    "dark={} {name} on hovered shelf row has contrast {ratio:.2}",
+                    theme.dark
+                );
+            }
+            // Footer keycaps sit on surface_raised at 50% over the canvas.
+            let keycap = blend_over(theme.surface_raised, theme.bg, KEYCAP_BG_ALPHA);
+            let ratio = contrast_ratio(theme.text_muted, keycap);
+            assert!(
+                ratio >= 4.5,
+                "dark={} keycap label has contrast {ratio:.2}",
+                theme.dark
+            );
+            // The hovered "view library" link switches its GAMES label to
+            // full text color on a solid surface_hover wash.
+            let ratio = contrast_ratio(theme.text, theme.surface_hover);
+            assert!(ratio >= 4.5, "link label on hover has contrast {ratio:.2}");
+        }
+    }
 }

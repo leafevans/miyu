@@ -57,6 +57,17 @@ pub const MovieRecorder = struct {
         webm: WebmOptions,
     };
 
+    /// True when `preset` names a supported x264 preset (`mp4_presets`).
+    pub fn isMp4Preset(preset: []const u8) bool {
+        for (mp4_presets) |known| if (std.mem.eql(u8, preset, known)) return true;
+        return false;
+    }
+
+    /// True when `kbps` lies in the encoder's accepted audio bitrate range.
+    pub fn isValidAudioBitrate(kbps: u16) bool {
+        return kbps >= min_audio_bitrate_kbps and kbps <= max_audio_bitrate_kbps;
+    }
+
     allocator: std.mem.Allocator,
     io: std.Io,
     cwd: std.Io.Dir,
@@ -185,8 +196,8 @@ pub const MovieRecorder = struct {
         if (self.frame_count == 0) return error.NoFrames;
         if (std.meta.activeTag(options) != self.container) return error.ContainerMismatch;
         switch (options) {
-            .mp4 => |o| if (o.crf > max_mp4_crf or !isMp4Preset(o.preset) or o.audio_bitrate_kbps < min_audio_bitrate_kbps or o.audio_bitrate_kbps > max_audio_bitrate_kbps) return error.InvalidEncodeOptions,
-            .webm => |o| if (o.crf > max_webm_crf or o.cpu_used > max_webm_cpu_used or o.audio_bitrate_kbps < min_audio_bitrate_kbps or o.audio_bitrate_kbps > max_audio_bitrate_kbps) return error.InvalidEncodeOptions,
+            .mp4 => |o| if (o.crf > max_mp4_crf or !isMp4Preset(o.preset) or !isValidAudioBitrate(o.audio_bitrate_kbps)) return error.InvalidEncodeOptions,
+            .webm => |o| if (o.crf > max_webm_crf or o.cpu_used > max_webm_cpu_used or !isValidAudioBitrate(o.audio_bitrate_kbps)) return error.InvalidEncodeOptions,
         }
         self.closeFiles();
         defer {
@@ -264,11 +275,6 @@ pub const MovieRecorder = struct {
         }
     }
 };
-
-fn isMp4Preset(preset: []const u8) bool {
-    for (MovieRecorder.mp4_presets) |known| if (std.mem.eql(u8, preset, known)) return true;
-    return false;
-}
 
 test "movie recorder streams RGB24 frames and little-endian stereo PCM" {
     const allocator = std.testing.allocator;

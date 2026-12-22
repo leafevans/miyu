@@ -5,35 +5,12 @@ use gpui_platform::application;
 use miyu_desktop::app::{AppView, StartOptions, usage};
 use miyu_desktop::assets::Assets;
 use miyu_desktop::fonts;
-use miyu_desktop::settings::{DATA_DIR_ENV, data_dir};
-
-/// Prefer the per-user data directory, but fall back to a local folder when a
-/// restricted runner denies writes there (state paths resolve through the env override).
-fn ensure_data_dir() {
-    if std::env::var_os(DATA_DIR_ENV).is_some_and(|value| !value.is_empty()) {
-        return;
-    }
-    let default = data_dir();
-    if std::fs::create_dir_all(&default).is_ok() {
-        return;
-    }
-    let base = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let fallback = base.join(".miyu-desktop");
-    if std::fs::create_dir_all(&fallback).is_ok() {
-        eprintln!(
-            "Miyu: cannot write {}; using {} for settings and save states",
-            default.display(),
-            fallback.display()
-        );
-        // SAFETY: called once at startup before any other threads are spawned.
-        unsafe {
-            std::env::set_var(DATA_DIR_ENV, &fallback);
-        }
-    }
-}
 
 fn main() {
-    ensure_data_dir();
+    // Prefer the per-user data directory, but fall back to a local folder (and
+    // then the temp directory) when a restricted runner denies writes there;
+    // state paths resolve through the MIYU_DESKTOP_DATA_DIR env override.
+    miyu_desktop::settings::ensure_data_dir();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|arg| arg == "-h" || arg == "--help") {
         println!("{}", usage());

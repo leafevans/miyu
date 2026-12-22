@@ -224,6 +224,7 @@ fn dispatchResetEvent(vm: *lua.lua_State) bool {
     _ = lua.lua_getglobal(vm, "__miyu_dispatch_event");
     if (lua.lua_type(vm, -1) != lua.LUA_TFUNCTION) {
         lua.lua_settop(vm, top);
+        return false;
     } else {
         _ = lua.lua_pushlstring(vm, reset_event, reset_event.len);
         if (lua.lua_pcallk(vm, 1, 0, 0, 0, null) != lua.LUA_OK) {

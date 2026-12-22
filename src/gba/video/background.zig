@@ -196,7 +196,9 @@ inline fn taggedColor(bus: anytype, comptime eight_bpp: bool, index: usize) u16 
 }
 
 /// Writes `count` pixels of one tile row into `out`, starting at screen column
-/// `x`. In overlay mode only pixels still transparent in `out` are written and
+/// `x`. A complete unflipped tile row takes an unrolled path that loads the
+/// row's bytes once; partial spans decode from the same 32/64-bit word. In
+/// overlay mode only pixels still transparent in `out` are written and
 /// `priorities` records the layer priority of each written pixel.
 inline fn emitSpan(
     comptime overlay: bool,
@@ -212,21 +214,68 @@ inline fn emitSpan(
     start: usize,
     palette_base: usize,
 ) void {
+    const pr: *[240]u8 = if (overlay) priorities.? else undefined;
+    const vram = &bus.vram;
+    if (eight_bpp) {
+        // Tile rows are linear VRAM offsets; callers reject rows starting at
+        // or past 0x10000 (the char-data limit), so a full 8-pixel row is in
+        // range. Decode all eight pixels from one 64-bit load.
+        const word = std.mem.readInt(u64, vram[start..][0..8], .little);
+        if (first_px == 0 and count == 8) {
+            if (overlay and word == 0) return;
+            inline for (0..8) |i| {
+                const px = if (flip) 7 - i else i;
+                const at = x + i;
+                if (!overlay or out[at] & cache.opaque_tag == 0) {
+                    const value = taggedColor(bus, true, @intCast((word >> (8 * px)) & 0xff));
+                    if (!overlay or value & cache.opaque_tag != 0) {
+                        out[at] = value;
+                        if (overlay) pr[at] = priority;
+                    }
+                }
+            }
+            return;
+        }
+        for (0..count) |i| {
+            const px = if (flip) 7 - (first_px + i) else first_px + i;
+            const at = x + i;
+            if (overlay and out[at] & cache.opaque_tag != 0) continue;
+            const value = taggedColor(bus, true, @intCast((word >> @as(u6, @intCast(8 * px))) & 0xff));
+            if (overlay) {
+                if (value & cache.opaque_tag != 0) {
+                    out[at] = value;
+                    pr[at] = priority;
+                }
+            } else out[at] = value;
+        }
+        return;
+    }
+    const word = std.mem.readInt(u32, vram[start..][0..4], .little);
+    if (first_px == 0 and count == 8) {
+        if (overlay and word == 0) return;
+        inline for (0..8) |i| {
+            const px = if (flip) 7 - i else i;
+            const at = x + i;
+            if (!overlay or out[at] & cache.opaque_tag == 0) {
+                const value = taggedColor(bus, false, palette_base + @as(usize, @intCast((word >> (4 * px)) & 15)));
+                if (!overlay or value & cache.opaque_tag != 0) {
+                    out[at] = value;
+                    if (overlay) pr[at] = priority;
+                }
+            }
+        }
+        return;
+    }
     for (0..count) |i| {
+        const px = if (flip) 7 - (first_px + i) else first_px + i;
+        const nib: usize = @intCast((word >> @as(u5, @intCast(4 * px))) & 15);
         const at = x + i;
         if (overlay and out[at] & cache.opaque_tag != 0) continue;
-        const px = if (flip) 7 - (first_px + i) else first_px + i;
-        // Tile rows are linear VRAM offsets; callers reject rows starting at
-        // or past 0x10000 (the char-data limit), matching the renderer.
-        const index = if (eight_bpp)
-            bus.vram[start + px]
-        else
-            palette_base + cache.nibble(bus.vram[start + (px >> 1)], px);
-        const value = taggedColor(bus, eight_bpp, index);
+        const value = taggedColor(bus, false, palette_base + nib);
         if (overlay) {
             if (value & cache.opaque_tag != 0) {
                 out[at] = value;
-                priorities.?[at] = priority;
+                pr[at] = priority;
             }
         } else out[at] = value;
     }
@@ -254,11 +303,61 @@ inline fn emitSegment(
     }
 }
 
+/// Writes a complete aligned tile row at screen column `x`, loading the tile's
+/// 4 or 8 bytes once and decoding all eight pixels without per-pixel bounds or
+/// flip checks.
+inline fn emitFullTile(
+    comptime overlay: bool,
+    comptime eight_bpp: bool,
+    comptime flip: bool,
+    bus: anytype,
+    out: *[240]u16,
+    priorities: ?*[240]u8,
+    priority: u2,
+    x: usize,
+    start: usize,
+    palette_base: usize,
+) void {
+    const pr: *[240]u8 = if (overlay) priorities.? else undefined;
+    const vram = &bus.vram;
+    if (eight_bpp) {
+        const word = std.mem.readInt(u64, vram[start..][0..8], .little);
+        if (overlay and word == 0) return;
+        inline for (0..8) |i| {
+            const px = if (flip) 7 - i else i;
+            const at = x + i;
+            if (!overlay or out[at] & cache.opaque_tag == 0) {
+                const value = taggedColor(bus, true, @intCast((word >> (8 * px)) & 0xff));
+                if (!overlay or value & cache.opaque_tag != 0) {
+                    out[at] = value;
+                    if (overlay) pr[at] = priority;
+                }
+            }
+        }
+        return;
+    }
+    const word = std.mem.readInt(u32, vram[start..][0..4], .little);
+    if (overlay and word == 0) return;
+    inline for (0..8) |i| {
+        const px = if (flip) 7 - i else i;
+        const at = x + i;
+        if (!overlay or out[at] & cache.opaque_tag == 0) {
+            const value = taggedColor(bus, false, palette_base + @as(usize, @intCast((word >> (4 * px)) & 15)));
+            if (!overlay or value & cache.opaque_tag != 0) {
+                out[at] = value;
+                if (overlay) pr[at] = priority;
+            }
+        }
+    }
+}
+
 fn rasterTextRow(comptime overlay: bool, bus: anytype, mode: u8, bg: usize, y: usize, out: *[240]u16, priorities: ?*[240]u8, priority: u2) bool {
     if (!(mode == 0 or (mode == 1 and bg < 2))) return false;
-    const control: usize = half(&bus.io, bg_control + bg * 2);
+    const io = &bus.io;
+    const vram = &bus.vram;
+    const control: usize = half(io, bg_control + bg * 2);
     if (control & 0x40 != 0) return false;
-    const v = y + half(&bus.io, bg_vscroll + bg * 4);
+    const v = y + half(io, bg_vscroll + bg * 4);
     const wide = (control >> 14) & 1;
     const tall = control >> 15;
     const row_base = ((v >> 3) & 31) * 32;
@@ -268,14 +367,62 @@ fn rasterTextRow(comptime overlay: bool, bus: anytype, mode: u8, bg: usize, y: u
     const screen_base = (control >> 8) & 31;
     const eight_bpp = control & 0x80 != 0;
     var x: usize = 0;
-    var u: usize = half(&bus.io, bg_hscroll + bg * 4);
+    var u: usize = half(io, bg_hscroll + bg * 4);
+    // A 32x32 map (the common case) never changes screen block, so the entry
+    // address reduces to one row base plus the tile column.
+    const map_row = screen_base * 2048 + row_base * 2;
+    // Scrolls aligned to eight pixels (zero in most text scenes) make every
+    // span a complete tile, so the row never needs partial-span bookkeeping.
+    if (u & 7 == 0) {
+        while (x < 240) {
+            const entry: usize = if (wide == 0 and tall == 0)
+                half(vram, map_row + ((u >> 3) & 31) * 2)
+            else blk: {
+                const block = ((u >> 8) & wide) + v_block;
+                break :blk half(vram, (screen_base + block) * 2048 + (row_base + ((u >> 3) & 31)) * 2);
+            };
+            const flip = entry & 0x400 != 0;
+            const py = y_base ^ (if (entry & 0x800 != 0) @as(usize, 7) else 0);
+            const tile = entry & 0x3ff;
+            if (eight_bpp) {
+                const start = char_base + tile * 64 + py * 8;
+                if (start + 8 <= 0x10000) {
+                    if (flip) {
+                        emitFullTile(overlay, true, true, bus, out, priorities, priority, x, start, 0);
+                    } else {
+                        emitFullTile(overlay, true, false, bus, out, priorities, priority, x, start, 0);
+                    }
+                } else if (!overlay) {
+                    @memset(out[x..][0..8], 0);
+                }
+            } else {
+                const start = char_base + tile * 32 + py * 4;
+                const palette_base = (entry >> 12) * 16;
+                if (start + 4 <= 0x10000) {
+                    if (flip) {
+                        emitFullTile(overlay, false, true, bus, out, priorities, priority, x, start, palette_base);
+                    } else {
+                        emitFullTile(overlay, false, false, bus, out, priorities, priority, x, start, palette_base);
+                    }
+                } else if (!overlay) {
+                    @memset(out[x..][0..8], 0);
+                }
+            }
+            x += 8;
+            u += 8;
+        }
+        return true;
+    }
     while (x < 240) {
-        const block = ((u >> 8) & wide) + v_block;
-        // Screen blocks stay contiguous past the 32-block index: a 64x64 map
-        // near the end of the 64 KiB map area reads into VRAM's upper 32 KiB
-        // instead of wrapping back to block zero.
-        const screen = screen_base + block;
-        const entry: usize = half(&bus.vram, screen * 2048 + (row_base + ((u >> 3) & 31)) * 2);
+        const entry: usize = if (wide == 0 and tall == 0)
+            half(vram, map_row + ((u >> 3) & 31) * 2)
+        else blk: {
+            const block = ((u >> 8) & wide) + v_block;
+            // Screen blocks stay contiguous past the 32-block index: a 64x64 map
+            // near the end of the 64 KiB map area reads into VRAM's upper 32 KiB
+            // instead of wrapping back to block zero.
+            break :blk half(vram, (screen_base + block) * 2048 + (row_base + ((u >> 3) & 31)) * 2);
+        };
         const flip = entry & 0x400 != 0;
         const py = y_base ^ (if (entry & 0x800 != 0) @as(usize, 7) else 0);
         const tile = entry & 0x3ff;

@@ -11,6 +11,8 @@
 //! English keys and check that `{0}`-style placeholders survive translation.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use crate::locales::{DE, ES, FR, IT, JA, PT, RU, ZH_HANS, ZH_HANT};
 use crate::settings::GameButton;
@@ -218,27 +220,48 @@ pub fn system_language() -> Lang {
     }
 }
 
-fn lookup(table: &'static [(&'static str, &'static str)], en: &'static str) -> &'static str {
-    table
-        .iter()
-        .find_map(|(key, value)| (*key == en).then_some(*value))
-        .unwrap_or(en)
+/// Per-language lookup index over the aligned translation tables.
+///
+/// The tables stay the single source of truth (they are also checked for
+/// alignment/placeholder parity by tests and for compile-time consistency),
+/// but `tr` is called many times per rendered frame. Scanning ~150 entries
+/// linearly on every `lang.t(...)` made non-English paints measurably more
+/// expensive, so each table is indexed once into a `HashMap` on first use.
+type TranslationIndex = OnceLock<HashMap<&'static str, &'static str>>;
+
+fn indexed_lookup(
+    index: &'static TranslationIndex,
+    table: &'static [(&'static str, &'static str)],
+    en: &'static str,
+) -> &'static str {
+    let map = index.get_or_init(|| table.iter().copied().collect());
+    map.get(en).copied().unwrap_or(en)
 }
+
+static ZH_HANS_INDEX: TranslationIndex = OnceLock::new();
+static ZH_HANT_INDEX: TranslationIndex = OnceLock::new();
+static JA_INDEX: TranslationIndex = OnceLock::new();
+static ES_INDEX: TranslationIndex = OnceLock::new();
+static FR_INDEX: TranslationIndex = OnceLock::new();
+static DE_INDEX: TranslationIndex = OnceLock::new();
+static IT_INDEX: TranslationIndex = OnceLock::new();
+static PT_INDEX: TranslationIndex = OnceLock::new();
+static RU_INDEX: TranslationIndex = OnceLock::new();
 
 /// Look up the translation of an English UI string in the given language.
 /// Unknown strings and languages without a table fall back to English.
 pub fn tr(lang: Lang, en: &'static str) -> &'static str {
     match lang {
         Lang::En => en,
-        Lang::ZhHans => lookup(ZH_HANS, en),
-        Lang::ZhHant => lookup(ZH_HANT, en),
-        Lang::Ja => lookup(JA, en),
-        Lang::Es => lookup(ES, en),
-        Lang::Fr => lookup(FR, en),
-        Lang::De => lookup(DE, en),
-        Lang::It => lookup(IT, en),
-        Lang::Pt => lookup(PT, en),
-        Lang::Ru => lookup(RU, en),
+        Lang::ZhHans => indexed_lookup(&ZH_HANS_INDEX, ZH_HANS, en),
+        Lang::ZhHant => indexed_lookup(&ZH_HANT_INDEX, ZH_HANT, en),
+        Lang::Ja => indexed_lookup(&JA_INDEX, JA, en),
+        Lang::Es => indexed_lookup(&ES_INDEX, ES, en),
+        Lang::Fr => indexed_lookup(&FR_INDEX, FR, en),
+        Lang::De => indexed_lookup(&DE_INDEX, DE, en),
+        Lang::It => indexed_lookup(&IT_INDEX, IT, en),
+        Lang::Pt => indexed_lookup(&PT_INDEX, PT, en),
+        Lang::Ru => indexed_lookup(&RU_INDEX, RU, en),
     }
 }
 

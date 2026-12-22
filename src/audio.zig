@@ -704,6 +704,18 @@ fn runNoise(self: *Self, now: u32) void {
     if (diff < @as(i32, @intCast(cycles))) return;
     const steps: u32 = @as(u32, @intCast(diff)) / cycles;
     voice.last_update +%= steps * cycles;
+    // GBA mixes the instantaneous LFSR level, so only the final state and
+    // feedback bit matter. Advance eight shifts at a time through a table
+    // indexed by the low byte, then finish the remainder one shift at a time.
+    if (self.gba_style) {
+        const short = poly & 8 != 0;
+        const state = advanceNoiseGba(self.lfsr, steps, short);
+        self.lfsr = state;
+        // The feedback bit shifted into bit 14 on the final step.
+        voice.high = state & 0x4000 == 0;
+        voice.sample = if (voice.high) voice.volume else 0;
+        return;
+    }
     const volume: i32 = voice.volume;
     var signed_sum: i32 = 0;
     var bit: u1 = 0;
@@ -1603,9 +1615,9 @@ inline fn mix(self: *Self, left: i32, right: i32, gba: ?*const Gba) void {
 inline fn pushSample(self: *Self, l: i16, r: i16) void {
     // Callers already pass clamped i16 samples (mixValue saturates; the GBA
     // DAC registers are i16), so there is no second clamp to perform here.
-    self.samples[(self.head + self.count) % capacity] = .{ l, r };
+    self.samples[(self.head + self.count) & (capacity - 1)] = .{ l, r };
     if (self.count == capacity) {
-        self.head = (self.head + 1) % capacity;
+        self.head = (self.head + 1) & (capacity - 1);
     } else self.count += 1;
 }
 
@@ -1650,6 +1662,12 @@ pub fn tickGba(self: *Self, cycles: u16, left: i32, right: i32, gba: *Gba) void 
     if (units == 0) return;
     // Most GBA bus ticks are small enough that no boundary falls inside them.
     if (self.advanceGbaIfIdle(units, gba)) return;
+    self.tickGbaActive(units, left, right, gba);
+}
+
+/// Boundary loop for a GBA tick whose span is known to cross a host sample,
+/// DAC grid point or frame-sequencer edge (see `advanceGbaIfIdle`).
+pub fn tickGbaActive(self: *Self, units: u32, left: i32, right: i32, gba: *Gba) void {
     const interval: u32 = gba.sampleInterval();
     if (!gba.dac_valid) {
         if (self.powered) {
@@ -1758,14 +1776,75 @@ pub fn drain(self: *Self, out: [][2]i16) usize {
     const n = @min(self.count, out.len);
     const first = @min(n, capacity - self.head);
     @memcpy(out[0..first], self.samples[self.head..][0..first]);
-    @memcpy(out[first..n], self.samples[0 .. n - first]);
-    self.head = (self.head + n) % capacity;
+    if (first != n) @memcpy(out[first..n], self.samples[0 .. n - first]);
+    self.head = (self.head + n) & (capacity - 1);
     self.count -= n;
     return n;
 }
 
 const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
+
+// Eight LFSR shifts keyed by the state's low ten bits. In long mode only bits
+// 0-8 can affect the feedback within eight steps, so the higher bits simply
+// shift down into the entry's low bits. Short mode overwrites bit 6 every step,
+// which discards all original bits 7 and above, so its entry is self-contained.
+fn noise8Table(comptime short: bool) [1024]u16 {
+    @setEvalBranchQuota(1024 * 12);
+    var table: [1024]u16 = undefined;
+    for (0..1024) |i| {
+        var state: u16 = @intCast(i);
+        for (0..8) |_| {
+            const bit: u16 = (state ^ (state >> 1)) & 1;
+            state = (state >> 1) | (bit << 14);
+            if (short) state = (state & 0xffbf) | (bit << 6);
+        }
+        table[i] = state;
+    }
+    return table;
+}
+const noise8_long = noise8Table(false);
+const noise8_short = noise8Table(true);
+
+/// Advances a GBA noise LFSR by `steps` shifts; the final feedback bit is the
+/// most significant bit of the returned state (bit 14).
+inline fn advanceNoiseGba(state0: u16, steps: u32, short: bool) u16 {
+    var state = state0;
+    var left = steps;
+    while (left >= 8) : (left -= 8) {
+        const lo: usize = state & 0x3ff;
+        state = if (short)
+            noise8_short[lo]
+        else
+            (state >> 8) | noise8_long[lo];
+    }
+    while (left != 0) : (left -= 1) {
+        const bit: u16 = (state ^ (state >> 1)) & 1;
+        state = (state >> 1) | (bit << 14);
+        if (short) state = (state & 0xffbf) | (bit << 6);
+    }
+    return state;
+}
+
+test "GBA noise table advance matches step-by-step LFSR" {
+    const steps_list = [_]u32{ 1, 2, 3, 7, 8, 9, 15, 16, 17, 33, 40 };
+    for ([_]bool{ false, true }) |short| {
+        for (steps_list) |steps| {
+            for (0..32768) |initial| {
+                var ref_state: u16 = @intCast(initial);
+                var ref_bit: u1 = 0;
+                for (0..steps) |_| {
+                    ref_bit = @truncate((ref_state ^ (ref_state >> 1)) & 1);
+                    ref_state = (ref_state >> 1) | (@as(u16, ref_bit) << 14);
+                    if (short) ref_state = (ref_state & 0xffbf) | (@as(u16, ref_bit) << 6);
+                }
+                const fast = advanceNoiseGba(@intCast(initial), steps, short);
+                try expectEqual(ref_state, fast);
+                try expectEqual(ref_bit, @as(u1, @truncate(fast >> 14)));
+            }
+        }
+    }
+}
 
 test "DMG step response decays over one millisecond at the output rate" {
     var apu: Self = .{};

@@ -38,6 +38,7 @@ The app embeds these files through `src/assets.rs` and tints them explicitly wit
 | `X` | `x.svg` | Close / dismiss |
 | `MINUS` | `minus.svg` | Minimise / decrease volume |
 | `MAXIMIZE` | `square.svg` | Maximise window |
+| `RESTORE` | `copy.svg` | Restore a maximized window |
 | `SUN` | `sun.svg` | Light theme / appearance |
 | `MOON` | `moon.svg` | Dark theme |
 | `KEYBOARD` | `keyboard.svg` | Controls / shortcuts |
