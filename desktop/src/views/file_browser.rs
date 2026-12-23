@@ -19,7 +19,7 @@ use crate::browser::BrowserMode;
 use crate::i18n::{self, Lang};
 use crate::icons::{self, icon_c};
 use crate::library::{Platform, format_size};
-use crate::theme::{FONT_MONO, FONT_SANS};
+use crate::theme::{FONT_MONO, FONT_SANS, type_scale};
 
 impl AppView {
     pub(crate) fn render_file_browser(
@@ -205,7 +205,7 @@ impl AppView {
                             )
                             .child(
                                 div()
-                                    .text_size(px(13.0))
+                                    .text_size(px(type_scale::BODY))
                                     .line_height(relative(1.45))
                                     .font_family(FONT_SANS)
                                     .text_color(rgb(theme.text_muted))
@@ -241,7 +241,7 @@ impl AppView {
                                 div()
                                     .flex_1()
                                     .min_w(px(0.0))
-                                    .text_size(px(12.5))
+                                    .text_size(px(type_scale::DETAIL))
                                     .line_height(relative(1.2))
                                     .font_family(FONT_MONO)
                                     .text_color(rgb(theme.text_muted))
@@ -287,7 +287,7 @@ impl AppView {
                     )
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(px(type_scale::CAPTION))
                             .line_height(relative(1.0))
                             .font_family(FONT_MONO)
                             .font_weight(FontWeight::SEMIBOLD)
@@ -341,7 +341,7 @@ impl AppView {
                         rgba(0x00000000)
                     })
                     .text_color(rgb(if active { theme.text } else { theme.text_muted }))
-                    .text_size(px(13.0))
+                    .text_size(px(type_scale::BODY))
                     .line_height(relative(1.0))
                     .font_family(FONT_SANS)
                     .font_weight(if active {
@@ -424,7 +424,7 @@ impl AppView {
                         div()
                             .flex_1()
                             .min_w(px(0.0))
-                            .text_size(px(13.0))
+                            .text_size(px(type_scale::BODY))
                             .line_height(relative(1.45))
                             .font_family(FONT_SANS)
                             .text_color(rgb(theme.danger))
@@ -459,7 +459,7 @@ impl AppView {
                     )
                     .child(
                         div()
-                            .text_size(px(17.0))
+                            .text_size(px(type_scale::SUBHEAD))
                             .line_height(relative(1.3))
                             .font_family(FONT_SANS)
                             .font_weight(FontWeight::SEMIBOLD)
@@ -473,7 +473,7 @@ impl AppView {
                     .child(
                         div()
                             .max_w(px(360.0))
-                            .text_size(px(12.5))
+                            .text_size(px(type_scale::DETAIL))
                             .line_height(relative(1.55))
                             .font_family(FONT_SANS)
                             .text_color(rgb(theme.text_muted))
@@ -517,7 +517,7 @@ impl AppView {
                 .min_w(px(0.0))
                 .child(
                     div()
-                        .text_size(px(14.0))
+                        .text_size(px(type_scale::TITLE))
                         .line_height(relative(1.32))
                         .font_family(FONT_SANS)
                         .font_weight(FontWeight::MEDIUM)
@@ -530,7 +530,7 @@ impl AppView {
             if show_subtitle {
                 name_col = name_col.child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(type_scale::META))
                         .line_height(relative(1.3))
                         .font_family(FONT_MONO)
                         .text_color(rgb(theme.text_muted))
@@ -576,13 +576,13 @@ impl AppView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .h(px(24.0))
-                            .px(px(7.0))
+                            .h(px(26.0))
+                            .px(px(8.0))
                             .rounded(px(6.0))
                             .bg(rgb(theme.bg))
                             .border_1()
                             .border_color(rgb(theme.border_strong))
-                            .text_size(px(10.0))
+                            .text_size(px(type_scale::MICRO))
                             .line_height(relative(1.0))
                             .font_family(FONT_MONO)
                             .font_weight(FontWeight::SEMIBOLD)
@@ -613,7 +613,7 @@ impl AppView {
                     .child(
                         div()
                             .flex_none()
-                            .text_size(px(11.0))
+                            .text_size(px(type_scale::META))
                             .line_height(relative(1.0))
                             .font_family(FONT_MONO)
                             .text_color(rgb(theme.text_muted))
@@ -657,7 +657,7 @@ impl AppView {
                 .flex_row()
                 .items_center()
                 .gap(px(11.0))
-                .h(px(54.0))
+                .h(px(56.0))
                 .px(px(20.0))
                 .w_full()
                 .flex_none()
@@ -694,7 +694,7 @@ impl AppView {
             .rounded_full()
             .border_1()
             .border_color(rgb(theme.border_strong))
-            .text_size(px(13.0))
+            .text_size(px(type_scale::BODY))
             .line_height(relative(1.0))
             .font_family(FONT_SANS)
             .font_weight(FontWeight::MEDIUM)
@@ -725,7 +725,7 @@ impl AppView {
                 .rounded_full()
                 .bg(rgb(theme.primary))
                 .text_color(rgb(theme.primary_text))
-                .text_size(px(13.0))
+                .text_size(px(type_scale::BODY))
                 .line_height(relative(1.0))
                 .font_family(FONT_SANS)
                 .font_weight(FontWeight::SEMIBOLD)
@@ -768,7 +768,7 @@ impl AppView {
                         div()
                             .flex_1()
                             .min_w(px(0.0))
-                            .text_size(px(12.0))
+                            .text_size(px(type_scale::DETAIL))
                             .line_height(relative(1.4))
                             .font_family(FONT_SANS)
                             .text_color(rgb(theme.text_muted))

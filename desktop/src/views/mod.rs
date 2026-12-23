@@ -21,7 +21,7 @@ use crate::app::{AppView, Page, ToastKind};
 use crate::i18n::{self, Lang};
 use crate::icons::{self, icon_c};
 use crate::library::Platform;
-use crate::theme::{FONT_SANS, FONT_SERIF, FONT_SERIF_CJK};
+use crate::theme::{FONT_SANS, FONT_SERIF, FONT_SERIF_CJK, type_scale};
 
 impl AppView {
     pub(crate) fn render_main(
@@ -149,7 +149,7 @@ impl AppView {
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .text_ellipsis()
-                                .text_size(px(12.5))
+                                .text_size(px(type_scale::BODY))
                                 .font_family(FONT_SANS)
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .child(toast.message),
@@ -538,5 +538,61 @@ mod tests {
             Path::new(r"\\?\UNC\nas\roms\Koro.gbc"),
             Path::new(r"\\nas\roms\koro.gbc")
         ));
+    }
+
+    #[test]
+    fn functional_copy_uses_the_shared_type_scale() {
+        // Only display sizes may stay as raw literals: the shelf heading (20),
+        // rail brand mark (19), player-bar title (28/22/19) and the app-root
+        // base size (14). Everything else reads from theme::type_scale, so the
+        // readability pass is one ordered scale rather than scattered numbers.
+        let sources: [(&str, &str, &[&str]); 10] = [
+            ("app.rs", include_str!("../app.rs"), &["14.0"]),
+            ("components.rs", include_str!("../components.rs"), &[]),
+            ("views/mod.rs", include_str!("mod.rs"), &[]),
+            ("views/settings.rs", include_str!("settings.rs"), &[]),
+            ("views/home.rs", include_str!("home.rs"), &["20.0"]),
+            ("views/library.rs", include_str!("library.rs"), &[]),
+            (
+                "views/file_browser.rs",
+                include_str!("file_browser.rs"),
+                &[],
+            ),
+            ("views/player.rs", include_str!("player.rs"), &[]),
+            ("views/sidebar.rs", include_str!("sidebar.rs"), &["19.0"]),
+            (
+                "views/titlebar.rs",
+                include_str!("titlebar.rs"),
+                &["28.0", "22.0", "19.0"],
+            ),
+        ];
+        let mut unexpected = Vec::new();
+        for (name, source, allowed) in sources {
+            for (index, line) in source.lines().enumerate() {
+                let Some(rest) = line.trim().strip_prefix(".text_size(px(") else {
+                    continue;
+                };
+                let literal: String = rest
+                    .chars()
+                    .take_while(|ch| ch.is_ascii_digit() || *ch == '.')
+                    .collect();
+                if literal.is_empty() {
+                    continue;
+                }
+                if !allowed.contains(&literal.as_str()) {
+                    unexpected.push(format!("{name}:{}: raw size {literal}", index + 1));
+                }
+            }
+            if !matches!(name, "app.rs") {
+                assert!(
+                    source.contains("type_scale::"),
+                    "{name} must use the shared functional type scale"
+                );
+            }
+        }
+        assert!(
+            unexpected.is_empty(),
+            "functional sizes must use theme::type_scale: {unexpected:?}"
+        );
     }
 }

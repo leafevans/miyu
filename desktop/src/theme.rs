@@ -5,7 +5,8 @@
 //! daylight theme and a warm-ink night theme — with a single vermilion accent.
 //! Field names are shared API across views (player, settings and components
 //! all compile against them); only the values change here. Text/caption
-//! pairings target WCAG AA (>= 4.5:1) at 12 px.
+//! pairings target WCAG AA (>= 4.5:1) at the 10.5–15 px functional type scale
+//! (`type_scale`); display serif headings and cover art sit outside it.
 
 use gpui::{BoxShadow, Hsla, px, rgba};
 
@@ -21,6 +22,34 @@ pub const FONT_SERIF: &str = "Fraunces";
 /// CJK editorial display face paired with Fraunces for Chinese/Japanese
 /// titles and headings; bundled and registered in `fonts::load` (SIL OFL 1.1).
 pub const FONT_SERIF_CJK: &str = "Noto Serif SC";
+
+/// Functional type scale in logical pixels.
+///
+/// Display serif titles, hero copy, cover plates and window-control glyphs keep
+/// their own sizes; this scale governs reading and control copy across
+/// Settings, Home, Library, File browser, Player and the shell. Tokens are
+/// ordered, and every functional size in the views comes from this scale so a
+/// future readability pass is a single-file change.
+pub mod type_scale {
+    /// Mono kickers, folios, cover tags and footer captions (smallest copy).
+    pub const MICRO: f32 = 10.5;
+    /// Filenames, timestamps, legend labels and dense captions.
+    pub const CAPTION: f32 = 11.5;
+    /// Secondary metadata, hints and compact controls.
+    pub const META: f32 = 12.5;
+    /// Settings descriptions, compact button labels and dense rows.
+    pub const DETAIL: f32 = 13.5;
+    /// Default functional body copy, navigation labels and list names.
+    pub const BODY: f32 = 14.0;
+    /// Setting row titles, section headers and primary CTA labels.
+    pub const TITLE: f32 = 15.0;
+    /// Empty-state headings and lead copy.
+    pub const LEAD: f32 = 16.0;
+    /// Player statistics readouts.
+    pub const READOUT: f32 = 17.0;
+    /// Standalone sub-view headings (empty file-browser state).
+    pub const SUBHEAD: f32 = 18.0;
+}
 
 // ---------------------------------------------------------------------------
 // Ink-rail tokens
@@ -418,6 +447,32 @@ mod tests {
             assert!(contrast_ratio(theme.danger, theme.danger_soft) >= 4.5);
             // The theme button's hovered icon is a non-text graphic: 3:1.
             assert!(contrast_ratio(theme.text_muted, theme.surface_hover) >= 3.0);
+        }
+    }
+
+    #[test]
+    fn functional_type_scale_is_ordered_and_raised() {
+        use type_scale::*;
+        // The 2026-12-23 readability pass raised every functional size: even
+        // the smallest mono caption is now 10.5 logical px, and body copy is
+        // 14 px. Display serif sizes are deliberately outside this scale.
+        // Read through a runtime value so the ordering assertions are real
+        // test checks rather than clippy-flagged constant expressions.
+        let scale = std::hint::black_box([
+            MICRO, CAPTION, META, DETAIL, BODY, TITLE, LEAD, READOUT, SUBHEAD,
+        ]);
+        assert_eq!(
+            scale,
+            [10.5, 11.5, 12.5, 13.5, 14.0, 15.0, 16.0, 17.0, 18.0]
+        );
+        assert!(scale[0] >= 10.0, "MICRO must stay at least 10 logical px");
+        for pair in scale.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "type scale is not strictly ordered: {} then {}",
+                pair[0],
+                pair[1]
+            );
         }
     }
 }

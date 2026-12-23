@@ -13,7 +13,7 @@ use crate::app::{AppView, Page, SIDEBAR_WIDTH};
 use crate::icons::{self, icon_c};
 use crate::theme::{
     FONT_MONO, FONT_SANS, FONT_SERIF, RAIL_ACCENT, RAIL_HOVER, RAIL_ICON, RAIL_MUTED, RAIL_OK,
-    RAIL_STATUS_TEXT, RAIL_TEXT, RAIL_WARN,
+    RAIL_STATUS_TEXT, RAIL_TEXT, RAIL_WARN, type_scale,
 };
 
 impl AppView {
@@ -60,6 +60,10 @@ impl AppView {
         let nav_item = |target: Page, icon_path: &'static str, label: &'static str| {
             let active = page == target;
             let icon_color = if active { RAIL_ACCENT } else { RAIL_ICON };
+            // 80 px pill inside the 84 px rail: at CAPTION 11.5 px the longest
+            // translated labels (German "Einstellungen", Portuguese
+            // "Configurações") fit without ellipsis, while the active marker
+            // still sits on the rail's outer edge (left -2).
             div()
                 .id(("rail-nav", target as usize))
                 .relative()
@@ -68,7 +72,7 @@ impl AppView {
                 .items_center()
                 .justify_center()
                 .gap(px(6.0))
-                .w(px(64.0))
+                .w(px(80.0))
                 .h(px(62.0))
                 .flex_none()
                 .rounded(px(16.0))
@@ -82,7 +86,7 @@ impl AppView {
                     this.child(
                         div()
                             .absolute()
-                            .left(px(-10.0))
+                            .left(px(-2.0))
                             .top(px(20.0))
                             .w(px(3.0))
                             .h(px(22.0))
@@ -102,11 +106,11 @@ impl AppView {
                 .child(
                     div()
                         .w_full()
-                        .max_w(px(72.0))
+                        .max_w(px(80.0))
                         .overflow_hidden()
                         .text_ellipsis()
                         .text_center()
-                        .text_size(px(9.2))
+                        .text_size(px(type_scale::CAPTION))
                         .line_height(relative(1.0))
                         .font_family(FONT_SANS)
                         .font_weight(if active {
@@ -163,13 +167,13 @@ impl AppView {
             .child(
                 div()
                     .w_full()
-                    .max_w(px(78.0))
+                    .max_w(px(80.0))
                     .overflow_hidden()
                     .text_ellipsis()
                     .text_center()
                     .font_family(FONT_MONO)
                     .font_weight(FontWeight::MEDIUM)
-                    .text_size(px(8.0))
+                    .text_size(px(type_scale::MICRO))
                     .line_height(relative(1.0))
                     .text_color(rgb(RAIL_STATUS_TEXT))
                     .child(status_label),

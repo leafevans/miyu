@@ -18,7 +18,7 @@ use crate::app::{
 use crate::i18n;
 use crate::icons::{self, icon_c};
 use crate::settings::{GameButton, pretty_key};
-use crate::theme::{FONT_MONO, FONT_SANS, Theme};
+use crate::theme::{FONT_MONO, FONT_SANS, Theme, type_scale};
 
 const PLAYER_CREAM: u32 = 0xF4EEE2;
 const PLAYER_INK: u32 = 0x151119;
@@ -114,7 +114,7 @@ impl AppView {
                 .child(icon_c(icons::BRAND, 26.0, rgb(theme.accent)))
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(px(type_scale::META))
                         .line_height(relative(1.2))
                         .font_family(FONT_MONO)
                         .child(lang.t("Preparing frame…")),
@@ -190,7 +190,7 @@ impl AppView {
                     .text_color(rgb(theme.accent_text))
                     .font_family(FONT_MONO)
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(px(10.5))
+                    .text_size(px(type_scale::CAPTION))
                     .line_height(relative(1.0))
                     .shadow(theme.card_shadow())
                     .child(icon_c(icons::FAST_FORWARD, 13.0, rgb(theme.accent_text)))
@@ -232,7 +232,7 @@ impl AppView {
                             .border_1()
                             .border_color(rgba(0xF8F1E42E))
                             .text_color(rgb(PLAYER_CREAM))
-                            .text_size(px(11.5))
+                            .text_size(px(type_scale::META))
                             .line_height(relative(1.2))
                             .font_family(FONT_SANS)
                             .font_weight(FontWeight::MEDIUM)
@@ -279,7 +279,7 @@ impl AppView {
             )
             .child(
                 div()
-                    .text_size(px(12.5))
+                    .text_size(px(type_scale::BODY))
                     .line_height(relative(1.0))
                     .font_family(FONT_SANS)
                     .font_weight(FontWeight::SEMIBOLD)
@@ -307,7 +307,7 @@ impl AppView {
             .child(icon_c(icons::RESET, 16.0, rgb(theme.text_muted)))
             .child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(type_scale::DETAIL))
                     .line_height(relative(1.0))
                     .font_family(FONT_SANS)
                     .font_weight(FontWeight::MEDIUM)
@@ -354,7 +354,7 @@ impl AppView {
             ))
             .child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(type_scale::META))
                     .line_height(relative(1.0))
                     .font_family(FONT_SANS)
                     .font_weight(if fast_forward {
@@ -410,7 +410,7 @@ impl AppView {
                         } else {
                             FontWeight::NORMAL
                         })
-                        .text_size(px(10.5))
+                        .text_size(px(type_scale::CAPTION))
                         .line_height(relative(1.0))
                         .cursor_pointer()
                         .hover(move |style| {
@@ -468,7 +468,7 @@ impl AppView {
             ))
             .child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(type_scale::DETAIL))
                     .line_height(relative(1.0))
                     .font_family(FONT_SANS)
                     .font_weight(FontWeight::MEDIUM)
@@ -556,22 +556,22 @@ impl AppView {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .h(px(17.0))
-                        .min_w(px(21.0))
-                        .px(px(5.0))
+                        .h(px(20.0))
+                        .min_w(px(24.0))
+                        .px(px(6.0))
                         .rounded(px(4.0))
                         .border_1()
                         .border_color(rgba(0xF5EFE326))
                         .font_family(FONT_MONO)
                         .font_weight(FontWeight::MEDIUM)
-                        .text_size(px(7.5))
+                        .text_size(px(type_scale::MICRO))
                         .line_height(relative(1.0))
                         .text_color(rgb(theme.text_faint))
                         .child(key),
                 )
                 .child(
                     div()
-                        .text_size(px(9.0))
+                        .text_size(px(type_scale::CAPTION))
                         .line_height(relative(1.0))
                         .font_family(FONT_SANS)
                         .text_color(rgb(0x7F796F))
@@ -591,7 +591,7 @@ impl AppView {
         }
 
         // ---- Main column. ---------------------------------------------------
-        let caption_h = 18.0;
+        let caption_h = 20.0;
         // The transport dock and key legend. In the framed theater they sit in
         // flow under the stage; in the full-window player they float at the
         // bottom of the game and fade in only while the chrome is revealed.
@@ -704,7 +704,7 @@ impl AppView {
                             .border_1()
                             .border_color(rgb(theme.danger).opacity(0.32))
                             .text_color(rgb(theme.danger))
-                            .text_size(px(11.0))
+                            .text_size(px(type_scale::META))
                             .line_height(relative(1.2))
                             .font_family(FONT_SANS)
                             .child(icon_c(icons::ALERT, 13.0, rgb(theme.danger)))
@@ -833,14 +833,14 @@ impl AppView {
                         div()
                             .font_family(FONT_MONO)
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(9.0))
+                            .text_size(px(type_scale::MICRO))
                             .line_height(relative(1.0))
                             .text_color(rgb(theme.text_muted))
                             .child(lang.t("SESSION")),
                     )
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(type_scale::DETAIL))
                             .line_height(relative(1.0))
                             .font_family(FONT_SANS)
                             .font_weight(FontWeight::SEMIBOLD)
@@ -866,7 +866,7 @@ impl AppView {
                 .child(
                     div()
                         .font_family(FONT_MONO)
-                        .text_size(px(7.5))
+                        .text_size(px(type_scale::MICRO))
                         .line_height(relative(1.0))
                         .text_color(rgb(theme.text_faint))
                         .child(label.to_string()),
@@ -875,7 +875,7 @@ impl AppView {
                     div()
                         .font_family(FONT_MONO)
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(16.0))
+                        .text_size(px(type_scale::READOUT))
                         .line_height(relative(1.0))
                         .text_color(rgb(color))
                         .child(value),
@@ -915,7 +915,7 @@ impl AppView {
             ))
             .child(
                 div()
-                    .text_size(px(10.0))
+                    .text_size(px(type_scale::CAPTION))
                     .line_height(relative(1.1))
                     .font_family(FONT_MONO)
                     .child(audio_text),
@@ -931,7 +931,7 @@ impl AppView {
                     div()
                         .font_family(FONT_MONO)
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(8.5))
+                        .text_size(px(type_scale::MICRO))
                         .line_height(relative(1.0))
                         .text_color(rgb(theme.text_muted))
                         .child(label),
@@ -940,7 +940,7 @@ impl AppView {
                 row = row.child(
                     div()
                         .font_family(FONT_MONO)
-                        .text_size(px(8.0))
+                        .text_size(px(type_scale::MICRO))
                         .line_height(relative(1.0))
                         .text_color(rgb(theme.text_faint))
                         .child(hint),
@@ -1031,7 +1031,7 @@ impl AppView {
                             .gap(px(2.0))
                             .child(
                                 div()
-                                    .text_size(px(12.0))
+                                    .text_size(px(type_scale::DETAIL))
                                     .line_height(relative(1.1))
                                     .font_family(FONT_SANS)
                                     .font_weight(FontWeight::MEDIUM)
@@ -1040,7 +1040,7 @@ impl AppView {
                             )
                             .child(
                                 div()
-                                    .text_size(px(8.5))
+                                    .text_size(px(type_scale::MICRO))
                                     .line_height(relative(1.0))
                                     .font_family(FONT_MONO)
                                     .text_color(rgb(theme.text_faint))
@@ -1085,7 +1085,7 @@ impl AppView {
                         }))
                         .child(
                             div()
-                                .text_size(px(10.0))
+                                .text_size(px(type_scale::CAPTION))
                                 .line_height(relative(1.0))
                                 .font_family(FONT_SANS)
                                 .font_weight(FontWeight::MEDIUM)
@@ -1132,7 +1132,7 @@ impl AppView {
                     .border_color(rgb(theme.text).opacity(0.055))
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(px(type_scale::META))
                             .line_height(relative(1.0))
                             .font_family(FONT_SANS)
                             .font_weight(FontWeight::MEDIUM)
@@ -1153,7 +1153,7 @@ impl AppView {
                             .bg(rgb(theme.bg))
                             .font_family(FONT_MONO)
                             .font_weight(FontWeight::MEDIUM)
-                            .text_size(px(8.0))
+                            .text_size(px(type_scale::MICRO))
                             .line_height(relative(1.0))
                             .text_color(rgb(theme.text))
                             .child(key),
@@ -1177,7 +1177,7 @@ impl AppView {
                     .flex()
                     .items_start()
                     .gap(px(6.0))
-                    .text_size(px(10.5))
+                    .text_size(px(type_scale::META))
                     .line_height(relative(1.4))
                     .font_family(FONT_SANS)
                     .text_color(rgb(theme.danger))

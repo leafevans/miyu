@@ -13,23 +13,23 @@ use gpui::{
 };
 
 use crate::icons::icon_c;
-use crate::theme::{FONT_MONO, FONT_SANS, Theme};
+use crate::theme::{FONT_MONO, FONT_SANS, Theme, type_scale};
 
 pub fn status_dot(color: impl Into<gpui::Hsla>, size: f32) -> Div {
     let color: gpui::Hsla = color.into();
     div().size(px(size)).rounded_full().bg(color).flex_none()
 }
 
-/// A keyboard key hint. Sized for comfortable reading (12.5 px mono, 28 px tall)
+/// A keyboard key hint. Sized for comfortable reading (13.5 px mono, 30 px tall)
 /// rather than the old 10.5 px / 22 px capsule.
 pub fn keycap(theme: &Theme, label: impl Into<SharedString>) -> impl IntoElement {
     div()
         .flex()
         .items_center()
         .justify_center()
-        .h(px(28.0))
-        .min_w(px(28.0))
-        .px(px(8.0))
+        .h(px(30.0))
+        .min_w(px(30.0))
+        .px(px(9.0))
         .rounded(px(7.0))
         .bg(rgb(theme.surface))
         .border_1()
@@ -37,7 +37,7 @@ pub fn keycap(theme: &Theme, label: impl Into<SharedString>) -> impl IntoElement
         .text_color(rgb(theme.text_muted))
         .font_family(FONT_MONO)
         .font_weight(FontWeight::MEDIUM)
-        .text_size(px(12.5))
+        .text_size(px(type_scale::DETAIL))
         .line_height(relative(1.0))
         .child(label.into())
 }
@@ -321,14 +321,14 @@ impl Segment {
 }
 
 /// Height of one segment pill; the container adds 3 px padding and a 1 px border.
-pub const SEGMENT_HEIGHT: f32 = 30.0;
+pub const SEGMENT_HEIGHT: f32 = 32.0;
 
 /// An equal-width segmented control whose active pill slides between options on
 /// a 200 ms `ease_in_out`, while the labels switch weight and color in place
 /// (both old and new labels stay high-contrast against the moving pill).
 ///
 /// `seg_w` is the width of one segment; the container is `n·seg_w + 8` wide and
-/// 38 px tall. Each option keeps its own stable interactive id, and the sliding
+/// 40 px tall. Each option keeps its own stable interactive id, and the sliding
 /// pill's animation id is derived from the control id + transition sequence, so
 /// it restarts on every selection change but stays at rest on remount.
 pub fn animated_segments(
@@ -408,7 +408,7 @@ pub fn animated_segments(
             .h(px(seg_h))
             .rounded(px(9.0))
             .cursor_pointer()
-            .text_size(px(13.0))
+            .text_size(px(type_scale::BODY))
             .line_height(relative(1.0))
             .font_family(FONT_SANS)
             .font_weight(if is_active {

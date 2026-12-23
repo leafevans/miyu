@@ -14,7 +14,7 @@ use crate::app::{AppView, MAIN_PAD_X, Page, TITLEBAR_HEIGHT};
 use crate::browser::BrowserMode;
 use crate::components::hover_icon;
 use crate::icons::{self, icon_c};
-use crate::theme::{FONT_MONO, FONT_SANS, FONT_SERIF, Theme};
+use crate::theme::{FONT_MONO, FONT_SANS, FONT_SERIF, Theme, type_scale};
 
 impl AppView {
     pub(crate) fn render_titlebar(
@@ -84,9 +84,9 @@ impl AppView {
             .id("topbar-open-rom")
             .flex()
             .items_center()
-            .gap(px(7.0))
-            .h(px(38.0))
-            .px(px(14.0))
+            .gap(px(8.0))
+            .h(px(40.0))
+            .px(px(15.0))
             .flex_none()
             .rounded_full()
             .bg(rgb(theme.primary))
@@ -100,7 +100,7 @@ impl AppView {
             .child(icon_c(icons::PLUS, 15.0, rgb(theme.primary_text)))
             .child(
                 div()
-                    .text_size(px(13.0))
+                    .text_size(px(type_scale::BODY))
                     .line_height(relative(1.0))
                     .font_family(FONT_SANS)
                     .font_weight(FontWeight::SEMIBOLD)
@@ -110,15 +110,15 @@ impl AppView {
             open_button = open_button.child(
                 div()
                     .ml(px(2.0))
-                    .h(px(22.0))
-                    .px(px(6.0))
+                    .h(px(24.0))
+                    .px(px(7.0))
                     .flex()
                     .items_center()
                     .rounded(px(5.0))
                     .bg(rgb(theme.primary_text).opacity(0.10))
                     .text_color(rgb(theme.primary_text).opacity(0.72))
                     .font_family(FONT_MONO)
-                    .text_size(px(9.0))
+                    .text_size(px(type_scale::MICRO))
                     .line_height(relative(1.0))
                     .child("Ctrl O"),
             );
@@ -138,14 +138,14 @@ impl AppView {
                     .items_center()
                     .font_family(FONT_MONO)
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(px(9.5))
+                    .text_size(px(type_scale::MICRO))
                     .line_height(relative(1.0))
                     .text_color(rgb(theme.text))
                     .child("POCKET LIBRARY"),
             )
             .child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(type_scale::CAPTION))
                     .text_color(rgb(theme.text_faint).opacity(0.7))
                     .child("/"),
             )
@@ -158,7 +158,7 @@ impl AppView {
             )
             .child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(type_scale::DETAIL))
                     .line_height(relative(1.0))
                     .font_family(FONT_SANS)
                     .font_weight(FontWeight::MEDIUM)
@@ -259,7 +259,7 @@ impl AppView {
             ))
             .child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(type_scale::DETAIL))
                     .line_height(relative(1.0))
                     .font_family(FONT_SANS)
                     .child(lang.t("Library")),
@@ -303,8 +303,8 @@ impl AppView {
             .flex()
             .items_center()
             .justify_center()
-            .h(px(20.0))
-            .px(px(6.0))
+            .h(px(22.0))
+            .px(px(7.0))
             .flex_none()
             .rounded(px(4.0))
             .border_1()
@@ -312,7 +312,7 @@ impl AppView {
             .bg(rgb(theme.accent).opacity(0.10))
             .font_family(FONT_MONO)
             .font_weight(FontWeight::SEMIBOLD)
-            .text_size(px(8.5))
+            .text_size(px(type_scale::MICRO))
             .line_height(relative(1.0))
             .text_color(rgb(theme.accent))
             .child(info.platform.short());
@@ -321,13 +321,13 @@ impl AppView {
             .flex()
             .items_center()
             .gap(px(8.0))
-            .h(px(32.0))
-            .px(px(12.0))
+            .h(px(34.0))
+            .px(px(13.0))
             .rounded_full()
             .border_1()
             .border_color(rgb(theme.border))
             .font_family(FONT_MONO)
-            .text_size(px(9.5))
+            .text_size(px(type_scale::MICRO))
             .line_height(relative(1.0))
             .text_color(rgb(theme.text_muted))
             .child(

@@ -25,7 +25,7 @@ use crate::components::{
 use crate::i18n::{self, Language};
 use crate::icons::{self, icon_c};
 use crate::settings::{FillMode, GameButton, ThemeMode, pretty_key};
-use crate::theme::{FONT_MONO, FONT_SANS, Theme};
+use crate::theme::{FONT_MONO, FONT_SANS, Theme, type_scale};
 
 /// Sections listed in the editorial index: appearance, audio, controls, library
 /// folders and about. Each one is a direct child of the scrolling panel, so the
@@ -58,15 +58,15 @@ const COMPACT_BELOW: f32 = 1000.0;
 
 /// Language trigger geometry (kept in sync with the popover anchor).
 const LANG_TRIGGER_MIN_W: f32 = 180.0;
-const LANG_TRIGGER_H: f32 = 38.0;
-/// Floating language popover: 430 px wide, a full-width System row followed by
+const LANG_TRIGGER_H: f32 = 40.0;
+/// Floating language popover: 470 px wide, a full-width System row followed by
 /// the ten concrete languages in two columns of five 38 px rows. That keeps the
 /// popover about 270 px tall, so it fits under the trigger in the 1040×660
 /// window without covering the trigger.
-const LANG_POPOVER_W: f32 = 430.0;
+const LANG_POPOVER_W: f32 = 470.0;
 const LANG_POPOVER_GAP: f32 = 8.0;
-const LANG_OPTION_W: f32 = 206.0;
-const LANG_OPTION_H: f32 = 38.0;
+const LANG_OPTION_W: f32 = 226.0;
+const LANG_OPTION_H: f32 = 40.0;
 /// Id of the zero-paint canvas probe that records the trigger's bounds.
 const LANG_ANCHOR_ID: &str = "language-anchor";
 /// Height of the volume track's pointer target. The rail is only 3 px tall, so
@@ -309,7 +309,7 @@ fn language_option(
         .justify_between()
         .gap(px(8.0))
         .h(px(LANG_OPTION_H))
-        .px(px(10.0))
+        .px(px(11.0))
         .rounded(px(8.0))
         .bg(if active {
             rgb(theme.accent_soft)
@@ -347,7 +347,7 @@ fn language_option(
                 .min_w(px(0.0))
                 .child(
                     div()
-                        .text_size(px(13.0))
+                        .text_size(px(type_scale::BODY))
                         .line_height(relative(1.2))
                         .font_family(FONT_SANS)
                         .font_weight(if active {
@@ -360,7 +360,7 @@ fn language_option(
                 .when(is_system, |this| {
                     this.child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(type_scale::META))
                             .line_height(relative(1.2))
                             .font_family(FONT_SANS)
                             // Inherit the row colour: muted at rest, full text on
@@ -384,7 +384,7 @@ fn section(theme: &Theme, first: bool) -> Div {
         .flex_col()
         .flex_none()
         .w_full()
-        .pt(px(20.0))
+        .pt(px(22.0))
         .pb(px(4.0))
         .border_t_1()
         .border_color(rgb(if first {
@@ -394,7 +394,7 @@ fn section(theme: &Theme, first: bool) -> Div {
         }))
 }
 
-/// Section header: accent icon, 14 px title, a quiet hint and a mono folio.
+/// Section header: accent icon, 15 px title, a quiet hint and a mono folio.
 fn section_header(
     theme: &Theme,
     icon_path: &'static str,
@@ -413,7 +413,7 @@ fn section_header(
         .child(
             div()
                 .flex_none()
-                .text_size(px(14.0))
+                .text_size(px(type_scale::TITLE))
                 .line_height(relative(1.2))
                 .font_family(FONT_SANS)
                 .font_weight(FontWeight::SEMIBOLD)
@@ -428,7 +428,7 @@ fn section_header(
                 .flex_1()
                 .min_w(px(0.0))
                 .ml(px(6.0))
-                .text_size(px(11.5))
+                .text_size(px(type_scale::META))
                 .line_height(relative(1.35))
                 .font_family(FONT_SANS)
                 .text_color(rgb(theme.text_faint))
@@ -438,7 +438,7 @@ fn section_header(
     row.child(
         div()
             .flex_none()
-            .text_size(px(9.5))
+            .text_size(px(type_scale::MICRO))
             .line_height(relative(1.0))
             .font_family(FONT_MONO)
             .font_weight(FontWeight::MEDIUM)
@@ -451,7 +451,7 @@ fn section_header(
 fn row_note(theme: &Theme, text: impl Into<SharedString>) -> Div {
     div()
         .max_w(px(540.0))
-        .text_size(px(12.0))
+        .text_size(px(type_scale::DETAIL))
         .line_height(relative(1.5))
         .font_family(FONT_SANS)
         .text_color(rgb(theme.text_muted))
@@ -474,17 +474,17 @@ fn setting_row(
         .justify_between()
         .gap(px(24.0))
         .w_full()
-        .py(px(14.0))
+        .py(px(15.0))
         .child(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(4.0))
+                .gap(px(5.0))
                 .flex_1()
                 .min_w(px(0.0))
                 .child(
                     div()
-                        .text_size(px(13.5))
+                        .text_size(px(type_scale::TITLE))
                         .line_height(relative(1.35))
                         .font_family(FONT_SANS)
                         .font_weight(FontWeight::SEMIBOLD)
@@ -524,13 +524,13 @@ fn secondary_button(
         .items_center()
         .gap(px(7.0))
         .flex_none()
-        .h(px(34.0))
-        .px(px(12.0))
+        .h(px(36.0))
+        .px(px(13.0))
         .rounded(px(9.0))
         .bg(rgb(theme.surface))
         .border_1()
         .border_color(rgb(theme.border))
-        .text_size(px(12.0))
+        .text_size(px(type_scale::DETAIL))
         .line_height(relative(1.0))
         .font_family(FONT_SANS)
         .font_weight(FontWeight::MEDIUM)
@@ -555,7 +555,7 @@ fn meta_value(text: String, color: u32, max_w: f32) -> Div {
         .overflow_hidden()
         .text_ellipsis()
         .text_right()
-        .text_size(px(11.5))
+        .text_size(px(type_scale::META))
         .line_height(relative(1.35))
         .font_family(FONT_MONO)
         .font_weight(FontWeight::MEDIUM)
@@ -651,14 +651,14 @@ impl AppView {
         let eyebrow = div()
             .font_family(FONT_MONO)
             .font_weight(FontWeight::SEMIBOLD)
-            .text_size(px(9.5))
+            .text_size(px(type_scale::MICRO))
             .line_height(relative(1.0))
             .text_color(rgb(theme.text_muted))
             .child("PREFERENCES");
         let intro = div()
             .mt(px(14.0))
             .max_w(px(side_w - 4.0))
-            .text_size(px(12.5))
+            .text_size(px(type_scale::BODY))
             .line_height(relative(1.72))
             .font_family(FONT_SANS)
             .text_color(rgb(theme.text_muted))
@@ -708,7 +708,7 @@ impl AppView {
                 .justify_between()
                 .gap(px(10.0))
                 .w_full()
-                .h(px(40.0))
+                .h(px(42.0))
                 .border_b_1()
                 .border_color(rgb(theme.border))
                 .cursor_pointer()
@@ -750,7 +750,7 @@ impl AppView {
                         })
                         .child(
                             div()
-                                .text_size(px(13.0))
+                                .text_size(px(type_scale::BODY))
                                 .line_height(relative(1.2))
                                 .font_family(FONT_SANS)
                                 .font_weight(if active {
@@ -764,7 +764,7 @@ impl AppView {
                 .child(
                     div()
                         .flex_none()
-                        .text_size(px(9.5))
+                        .text_size(px(type_scale::MICRO))
                         .line_height(relative(1.0))
                         .font_family(FONT_MONO)
                         .font_weight(FontWeight::MEDIUM)
@@ -788,7 +788,7 @@ impl AppView {
             .mt_auto()
             .pt(px(28.0))
             .font_family(FONT_MONO)
-            .text_size(px(9.0))
+            .text_size(px(type_scale::MICRO))
             .line_height(relative(1.5))
             .text_color(rgb(theme.text_faint))
             .child(format!("MIYU DESKTOP · v{}", env!("CARGO_PKG_VERSION")))
@@ -829,7 +829,7 @@ impl AppView {
             &theme,
         );
 
-        // Language trigger: 38 px tall, 180 px minimum, accent outline while
+        // Language trigger: 40 px tall, 180 px minimum, accent outline while
         // open. Geometry stays in sync with the popover anchor below.
         let language_open = self.language_menu_open;
         let language_menu_seq = self.language_menu_seq;
@@ -893,7 +893,7 @@ impl AppView {
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_language_menu(cx)))
             .child(
                 div()
-                    .text_size(px(12.5))
+                    .text_size(px(type_scale::BODY))
                     .line_height(relative(1.2))
                     .font_family(FONT_SANS)
                     .font_weight(FontWeight::MEDIUM)
@@ -1268,8 +1268,8 @@ impl AppView {
             .child(volume_meter)
             .child(
                 div()
-                    .w(px(36.0))
-                    .text_size(px(11.5))
+                    .w(px(40.0))
+                    .text_size(px(type_scale::META))
                     .line_height(relative(1.0))
                     .font_family(FONT_MONO)
                     .font_weight(FontWeight::MEDIUM)
@@ -1323,7 +1323,7 @@ impl AppView {
                 div()
                     .flex_1()
                     .min_w(px(0.0))
-                    .text_size(px(12.0))
+                    .text_size(px(type_scale::DETAIL))
                     .line_height(relative(1.5))
                     .font_family(FONT_SANS)
                     .text_color(rgb(status_color))
@@ -1406,7 +1406,7 @@ impl AppView {
                     .flex_1()
                     .min_w(px(0.0))
                     .max_w(px(560.0))
-                    .text_size(px(11.5))
+                    .text_size(px(type_scale::META))
                     .line_height(relative(1.5))
                     .font_family(FONT_SANS)
                     .text_color(rgb(theme.text_muted))
@@ -1425,7 +1425,7 @@ impl AppView {
                 .child(keycap(&theme, key))
                 .child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(type_scale::DETAIL))
                         .line_height(relative(1.3))
                         .font_family(FONT_SANS)
                         .text_color(rgb(theme.text_muted))
@@ -1460,7 +1460,7 @@ impl AppView {
                     .child(icon_c(icons::SPARKLES, 14.0, rgb(theme.text_muted)))
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(px(type_scale::BODY))
                             .line_height(relative(1.2))
                             .font_family(FONT_SANS)
                             .font_weight(FontWeight::SEMIBOLD)
@@ -1470,7 +1470,7 @@ impl AppView {
                     .child(
                         div()
                             .ml(px(2.0))
-                            .text_size(px(11.5))
+                            .text_size(px(type_scale::META))
                             .line_height(relative(1.2))
                             .font_family(FONT_SANS)
                             .text_color(rgb(theme.text_faint))
@@ -1550,8 +1550,8 @@ impl AppView {
                         .items_center()
                         .gap(px(10.0))
                         .w_full()
-                        .h(px(44.0))
-                        .px(px(8.0))
+                        .h(px(46.0))
+                        .px(px(9.0))
                         .rounded(px(8.0))
                         .hover(move |style| style.bg(rgb(theme.surface_hover)))
                         .child(icon_c(icons::FOLDER, 15.0, rgb(theme.text_muted)))
@@ -1559,7 +1559,7 @@ impl AppView {
                             div()
                                 .flex_1()
                                 .min_w(px(0.0))
-                                .text_size(px(12.0))
+                                .text_size(px(type_scale::DETAIL))
                                 .line_height(relative(1.3))
                                 .font_family(FONT_MONO)
                                 .text_color(rgb(theme.text_muted))
@@ -1582,12 +1582,12 @@ impl AppView {
             .items_center()
             .gap(px(7.0))
             .flex_none()
-            .h(px(36.0))
-            .px(px(14.0))
+            .h(px(38.0))
+            .px(px(15.0))
             .rounded(px(9.0))
             .bg(rgb(theme.primary))
             .text_color(rgb(theme.primary_text))
-            .text_size(px(12.5))
+            .text_size(px(type_scale::BODY))
             .line_height(relative(1.0))
             .font_family(FONT_SANS)
             .font_weight(FontWeight::SEMIBOLD)
@@ -1722,7 +1722,7 @@ impl AppView {
                     .pb(px(10.0))
                     .child(
                         div()
-                            .text_size(px(13.5))
+                            .text_size(px(type_scale::TITLE))
                             .line_height(relative(1.35))
                             .font_family(FONT_SANS)
                             .font_weight(FontWeight::SEMIBOLD)
@@ -1732,7 +1732,7 @@ impl AppView {
                     .child(
                         div()
                             .max_w(px(720.0))
-                            .text_size(px(11.5))
+                            .text_size(px(type_scale::META))
                             .line_height(relative(1.6))
                             .font_family(FONT_SANS)
                             .text_color(rgb(theme.text_muted))
@@ -1758,7 +1758,7 @@ impl AppView {
                         div()
                             .font_family(FONT_MONO)
                             .font_weight(FontWeight::MEDIUM)
-                            .text_size(px(9.0))
+                            .text_size(px(type_scale::MICRO))
                             .line_height(relative(1.0))
                             .text_color(rgb(theme.text_faint))
                             .child(format!(
@@ -1885,7 +1885,7 @@ fn binding_rows(
         let control: AnyElement = if waiting {
             div()
                 .flex_none()
-                .text_size(px(11.5))
+                .text_size(px(type_scale::META))
                 .line_height(relative(1.0))
                 .font_family(FONT_MONO)
                 .font_weight(FontWeight::SEMIBOLD)
@@ -1910,8 +1910,8 @@ fn binding_rows(
                 .justify_between()
                 .gap(px(10.0))
                 .w_full()
-                .h(px(44.0))
-                .px(px(10.0))
+                .h(px(46.0))
+                .px(px(11.0))
                 .rounded(px(8.0))
                 .cursor_pointer()
                 .when(waiting, |this| {
@@ -1931,7 +1931,7 @@ fn binding_rows(
                 )
                 .child(
                     div()
-                        .text_size(px(12.5))
+                        .text_size(px(type_scale::BODY))
                         .line_height(relative(1.2))
                         .font_family(FONT_SANS)
                         .font_weight(FontWeight::MEDIUM)
@@ -2115,6 +2115,26 @@ mod tests {
         assert!(heading_font_size("Настройки", SIDE_W_NARROW, false) < 46.0);
         assert_eq!(heading_font_size("设置", SIDE_W_NARROW, false), 46.0);
         assert_eq!(heading_font_size("設定", SIDE_W_NARROW, false), 46.0);
+    }
+
+    #[test]
+    fn language_popover_geometry_fits_the_larger_type_and_two_columns() {
+        let (trigger_h, option_h, option_w, popover_w, segment_h) = std::hint::black_box((
+            LANG_TRIGGER_H,
+            LANG_OPTION_H,
+            LANG_OPTION_W,
+            LANG_POPOVER_W,
+            crate::components::SEGMENT_HEIGHT,
+        ));
+        assert_eq!(trigger_h, 40.0);
+        assert_eq!(option_h, 40.0);
+        // Two option columns + 4 px gutter + 2 x 6 px panel padding.
+        assert!(
+            2.0 * option_w + 4.0 + 2.0 * 6.0 <= popover_w,
+            "two {option_w} px options no longer fit in the {popover_w} px popover"
+        );
+        // The trigger and the segmented controls share a 40 px control height.
+        assert_eq!(trigger_h, segment_h + 8.0);
     }
 
     #[test]
