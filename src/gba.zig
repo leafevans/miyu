@@ -1740,40 +1740,39 @@ pub inline fn nextEventWide(self: *const Self, limit: u16) u16 {
         if (mc.settle != 0) left = @min(left, mc.settle);
     }
     if (self.timers_enabled != 0) {
-        var enabled = self.timers_enabled;
-        // Fast path: every enabled timer runs at prescaler 1 without cascades
-        // (audio FIFO clocks and frame counters), so each countdown is just the
-        // remaining counter ticks. A partial pass is harmless: min is idempotent.
-        if (enabled & 0xf0 == 0) {
-            var fast = true;
-            var e = enabled;
-            while (e != 0) {
-                const ch: usize = @ctz(e);
-                e &= e - 1;
+        // Fast path: a single timer 0 running at prescaler 1 without cascade is
+        // the steady audio FIFO clock; its countdown is the raw counter.
+        if (self.timers_enabled == 1 and self.io[0x102] & 0x87 == 0x80) {
+            left = @min(left, 0x10000 - @as(u32, half(&self.io, 0x100)));
+        } else if (self.timers_enabled == 9 and self.io[0x102] & 0x87 == 0x80 and self.io[0x10e] & 0x87 == 0x83) {
+            // Timer 0 (audio FIFO) at prescaler 1 beside timer 3 at prescaler
+            // 1024 (frame clock): both countdowns are phase formulas.
+            left = @min(left, 0x10000 - @as(u32, half(&self.io, 0x100)));
+            const ticks = 0x10000 - @as(u32, half(&self.io, 0x10c));
+            const phase = (@as(u32, self.timer_phase) + 1024 - self.timer_offset[3]) & 1023;
+            left = @min(left, (ticks << 10) - phase);
+        } else {
+            // One pass covers every running timer: prescaler-1 channels
+            // contribute their raw countdown, prescaled channels their scaled
+            // countdown, and cascades no edge of their own (they fire at an
+            // upstream overflow, already bounded by the upstream channel).
+            var enabled = self.timers_enabled;
+            while (enabled != 0) {
+                const ch: usize = @ctz(enabled);
+                enabled &= enabled - 1;
                 const i = 0x100 + 4 * ch;
-                if (self.io[i + 2] & 0x87 != 0x80) {
-                    fast = false;
-                    break;
+                const control = self.io[i + 2];
+                // Disabled or cascaded channels add no independent edge.
+                if (control & 0x84 != 0x80) continue;
+                const shift = shifts[control & 3];
+                const ticks = 0x10000 - @as(u32, half(&self.io, i));
+                if (shift == 0) {
+                    left = @min(left, ticks);
+                } else {
+                    const phase = (@as(u32, self.timer_phase) + 1024 - self.timer_offset[ch]) & ((@as(u32, 1) << shift) - 1);
+                    left = @min(left, (ticks << shift) - phase);
                 }
-                left = @min(left, 0x10000 - @as(u32, half(&self.io, i)));
             }
-            if (fast) return @intCast(left);
-        }
-        while (enabled != 0) {
-            const ch: usize = @ctz(enabled);
-            enabled &= enabled - 1;
-            const i = 0x100 + 4 * ch;
-            const control = self.io[i + 2];
-            // Cascades can only fire at an upstream overflow.
-            if (control & 0x84 != 0x80) continue;
-            const shift = shifts[control & 3];
-            const ticks = 0x10000 - @as(u32, half(&self.io, i));
-            if (shift == 0) {
-                left = @min(left, ticks);
-                continue;
-            }
-            const phase = (@as(u32, self.timer_phase) + 1024 - self.timer_offset[ch]) & ((@as(u32, 1) << shift) - 1);
-            left = @min(left, (ticks << shift) - phase);
         }
     }
     return @intCast(left);
@@ -2163,8 +2162,32 @@ inline fn tickTimers(self: *Self, cycles: u16) void {
     const start: u32 = self.timer_phase;
     const end = start + @as(u32, cycles);
     self.timer_phase = @truncate(end);
-    if (self.timers_enabled == 0) return;
+    const enabled_now = self.timers_enabled;
+    if (enabled_now == 0) return;
     self.timer_reloaded = 0;
+    // Steady audio clock: timer 0 at prescaler 1 without cascade. While it does
+    // not overflow, the only other running channel can be a prescaled timer
+    // (e.g. timer 3's frame clock at 1024) whose tick count stays zero for most
+    // spans; handle both without the generic per-channel loop.
+    if (enabled_now & 1 != 0 and self.io[0x102] & 0x87 == 0x80) {
+        const value = @as(u32, half(&self.io, 0x100)) + cycles;
+        if (value < 0x10000) {
+            if (enabled_now == 1) {
+                std.mem.writeInt(u16, self.io[0x100..][0..2], @truncate(value), .little);
+                return;
+            }
+            if (enabled_now == 9 and self.io[0x10e] & 0x84 == 0x80) {
+                const shift = shifts[self.io[0x10e] & 3];
+                if (shift != 0) {
+                    const off: u32 = self.timer_offset[3];
+                    if (((end + 1024 - off) >> shift) == ((start + 1024 - off) >> shift)) {
+                        std.mem.writeInt(u16, self.io[0x100..][0..2], @truncate(value), .little);
+                        return;
+                    }
+                }
+            }
+        }
+    }
 
     var overflows: u32 = 0;
     var last_channel: usize = 255;
@@ -2225,38 +2248,22 @@ inline fn tickTimers(self: *Self, cycles: u16) void {
 /// Advances peripherals, cartridge and LCD by `cycles` CPU cycles, splitting
 /// at each peripheral edge. A DMA completion IRQ from the last beat becomes
 /// visible only after that beat finishes.
-pub fn tick(self: *Self, cycles: u16) void {
-    if (self.stopped) {
-        if (self.rtc.enabled) self.rtc.tick(cycles);
-        if (self.multicart) |*mc| mc.tick(cycles);
-        self.save.tick(cycles);
-        return;
-    }
-    if (cycles != 0 and self.irq_gather != 0) {
-        self.io[registers.iflag] |= @truncate(self.irq_gather);
-        self.io[registers.iflag + 1] |= @truncate(self.irq_gather >> 8);
-        self.irq_gather = 0;
-    }
-    if (self.dma.overlap and self.dma.ready != 0) self.dma.background(self, @intCast(@min(cycles, 255)));
-    var left = cycles;
-    while (left != 0) {
-        const span = self.nextEventWide(left);
-        const pending = self.irqPending();
-        const packed_delay = self.irq_delay;
-        if (packed_delay != 7 or pending or self.irq_inflight) {
-            const was_plain = packed_delay == 7;
-            const low = (packed_delay & irq_count_mask) -| @as(u8, @intCast(@min(span, 255)));
-            self.irq_delay = (packed_delay & (irq_hold_bit | irq_ime_bit)) | low;
-            if (!self.irq_inflight and was_plain and pending and self.io[registers.ime] != 0) {
-                self.irq_inflight = true;
-                self.irq_inflight_timer = half(&self.io, registers.ie) & (half(&self.io, registers.iflag) | self.irq_gather) & 0x78 != 0;
-            }
+inline fn propagateIrq(self: *Self, span: u16) void {
+    const pending = self.irqPending();
+    const packed_delay = self.irq_delay;
+    if (packed_delay != 7 or pending or self.irq_inflight) {
+        const was_plain = packed_delay == 7;
+        const low = (packed_delay & irq_count_mask) -| @as(u8, @intCast(@min(span, 255)));
+        self.irq_delay = (packed_delay & (irq_hold_bit | irq_ime_bit)) | low;
+        if (!self.irq_inflight and was_plain and pending and self.io[registers.ime] != 0) {
+            self.irq_inflight = true;
+            self.irq_inflight_timer = half(&self.io, registers.ie) & (half(&self.io, registers.iflag) | self.irq_gather) & 0x78 != 0;
         }
-        if (self.dma.ready != 0 and !self.dma.overlap) self.dma.tick(span);
-        self.advance(span);
-        left -= span;
     }
-    if (self.dma.ready == 0) self.dma.overlap = false;
+}
+
+inline fn finishTick(self: *Self) void {
+    if (self.dma.ready == 0 and self.dma.overlap) self.dma.overlap = false;
     // Final beat must finish before its IRQ propagates.
     if (self.dma.completion_irq != 0) {
         @branchHint(.unlikely);
@@ -2265,28 +2272,80 @@ pub fn tick(self: *Self, cycles: u16) void {
     }
 }
 
+pub fn tick(self: *Self, cycles: u16) void {
+    if (self.stopped) {
+        @branchHint(.unlikely);
+        if (self.rtc.enabled) self.rtc.tickActive(cycles);
+        if (self.multicart) |*mc| mc.tick(cycles);
+        self.save.tick(cycles);
+        return;
+    }
+    if (cycles != 0 and self.irq_gather != 0) {
+        @branchHint(.unlikely);
+        self.io[registers.iflag] |= @truncate(self.irq_gather);
+        self.io[registers.iflag + 1] |= @truncate(self.irq_gather >> 8);
+        self.irq_gather = 0;
+    }
+    if (self.dma.overlap and self.dma.ready != 0) {
+        @branchHint(.unlikely);
+        self.dma.background(self, @intCast(@min(cycles, 255)));
+    }
+    if (cycles == 0) {
+        @branchHint(.unlikely);
+        self.finishTick();
+        return;
+    }
+    // Peel the first span: nearly every call advances straight to the requested
+    // time without crossing another event, so it returns without looping.
+    const span = self.nextEventWide(cycles);
+    self.propagateIrq(span);
+    if (self.dma.ready != 0 and !self.dma.overlap) self.dma.tick(span);
+    self.advance(span);
+    if (span == cycles) {
+        self.finishTick();
+        return;
+    }
+    var left = cycles - span;
+    while (left != 0) {
+        const s = self.nextEventWide(left);
+        self.propagateIrq(s);
+        if (self.dma.ready != 0 and !self.dma.overlap) self.dma.tick(s);
+        self.advance(s);
+        left -= s;
+    }
+    self.finishTick();
+}
+
 inline fn advance(self: *Self, cycles: u16) void {
     // A parked VCOUNT poll wakes at its natural phase, a few cycles after the
     // scanline boundary (see Idle.park); complete that delayed wake here.
     if (self.idle.poll_pending != 0) {
+        @branchHint(.unlikely);
         self.idle.poll_pending -|= cycles;
         if (self.idle.poll_pending == 0) {
             self.halted = false;
             self.idle.wake();
         }
     }
-    if (self.multicart) |*mc| mc.tick(cycles);
+    if (self.multicart) |*mc| {
+        @branchHint(.unlikely);
+        mc.tick(cycles);
+    }
     if (self.reader) |*reader| {
+        @branchHint(.unlikely);
         if (reader.tick(cycles)) self.raiseIrq(0x2000);
     }
-    if (self.sio.remaining != 0 and self.sio.tick(cycles)) self.raiseIrq(0x80);
+    if (self.sio.remaining != 0 and self.sio.tick(cycles)) {
+        @branchHint(.unlikely);
+        self.raiseIrq(0x80);
+    }
     self.audio.tick(cycles);
-    if (self.rtc.enabled) self.rtc.tick(cycles);
-    self.save.tick(cycles);
+    if (self.rtc.enabled) self.rtc.tickActive(cycles);
+    if (self.save.settle_cycles != 0) self.save.tick(cycles);
     self.tickTimers(cycles);
     const prev = self.dot;
     self.dot += cycles;
-    Video.captureAdvance(self);
+    if (self.video_cache.capture_line != 0xff) Video.captureAdvance(self);
     if (prev < registers.hblank_start and self.dot >= registers.hblank_start) {
         self.io[registers.dispstat] |= 2;
         if (self.io[registers.dispstat] & 0x10 != 0) self.raiseIrq(2);

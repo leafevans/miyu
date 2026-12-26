@@ -262,6 +262,51 @@ fn readDma(bus: anytype, addr: u32, width: u32) u32 {
     return if (width == 4) bus.read32(addr) else @as(u32, bus.read16(addr)) * 0x10001;
 }
 
+/// Video-RAM offset for a DMA access, mirroring the bus mapping: normal VRAM
+/// below 0x18000, an unusable hole in modes 3-5, then the 0x8000-mirrored tail.
+inline fn dmaVideoOffset(bus: anytype, addr: u32) ?usize {
+    const i = addr & 0x1ffff;
+    if (i < 0x18000) return i;
+    if (bus.io[registers.dispcnt] & 7 >= 3 and i < 0x1c000) return null;
+    return i - 0x8000;
+}
+
+/// Halfword read for DMA sources in IWRAM or VRAM (no device side effects),
+/// matching the generic read16 path for those regions.
+inline fn dmaReadHalf(bus: anytype, addr: u32) u16 {
+    if (addr >> 24 == 3) return std.mem.readInt(u16, bus.iwram[(addr & 0x7fff)..][0..2], .little);
+    const lo = dmaVramByte(bus, addr);
+    const hi = dmaVramByte(bus, addr + 1);
+    return @as(u16, lo) | (@as(u16, hi) << 8);
+}
+
+inline fn dmaVramByte(bus: anytype, addr: u32) u8 {
+    const off = dmaVideoOffset(bus, addr) orelse return 0;
+    return bus.vram[off];
+}
+
+/// Halfword write for DMA destinations in palette or VRAM, matching write16:
+/// one fetch-pipe invalidation, palette byte writes through the cache color
+/// mirror, and a single cached VRAM halfword invalidation.
+inline fn dmaWriteHalf(bus: anytype, addr: u32, value: u16) void {
+    if (!bus.dma.cpu_write) bus.fetch_pipe.valid = false;
+    const a = addr & ~@as(u32, 1);
+    if (a >> 24 == 5) {
+        bus.video_cache.paletteWrite(&bus.palette, a & 0x3ff, @truncate(value));
+        bus.video_cache.paletteWrite(&bus.palette, (a + 1) & 0x3ff, @truncate(value >> 8));
+        return;
+    }
+    const off = dmaVideoOffset(bus, a) orelse {
+        // Mode 3-5 mirror hole: write16's byte fallback discards both bytes.
+        return;
+    };
+    if (off < 0x17fff and dmaVideoOffset(bus, a + 1) == off + 1) {
+        bus.video_cache.vramWriteHalf(&bus.vram, off, value);
+        return;
+    }
+    bus.write16(addr, value);
+}
+
 fn beatCost(self: *const Dma, bus: anytype, ch: u2, sequential: bool) u8 {
     const c = &self.channels[ch];
     const control = c.control;
@@ -411,6 +456,10 @@ fn beat(self: *Dma, bus: anytype, ch: u2, sequential: bool, exclusive: bool) u8 
         if (cart_src and bus.timing.seq_wait[(src >> 25) - 4] == 2) cycles +|= 1;
         if (cart_dst and !cart_src and bus.timing.seq_wait[(dst >> 25) - 4] == 3) cycles +|= 1;
     }
+    // Plain halfword transfers between IWRAM/VRAM and palette/VRAM are the
+    // bulk of HBlank/VBlank DMA work; route them around the generic byte bus.
+    const fast_half = width == 2 and !src_rom and !dst_rom and !glitch and src >= 0x02000000 and
+        ((src >> 24) == 3 or (src >> 24) == 6) and ((dst >> 24) == 5 or (dst >> 24) == 6);
     // Internal source address before this beat decides the next access's
     // sequential penalty when it sits on a 0x20000 boundary.
     c.glitch = boundaryGlitch(c.intern, width);
@@ -419,7 +468,10 @@ fn beat(self: *Dma, bus: anytype, ch: u2, sequential: bool, exclusive: bool) u8 
     // DMA can't read BIOS. An inaccessible source leaves this channel's data
     // latch intact.
     if (src >= 0x02000000) {
-        c.latch = readDma(bus, read_addr, width);
+        c.latch = if (fast_half)
+            @as(u32, dmaReadHalf(bus, src)) * 0x10001
+        else
+            readDma(bus, read_addr, width);
     }
     if (src_rom) c.rom_addr +%= width;
     // A source entering ROM from RAM claims the shared latch only if no
@@ -437,7 +489,8 @@ fn beat(self: *Dma, bus: anytype, ch: u2, sequential: bool, exclusive: bool) u8 
         self.bus_value = c.latch;
     } else {
         const shift: u5 = if (dst & 2 == 0) 0 else 16;
-        bus.write16(write_now, @truncate(c.latch >> shift));
+        const half: u16 = @truncate(c.latch >> shift);
+        if (fast_half) dmaWriteHalf(bus, write_now, half) else bus.write16(write_now, half);
         self.bus_value = (c.latch & 0xffff) | (c.latch << 16);
     }
     if (dst_rom) c.rom_addr +%= width;

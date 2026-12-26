@@ -269,7 +269,7 @@ noinline fn overflowMany(self: *Self, timer: usize, count: u32) u2 {
 inline fn mix(self: *const Self) [2]i32 {
     var stereo: [2]i32 = .{ 0, 0 };
     if (!self.enabled) return stereo;
-    for (&self.fifo, 0..) |*channel, i| {
+    inline for (&self.fifo, 0..) |*channel, i| {
         const route = self.routing >> @intCast(i * 4);
         const full = self.volume & (@as(u8, 4) << @intCast(i)) != 0;
         // (sample << 2) >> !volumeChA, added before SOUNDBIAS.

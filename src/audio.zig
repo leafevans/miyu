@@ -697,10 +697,22 @@ fn runNoise(self: *Self, now: u32) void {
         }
         return;
     }
+    const diff: i32 = @bitCast(now -% voice.last_update);
+    if (self.gba_style and poly == 0) {
+        // Fastest noise clock (16 half-dots per shift) is the common GBA
+        // percussion setting; shifting avoids a 32-bit division per sample.
+        if (diff < 16) return;
+        const steps: u32 = @as(u32, @intCast(diff)) >> 4;
+        voice.last_update +%= steps << 4;
+        const state = advanceNoiseGba(self.lfsr, steps, false);
+        self.lfsr = state;
+        voice.high = state & 0x4000 == 0;
+        voice.sample = if (voice.high) voice.volume else 0;
+        return;
+    }
     const ratio: u32 = poly & 7;
     const divisor: u32 = if (ratio == 0) 1 else 2 * ratio;
     const cycles: u32 = (divisor << @intCast((poly >> 4) & 15)) * 16;
-    const diff: i32 = @bitCast(now -% voice.last_update);
     if (diff < @as(i32, @intCast(cycles))) return;
     const steps: u32 = @as(u32, @intCast(diff)) / cycles;
     voice.last_update +%= steps * cycles;
@@ -738,12 +750,101 @@ fn runNoise(self: *Self, now: u32) void {
     voice.sample = if (voice.high) voice.volume else 0;
 }
 
+/// GBA-style square channel settle for the mixer's sampling clock: only
+/// active channels (or the long-idle wrap window) step, with no CGB path.
+inline fn runSquareGba(self: *Self, comptime i: usize, now: u32) void {
+    const voice = &self.voices[i];
+    const diff: i32 = @bitCast(now -% voice.last_update);
+    if (!((voice.active and voice.dead != 2) or diff > 0x40000000)) return;
+    const period: i32 = 8 * (2048 - @as(i32, self.frequency(i)));
+    if (diff < period) return;
+    const steps: u32 = @intCast(@divTrunc(diff, period));
+    voice.index = @truncate(@as(u32, voice.index) + steps);
+    voice.last_update +%= steps * @as(u32, @intCast(period));
+    self.updateSquareSample(i);
+}
+
+/// GBA-style noise settle: instantaneous LFSR level, no window averaging.
+inline fn runNoiseGba(self: *Self, now: u32) void {
+    const voice = &self.voices[3];
+    if (!voice.active) return;
+    const poly = self.regs[18];
+    const diff: i32 = @bitCast(now -% voice.last_update);
+    if (poly == 0) {
+        // Fastest noise clock (16 half-dots per shift): shifting replaces a
+        // runtime division for this common percussion setting.
+        if (diff < 16) return;
+        const steps: u32 = @as(u32, @intCast(diff)) >> 4;
+        voice.last_update +%= steps << 4;
+        // One 128-half-dot DAC grid advances this voice by exactly 8 shifts.
+        const state = if (steps == 8)
+            (self.lfsr >> 8) | noise8_long[self.lfsr & 0x3ff]
+        else
+            advanceNoiseGba(self.lfsr, steps, false);
+        self.lfsr = state;
+        voice.high = state & 0x4000 == 0;
+        voice.sample = if (voice.high) voice.volume else 0;
+        return;
+    }
+    const ratio: u32 = poly & 7;
+    const divisor: u32 = if (ratio == 0) 1 else 2 * ratio;
+    const cycles: u32 = (divisor << @intCast((poly >> 4) & 15)) * 16;
+    if (diff < @as(i32, @intCast(cycles))) return;
+    const steps: u32 = @as(u32, @intCast(diff)) / cycles;
+    voice.last_update +%= steps * cycles;
+    const state = advanceNoiseGba(self.lfsr, steps, poly & 8 != 0);
+    self.lfsr = state;
+    voice.high = state & 0x4000 == 0;
+    voice.sample = if (voice.high) voice.volume else 0;
+}
+
+/// Settles every GBA voice at the current DAC grid point and mixes the result:
+/// the fused form of run(0x1F, gba) followed by mixValue(..., gba) for a
+/// GBA-style PSG. Inactive voices with no wrap due are left untouched, just as
+/// run() would, and the voice order is unchanged.
+inline fn settleMixGba(self: *Self, left: i32, right: i32, gba: *Gba) [2]i16 {
+    const now = self.now;
+    self.runSquareGba(0, now);
+    self.runSquareGba(1, now);
+    if (self.voices[2].active) self.runWave(now, gba);
+    self.runNoiseGba(now);
+    var sl: i32 = 0;
+    var sr: i32 = 0;
+    const routing = self.regs[21];
+    if (routing & 0xff != 0) {
+        inline for (&self.voices, 0..) |*voice, i| {
+            if (voice.active) {
+                const amplitude: i32 = if (i == 2)
+                    self.level(2, gba)
+                else if (voice.high)
+                    @as(i32, voice.volume)
+                else
+                    0;
+                if (routing & (0x10 << i) != 0) sl += amplitude;
+                if (routing & (1 << i) != 0) sr += amplitude;
+            }
+        }
+    }
+    const gain = self.regs[20];
+    const shift: u5 = @intCast(self.psg_shift);
+    const psg_l = ((sl << 3) * (1 + @as(i32, (gain >> 4) & 7))) >> shift;
+    const psg_r = ((sr << 3) * (1 + @as(i32, gain & 7))) >> shift;
+    // Inline SOUNDBIAS DAC clamp/scaling for both sides with one bias read.
+    const b: i32 = @intCast(gba.bias & 0x3ff);
+    const dac_l = std.math.clamp(psg_l + left + b, 0, 0x3ff);
+    const dac_r = std.math.clamp(psg_r + right + b, 0, 0x3ff);
+    return .{
+        @intCast(std.math.clamp((dac_l - b) * 48, -32768, 32767)),
+        @intCast(std.math.clamp((dac_r - b) * 48, -32768, 32767)),
+    };
+}
+
 /// Advances masked channels to absolute time `now`. Mask bits: 1/2/4/8 per
 /// channel, 3 and 12 for PCM readback, 7 before frame steps, 0xF for NR50/51,
 /// 0x1F for sampling.
 fn run(self: *Self, mask: u8, gba: ?*Gba) void {
     if (!self.powered) return;
-    self.sweepAdvance();
+    if (self.cgbEnvelope()) self.sweepAdvance();
     const now = self.now;
     if (mask & 1 != 0) self.runSquare(0, now, mask);
     if (mask & 2 != 0) self.runSquare(1, now, mask);
@@ -1668,11 +1769,10 @@ pub fn tickGba(self: *Self, cycles: u16, left: i32, right: i32, gba: *Gba) void 
 /// Boundary loop for a GBA tick whose span is known to cross a host sample,
 /// DAC grid point or frame-sequencer edge (see `advanceGbaIfIdle`).
 pub fn tickGbaActive(self: *Self, units: u32, left: i32, right: i32, gba: *Gba) void {
-    const interval: u32 = gba.sampleInterval();
+    const powered = self.powered;
     if (!gba.dac_valid) {
-        if (self.powered) {
-            if (!self.voicesIdle(self.now)) self.run(0x1F, gba);
-            const first = self.mixValue(left, right, gba);
+        if (powered) {
+            const first = self.settleMixGba(left, right, gba);
             gba.dac_left = first[0];
             gba.dac_right = first[1];
         } else {
@@ -1681,40 +1781,107 @@ pub fn tickGbaActive(self: *Self, units: u32, left: i32, right: i32, gba: *Gba) 
         }
         gba.dac_valid = true;
     }
+    // Specialize the host-sample boundary formula for the common output rates:
+    // a comptime divisor avoids a runtime 32-bit division per host sample.
+    const rate = self.sample_rate;
+    if (rate == 48000) {
+        self.tickGbaBoundaries(units, left, right, gba, 48000);
+    } else if (rate == 44100) {
+        self.tickGbaBoundaries(units, left, right, gba, 44100);
+    } else {
+        self.tickGbaBoundaries(units, left, right, gba, null);
+    }
+}
+
+/// Splits a GBA PSG span at host-sample, DAC-grid and frame-sequencer
+/// boundaries. `fixed_rate` pins the host sample rate at compile time when it
+/// matches a common output rate so the boundary ceiling becomes a multiply.
+fn tickGbaBoundaries(self: *Self, units: u32, left: i32, right: i32, gba: *Gba, comptime fixed_rate: ?u32) void {
+    const interval: u32 = gba.sampleInterval();
+    const powered = self.powered;
+    const rate: u32 = fixed_rate orelse self.sample_rate;
+    // Keep the hot accumulators in registers across voice settling and mixing.
     var remaining = units;
-    while (remaining != 0) {
-        if (@as(u32, gba.dac_phase) >= interval) gba.dac_phase = 0;
-        const to_host: u32 = self.halfDotsToSample(remaining);
-        const to_dac: u32 = interval - @as(u32, gba.dac_phase);
-        const to_frame: u32 = frame_units - self.frame_cycles;
-        const step: u32 = @min(remaining, @min(to_host, @min(to_dac, to_frame)));
-        self.now +%= step;
-        self.sample_phase += step * self.sample_rate;
-        gba.dac_phase += @intCast(step);
-        self.frame_cycles += step;
-        remaining -= step;
-        // Frame-sequencer edges take effect before samples at the same time.
-        if (self.frame_cycles >= frame_units) {
-            self.frame_cycles = 0;
-            self.frameEdgeGba(gba);
-        }
-        if (@as(u32, gba.dac_phase) >= interval) {
-            gba.dac_phase = 0;
-            if (self.powered) {
-                if (!self.voicesIdle(self.now)) self.run(0x1F, gba);
-                const out = self.mixValue(left, right, gba);
-                gba.dac_left = out[0];
-                gba.dac_right = out[1];
-            } else {
-                gba.dac_left = 0;
-                gba.dac_right = 0;
+    var now = self.now;
+    var sample_phase = self.sample_phase;
+    var frame_cycles = self.frame_cycles;
+    var dac_phase: u32 = gba.dac_phase;
+    if (dac_phase >= interval) dac_phase = 0;
+    if (frame_cycles + remaining < frame_units) {
+        // Common span: no frame-sequencer edge inside, so host-sample and DAC
+        // grid boundaries alone split the loop.
+        while (remaining != 0) {
+            const to_host: u32 = if (@as(u64, sample_phase) + @as(u64, remaining) * rate < clock_units)
+                remaining
+            else
+                (clock_units - sample_phase + rate - 1) / rate;
+            const to_dac: u32 = interval - dac_phase;
+            const step: u32 = @min(remaining, @min(to_host, to_dac));
+            now +%= step;
+            sample_phase += step * rate;
+            dac_phase += step;
+            frame_cycles += step;
+            remaining -= step;
+            if (dac_phase >= interval) {
+                dac_phase = 0;
+                if (powered) {
+                    self.now = now;
+                    const out = self.settleMixGba(left, right, gba);
+                    gba.dac_left = out[0];
+                    gba.dac_right = out[1];
+                } else {
+                    gba.dac_left = 0;
+                    gba.dac_right = 0;
+                }
+            }
+            if (sample_phase >= clock_units) {
+                sample_phase -= clock_units;
+                self.pushSample(gba.dac_left, gba.dac_right);
             }
         }
-        if (self.sample_phase >= clock_units) {
-            self.sample_phase -= clock_units;
-            self.pushSample(gba.dac_left, gba.dac_right);
+    } else {
+        while (remaining != 0) {
+            const to_host: u32 = if (@as(u64, sample_phase) + @as(u64, remaining) * rate < clock_units)
+                remaining
+            else
+                (clock_units - sample_phase + rate - 1) / rate;
+            const to_dac: u32 = interval - dac_phase;
+            const to_frame: u32 = frame_units - frame_cycles;
+            const step: u32 = @min(remaining, @min(to_host, @min(to_dac, to_frame)));
+            now +%= step;
+            sample_phase += step * rate;
+            dac_phase += step;
+            frame_cycles += step;
+            remaining -= step;
+            // Frame-sequencer edges take effect before samples at the same time.
+            if (frame_cycles >= frame_units) {
+                frame_cycles = 0;
+                self.now = now;
+                self.frame_cycles = 0;
+                self.frameEdgeGba(gba);
+            }
+            if (dac_phase >= interval) {
+                dac_phase = 0;
+                if (powered) {
+                    self.now = now;
+                    const out = self.settleMixGba(left, right, gba);
+                    gba.dac_left = out[0];
+                    gba.dac_right = out[1];
+                } else {
+                    gba.dac_left = 0;
+                    gba.dac_right = 0;
+                }
+            }
+            if (sample_phase >= clock_units) {
+                sample_phase -= clock_units;
+                self.pushSample(gba.dac_left, gba.dac_right);
+            }
         }
     }
+    self.now = now;
+    self.sample_phase = sample_phase;
+    self.frame_cycles = frame_cycles;
+    gba.dac_phase = @intCast(dac_phase);
 }
 
 /// Accumulates a powered-down GBA span that crosses no host sample or frame

@@ -485,11 +485,17 @@ fn syncHost(self: *Self) void {
 /// so 1<<24 cycles make one second and `fraction` carries the remainder.
 pub fn tick(self: *Self, cycles: u16) void {
     if (!self.enabled) return;
+    self.tickActive(cycles);
+}
+
+/// Ticks a clock the caller already knows is enabled (hot bus path).
+pub inline fn tickActive(self: *Self, cycles: u16) void {
     // The host source is independent of emulated speed: the calendar is
     // sampled on latch instead of being advanced by CPU cycles.
     if (self.host_clock != null) return;
     self.fraction += @as(u32, cycles);
     if (self.fraction >= hz) {
+        @branchHint(.unlikely);
         self.fraction -= hz;
         self.advance(1);
     }
