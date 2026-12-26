@@ -23,7 +23,6 @@ Miyu is layered: hardware models sit at the bottom, host-facing features and too
 | `src/cli/` | Headless argument parsing, cheat preparation, persistence helpers and benchmark/regression/suite runners. |
 | `src/tests/` | Cross-module regression tests that use the public package entry. |
 | `vendor/lua/` | Unmodified Lua 5.4.8 sources, linked only by `miyu`, never by `miyu-core`. |
-| `desktop/` | Standalone Rust/GPUI 0.3 desktop frontend over the C ABI (Windows-only, x86_64): dynamic `miyu.dll` bridge, WinMM audio with 0.25×–12× windowed-sinc speed resampling, settings/library, ten-language i18n, bundled HarmonyOS Sans SC + Maple Mono + Instrument Serif fonts, Lucide icons, responsive layout, full-window immersive player with auto-hiding floating chrome (Fit/Cover/Stretch, integer scaling) and GPUI motion. Not part of `zig build`; no Zig module imports it; README carries the screenshots. |
 
 ## Ownership and dependency direction
 
@@ -34,7 +33,6 @@ Miyu is layered: hardware models sit at the bottom, host-facing features and too
 5. `script/host.zig` is the `Script` facade; Lua-aware code lives under `script/` and must never be imported by `miyu-core`. `callbacks.lua`/`stdlib.lua`/`storage.lua` hold the embedded preludes.
 6. `root.zig` is the only public re-export surface. CLI code may import `miyu`; library code imports sibling files directly.
 7. Host config, logging and path code belongs under `host/`; hardware modules must not import it except where a feature applies host input at the API boundary.
-8. `desktop/` is a separate Cargo crate that talks to the emulator only through the C ABI (runtime-loaded `miyu.dll`). It must not import Zig internals, and Zig modules must not depend on it.
 
 ## Zig API contracts
 
@@ -49,5 +47,5 @@ Miyu is layered: hardware models sit at the bottom, host-facing features and too
 1. Put pure hardware behaviour under the matching machine directory and add a regression test beside it (or in `src/tests/` if it spans machines).
 2. Add host-facing APIs to `root.zig` only after the hardware layer is independent; export one clear name.
 3. Bump `src/snapshot.zig` when a persistent field changes the wire layout, with a round-trip test and explicit old-version handling. The snapshot format version is independent of `MIYU_ABI_VERSION` and is currently v3: v2 writes in-flight GBA DMA internal state (`Channel.intern`, `glitch`, shared `rom_addr`/`rom_used`), and v3 appends the GB MBC6 external flash payload (one presence byte, then 1 MiB when a caller-owned flash buffer is attached). Decode still accepts v1 (old reconstructed DMA approximation) and v2; a v3 flash payload requires an attached flash buffer and leaves it untouched on v1/v2 or no-flash states. Host-local hints and configuration (`Save.inferred`/`ambiguous`, `Rtc.host_clock`, DMG tints, pipeline cache and affine latch) stay out of the wire.
-4. Update the docs affected by the change: [README.md](../README.md)/[README.zh-CN.md](../README.zh-CN.md) for the user-facing surface, [CHANGELOG.md](../CHANGELOG.md) under Unreleased, [verification.md](verification.md) for formats, coverage or limits, and [tools/README.md](../tools/README.md) for tools, and [desktop/README.md](../desktop/README.md) for the desktop UI.
+4. Update the docs affected by the change: [README.md](../README.md)/[README.zh-CN.md](../README.zh-CN.md) for the user-facing surface, [CHANGELOG.md](../CHANGELOG.md) under Unreleased, [verification.md](verification.md) for formats, coverage or limits, and [tools/README.md](../tools/README.md) for tools.
 5. Keep third-party code under `vendor/` unchanged and update [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md).

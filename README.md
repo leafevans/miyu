@@ -2,7 +2,7 @@
 
 English · [简体中文](README.zh-CN.md)
 
-A Game Boy, Game Boy Color and Game Boy Advance emulator written in Zig 0.17.1. Its emulation core is headless, and it ships as a Zig library, a CLI, a versioned C ABI, a headless libretro core and a native GPUI desktop app; no ROMs or firmware are bundled.
+A Game Boy, Game Boy Color and Game Boy Advance emulator written in Zig 0.17.1. Its emulation core is headless, and it ships as a Zig library, a CLI, a versioned C ABI and a headless libretro core; no ROMs or firmware are bundled.
 
 ## Quick start
 
@@ -69,10 +69,6 @@ GBA-only: `--card`, `--card-out`, `--card-scale`, `--card-margin`, `--import-sav
 
 Sidecars load when the matching flag is absent: same-stem `.ips`/`.ups`/`.bps`, `.sav`/`.srm`, `.cheats`, `.state`, `.sym`/`.elf` (explicit flags win; first existing per category; missing ignored). There is one RTC save layout; the legacy `--save-format` switch is gone.
 
-## Desktop app
-
-`desktop/` is a native GPUI 0.3 frontend for Windows rebuilt as **Pocket Library**: a warm-paper daylight and warm-ink night interface with an 84 px ink spine, burnt-vermilion accent and Instrument Serif game titles. The home screen is a game poster plus a quiet shelf; the player is an always-dark theater with the frame as the hero and, by default, **fills the whole client area edge to edge** with a floating auto-hiding title bar and control dock (`Fit`/`Cover`/`Stretch`, pixel-perfect integer scaling), a slide-over drawer for live stats, three save slots and the control map. It also offers a cover-shelf ROM library, pause/reset/click-to-toggle fast-forward 2×–10×, audio that follows 1× and fast-forward rates (0.25×–12× windowed-sinc resampling), PNG screenshots, an in-app file-browser sheet and remappable keys. Build the Zig core first, then run `cargo run --release` from `desktop/`. UI copy ships in ten languages (English, 简体中文, 繁體中文, 日本語, Español, Français, Deutsch, Italiano, Português, Русский), follows the Windows display language by default and can be switched in Settings. HarmonyOS Sans SC, Maple Mono NF CN and Instrument Serif are bundled in the executable; icons come from Lucide plus Miyu's own star mark. Setup, shortcuts, data locations, architecture and screenshots are in [desktop/README.md](desktop/README.md).
-
 ## Integrations
 
 ### C ABI
@@ -89,7 +85,7 @@ if (core && miyu_load_rom(core, rom, rom_len, MIYU_MODEL_GB, MIYU_MAPPER_AUTO) =
 miyu_destroy(core);
 ```
 
-`tests/c_abi_smoke.c` and `tools/test_c_abi.py` exercise the C side; the [desktop app](desktop/README.md) is built on this ABI. There is no Python binding.
+`tests/c_abi_smoke.c` and `tools/test_c_abi.py` exercise the C side; there is no Python binding.
 
 ### libretro core
 
@@ -109,7 +105,7 @@ Miyu models the hardware it needs for playable, deterministic emulation, not eve
 
 - **GB / GBC / SGB:** SM83, the common mappers and save chips, SGB border/palettes/audio, camera and printer, RTC, DMG colour presets and revision models. Missing: full SPC700/DSP-level S-APU, bit-exact PSG amplitude, sub-M-cycle timing and some APU/RTC edges.
 - **GBA:** ARM7TDMI/Thumb, HLE and real BIOS, modes 0–5, DMA/timers/IRQ, saves, RTC, sensors and tilt, GPIO/accessories, e-Reader. Missing: SOUNDBIAS sweep/transition detail, some HBlank/Misc/SIO timing edges, GameCube JoyBus TCP and wireless.
-- **Host/tooling:** Zig API, CLI, C ABI v1, libretro core and the GPUI desktop app (Windows-only, x86_64); Lua 5.4 subset; debugger/GDB; cheats and hooks; PNG/WAV/AVI and optional MP4/WebM through an external encoder. Not present: Python bindings, interactive CLI debugger, reverse execution, event/AV-stream callbacks or memory/register/layer enumeration.
+- **Host/tooling:** Zig API, CLI, C ABI v1, libretro core; Lua 5.4 subset; debugger/GDB; cheats and hooks; PNG/WAV/AVI and optional MP4/WebM through an external encoder. Not present: Python bindings, interactive CLI debugger, reverse execution, event/AV-stream callbacks or memory/register/layer enumeration.
 
 The full capability table, format contracts, test commands and known limitations are in [Verification and formats](docs/verification.md).
 

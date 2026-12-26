@@ -16,7 +16,7 @@ zig build test-libretro
 zig build bench -Doptimize=ReleaseFast
 ```
 
-CI runs the syntax, C-format (clang-format 18.1.8), Ruff (`ruff.toml`, 0.17.7) and Rust (`cargo fmt --check` with the root `rustfmt.toml`) checks on Ubuntu, plus build, the encoder-free tool scripts, `test-core`, Debug and ReleaseFast `test`, `test-libretro` and `zig build bench` on Ubuntu, Windows and macOS. Optional MP4/WebM checks and fixture-based tools (`suite.py`, `stability.py`, `compatibility.py`, `cinema.py`) need an external encoder or local ROMs and are not in CI; `tools/benchmark.py` is manual paired A/B tooling, separate from the CI benchmark. [tools/README.md](tools/README.md) indexes scripts and flags.
+CI runs the syntax, C-format (clang-format 18.1.8), and Ruff (`ruff.toml`, 0.17.7) checks on Ubuntu, plus build, the encoder-free tool scripts, `test-core`, Debug and ReleaseFast `test`, `test-libretro` and `zig build bench` on Ubuntu, Windows and macOS. Optional MP4/WebM checks and fixture-based tools (`suite.py`, `stability.py`, `compatibility.py`, `cinema.py`) need an external encoder or local ROMs and are not in CI; `tools/benchmark.py` is manual paired A/B tooling, separate from the CI benchmark. [tools/README.md](tools/README.md) indexes scripts and flags.
 
 ## Architecture and module boundaries
 
@@ -26,21 +26,8 @@ Read [docs/architecture.md](docs/architecture.md) for the directory map, ownersh
 
 - `README.md` is the English overview and `README.zh-CN.md` its Chinese mirror; keep them in sync on key facts (options, formats, APIs). `docs/` is English-only.
 - Keep the project Miyu-native: describe hardware, formats and compatibility on Miyu's own terms. Do not introduce other emulators' names in docs, scripts, comments or test names (`mgba-suite` is the only compatibility-runner exception); hardware-test suite names appear only in verification results and changelog notes.
-- [docs/architecture.md](docs/architecture.md) covers code layout; [docs/frontend.md](docs/frontend.md) the libretro adapter; [docs/verification.md](docs/verification.md) tests, formats and limits; [desktop/README.md](desktop/README.md) the GPUI desktop app; [tools/README.md](tools/README.md) scripts.
+- [docs/architecture.md](docs/architecture.md) covers code layout; [docs/frontend.md](docs/frontend.md) the libretro adapter; [docs/verification.md](docs/verification.md) tests, formats and limits; [tools/README.md](tools/README.md) scripts.
 - Record user-visible changes under Unreleased in [CHANGELOG.md](CHANGELOG.md) as concise user-level bullets. Keep detailed measurements and trial logs in commit messages; keep current anchors in [docs/verification.md](docs/verification.md), and add format, coverage or limit facts there.
-
-## Desktop frontend (Rust + GPUI)
-
-`desktop/` is a standalone Cargo crate and is not built by `zig build`. CI runs its `cargo fmt --check` step, but does not build or test the GUI. Build the core first so `zig-out/bin/miyu.dll` exists, then:
-
-```sh
-cd desktop
-cargo fmt --check
-cargo check --offline
-cargo test --lib --offline
-```
-
-Rust formatting follows the root `rustfmt.toml` (edition 2024, 100 columns, 4-space indentation, LF); run `cargo fmt` from `desktop/` and check with `cargo fmt --check`. Every Rust source and the Cargo manifest carry `SPDX-License-Identifier: MPL-2.0` headers like the Zig/C sources; third-party assets such as the Lucide SVG icons under `desktop/assets/icons/` keep their upstream license comments and are recorded in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). `.editorconfig` and `.gitattributes` cover `.rs` indentation and LF endings. UI copy lives in `src/i18n.rs` + `src/locales.rs` (English source keys, nine translation tables, `Language::System` default with ten explicit language options); add every new user-facing string to every table, keep `{0}` placeholders identical and extend the table-consistency tests when adding a language. Fonts are embedded from `assets/fonts/`: do not modify the vendored HarmonyOS Sans SC or Maple Mono files; keep their licences and the visible Settings → About → Fonts notice in sync. The app is currently Windows-only: `runtime.rs` loads `miyu.dll` with Win32 `LoadLibraryW`/`GetProcAddress`, and `audio.rs` uses WinMM `waveOut`. Keep the UI accessible from the keyboard and preserve focus/key handling when changing views. See [desktop/README.md](desktop/README.md) for architecture, data locations and shortcuts.
 
 ## C style
 

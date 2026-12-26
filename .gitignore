@@ -3,5 +3,3 @@
 zig-out/
 __pycache__/
 .ruff_cache/
-desktop/target/
-.miyu-desktop/

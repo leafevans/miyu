@@ -3,6 +3,4 @@
 *.zon text eol=lf
 *.md text eol=lf
 *.yml text eol=lf
-*.rs text eol=lf
 *.toml text eol=lf
-*.svg text eol=lf
