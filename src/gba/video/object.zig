@@ -63,6 +63,32 @@ fn coeff(oam: []const u8, at: usize) i32 {
     return @as(i16, @bitCast(half(oam, at)));
 }
 
+/// Rebuilds per-line candidate masks from OAM. An entry is a candidate on
+/// every line its vertical extent covers; the normal scan still applies all
+/// other checks and the per-entry cycle accounting.
+fn rebuildOamLines(lines: *[160][2]u64, oam: []const u8) void {
+    for (lines) |*mask| mask.* = .{ 0, 0 };
+    for (0..128) |i| {
+        const attr0 = half(oam, i * 8);
+        const shape: usize = attr0 >> 14;
+        if (shape == 3) continue;
+        const affine = attr0 & 0x100 != 0;
+        const double_size = attr0 & 0x200 != 0;
+        if (!affine and double_size) continue;
+        const attr1 = half(oam, i * 8 + 2);
+        const height = sprite_sizes[shape][attr1 >> 14][1];
+        const span: u32 = @intCast(height * (if (double_size) @as(i32, 2) else 1));
+        const y0: u32 = attr0 & 255;
+        const bit: u64 = @as(u64, 1) << @intCast(i & 63);
+        const word: usize = i >> 6;
+        var k: u32 = 0;
+        while (k < span) : (k += 1) {
+            const sy = (y0 + k) & 255;
+            if (sy < 160) lines[sy][word] |= bit;
+        }
+    }
+}
+
 /// Tile lookup state for one object: naming base, map stride and color depth.
 const ObjectTiles = struct {
     base: usize,
@@ -103,10 +129,23 @@ pub fn draw(bus: anytype, y: usize, sprites: *[240]u32, window: *[240]bool) bool
     // OAM search charges two cycles per entry, including skipped ones; the
     // budget is checked before each entry, but a started OBJ always finishes.
     var cycles: i32 = if (control & 0x20 != 0) hblank_free_budget else normal_budget;
+    const has_cache = comptime @hasField(@TypeOf(bus.*), "video_cache");
+    var line_mask: [2]u64 = .{ 0, 0 };
+    if (has_cache) {
+        const vc = &bus.video_cache;
+        if (vc.oam_built_gen != vc.oam_gen) {
+            rebuildOamLines(&vc.oam_lines, &bus.oam);
+            vc.oam_built_gen = vc.oam_gen;
+        }
+        if (y < 160) line_mask = vc.oam_lines[y];
+    }
     var any = false;
     for (0..128) |i| {
         if (i != 0) cycles -= 2;
         if (cycles <= 0) break;
+        if (comptime has_cache) {
+            if (y < 160 and line_mask[i >> 6] & (@as(u64, 1) << @intCast(i & 63)) == 0) continue;
+        }
         const attr0 = half(&bus.oam, i * 8);
         const affine = attr0 & 0x100 != 0;
         const double_size = attr0 & 0x200 != 0;

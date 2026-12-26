@@ -1988,7 +1988,7 @@ fn writeByte(self: *Self, addr: u32, v: u8) void {
         },
         5 => self.video_cache.paletteWrite(&self.palette, addr & 0x3ff, v),
         6 => self.video_cache.vramWrite(&self.vram, self.videoOffset(addr) orelse return, v),
-        7 => self.video_cache.store(&self.oam[addr & 0x3ff], v),
+        7 => self.video_cache.oamWrite(&self.oam[addr & 0x3ff], v),
         14, 15 => if (self.gpio.tilt) self.gpio.tiltWrite(@truncate(addr), v) else if (self.vfame) |*vfame| {
             // VFame carts use SRAM; an unmarked pending cart is promoted by the
             // first protocol write, not by bypassing the board logic.

@@ -50,6 +50,12 @@ text8: [palette_count]u16 = undefined,
 /// Set when palette memory changed and `colors` must be reloaded.
 palette_dirty: bool = true,
 
+// Transient OAM summary: bit masks of entries whose vertical range covers each
+// visible line; invalidated by `oam_gen` after OAM writes and rebuilt lazily.
+oam_gen: u32 = 1,
+oam_built_gen: u32 = 0,
+oam_lines: [160][2]u64 = @splat(.{ 0, 0 }),
+
 // STEREOCNT green-swap timeline for the current line.
 /// Green-swap state at dot 0 and the dots of its changes during the line. The
 /// bit is sampled per output pixel, so a mid-line write only swaps the pixels
@@ -187,6 +193,14 @@ pub fn store(self: *Self, dest: *u8, value: u8) void {
     if (dest.* == value) return;
     dest.* = value;
     self.dirty = @splat(0xffffffff);
+}
+
+/// Writes one OAM byte; also invalidates the lazy per-line OAM summary.
+pub fn oamWrite(self: *Self, dest: *u8, value: u8) void {
+    if (dest.* == value) return;
+    dest.* = value;
+    self.dirty = @splat(0xffffffff);
+    self.oam_gen +%= 1;
 }
 
 /// Writes one palette byte at `offset` and refreshes the cached BGR555 color.
