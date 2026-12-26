@@ -189,67 +189,45 @@ fn compose(bus: anytype, y: usize, io: []const u8, mode: u8, active: u8, row: *[
     if (no_effects) {
         if (uniform_mask) |mask| {
             if (mask & effects.layer_bits == effects.layer_bits) {
-                if (!sprite_any and count != 0) {
-                    var rasters: [4]*const [240]u16 = undefined;
-                    var all_rows = true;
-                    for (layers[0..count], 0..) |layer, i| {
-                        if (layer.row) |raster| {
-                            rasters[i] = raster;
-                        } else {
-                            all_rows = false;
-                            break;
+                const bg = backdrop.color;
+                if (count == 0) {
+                    if (sprite_any) {
+                        for (row, 0..) |*pixel, x| {
+                            const sprite = sprites[x];
+                            pixel.* = if (sprite != 0) object.colorOf(sprite) else bg;
                         }
+                    } else @memset(row, bg);
+                    return;
+                }
+                var rasters: [4]*const [240]u16 = undefined;
+                var all_rows = true;
+                for (layers[0..count], 0..) |layer, i| {
+                    if (layer.row) |raster| {
+                        rasters[i] = raster;
+                    } else {
+                        all_rows = false;
+                        break;
                     }
-                    if (all_rows) {
-                        const bg = backdrop.color;
+                }
+                if (all_rows) {
+                    if (sprite_any) {
                         switch (count) {
-                            1 => for (row, 0..) |*pixel, x| {
-                                const v = rasters[0][x];
-                                pixel.* = if (v & cache.opaque_tag != 0) v & cache.color_mask else bg;
-                            },
-                            2 => for (row, 0..) |*pixel, x| {
-                                const v0 = rasters[0][x];
-                                const v1 = rasters[1][x];
-                                pixel.* = if (v0 & cache.opaque_tag != 0)
-                                    v0 & cache.color_mask
-                                else if (v1 & cache.opaque_tag != 0)
-                                    v1 & cache.color_mask
-                                else
-                                    bg;
-                            },
-                            3 => for (row, 0..) |*pixel, x| {
-                                const v0 = rasters[0][x];
-                                const v1 = rasters[1][x];
-                                const v2 = rasters[2][x];
-                                pixel.* = if (v0 & cache.opaque_tag != 0)
-                                    v0 & cache.color_mask
-                                else if (v1 & cache.opaque_tag != 0)
-                                    v1 & cache.color_mask
-                                else if (v2 & cache.opaque_tag != 0)
-                                    v2 & cache.color_mask
-                                else
-                                    bg;
-                            },
-                            4 => for (row, 0..) |*pixel, x| {
-                                const v0 = rasters[0][x];
-                                const v1 = rasters[1][x];
-                                const v2 = rasters[2][x];
-                                const v3 = rasters[3][x];
-                                pixel.* = if (v0 & cache.opaque_tag != 0)
-                                    v0 & cache.color_mask
-                                else if (v1 & cache.opaque_tag != 0)
-                                    v1 & cache.color_mask
-                                else if (v2 & cache.opaque_tag != 0)
-                                    v2 & cache.color_mask
-                                else if (v3 & cache.opaque_tag != 0)
-                                    v3 & cache.color_mask
-                                else
-                                    bg;
-                            },
+                            1 => mergeRows(true, 1, &rasters, &layers, &sprites, row, bg),
+                            2 => mergeRows(true, 2, &rasters, &layers, &sprites, row, bg),
+                            3 => mergeRows(true, 3, &rasters, &layers, &sprites, row, bg),
+                            4 => mergeRows(true, 4, &rasters, &layers, &sprites, row, bg),
                             else => unreachable,
                         }
-                        return;
+                    } else {
+                        switch (count) {
+                            1 => mergeRows(false, 1, &rasters, &layers, &sprites, row, bg),
+                            2 => mergeRows(false, 2, &rasters, &layers, &sprites, row, bg),
+                            3 => mergeRows(false, 3, &rasters, &layers, &sprites, row, bg),
+                            4 => mergeRows(false, 4, &rasters, &layers, &sprites, row, bg),
+                            else => unreachable,
+                        }
                     }
+                    return;
                 }
                 for (row, 0..) |*pixel, x| {
                     const sprite = sprites[x];
@@ -313,6 +291,52 @@ fn compose(bus: anytype, y: usize, io: []const u8, mode: u8, active: u8, row: *[
             }
         }
         pixel.* = effects.mix(io, pair[0], if (used == 0) null else pair[1], mask & effects.effect_bit != 0);
+    }
+}
+
+/// Merges pre-rasterized tagged rows in priority order into `row`, optionally
+/// letting the packed sprite words of this line win where their priority allows.
+/// `count` layers are already sorted highest priority first.
+fn mergeRows(comptime with_sprites: bool, comptime count: usize, rasters: *const [4]*const [240]u16, layers: *const [4]BgLayer, sprites: *const [240]u32, row: *[240]u16, backdrop: u16) void {
+    if (!with_sprites) {
+        for (row, 0..) |*pixel, x| {
+            var value: u16 = 0;
+            inline for (0..count) |i| {
+                if (value & cache.opaque_tag == 0) value = rasters[i][x];
+            }
+            pixel.* = if (value & cache.opaque_tag != 0) value & cache.color_mask else backdrop;
+        }
+        return;
+    }
+    for (row, 0..) |*pixel, x| {
+        const sprite = sprites[x];
+        if (sprite == 0) {
+            var value: u16 = 0;
+            inline for (0..count) |i| {
+                if (value & cache.opaque_tag == 0) value = rasters[i][x];
+            }
+            pixel.* = if (value & cache.opaque_tag != 0) value & cache.color_mask else backdrop;
+            continue;
+        }
+        // Sprites win before the first layer whose priority is not above theirs,
+        // and after every layer when all the layers above them are transparent.
+        const priority = object.priorityOf(sprite);
+        var out: u16 = object.colorOf(sprite);
+        var done = false;
+        inline for (0..count) |i| {
+            if (!done) {
+                if (priority <= layers[i].priority) {
+                    done = true;
+                } else {
+                    const value = rasters[i][x];
+                    if (value & cache.opaque_tag != 0) {
+                        out = value & cache.color_mask;
+                        done = true;
+                    }
+                }
+            }
+        }
+        pixel.* = out;
     }
 }
 
