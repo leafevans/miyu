@@ -55,6 +55,10 @@ palette_dirty: bool = true,
 oam_gen: u32 = 1,
 oam_built_gen: u32 = 0,
 oam_lines: [160][2]u64 = @splat(.{ 0, 0 }),
+// Base of the bus OAM array, refreshed on every draw. OAM writes use it to
+// map the written byte back to its OAM entry so only lines that entry could
+// cover are invalidated; a null or stale base falls back to invalidating all.
+oam_base: ?[*]u8 = null,
 
 // STEREOCNT green-swap timeline for the current line.
 /// Green-swap state at dot 0 and the dots of its changes during the line. The
@@ -187,7 +191,7 @@ fn invalidatePage(self: *Self, index: usize) void {
 
 /// Writes one byte through `dest` and invalidates all cached lines.
 ///
-/// Used for OAM and palette bytes, whose per-line read sets are not tracked.
+/// Used for palette bytes, whose per-line read sets are not tracked.
 /// A same-value write leaves the cache untouched.
 pub fn store(self: *Self, dest: *u8, value: u8) void {
     if (dest.* == value) return;
@@ -195,12 +199,60 @@ pub fn store(self: *Self, dest: *u8, value: u8) void {
     self.dirty = @splat(0xffffffff);
 }
 
-/// Writes one OAM byte; also invalidates the lazy per-line OAM summary.
+/// Writes one OAM byte and invalidates the lines its entry can cover, before
+/// or after the write, while also expiring the lazy per-line OAM summary.
 pub fn oamWrite(self: *Self, dest: *u8, value: u8) void {
     if (dest.* == value) return;
+    const base = self.oam_base orelse {
+        dest.* = value;
+        self.dirty = @splat(0xffffffff);
+        self.oam_gen +%= 1;
+        return;
+    };
+    const at = @intFromPtr(dest);
+    const start = @intFromPtr(base);
+    if (at < start or at - start >= 0x400) {
+        dest.* = value;
+        self.dirty = @splat(0xffffffff);
+        self.oam_gen +%= 1;
+        return;
+    }
+    // An OAM entry only affects a scanline its vertical extent covers, so
+    // invalidate the lines covered by the entry before and after the write.
+    const entry = (at - start) & ~@as(usize, 7);
+    const old0 = std.mem.readInt(u16, base[entry..][0..2], .little);
+    const old1 = std.mem.readInt(u16, base[entry + 2 ..][0..2], .little);
     dest.* = value;
-    self.dirty = @splat(0xffffffff);
+    const new0 = std.mem.readInt(u16, base[entry..][0..2], .little);
+    const new1 = std.mem.readInt(u16, base[entry + 2 ..][0..2], .little);
+    self.invalidateOamSpan(old0, old1);
+    self.invalidateOamSpan(new0, new1);
     self.oam_gen +%= 1;
+}
+
+// Object heights indexed by shape (square, horizontal, vertical) and size;
+// mirrors the sprite size table used by the object renderer.
+const oam_heights = [3][4]u32{
+    .{ 8, 16, 32, 64 },
+    .{ 8, 8, 16, 32 },
+    .{ 16, 32, 32, 64 },
+};
+
+/// Marks every visible line covered by an OAM entry with the given attribute
+/// words as needing a redraw. Entries the object search rejects cover none.
+fn invalidateOamSpan(self: *Self, attr0: u16, attr1: u16) void {
+    const shape: usize = attr0 >> 14;
+    if (shape == 3) return;
+    const affine = attr0 & 0x100 != 0;
+    const double_size = attr0 & 0x200 != 0;
+    if (!affine and double_size) return;
+    const span = oam_heights[shape][attr1 >> 14] * (if (double_size) @as(u32, 2) else 1);
+    const y0: u32 = attr0 & 255;
+    var k: u32 = 0;
+    while (k < span) : (k += 1) {
+        const y = (y0 + k) & 255;
+        if (y < 160) self.dirty[lineGroup(y)] |= lineBit(y);
+    }
 }
 
 /// Writes one palette byte at `offset` and refreshes the cached BGR555 color.

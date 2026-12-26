@@ -64,6 +64,8 @@ const BgLayer = struct {
 /// cache. The caller invokes it once per visible line at HBlank; it advances
 /// the affine references and enable pipelines around the cached composition.
 pub fn draw(bus: anytype, y: usize) void {
+    // OAM writes need the bus array base to map a written byte to its entry.
+    bus.video_cache.oam_base = bus.oam[0..].ptr;
     const row: *[240]u16 = bus.pixels[y * 240 ..][0..240];
     const io = &bus.io;
     const mode = io[dispcnt] & 7;
