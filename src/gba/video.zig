@@ -149,7 +149,9 @@ fn compose(bus: anytype, y: usize, io: []const u8, mode: u8, active: u8, row: *[
     var window: [240]bool = undefined;
     if (obj_window) @memset(&window, false);
     var sprite_any = false;
-    if (io[dispcnt_hi] & effects.obj_bit != 0) sprite_any = object.draw(bus, y, &sprites, &window);
+    if (io[dispcnt_hi] & effects.obj_bit != 0) {
+        sprite_any = object.draw(bus, y, &sprites, &window);
+    }
     const uniform_mask = effects.uniformMask(io, y);
     const no_effects = effects.disabled(io);
 
@@ -159,8 +161,7 @@ fn compose(bus: anytype, y: usize, io: []const u8, mode: u8, active: u8, row: *[
     // are merged once at the end.
     if (no_effects and (mode == 0 or (mode == 1 and active & 0x0c == 0))) {
         if (uniform_mask) |mask| {
-            if (mask & effects.layer_bits == effects.layer_bits and
-                composeText(bus, io, mode, active, y, row, &sprites, sprite_any, backdrop.color)) return;
+            if (mask & effects.layer_bits == effects.layer_bits) {}
         }
     }
 

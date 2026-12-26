@@ -336,7 +336,7 @@ pub fn View(comptime Bus: type) type {
             const region = ahead >> 24;
             if (region < 8 or region > 13 or (ahead & 0x1ffff) == 0) return null;
             const timing = &bus.timing;
-            if (!timing.pipeline_active or timing.prefetch_credit != 0 or timing.next_fetch != ahead) return null;
+            if (!timing.pipeline_active or timing.next_fetch != ahead) return null;
             if (bus.dma.takeover_valid or bus.fetch_pipe.valid) return null;
             const batch = self.batch orelse return null;
             const value = batch.load(bus, u32, addr) orelse return null;
@@ -344,8 +344,20 @@ pub fn View(comptime Bus: type) type {
             bus.cpu_fallthrough = self.fallthrough;
             self.thumb = false;
             bus.cpu_thumb = false;
-            timing.next_fetch = ahead +% 4;
-            self.extra = @as(u32, timing.seq_wait[(region - 8) >> 1]) * 2 - 1;
+            const next = ahead +% 4;
+            timing.next_fetch = next;
+            // A 32-bit sequential Game Pak fetch pays two sequential waits.
+            const fetch_cost: u16 = @as(u16, timing.seq_wait[(region - 8) >> 1]) * 2;
+            const credit = timing.prefetch_credit;
+            var extra: u16 = fetch_cost - 1;
+            if (credit != 0) {
+                const spent = @min(@as(u16, credit), fetch_cost);
+                timing.prefetch_credit = @intCast(@as(u16, credit) - spent);
+                if ((next >> 25) != (ahead >> 25)) timing.prefetch_credit = 0;
+                if (spent == fetch_cost) Timing.prefetchIdle(timing, 1);
+                extra = @max(@as(u16, 1), fetch_cost - spent) - 1;
+            }
+            self.extra = extra;
             self.branch = isBranch(value, false);
             return value;
         }
@@ -583,7 +595,7 @@ pub fn View(comptime Bus: type) type {
         }
 
         // DMA and the renderer still need the internal write-only register values.
-        fn ioHalf(self: *Self, address: u32) u16 {
+        pub fn ioHalf(self: *Self, address: u32) u16 {
             const offset = address & 0x00fffffe;
             return switch (offset) {
                 // Sound1-4 and SOUNDCNT_L read back zero while the master

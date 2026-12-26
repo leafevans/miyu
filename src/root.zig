@@ -108,6 +108,7 @@ pub const Config = @import("host/config.zig").Config;
 pub const Devices = @import("cartridge/devices.zig");
 /// Per-title GBA save and cartridge hardware overrides.
 pub const GbaOverrides = @import("gba/overrides.zig");
+pub const TraceDigest = @import("trace.zig").Digest;
 /// Zero-dependency PNG codec for host images (RGBA8 decode, RGB/RGBA encode).
 pub const Png = @import("format/png.zig");
 /// Categorized, level-filtered host logger with callback sink.

@@ -7,6 +7,13 @@
 const std = @import("std");
 const miyu = @import("miyu");
 const persistence = @import("persistence.zig");
+const builtin = @import("builtin");
+
+/// The core only records a trace in safe builds; ReleaseFast has no sink.
+const trace_on = switch (builtin.mode) {
+    .Debug, .ReleaseSafe => true,
+    else => false,
+};
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
@@ -23,6 +30,11 @@ pub fn main(init: std.process.Init) !void {
     if (frames == 0) return error.MissingFrames;
     const core = try arena.create(miyu.Core);
     core.* = try .init(model, rom);
+    var trace: miyu.TraceDigest = .{};
+    if (trace_on) switch (core.*) {
+        .gba => |*machine| machine.bus.trace = &trace,
+        .gb => {},
+    };
     var pcm: [4096][2]i16 = undefined;
     // Input changes are applied before the indexed frame, including warm-up.
     const Event = struct { frame: u64, keys: u16 };
@@ -82,6 +94,7 @@ pub fn main(init: std.process.Init) !void {
         .rms = @sqrt(power / @as(f64, @floatFromInt(@max(1, 2 * samples)))) / 32768,
         .peak = @as(f64, @floatFromInt(peak)) / 32768,
         .rgb5 = @as([]const u8, &hash),
+        .trace = if (trace_on) trace else null,
     }, .{}, out);
     try out.writeByte(10);
     try out.flush();

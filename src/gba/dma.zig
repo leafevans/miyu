@@ -333,12 +333,21 @@ pub fn background(self: *Dma, bus: anytype, cycles: u8) void {
         }
         const ch: u2 = @intCast(@ctz(candidates));
         const sequential = self.owner == ch;
-        const cost = self.beatCost(bus, ch, sequential);
+        // The final beat also pays the completion tail. Reserve it before
+        // spending so a beat never overruns the CPU's budget.
+        var cost: u16 = self.beatCost(bus, ch, sequential);
+        if (self.channels[ch].left == 1) {
+            const c = &self.channels[ch];
+            const width: u32 = if (c.control & 0x400 != 0) 4 else 2;
+            cost += completionTail(c.src & ~(width - 1), c.dst & ~(width - 1));
+        }
         if (budget < cost) {
             self.carry = @intCast(@min(budget, 255));
             return;
         }
-        budget -= self.beat(bus, ch, sequential, false);
+        const got = self.beat(bus, ch, sequential, false);
+        std.debug.assert(got == cost);
+        budget -= got;
     }
 }
 

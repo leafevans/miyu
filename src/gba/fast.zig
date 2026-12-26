@@ -1,0 +1,1629 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Steady-state ARM fast path. Handles sequential ROM code with
+//! local fetch-credit and cycle accounting; any peripheral, unaligned edge or
+//! unsupported form returns to the exact interpreter before changing state.
+const std = @import("std");
+const Timing = @import("timing.zig");
+const AgbPrint = @import("cartridge/agbprint.zig");
+const ArmOps = @import("../cpu/arm7tdmi.zig");
+const Idle = @import("idle.zig").Idle;
+pub const Result = enum { fallthrough, stop, io, budget };
+const hook = @import("../debugger/hook.zig");
+const trace = @import("../trace.zig");
+
+const N: u32 = 1 << 31;
+const Z: u32 = 1 << 30;
+const C: u32 = 1 << 29;
+
+inline fn bit(x: u32, n: u5) bool {
+    return x & (@as(u32, 1) << n) != 0;
+}
+
+inline fn sx(comptime width: comptime_int, x: u32) u32 {
+    const s: i32 = @bitCast(x << (32 - width));
+    return @bitCast(s >> (32 - width));
+}
+
+inline fn ror(x: u32, n: u5) u32 {
+    return (x >> n) | (x << (0 -% n));
+}
+
+/// RTC/GPIO registers alias into the ROM mirror at 0x080000C4..0x080000C8;
+/// code fetches there must go through the bus rather than the ROM slice.
+inline fn gpioCode(addr: u32) bool {
+    const offset = addr & 0x01ffffff;
+    return offset >= 0xc0 and offset < 0xcc;
+}
+
+inline fn readRam32(bus: anytype, addr: u32) ?u32 {
+    if (addr & 3 != 0) return null;
+    switch (addr >> 24) {
+        2 => {
+            const off = addr & 0x3ffff;
+            if (off + 4 > 0x40000) return null;
+            return std.mem.readInt(u32, bus.ewram[off..][0..4], .little);
+        },
+        3 => {
+            const off = addr & 0x7fff;
+            if (off + 4 > 0x8000) return null;
+            return std.mem.readInt(u32, bus.iwram[off..][0..4], .little);
+        },
+        else => return null,
+    }
+}
+
+inline fn readRom32(rom: []const u8, addr: u32, gpio: bool, agb: bool) ?u32 {
+    if (addr & 3 != 0) return null;
+    const region = addr >> 24;
+    if (region < 8 or region > 12) return null;
+    if (gpio and gpioCode(addr)) return null;
+    if (agb and (addr & 0x01ffffff) >= AgbPrint.base) return null;
+    const off = addr & 0x01ffffff;
+    if (off + 4 > rom.len) return null;
+    return std.mem.readInt(u32, rom[off..][0..4], .little);
+}
+
+inline fn readSpace32(bus: anytype, rom: []const u8, addr: u32, gpio: bool, agb: bool, comptime ram: bool) ?u32 {
+    return if (ram) readRam32(bus, addr) else readRom32(rom, addr, gpio, agb);
+}
+
+inline fn codeOkThumb(rom: []const u8, addr: u32, gpio: bool, agb: bool) bool {
+    const region = addr >> 24;
+    if (region < 8 or region > 12 or addr & 1 != 0) return false;
+    if (gpio and gpioCode(addr)) return false;
+    if (agb and (addr & 0x01ffffff) >= AgbPrint.base) return false;
+    return (addr & 0x01ffffff) + 2 <= rom.len;
+}
+
+inline fn idleAdd(seq_wait: [3]u8, next_fetch: u32, credit: u16, add: u16) u16 {
+    if (next_fetch < 0x08000000 or next_fetch >= 0x0e000000) return credit;
+    const limit: u16 = @as(u16, seq_wait[(next_fetch >> 25) - 4]) * 8;
+    return @min(limit, credit + add);
+}
+
+inline fn applyFetch(comptime width: comptime_int, comptime ram: bool, seq_wait: [3]u8, first_wait: [3]u8, ewram_wait: u8, ahead: u32, credit: *u16, steady: *bool) ?u32 {
+    const region = ahead >> 24;
+    if (comptime ram) {
+        if (region != 2 and region != 3) return null;
+        if (region == 3) {
+            // IWRAM fetches always cost one cycle; prefetch credit only drains.
+            const sequential = steady.* and (ahead & 0x1ffff) != 0;
+            steady.* = true;
+            var c = credit.*;
+            if (!sequential) c = 0;
+            if (c != 0) {
+                c -= 1;
+                if (((ahead +% width) >> 25) != (ahead >> 25)) c = 0;
+            }
+            credit.* = c;
+            return 0;
+        }
+        const cost: u16 = if (region == 2)
+            (if (width == 4) 2 * @as(u16, ewram_wait) + 2 else @as(u16, ewram_wait) + 1)
+        else
+            1;
+        const sequential = steady.* and (ahead & 0x1ffff) != 0;
+        const next = ahead +% width;
+        steady.* = true;
+        var c = credit.*;
+        if (!sequential) c = 0;
+        var extra: u16 = cost - 1;
+        if (c != 0) {
+            const spent = @min(c, cost);
+            c -= spent;
+            if ((next >> 25) != (ahead >> 25)) c = 0;
+            extra = @max(@as(u16, 1), cost - spent) - 1;
+        }
+        credit.* = c;
+        return extra;
+    }
+    if (region < 8 or region > 12) return null;
+    const bank = (region - 8) >> 1;
+    const sw: u16 = seq_wait[bank];
+    const sequential = steady.* and (ahead & 0x1ffff) != 0;
+    const cost: u16 = (if (sequential) sw else @as(u16, first_wait[bank])) + (if (width == 4) sw else 0);
+    const next = ahead +% width;
+    steady.* = true;
+    var c = credit.*;
+    if (!sequential) c = 0;
+    var extra: u16 = cost - 1;
+    if (c != 0) {
+        const spent = @min(c, cost);
+        c -= spent;
+        if ((next >> 25) != (ahead >> 25)) c = 0;
+        if (spent == cost) c = idleAdd(seq_wait, next, c, 1);
+        extra = @max(@as(u16, 1), cost - spent) - 1;
+    }
+    credit.* = c;
+    return extra;
+}
+
+/// ARM fetch timing: steady sequential ROM code without prefetch credit takes
+/// exactly the 32-bit sequential wait twice; IWRAM fetches never wait (only
+/// the prefetch credit drains); everything else uses applyFetch.
+inline fn armFetch(comptime space: ArmSpace, seq_wait: [3]u8, first_wait: [3]u8, ewram_wait: u8, ahead: u32, credit: *u16, steady: *bool, cached: u32) ?u32 {
+    if (comptime space == .iwram) {
+        // IWRAM has no wait states: the fetch itself adds nothing, and the
+        // prefetched credit stream just loses one step per instruction.
+        var c = credit.*;
+        if (steady.* and (ahead & 0x1ffff) != 0) {
+            if (c != 0) {
+                c -= 1;
+                if (((ahead +% 4) >> 25) != (ahead >> 25)) c = 0;
+            }
+        } else c = 0;
+        steady.* = true;
+        credit.* = c;
+        return 0;
+    }
+    if (steady.* and credit.* == 0) return cached;
+    return applyFetch(4, space != .rom, seq_wait, first_wait, ewram_wait, ahead, credit, steady);
+}
+
+/// IO reads mirror Timing.View.ioHalf: write-only and unmapped registers
+/// return zero or open-bus data instead of whatever the byte bus stores.
+inline fn ioLoad(bus: anytype, pc: u32, width: u32, addr: u32, comptime thumb: bool) u32 {
+    var view: Timing.View(@TypeOf(bus.*)) = .{ .bus = bus, .fallthrough = pc +% (if (thumb) @as(u32, 2) else 4), .thumb = thumb };
+    return switch (width) {
+        1 => @as(u8, @truncate(view.ioHalf(addr & ~@as(u32, 1)) >> @as(u4, if (addr & 1 == 0) 0 else 8))),
+        2 => view.ioHalf(addr & ~@as(u32, 1)),
+        4 => blk: {
+            const a = addr & ~@as(u32, 3);
+            break :blk @as(u32, view.ioHalf(a)) | (@as(u32, view.ioHalf(a + 2)) << 16);
+        },
+        else => unreachable,
+    };
+}
+
+inline fn fastLoad(bus: anytype, addr: u32, width: u32) u32 {
+    const a = addr & ~(width - 1);
+    return switch (a >> 24) {
+        2 => switch (width) {
+            1 => bus.ewram[a & 0x3ffff],
+            2 => std.mem.readInt(u16, bus.ewram[a & 0x3ffff ..][0..2], .little),
+            4 => std.mem.readInt(u32, bus.ewram[a & 0x3ffff ..][0..4], .little),
+            else => unreachable,
+        },
+        3 => switch (width) {
+            1 => bus.iwram[a & 0x7fff],
+            2 => std.mem.readInt(u16, bus.iwram[a & 0x7fff ..][0..2], .little),
+            4 => std.mem.readInt(u32, bus.iwram[a & 0x7fff ..][0..4], .little),
+            else => unreachable,
+        },
+        else => switch (width) {
+            1 => bus.read8(a),
+            2 => bus.read16(a),
+            4 => bus.read32(a),
+            else => unreachable,
+        },
+    };
+}
+
+inline fn fastStoreIo(bus: anytype, io: bool, addr: u32, width: u32, value: u32) void {
+    // CPU writes to DMA registers start transfers; the bus checks this flag.
+    if (io) bus.dma.cpu_write = true;
+    fastStore(bus, addr, width, value);
+    if (io) bus.dma.cpu_write = false;
+}
+
+inline fn fastStore(bus: anytype, addr: u32, width: u32, value: u32) void {
+    const a = addr & ~(width - 1);
+    switch (a >> 24) {
+        2 => {
+            bus.noteCodeWrite(a, width);
+            switch (width) {
+                1 => bus.ewram[a & 0x3ffff] = @truncate(value),
+                2 => std.mem.writeInt(u16, bus.ewram[a & 0x3ffff ..][0..2], @truncate(value), .little),
+                4 => std.mem.writeInt(u32, bus.ewram[a & 0x3ffff ..][0..4], value, .little),
+                else => unreachable,
+            }
+        },
+        3 => {
+            bus.noteCodeWrite(a, width);
+            switch (width) {
+                1 => bus.iwram[a & 0x7fff] = @truncate(value),
+                2 => std.mem.writeInt(u16, bus.iwram[a & 0x7fff ..][0..2], @truncate(value), .little),
+                4 => std.mem.writeInt(u32, bus.iwram[a & 0x7fff ..][0..4], value, .little),
+                else => unreachable,
+            }
+        },
+        else => switch (width) {
+            1 => bus.write8(a, @truncate(value)),
+            2 => bus.write16(a, @truncate(value)),
+            4 => bus.write32(a, value),
+            else => unreachable,
+        },
+    }
+}
+
+noinline fn execLdmStm(comptime ram: bool, bus: anytype, cpu: anytype, raw: u32, pc: u32, ahead: u32, seq_wait: [3]u8, first_wait: [3]u8, ewram_wait: u8, prefetch: bool, credit: *u16, steady: *bool, cycles: *u64, pending: *u32) bool {
+    var c = credit.*;
+    var st = steady.*;
+    const load = bit(raw, 20);
+    const up = bit(raw, 23);
+    const pre = bit(raw, 24);
+    const wb = bit(raw, 21);
+    const rn: usize = (raw >> 16) & 15;
+    const list: u16 = @truncate(raw);
+    if (bit(raw, 22) or rn == 15 or list == 0 or (list & 0x8000) != 0) return false;
+    if (!load and wb and (list & (@as(u16, 1) << @intCast(rn))) != 0) return false;
+    const count: u32 = @popCount(list);
+    const base = cpu.r[rn];
+    const size: u32 = count * 4;
+    const end = if (up) base +% size else base -% size;
+    var a = if (up) base else end;
+    if (pre == up) a +%= 4;
+    const first_addr = a & 0xfffffffc;
+    const last_addr = (a +% (count - 1) * 4) & 0xfffffffc;
+    const reg = first_addr >> 24;
+    if (!(reg == 2 or reg == 3 or (reg >= 5 and reg <= 7)) or (last_addr >> 24) != reg) return false;
+    const extra = applyFetch(4, ram, seq_wait, first_wait, ewram_wait, ahead, &c, &st) orelse return false;
+    if (comptime trace.supported) if (bus.trace) |t| t.instruction(pc, cycles.*, cpu.cpsr);
+    const dcycles: u16 = if (reg == 2)
+        2 * ewram_wait + 2
+    else if (reg == 3)
+        1
+    else if (reg == 5 or reg == 6)
+        2
+    else
+        1;
+    const data_extra: u32 = count * @as(u32, dcycles - 1);
+    if (prefetch) {
+        c = idleAdd(seq_wait, ahead +% 4, c, dcycles * @as(u16, @intCast(count)));
+    } else {
+        st = false;
+        c = 0;
+    }
+    var left = list;
+    var addr = first_addr;
+    while (left != 0) : (left &= left - 1) {
+        const d: usize = @ctz(left);
+        if (load) {
+            const v = fastLoad(bus, addr, 4);
+            hook.note(bus, addr, 4, false, v);
+            cpu.r[d] = v;
+        } else {
+            const value = cpu.r[d];
+            fastStore(bus, addr, 4, value);
+            hook.note(bus, addr, 4, true, value);
+        }
+        addr +%= 4;
+    }
+    const loads_base = load and (list & (@as(u16, 1) << @intCast(rn))) != 0;
+    if (wb and !loads_base) cpu.r[rn] = end;
+    if (load) {
+        if (prefetch) {
+            c = idleAdd(seq_wait, ahead +% 4, c, 1);
+        } else {
+            st = false;
+            c = 0;
+        }
+    }
+    const base_cycles: u32 = count + @as(u32, if (load) 2 else 1);
+    const total = extra + data_extra + base_cycles;
+    cycles.* += total;
+    pending.* += total;
+
+    credit.* = c;
+    steady.* = st;
+    return true;
+}
+
+const ArmSpace = enum { rom, ewram, iwram };
+
+pub fn runArm(bus: anytype, cpu: anytype, cyc: *u64, batch: *Timing.Batch, dl: u16, pc_in: u32) Result {
+    return switch (pc_in >> 24) {
+        2 => runArmSpace(.ewram, bus, cpu, cyc, batch, dl, pc_in),
+        3 => runArmSpace(.iwram, bus, cpu, cyc, batch, dl, pc_in),
+        else => runArmSpace(.rom, bus, cpu, cyc, batch, dl, pc_in),
+    };
+}
+
+fn runArmSpace(comptime space: ArmSpace, bus: anytype, cpu: anytype, cyc: *u64, batch: *Timing.Batch, dl: u16, pc_in: u32) Result {
+    const ram = comptime space != .rom;
+    const region_const: u32 = switch (space) {
+        .ewram => 2,
+        .iwram => 3,
+        .rom => 0,
+    };
+    const region_end: u32 = switch (space) {
+        .ewram => 0x03000000,
+        .iwram => 0x04000000,
+        .rom => 0,
+    };
+    const timing = &bus.timing;
+    if (!timing.pipeline_active or cpu.cpsr & 0x20 != 0) return .fallthrough;
+    if (timing.next_fetch) |nf| {
+        if (nf != pc_in +% 8) return .fallthrough;
+    }
+    if (bus.dma.takeover_valid or bus.dma.ready != 0 or bus.dma.overlap) return .fallthrough;
+    if (timing.timing_debt != 0 or bus.irq_gather != 0 or bus.irq_inflight or cpu.irq_unmasked) return .fallthrough;
+    if (bus.halted or bus.stopped or bus.pending != null or bus.wait_mask != null) return .fallthrough;
+    if (bus.idle.probe_active or bus.idle.override_addr != Idle.none) return .fallthrough;
+    if (pc_in == bus.idle.loop_addr or (bus.idle.extra_count != 0 and bus.idle.isArmed(pc_in))) return .fallthrough;
+    if (bus.matrix != null or bus.vfame != null or bus.multicart != null or bus.reader != null) return .fallthrough;
+    if (bus.irq_delay != 7 or cpu.ldm_glitch or cpu.ldm_glitch_read) return .fallthrough;
+    const rom = bus.rom;
+    // AgbPrint swaps the ROM tail for its ring buffer; code there must run on the bus.
+    const gpio = bus.hasGpio();
+    const agb = bus.agb_print.allocated;
+    const rom_len: u32 = @intCast(rom.len);
+    if (readSpace32(bus, rom, pc_in, gpio, agb, ram) == null) return .fallthrough;
+    if (bus.fetch_pipe.valid and (!ram or bus.fetch_pipe.addr != pc_in or bus.fetch_pipe.width != 4)) return .fallthrough;
+    const seq_wait = timing.seq_wait;
+    const first_wait = timing.first_wait;
+    const ewram_wait = timing.ewram_wait;
+    const prefetch = timing.prefetch_enabled;
+    var credit: u16 = timing.prefetch_credit;
+    var steady = timing.next_fetch != null;
+    var pending: u32 = batch.pending;
+    var cycles = cyc.*;
+    var pc = pc_in;
+    var executed = false;
+    var stop = false;
+    var refilled = false;
+    var queue_n: u8 = 0;
+    var q0: u32 = 0;
+    var q1: u32 = 0;
+    var smc_pipe = false;
+    var budget_hit = false;
+    const guard: u32 = @min(@as(u32, dl), 0xff00);
+    var limit: u32 = 0;
+    var fetch_extra: u32 = 0;
+    if (ram) {
+        if (bus.fetch_pipe.valid) {
+            q0 = bus.fetch_pipe.current;
+            q1 = bus.fetch_pipe.following;
+            queue_n = 2;
+        }
+        bus.noteFastCode(pc_in);
+    }
+    // The ISA cannot change inside the loop; baseline mode switches set this.
+    bus.cpu_thumb = false;
+
+    while (true) {
+        if (pending >= guard) {
+            budget_hit = true;
+            break;
+        }
+        const ahead = pc +% 8;
+        var raw: u32 = undefined;
+        if (comptime ram) {
+            if (pc >= limit) {
+                if ((pc >> 24) != region_const) break;
+                const bad = @min(region_end, (pc & 0xfffe0000) +% 0x00020000);
+                if (bad <= pc +% 8) break;
+                limit = bad - 8;
+                fetch_extra = switch (space) {
+                    .iwram => 0,
+                    .ewram => 2 * @as(u32, ewram_wait) + 1,
+                    .rom => unreachable,
+                };
+            }
+            if (queue_n != 0) {
+                raw = q0;
+                if (queue_n == 2) {
+                    q0 = q1;
+                    queue_n = 1;
+                } else queue_n = 0;
+            } else switch (space) {
+                .ewram => raw = std.mem.readInt(u32, bus.ewram[(pc & 0x3fffc)..][0..4], .little),
+                .iwram => raw = std.mem.readInt(u32, bus.iwram[(pc & 0x7ffc)..][0..4], .little),
+                .rom => unreachable,
+            }
+            const off = pc & 63;
+            if (off == 0 or off == 56) bus.noteFastCode(pc);
+        } else {
+            if (pc >= limit) {
+                if (readRom32(rom, pc, gpio, agb) == null) break;
+                const bad = romLimit(pc, rom_len, gpio, agb);
+                if (bad <= pc +% 8) break;
+                limit = bad - 8;
+                fetch_extra = @as(u32, seq_wait[(pc >> 25) - 4]) * 2 - 1;
+            }
+            raw = std.mem.readInt(u32, rom[(pc & 0x01ffffff)..][0..4], .little);
+        }
+        // Mirror beginFetch: the DMA open-bus reconstruction keys off the
+        // fallthrough of the instruction that triggered the transfer.
+        bus.cpu_fallthrough = pc +% 4;
+        const cond: u4 = @truncate(raw >> 28);
+        if (cond != 0xe and !ArmOps.cond(cpu, cond)) {
+            const extra = armFetch(space, seq_wait, first_wait, ewram_wait, ahead, &credit, &steady, fetch_extra) orelse {
+                break;
+            };
+            if (comptime trace.supported) if (bus.trace) |t| t.instruction(pc, cycles, cpu.cpsr);
+            const total = extra + 1;
+            cycles += total;
+            pending += total;
+            pc +%= 4;
+            executed = true;
+
+            continue;
+        }
+        const group = (raw >> 25) & 7;
+        // Data processing (most frequent class) is tried first. Register-shifted
+        // (bit 4) forms and PC destinations stay on the baseline.
+        var is_dp = group == 1 or (group == 0 and (raw & 0x90) != 0x90 and !bit(raw, 4));
+        if (is_dp) {
+            const set = bit(raw, 20);
+            const k: u4 = @truncate(raw >> 21);
+            const rd: usize = (raw >> 12) & 15;
+            const rn: usize = (raw >> 16) & 15;
+            if (rd == 15 or (!set and k >= 8 and k <= 11)) is_dp = false;
+            if (is_dp) {
+                const cpsr_before = cpu.cpsr;
+                const logic = k < 2 or (k >= 8 and k <= 9) or k >= 12;
+                const lhs = if (rn == 15) pc +% 8 else cpu.r[rn];
+                var x: u32 = undefined;
+                if (group == 1) {
+                    const rot_bits: u32 = (raw >> 8) & 15;
+                    x = ror(raw & 0xff, @truncate(rot_bits * 2));
+                } else {
+                    const rm: usize = raw & 15;
+                    const rm_value = if (rm == 15) pc +% 8 else cpu.r[rm];
+                    const amount: u32 = (raw >> 7) & 31;
+                    const kind: u2 = @truncate((raw >> 5) & 3);
+                    x = ArmOps.shift(cpu, rm_value, kind, amount, false, set and logic);
+                }
+                const extra = armFetch(space, seq_wait, first_wait, ewram_wait, ahead, &credit, &steady, fetch_extra) orelse {
+                    break;
+                };
+                if (comptime trace.supported) if (bus.trace) |t| t.instruction(pc, cycles, cpsr_before);
+                if (group == 1 and set and logic and ((raw >> 8) & 15) != 0) {
+                    ArmOps.flag(cpu, C, x & N != 0);
+                }
+                const carry = cpu.cpsr & C != 0;
+                const carry_value: u32 = @intFromBool(carry);
+                const result: u32 = switch (k) {
+                    0, 8 => lhs & x,
+                    1, 9 => lhs ^ x,
+                    2, 10 => if (set) ArmOps.add(cpu, lhs, ~x, true, true) else lhs -% x,
+                    3 => if (set) ArmOps.add(cpu, x, ~lhs, true, true) else x -% lhs,
+                    4, 11 => if (set) ArmOps.add(cpu, lhs, x, false, true) else lhs +% x,
+                    5 => if (set) ArmOps.add(cpu, lhs, x, carry, true) else lhs +% x +% carry_value,
+                    6 => if (set) ArmOps.add(cpu, lhs, ~x, carry, true) else lhs +% ~x +% carry_value,
+                    7 => if (set) ArmOps.add(cpu, x, ~lhs, carry, true) else x +% ~lhs +% carry_value,
+                    12 => lhs | x,
+                    13 => x,
+                    14 => lhs & ~x,
+                    15 => ~x,
+                };
+                if (set and logic) _ = ArmOps.nz(cpu, result);
+                if (k < 8 or k >= 12) cpu.r[rd] = result;
+                const total = extra + 1;
+                cycles += total;
+                pending += total;
+                pc +%= 4;
+                executed = true;
+
+                continue;
+            }
+        }
+        // B / BL
+        if (group == 5) {
+            const link = bit(raw, 24);
+            const target = pc +% 8 +% (sx(24, raw) << 2);
+            const extra = armFetch(space, seq_wait, first_wait, ewram_wait, ahead, &credit, &steady, fetch_extra) orelse {
+                break;
+            };
+            if (comptime trace.supported) if (bus.trace) |t| t.instruction(pc, cycles, cpu.cpsr);
+            if (link) cpu.r[14] = pc +% 4;
+            if (cond != 0xe and target == pc +% 4) {
+                if (prefetch) {
+                    credit = idleAdd(seq_wait, ahead +% 4, credit, 2);
+                } else {
+                    steady = false;
+                    credit = 0;
+                }
+                const total = extra + 3;
+                cycles += total;
+                pending += total;
+                pc = target;
+                executed = true;
+
+                continue;
+            }
+            const reuse_ok = if (cond == 0xe) target != pc +% 4 else true;
+            timing.next_fetch = ahead +% 4;
+            timing.prefetch_credit = @intCast(credit);
+            const refill = timing.refill(target, 4, reuse_ok);
+            refilled = true;
+            credit = timing.prefetch_credit;
+            const total = extra + refill + 3;
+            cycles += total;
+            pending += total;
+            bus.idle.afterFast(pc, target);
+            pc = target;
+            executed = true;
+
+            if (bus.idle.probe_active or ((ram and (target >> 24) != region_const) or readSpace32(bus, rom, target, gpio, agb, ram) == null) or target == bus.idle.loop_addr or
+                (bus.idle.extra_count != 0 and bus.idle.isArmed(target)))
+            {
+                break;
+            }
+            steady = true;
+            refilled = false;
+            queue_n = 0;
+            if (ram) bus.noteFastCode(target);
+            limit = 0;
+            continue;
+        }
+        if (group == 4) {
+            var ldm_next: u32 = 0;
+            var ldm_follow: u32 = 0;
+            if (ram and !bit(raw, 20)) {
+                ldm_next = if (queue_n != 0) q0 else readRam32(bus, pc +% 4) orelse break;
+                ldm_follow = readRam32(bus, pc +% 8) orelse break;
+            }
+            if (execLdmStm(ram, bus, cpu, raw, pc, ahead, seq_wait, first_wait, ewram_wait, prefetch, &credit, &steady, &cycles, &pending)) {
+                pc +%= 4;
+                executed = true;
+                if (ram and !bit(raw, 20) and bus.fastSmcTakeover(pc, 4, ldm_next, ldm_follow)) {
+                    smc_pipe = true;
+                    break;
+                }
+                continue;
+            }
+            break;
+        }
+        // MUL / MLA and long multiplies.
+        if (group == 0 and ((raw & 0x0f8000f0) == 0x00000090 or (raw & 0x0f8000f0) == 0x00800090)) {
+            const set = bit(raw, 20);
+            const wb = bit(raw, 21);
+            const n: usize = (raw >> 16) & 15;
+            const d: usize = (raw >> 12) & 15;
+            const rs: usize = (raw >> 8) & 15;
+            const m: usize = raw & 15;
+            const bval: u32 = if (m == 15) pc +% 8 else cpu.r[m];
+            const rsval: u32 = if (rs == 15) pc +% 8 else cpu.r[rs];
+            const is_long = (raw & 0x0f8000f0) == 0x00800090;
+            const signed = is_long and bit(raw, 22);
+            var base: u32 = undefined;
+            var extra: u32 = 0;
+            if (!is_long) {
+                const acc: u32 = if (wb) (if (d == 15) pc +% 8 else cpu.r[d]) else 0;
+                base = ArmOps.mulCycles(rsval, true, false, wb);
+                extra = armFetch(space, seq_wait, first_wait, ewram_wait, ahead, &credit, &steady, fetch_extra) orelse break;
+                if (comptime trace.supported) if (bus.trace) |t| t.instruction(pc, cycles, cpu.cpsr);
+                const x = bval *% rsval +% acc;
+                if (set) {
+                    _ = ArmOps.nz(cpu, x);
+                    const carry = if (ArmOps.mulFull(rsval, true)) ArmOps.multiplyCarrySimple(rsval) else ArmOps.multiplyCarryLo(bval, rsval, acc);
+                    ArmOps.flag(cpu, C, carry);
+                }
+                if (n != 15) cpu.r[n] = x;
+            } else {
+                const acc_lo: u32 = if (wb) (if (d == 15) pc +% 8 else cpu.r[d]) else 0;
+                const acc_hi: u32 = if (wb) (if (n == 15) pc +% 8 else cpu.r[n]) else 0;
+                base = ArmOps.mulCycles(rsval, signed, true, wb);
+                extra = armFetch(space, seq_wait, first_wait, ewram_wait, ahead, &credit, &steady, fetch_extra) orelse break;
+                if (comptime trace.supported) if (bus.trace) |t| t.instruction(pc, cycles, cpu.cpsr);
+                var x: u64 = if (signed)
+                    @bitCast(@as(i64, @as(i32, @bitCast(bval))) * @as(i32, @bitCast(rsval)))
+                else
+                    @as(u64, bval) * rsval;
+                if (wb) x +%= (@as(u64, acc_hi) << 32) | acc_lo;
+                if (set) {
+                    ArmOps.flag(cpu, N, x >> 63 != 0);
+                    ArmOps.flag(cpu, Z, x == 0);
+                    const carry = if (ArmOps.mulFull(rsval, signed))
+                        ArmOps.multiplyCarryHi(bval, rsval, acc_hi, signed)
+                    else
+                        ArmOps.multiplyCarryLo(bval, rsval, acc_lo);
+                    ArmOps.flag(cpu, C, carry);
+                }
+                if (d != 15) cpu.r[d] = @truncate(x);
+                if (n != 15) cpu.r[n] = @truncate(x >> 32);
+            }
+            const internal = base - 1;
+            if (internal != 0) {
+                if (prefetch and steady) {
+                    credit = idleAdd(seq_wait, ahead +% 4, credit, @intCast(internal));
+                } else if (!prefetch) {
+                    steady = false;
+                    credit = 0;
+                }
+            }
+            const total = extra + base;
+            cycles += total;
+            pending += total;
+            pc +%= 4;
+            executed = true;
+            continue;
+        }
+        // Single and halfword transfers (one data access).
+        var code: u3 = 0;
+        var rd: usize = 0;
+        var rn: usize = 0;
+        var addr: u32 = 0;
+        var wb_addr: u32 = 0;
+        var is_store = false;
+        var width: u32 = 0;
+        var eligible = false;
+        var io_seq = false;
+        var io_at: u32 = 0;
+        if (group == 2 or group == 3) {
+            rn = (raw >> 16) & 15;
+            rd = (raw >> 12) & 15;
+            const load = bit(raw, 20);
+            const pre = bit(raw, 24);
+            const up = bit(raw, 23);
+            const wb = bit(raw, 21);
+            if (rd != 15 and !(rn == 15 and (wb or !pre))) {
+                const base = if (rn == 15) pc +% 8 else cpu.r[rn];
+                var offset: u32 = 0;
+                if (group == 2) {
+                    offset = raw & 0xfff;
+                } else if (!bit(raw, 4)) {
+                    const rm: usize = raw & 15;
+                    const amount: u32 = (raw >> 7) & 31;
+                    const kind: u2 = @truncate((raw >> 5) & 3);
+                    offset = ArmOps.shift(cpu, if (rm == 15) pc +% 8 else cpu.r[rm], kind, amount, false, false);
+                }
+                if (group == 2 or !bit(raw, 4)) {
+                    const dest = if (up) base +% offset else base -% offset;
+                    addr = if (pre) dest else base;
+                    wb_addr = dest;
+                    const b = bit(raw, 22);
+                    code = if (load) (if (b) 6 else 4) else (if (b) 2 else 0);
+                    width = if (b) 1 else 4;
+                    is_store = !load;
+                    const wb_eff = (wb or !pre) and !(load and rd == rn);
+                    if (rn == 15 and wb_eff) {
+                        eligible = false;
+                    } else {
+                        eligible = true;
+                        // writeback flag stored in bit0 of a local through recomputation below
+                    }
+                }
+            }
+        } else if (group == 0 and (raw & 0x90) == 0x90) {
+            const kind_bits = (raw >> 5) & 3;
+            if (kind_bits != 0) {
+                rn = (raw >> 16) & 15;
+                rd = (raw >> 12) & 15;
+                const load = bit(raw, 20);
+                const pre = bit(raw, 24);
+                const up = bit(raw, 23);
+                const wb = bit(raw, 21);
+                if (rd != 15 and !(rn == 15 and (wb or !pre))) {
+                    const base = if (rn == 15) pc +% 8 else cpu.r[rn];
+                    const offset: u32 = if (bit(raw, 22))
+                        ((raw >> 4) & 0xf0) | (raw & 15)
+                    else blk: {
+                        const rm: usize = raw & 15;
+                        break :blk if (rm == 15) pc +% 8 else cpu.r[rm];
+                    };
+                    const dest = if (up) base +% offset else base -% offset;
+                    addr = if (pre) dest else base;
+                    wb_addr = dest;
+                    code = switch (kind_bits) {
+                        1 => if (load) 5 else 1,
+                        2 => if (load) 3 else 2,
+                        3 => if (load) 7 else 1,
+                        else => unreachable,
+                    };
+                    width = switch (code) {
+                        0, 4 => 4,
+                        1, 5 => 2,
+                        2, 3, 6 => 1,
+                        7 => if (addr & 1 != 0) 1 else 2,
+                    };
+                    is_store = !load;
+                    eligible = true;
+                }
+            }
+        }
+        if (eligible) {
+            const region = addr >> 24;
+            const fast_region = region == 2 or region == 3 or (region >= 5 and region <= 7);
+            const rom_read = !is_store and region >= 8 and region <= 12;
+            io_seq = region == 4;
+            if (!fast_region and !rom_read and !io_seq) eligible = false;
+        }
+        if (!eligible) {
+            // Data-processing PC writes (S=0), kept off the hot DP path.
+            if (bit(raw, 20) == false and ((raw >> 12) & 15) == 15 and
+                (group == 1 or (group == 0 and (raw & 0x90) != 0x90)))
+            {
+                const k: u4 = @truncate(raw >> 21);
+                if (k < 8 or k >= 12) {
+                    const reg_form = group == 0 and bit(raw, 4);
+                    const logic = k < 2 or (k >= 8 and k <= 9) or k >= 12;
+                    const dp_rn: usize = (raw >> 16) & 15;
+                    const lhs = if (dp_rn == 15) pc +% 8 +% @as(u32, if (reg_form) 4 else 0) else cpu.r[dp_rn];
+                    var x: u32 = undefined;
+                    if (group == 1) {
+                        const rot_bits: u32 = (raw >> 8) & 15;
+                        x = ror(raw & 0xff, @truncate(rot_bits * 2));
+                    } else {
+                        const rm: usize = raw & 15;
+                        const rm_value = if (rm == 15) pc +% 8 +% @as(u32, if (reg_form) 4 else 0) else cpu.r[rm];
+                        const rs: usize = (raw >> 8) & 15;
+                        const amount: u32 = if (reg_form) (if (rs == 15) pc +% 8 else cpu.r[rs]) & 255 else (raw >> 7) & 31;
+                        const kind: u2 = @truncate((raw >> 5) & 3);
+                        x = ArmOps.shift(cpu, rm_value, kind, amount, reg_form, false);
+                    }
+                    const extra = armFetch(space, seq_wait, first_wait, ewram_wait, ahead, &credit, &steady, fetch_extra) orelse break;
+                    if (comptime trace.supported) if (bus.trace) |t| t.instruction(pc, cycles, cpu.cpsr);
+                    const carry = cpu.cpsr & C != 0;
+                    const carry_value: u32 = @intFromBool(carry);
+                    _ = logic;
+                    const result: u32 = switch (k) {
+                        0, 8 => lhs & x,
+                        1, 9 => lhs ^ x,
+                        2, 10 => lhs -% x,
+                        3 => x -% lhs,
+                        4, 11 => lhs +% x,
+                        5 => lhs +% x +% carry_value,
+                        6 => lhs +% ~x +% carry_value,
+                        7 => x +% ~lhs +% carry_value,
+                        12 => lhs | x,
+                        13 => x,
+                        14 => lhs & ~x,
+                        15 => ~x,
+                    };
+                    const from = pc;
+                    const target = result & 0xfffffffc;
+                    const branch_base: u32 = if (reg_form) 4 else 3;
+                    if (target == pc +% 4) {
+                        const internal = branch_base - 1;
+                        if (internal != 0) {
+                            if (prefetch and steady) {
+                                credit = idleAdd(seq_wait, ahead +% 4, credit, @intCast(internal));
+                            } else if (!prefetch) {
+                                steady = false;
+                                credit = 0;
+                            }
+                        }
+                        const total = extra + branch_base;
+                        cycles += total;
+                        pending += total;
+                        pc +%= 4;
+                        executed = true;
+                        continue;
+                    }
+                    timing.next_fetch = ahead +% 4;
+                    timing.prefetch_credit = @intCast(credit);
+                    const refill = timing.refill(target, 4, true);
+                    refilled = true;
+                    credit = timing.prefetch_credit;
+                    const total = extra + refill + branch_base;
+                    cycles += total;
+                    pending += total;
+                    bus.idle.afterFast(from, target);
+                    pc = target;
+                    executed = true;
+                    if (bus.idle.probe_active or ((ram and (target >> 24) != region_const) or readSpace32(bus, rom, target, gpio, agb, ram) == null) or
+                        target == bus.idle.loop_addr or (bus.idle.extra_count != 0 and bus.idle.isArmed(target)))
+                    {
+                        break;
+                    }
+                    queue_n = 0;
+                    if (ram) bus.noteFastCode(target);
+                    limit = 0;
+                    steady = true;
+                    refilled = false;
+                    continue;
+                }
+            }
+            // MRS / MSR (status register transfers).
+            if (group == 0 and (raw & 0x0fbf0fff) == 0x010f0000 and ((raw >> 12) & 15) != 15) {
+                const extra = armFetch(space, seq_wait, first_wait, ewram_wait, ahead, &credit, &steady, fetch_extra) orelse break;
+                if (comptime trace.supported) if (bus.trace) |t| t.instruction(pc, cycles, cpu.cpsr);
+                cpu.r[(raw >> 12) & 15] = ArmOps.readStatus(cpu, raw);
+                const total = extra + 1;
+                cycles += total;
+                pending += total;
+                pc +%= 4;
+                executed = true;
+                continue;
+            }
+            if ((group == 0 and (raw & 0x0fb0fff0) == 0x0120f000) or (group == 1 and (raw & 0x0fb0f000) == 0x0320f000)) {
+                const extra = armFetch(space, seq_wait, first_wait, ewram_wait, ahead, &credit, &steady, fetch_extra) orelse break;
+                const before = cpu.cpsr;
+                if (comptime trace.supported) if (bus.trace) |t| t.instruction(pc, cycles, cpu.cpsr);
+                const operand: u32 = if (group == 1)
+                    ror(raw & 255, @truncate((raw >> 8 & 15) * 2))
+                else blk: {
+                    const m: usize = raw & 15;
+                    break :blk if (m == 15) pc +% 8 else cpu.r[m];
+                };
+                ArmOps.writeStatus(cpu, raw, operand);
+                const total = extra + 1;
+                cycles += total;
+                pending += total;
+                pc +%= 4;
+                executed = true;
+                if ((cpu.cpsr ^ before) & 0xff != 0) {
+                    stop = true;
+                    break;
+                }
+                continue;
+            }
+            break;
+        }
+        // Recompute writeback decision (single/halfword forms differ only in bit20/bit21 semantics).
+        const load = code >= 3;
+        const pre = bit(raw, 24);
+        const wb = bit(raw, 21);
+        const wb_eff = (wb or !pre) and !(load and rd == rn);
+        var store_next: u32 = 0;
+        var store_follow: u32 = 0;
+        if (ram and is_store) {
+            store_next = if (queue_n != 0) q0 else readRam32(bus, pc +% 4) orelse break;
+            store_follow = readRam32(bus, pc +% 8) orelse break;
+        }
+        const extra = armFetch(space, seq_wait, first_wait, ewram_wait, ahead, &credit, &steady, fetch_extra) orelse {
+            break;
+        };
+        if (comptime trace.supported) if (bus.trace) |t| t.instruction(pc, cycles, cpu.cpsr);
+        const region = addr >> 24;
+        const fast_region = region == 2 or region == 3 or (region >= 5 and region <= 7);
+        // Data timing before the access (same order as Timing.View.access).
+        var dcycles: u16 = 0;
+        if (region == 4) {
+            dcycles = 1;
+        } else if (fast_region) {
+            dcycles = if (region == 2)
+                (if (width == 4) 2 * ewram_wait + 2 else ewram_wait + 1)
+            else if (region == 3) 1 else if (region == 5 or region == 6) (if (width == 4) 2 else 1) else 1;
+        } else {
+            const bank = (region - 8) >> 1;
+            dcycles = if (width == 4) @as(u16, first_wait[bank]) + seq_wait[bank] else first_wait[bank];
+        }
+        var data_extra: u16 = dcycles - 1;
+        if (io_seq) {
+            if (pending != 0) bus.tick(@intCast(pending));
+            batch.pending = 0;
+            batch.barrier = true;
+            pending = 0;
+            if (addr >= 0x04000100 and addr < 0x04000110) {
+                const end: u32 = extra + 2;
+                io_at = if (!is_store and addr & 2 == 0) end - 2 else end;
+                if (io_at != 0) bus.tick(@intCast(io_at));
+            }
+        }
+        if (load) {
+            switch (code) {
+                3 => {
+                    const v = if (io_seq) ioLoad(bus, pc, 1, addr, false) else fastLoad(bus, addr, 1);
+                    hook.note(bus, addr, 1, false, v);
+                    cpu.r[rd] = sx(8, v);
+                },
+                4 => {
+                    const v = if (io_seq) ioLoad(bus, pc, 4, addr, false) else fastLoad(bus, addr, 4);
+                    hook.note(bus, addr, 4, false, v);
+                    cpu.r[rd] = ror(v, @truncate(addr << 3));
+                },
+                5 => {
+                    const v = if (io_seq) ioLoad(bus, pc, 2, addr, false) else fastLoad(bus, addr, 2);
+                    hook.note(bus, addr, 2, false, v);
+                    cpu.r[rd] = ror(v, @truncate((addr & 1) << 3));
+                },
+                6 => {
+                    const v = if (io_seq) ioLoad(bus, pc, 1, addr, false) else fastLoad(bus, addr, 1);
+                    hook.note(bus, addr, 1, false, v);
+                    cpu.r[rd] = v;
+                },
+                7 => if (addr & 1 != 0) {
+                    const v = if (io_seq) ioLoad(bus, pc, 1, addr, false) else fastLoad(bus, addr, 1);
+                    hook.note(bus, addr, 1, false, v);
+                    cpu.r[rd] = sx(8, v);
+                } else {
+                    const v = if (io_seq) ioLoad(bus, pc, 2, addr, false) else fastLoad(bus, addr, 2);
+                    hook.note(bus, addr, 2, false, v);
+                    cpu.r[rd] = sx(16, v);
+                },
+                else => unreachable,
+            }
+        } else {
+            const value: u32 = if (rd == 15) cpu.r[15] +% 8 else cpu.r[rd];
+            switch (code) {
+                0 => {
+                    fastStoreIo(bus, io_seq, addr, 4, value);
+                    hook.note(bus, addr, 4, true, value);
+                },
+                1 => {
+                    fastStoreIo(bus, io_seq, addr, 2, value);
+                    hook.note(bus, addr, 2, true, @as(u16, @truncate(value)));
+                },
+                2 => {
+                    fastStoreIo(bus, io_seq, addr, 1, value);
+                    hook.note(bus, addr, 1, true, @as(u8, @truncate(value)));
+                },
+                else => unreachable,
+            }
+        }
+        if (wb_eff) cpu.r[rn] = wb_addr;
+        if (fast_region or io_seq) {
+            if (prefetch) {
+                credit = idleAdd(seq_wait, ahead +% 4, credit, dcycles);
+            } else {
+                steady = false;
+                credit = 0;
+            }
+        } else {
+            if (credit != 0) {
+                const period: u16 = seq_wait[((ahead +% 4) >> 25) - 4];
+                if (credit % period == period - 1) data_extra += 1;
+            }
+            steady = false;
+            credit = 0;
+        }
+        if (load and prefetch and steady) {
+            credit = idleAdd(seq_wait, ahead +% 4, credit, 1);
+        }
+        const base: u32 = if (load) 3 else 2;
+        const total = extra + data_extra + base;
+        cycles += total;
+        if (io_seq) {
+            const remaining = total - io_at;
+            if (remaining != 0) bus.tick(@intCast(remaining));
+            pending = 0;
+            batch.pending = 0;
+            pc +%= 4;
+            cpu.r[15] = pc;
+            executed = true;
+            stop = true;
+            break;
+        }
+        pending += total;
+        pc +%= 4;
+        executed = true;
+
+        if (ram and is_store and bus.fastSmcTakeover(pc, 4, store_next, store_follow)) {
+            smc_pipe = true;
+            break;
+        }
+    }
+    if (!executed) return .fallthrough;
+    if (!refilled) timing.next_fetch = if (steady) pc +% 8 else null;
+    timing.prefetch_credit = @intCast(@min(credit, 255));
+    timing.pipeline_active = true;
+    if (!smc_pipe) {
+        if (ram and queue_n != 0) {
+            const fol = readRam32(bus, pc +% 4) orelse 0;
+            bus.fetch_pipe = .{ .current = q0, .following = fol, .addr = pc, .width = 4, .valid = true };
+        } else bus.fetch_pipe.valid = false;
+    }
+    batch.pending = @intCast(pending);
+    cyc.* = cycles;
+    cpu.r[15] = pc;
+    if (stop) return .stop;
+    return if (budget_hit) .budget else .fallthrough;
+}
+
+inline fn thumbWidth(code: u3, addr: u32) u32 {
+    return switch (code) {
+        0, 4 => 4,
+        1, 5 => 2,
+        2, 3, 6 => 1,
+        7 => if (addr & 1 != 0) 1 else 2,
+    };
+}
+
+/// Thumb fetch timing with the steady, credit-free sequential path inlined.
+inline fn thumbFetch(seq_wait: [3]u8, first_wait: [3]u8, ewram_wait: u8, ahead: u32, credit: *u16, steady: *bool, cached: u32) ?u32 {
+    if (steady.* and credit.* == 0) return cached;
+    return applyFetch(2, false, seq_wait, first_wait, ewram_wait, ahead, credit, steady);
+}
+
+/// First ROM address after `pc` that the Thumb fetch path must not enter: a
+/// cartridge-register or AgbPrint window, the ROM end, or the end of region 8..12.
+inline fn romLimit(pc: u32, rom_len: u32, gpio: bool, agb: bool) u32 {
+    var bad: u32 = 0x0d000000;
+    // Sequential fetches also depend on the 128 KiB page and the timing bank.
+    bad = @min(bad, (pc & 0xfffe0000) +% 0x00020000);
+    if (pc < 0x0a000000) {
+        bad = @min(bad, 0x0a000000);
+    } else if (pc < 0x0c000000) {
+        bad = @min(bad, 0x0c000000);
+    }
+    if (agb) bad = @min(bad, (pc & 0xff000000) +% 0x00fd0000);
+    const base32 = pc & 0xfe000000;
+    if (gpio) {
+        const off = pc & 0x01ffffff;
+        bad = @min(bad, base32 +% (if (off < 0xc0) @as(u32, 0xc0) else 0x020000c0));
+    }
+    if (rom_len < 0x02000000) bad = @min(bad, base32 +% rom_len);
+    return bad;
+}
+
+/// Gate for entering the Thumb fast loop at `pc_in`. Also used to decide
+/// whether an IO barrier may re-enter the loop without a scheduler round.
+inline fn thumbEntryOk(bus: anytype, cpu: anytype, pc_in: u32) bool {
+    const timing = &bus.timing;
+    if (!timing.pipeline_active or cpu.cpsr & 0x20 == 0) return false;
+    if (timing.next_fetch) |nf| {
+        if (nf != pc_in +% 4) return false;
+    }
+    if (bus.fetch_pipe.valid or bus.dma.takeover_valid or bus.dma.ready != 0 or bus.dma.overlap) return false;
+    if (timing.timing_debt != 0 or bus.irq_gather != 0 or bus.irq_inflight or cpu.irq_unmasked) return false;
+    if (bus.halted or bus.stopped or bus.pending != null or bus.wait_mask != null) return false;
+    if (bus.idle.probe_active or bus.idle.override_addr != Idle.none) return false;
+    if (pc_in == bus.idle.loop_addr or (bus.idle.extra_count != 0 and bus.idle.isArmed(pc_in))) return false;
+    if (bus.matrix != null or bus.vfame != null or bus.multicart != null or bus.reader != null) return false;
+    if (bus.irq_delay != 7 or cpu.ldm_glitch or cpu.ldm_glitch_read) return false;
+    return true;
+}
+
+/// Thumb counterpart of `runArm`: steady ROM execution with local timing.
+pub fn runThumb(bus: anytype, cpu: anytype, cyc: *u64, batch: *Timing.Batch, dl: u16, pc_in: u32, io_span: *u16, dl_out: *u16) Result {
+    const timing = &bus.timing;
+    if (!thumbEntryOk(bus, cpu, pc_in)) return .fallthrough;
+    const rom = bus.rom;
+    // AgbPrint swaps the ROM tail for its ring buffer; code there must run on the bus.
+    const gpio = bus.hasGpio();
+    const agb = bus.agb_print.allocated;
+    const rom_len: u32 = @intCast(rom.len);
+    const seq_wait = timing.seq_wait;
+    const first_wait = timing.first_wait;
+    const ewram_wait = timing.ewram_wait;
+    const prefetch = timing.prefetch_enabled;
+    var credit: u16 = timing.prefetch_credit;
+    var steady = timing.next_fetch != null;
+    var pending: u32 = batch.pending;
+    var cycles = cyc.*;
+    var pc = pc_in;
+    var executed = false;
+    var stop = false;
+    var refilled = false;
+    var io_done = false;
+    var io_remaining: u16 = 0;
+    var budget_hit = false;
+    var deadline: u16 = dl;
+    var guard: u32 = @min(@as(u32, deadline), 0xff00);
+    var limit: u32 = 0;
+    var fetch_extra: u32 = 0;
+    // The ISA cannot change inside the loop; baseline mode switches set this.
+    bus.cpu_thumb = true;
+
+    while (true) {
+        if (pending >= guard) {
+            budget_hit = true;
+            break;
+        }
+        // Sequential code stays valid until the next cartridge/ROM boundary;
+        // only revalidate and recompute the limit when pc reaches it.
+        if (pc >= limit) {
+            if (!codeOkThumb(rom, pc, gpio, agb)) break;
+            const bad = romLimit(pc, rom_len, gpio, agb);
+            if (bad <= pc +% 4) break;
+            limit = bad - 4;
+            fetch_extra = @as(u32, seq_wait[(pc >> 25) - 4]) - 1;
+        }
+        const ahead = pc +% 4;
+        const raw = std.mem.readInt(u16, rom[(pc & 0x01ffffff)..][0..2], .little);
+        const grp = raw >> 11;
+        bus.cpu_fallthrough = pc +% 2;
+        const next = pc +% 2;
+        // ALU register/immediate groups share one fetch and no data eligibility.
+        if (grp <= 7 or (grp == 8 and (raw & 0x400) == 0)) {
+            const extra = thumbFetch(seq_wait, first_wait, ewram_wait, ahead, &credit, &steady, fetch_extra) orelse break;
+            if (comptime trace.supported) if (bus.trace) |t| t.instruction(pc, cycles, cpu.cpsr);
+            var base: u32 = 1;
+            if (grp <= 7) {
+                switch (grp) {
+                    0, 1, 2 => ArmOps.thumbShiftImmOp(cpu, raw & 7, (raw >> 3) & 7, @intCast(grp), (raw >> 6) & 31),
+                    3 => ArmOps.thumbAddSubOp(cpu, raw & 7, (raw >> 3) & 7, (raw >> 6) & 7, (raw & 0x400) != 0, (raw & 0x200) != 0),
+                    4 => cpu.r[(raw >> 8) & 7] = ArmOps.nz(cpu, raw & 255),
+                    5 => _ = ArmOps.add(cpu, cpu.r[(raw >> 8) & 7], ~@as(u32, raw & 255), true, true),
+                    6 => {
+                        const d: usize = (raw >> 8) & 7;
+                        cpu.r[d] = ArmOps.add(cpu, cpu.r[d], raw & 255, false, true);
+                    },
+                    7 => {
+                        const d: usize = (raw >> 8) & 7;
+                        cpu.r[d] = ArmOps.add(cpu, cpu.r[d], ~@as(u32, raw & 255), true, true);
+                    },
+                    else => unreachable,
+                }
+            } else {
+                base = ArmOps.thumbAluLowOp(cpu, raw & 7, (raw >> 3) & 7, @truncate(raw >> 6));
+                const internal = base - 1;
+                if (internal != 0) {
+                    if (prefetch and steady) {
+                        credit = idleAdd(seq_wait, ahead +% 2, credit, @intCast(internal));
+                    } else if (!prefetch) {
+                        steady = false;
+                        credit = 0;
+                    }
+                }
+            }
+            const total = extra + base;
+            cycles += total;
+            pending += total;
+            pc = next;
+            executed = true;
+            continue;
+        }
+        // Only instructions that can observe r15 need it published; plain ALU
+        // groups never read the program counter.
+        cpu.r[15] = pc;
+        // Pre-decode data addresses and block lists; reject unsafe forms before timing.
+        var mem = false;
+        var addr: u32 = 0;
+        var code: u3 = 0;
+        var width: u32 = 0;
+        var load = false;
+        var blk = false;
+        var invalid = false;
+        var blk_list: u16 = 0;
+        var blk_count: u32 = 0;
+        var blk_reg: usize = 0;
+        var blk_end: u32 = 0;
+        var blk_a: u32 = 0;
+        var blk_dcycles: u16 = 0;
+        var blk_load = false;
+        var blk_wb = false;
+        var io_seq = false;
+        var rom_seq = false;
+        switch (grp) {
+            9 => {
+                mem = true;
+                addr = ((pc +% 4) & 0xfffffffc) +% (@as(u32, raw & 255) * 4);
+                code = 4;
+                width = 4;
+                load = true;
+            },
+            10, 11 => {
+                mem = true;
+                code = @intCast((raw >> 9) & 7);
+                load = code >= 3;
+                addr = cpu.r[(raw >> 3) & 7] +% cpu.r[(raw >> 6) & 7];
+                width = thumbWidth(code, addr);
+            },
+            12...17 => {
+                mem = true;
+                code = switch (grp) {
+                    12 => 0,
+                    13 => 4,
+                    14 => 2,
+                    15 => 6,
+                    16 => 1,
+                    else => 5,
+                };
+                load = code >= 3;
+                const off: u32 = switch (grp) {
+                    12, 13 => @as(u32, raw >> 6 & 31) * 4,
+                    16, 17 => @as(u32, raw >> 6 & 31) * 2,
+                    else => raw >> 6 & 31,
+                };
+                addr = cpu.r[(raw >> 3) & 7] +% off;
+                width = thumbWidth(code, addr);
+            },
+            18, 19 => {
+                mem = true;
+                code = if (grp == 18) 0 else 4;
+                load = grp == 19;
+                addr = cpu.r[13] +% (@as(u32, raw & 255) * 4);
+                width = 4;
+            },
+            22, 23 => {
+                if ((raw & 0xff00) != 0xb000) {
+                    if ((raw & 0xf600) != 0xb400) {
+                        invalid = true;
+                    } else {
+                        blk = true;
+                        blk_reg = 13;
+                        blk_load = (raw >> 11) & 1 != 0;
+                        var list: u16 = @truncate(raw & 255);
+                        if (raw & 0x100 != 0) list |= if (blk_load) 0x8000 else 0x4000;
+                        blk_list = if (list == 0) 0x8000 else list;
+                        blk_count = @popCount(blk_list);
+                        const size: u32 = if (list == 0) 64 else blk_count * 4;
+                        const base = cpu.r[13];
+                        blk_end = if (blk_load) base +% size else base -% size;
+                        blk_a = if (blk_load) base else blk_end;
+                        blk_wb = true;
+                    }
+                }
+            },
+            24, 25 => {
+                blk = true;
+                blk_reg = (raw >> 8) & 7;
+                blk_load = grp == 25;
+                const list: u16 = @truncate(raw & 255);
+                blk_list = if (list == 0) 0x8000 else list;
+                blk_count = @popCount(blk_list);
+                const size: u32 = if (list == 0) 64 else blk_count * 4;
+                const base = cpu.r[blk_reg];
+                blk_end = base +% size;
+                blk_a = base;
+                blk_wb = true;
+            },
+            26, 27 => if ((raw >> 8) & 15 >= 14) {
+                invalid = true;
+            },
+            8, 20, 21, 28, 30, 31 => {},
+            else => invalid = true,
+        }
+        if (invalid) {
+            break;
+        }
+        if (blk) {
+            if (!blk_load and (blk_list & 0x8000) != 0) {
+                break;
+            }
+            if (!blk_load and blk_wb and (blk_list & (@as(u16, 1) << @intCast(blk_reg))) != 0) {
+                break;
+            }
+            const first = blk_a & 0xfffffffc;
+            const last = (blk_a +% (blk_count - 1) * 4) & 0xfffffffc;
+            const region = first >> 24;
+            if (!(region == 2 or region == 3 or (region >= 5 and region <= 7)) or (last >> 24) != region) {
+                break;
+            }
+            blk_dcycles = if (region == 2) 2 * ewram_wait + 2 else if (region == 3) 1 else if (region == 5 or region == 6) 2 else 1;
+        }
+        if (mem) {
+            const region = addr >> 24;
+            const fast_region = region == 2 or region == 3 or (region >= 5 and region <= 7);
+            const rom_read = load and region >= 8 and region <= 12;
+            // IO and ROM reads settle pending bus cycles in View.access.
+            io_seq = load and region == 4;
+            rom_seq = rom_read;
+            if (!fast_region and !rom_read and !io_seq) {
+                break;
+            }
+        }
+        const extra = applyFetch(2, false, seq_wait, first_wait, ewram_wait, ahead, &credit, &steady) orelse break;
+        if (comptime trace.supported) if (bus.trace) |t| t.instruction(pc, cycles, cpu.cpsr);
+        var base: u32 = 1;
+        var control = false;
+        var target: u32 = next;
+        var reuse_ok = true;
+        var refill_width: u32 = 2;
+        var dc: u32 = 0;
+        var data_extra: u32 = 0;
+        var io_at: u32 = 0;
+        switch (grp) {
+            8 => {
+                const src: u32 = (raw >> 3) & 15;
+                const kind: u2 = @truncate((raw >> 8) & 3);
+                if (kind == 3) {
+                    if (raw & 7 != 0) {
+                        break;
+                    }
+                    const v: u32 = if (src == 15) pc +% 4 else cpu.r[src];
+                    base = 3;
+                    control = true;
+                    if (v & 1 == 0) {
+                        ArmOps.flag(cpu, 0x20, false);
+                        target = v & 0xfffffffc;
+                        refill_width = 4;
+                        stop = true;
+                    } else {
+                        target = v & 0xfffffffe;
+                        reuse_ok = target != next;
+                    }
+                } else {
+                    const dest: u32 = (raw & 7) | ((raw >> 4) & 8);
+                    const bval: u32 = if (src == 15) pc +% 4 else cpu.r[src];
+                    if (dest == 15) {
+                        switch (kind) {
+                            0 => {
+                                const t = (pc +% 4 +% bval) & 0xfffffffe;
+                                base = 3;
+                                if (t != next) {
+                                    control = true;
+                                    target = t;
+                                }
+                            },
+                            1 => {
+                                base = 1;
+                                _ = ArmOps.add(cpu, pc +% 4, ~bval, true, true);
+                            },
+                            2 => {
+                                const t = bval & 0xfffffffe;
+                                base = 3;
+                                if (t != next) {
+                                    control = true;
+                                    target = t;
+                                }
+                            },
+                            else => unreachable,
+                        }
+                    } else {
+                        ArmOps.thumbHiOp(cpu, dest, src, kind, pc +% 4);
+                    }
+                }
+            },
+            9...19 => {
+                const region = addr >> 24;
+                const fast_region = region == 2 or region == 3 or (region >= 5 and region <= 7);
+                var dcycles: u16 = 0;
+                if (region == 4) {
+                    dcycles = 1;
+                } else if (fast_region) {
+                    dcycles = if (region == 2)
+                        (if (width == 4) 2 * ewram_wait + 2 else ewram_wait + 1)
+                    else if (region == 3)
+                        1
+                    else if (region == 5 or region == 6)
+                        (if (width == 4) 2 else 1)
+                    else
+                        1;
+                } else {
+                    const bank = (region - 8) >> 1;
+                    dcycles = if (width == 4) @as(u16, first_wait[bank]) + seq_wait[bank] else first_wait[bank];
+                }
+                data_extra = @as(u32, dcycles - 1);
+                dc = 1;
+                const rd: usize = if (grp == 9 or grp == 18 or grp == 19) (raw >> 8) & 7 else raw & 7;
+                if (io_seq or rom_seq) {
+                    if (pending != 0) bus.tick(@intCast(pending));
+                    batch.pending = 0;
+                    batch.barrier = true;
+                    pending = 0;
+                    if (addr >= 0x04000100 and addr < 0x04000110) {
+                        // Counters sample aligned reads two clocks before completion;
+                        // writes (handled by the baseline) commit at the data beat.
+                        const end: u32 = extra + 2;
+                        io_at = if (addr & 2 == 0) end - 2 else end;
+                        if (io_at != 0) bus.tick(@intCast(io_at));
+                    }
+                }
+                if (load) {
+                    switch (code) {
+                        3 => {
+                            const v = if (io_seq) ioLoad(bus, pc, 1, addr, true) else fastLoad(bus, addr, 1);
+                            hook.note(bus, addr, 1, false, v);
+                            cpu.r[rd] = sx(8, v);
+                        },
+                        4 => {
+                            const v = if (io_seq) ioLoad(bus, pc, 4, addr, true) else fastLoad(bus, addr, 4);
+                            hook.note(bus, addr, 4, false, v);
+                            cpu.r[rd] = ror(v, @truncate(addr << 3));
+                        },
+                        5 => {
+                            const v = if (io_seq) ioLoad(bus, pc, 2, addr, true) else fastLoad(bus, addr, 2);
+                            hook.note(bus, addr, 2, false, v);
+                            cpu.r[rd] = ror(v, @truncate((addr & 1) << 3));
+                        },
+                        6 => {
+                            const v = if (io_seq) ioLoad(bus, pc, 1, addr, true) else fastLoad(bus, addr, 1);
+                            hook.note(bus, addr, 1, false, v);
+                            cpu.r[rd] = v;
+                        },
+                        7 => if (addr & 1 != 0) {
+                            const v = if (io_seq) ioLoad(bus, pc, 1, addr, true) else fastLoad(bus, addr, 1);
+                            hook.note(bus, addr, 1, false, v);
+                            cpu.r[rd] = sx(8, v);
+                        } else {
+                            const v = if (io_seq) ioLoad(bus, pc, 2, addr, true) else fastLoad(bus, addr, 2);
+                            hook.note(bus, addr, 2, false, v);
+                            cpu.r[rd] = sx(16, v);
+                        },
+                        else => unreachable,
+                    }
+                } else {
+                    const value = cpu.r[rd];
+                    switch (code) {
+                        0 => {
+                            fastStore(bus, addr, 4, value);
+                            hook.note(bus, addr, 4, true, value);
+                        },
+                        1 => {
+                            fastStore(bus, addr, 2, value);
+                            hook.note(bus, addr, 2, true, @as(u16, @truncate(value)));
+                        },
+                        2 => {
+                            fastStore(bus, addr, 1, value);
+                            hook.note(bus, addr, 1, true, @as(u8, @truncate(value)));
+                        },
+                        else => unreachable,
+                    }
+                }
+                if (fast_region or io_seq) {
+                    if (prefetch) {
+                        credit = idleAdd(seq_wait, ahead +% 2, credit, dcycles);
+                    } else {
+                        steady = false;
+                        credit = 0;
+                    }
+                } else {
+                    if (credit != 0) {
+                        const period = seq_wait[((ahead +% 2) >> 25) - 4];
+                        if (credit % period == period - 1) data_extra += 1;
+                    }
+                    steady = false;
+                    credit = 0;
+                }
+                base = if (load) 3 else 2;
+            },
+            20 => cpu.r[(raw >> 8) & 7] = ((pc +% 4) & 0xfffffffc) +% (@as(u32, raw & 255) * 4),
+            21 => cpu.r[(raw >> 8) & 7] = cpu.r[13] +% (@as(u32, raw & 255) * 4),
+            22, 23 => {
+                if ((raw & 0xff00) == 0xb000) {
+                    const imm = @as(u32, raw & 127) * 4;
+                    cpu.r[13] = if (raw & 0x80 != 0) cpu.r[13] -% imm else cpu.r[13] +% imm;
+                } else {
+                    data_extra = blk_count * @as(u32, blk_dcycles - 1);
+                    dc = blk_count;
+                    if (prefetch) {
+                        credit = idleAdd(seq_wait, ahead +% 2, credit, blk_dcycles * @as(u16, @intCast(blk_count)));
+                    } else {
+                        steady = false;
+                        credit = 0;
+                    }
+                    var left = blk_list;
+                    var a = blk_a;
+                    while (left != 0) : (left &= left - 1) {
+                        const d: usize = @ctz(left);
+                        const baddr = a & 0xfffffffc;
+                        if (blk_load) {
+                            const v = fastLoad(bus, baddr, 4);
+                            hook.note(bus, baddr, 4, false, v);
+                            cpu.r[d] = v;
+                        } else {
+                            const value = cpu.r[d];
+                            fastStore(bus, baddr, 4, value);
+                            hook.note(bus, baddr, 4, true, value);
+                        }
+                        a +%= 4;
+                    }
+                    if (blk_wb and !(blk_load and (blk_list & (@as(u16, 1) << @intCast(blk_reg))) != 0)) cpu.r[blk_reg] = blk_end;
+                    if (blk_load and (blk_list & 0x8000) != 0) {
+                        cpu.r[15] &= 0xfffffffe;
+                        base = blk_count + 4;
+                        const t = cpu.r[15];
+                        if (t != next) {
+                            control = true;
+                            target = t;
+                        }
+                    } else {
+                        base = blk_count + @as(u32, if (blk_load) 2 else 1);
+                    }
+                }
+            },
+            24, 25 => {
+                data_extra = blk_count * @as(u32, blk_dcycles - 1);
+                dc = blk_count;
+                if (prefetch) {
+                    credit = idleAdd(seq_wait, ahead +% 2, credit, blk_dcycles * @as(u16, @intCast(blk_count)));
+                } else {
+                    steady = false;
+                    credit = 0;
+                }
+                var left = blk_list;
+                var a = blk_a;
+                while (left != 0) : (left &= left - 1) {
+                    const d: usize = @ctz(left);
+                    const baddr = a & 0xfffffffc;
+                    if (blk_load) {
+                        const v = fastLoad(bus, baddr, 4);
+                        hook.note(bus, baddr, 4, false, v);
+                        cpu.r[d] = v;
+                    } else {
+                        const value = cpu.r[d];
+                        fastStore(bus, baddr, 4, value);
+                        hook.note(bus, baddr, 4, true, value);
+                    }
+                    a +%= 4;
+                }
+                if (blk_wb and !(blk_load and (blk_list & (@as(u16, 1) << @intCast(blk_reg))) != 0)) cpu.r[blk_reg] = blk_end;
+                if (blk_load and (blk_list & 0x8000) != 0) {
+                    cpu.r[15] &= 0xfffffffe;
+                    base = blk_count + 4;
+                    const t = cpu.r[15];
+                    if (t != next) {
+                        control = true;
+                        target = t;
+                    }
+                } else {
+                    base = blk_count + @as(u32, if (blk_load) 2 else 1);
+                }
+            },
+            26, 27 => {
+                if (ArmOps.cond(cpu, @intCast((raw >> 8) & 15))) {
+                    base = 3;
+                    const t = pc +% 4 +% (sx(8, raw) *% 2);
+                    if (t != next) {
+                        control = true;
+                        target = t;
+                    }
+                }
+            },
+            28 => {
+                base = 3;
+                control = true;
+                target = pc +% 4 +% (sx(11, raw) *% 2);
+                reuse_ok = target != next;
+            },
+            30 => cpu.r[14] = pc +% 4 +% (sx(11, raw) *% 4096),
+            31 => {
+                const t = (cpu.r[14] +% (@as(u32, raw & 0x7ff) * 2)) & 0xfffffffe;
+                cpu.r[14] = pc +% 3;
+                base = 3;
+                if (t != next) {
+                    control = true;
+                    target = t;
+                }
+            },
+            else => unreachable,
+        }
+        if (control) {
+            cpu.r[15] = target;
+            timing.next_fetch = ahead +% 2;
+            timing.prefetch_credit = @intCast(credit);
+            const refill = timing.refill(target, refill_width, reuse_ok);
+            refilled = true;
+            credit = timing.prefetch_credit;
+            const total = extra + data_extra + refill + base;
+            cycles += total;
+            pending += total;
+            bus.idle.afterFast(pc, target);
+            pc = target;
+            executed = true;
+            if (stop or bus.idle.probe_active or !codeOkThumb(rom, target, gpio, agb) or target == bus.idle.loop_addr or
+                (bus.idle.extra_count != 0 and bus.idle.isArmed(target)))
+            {
+                break;
+            }
+            steady = true;
+            refilled = false;
+            continue;
+        }
+        const internal = base -| (dc + 1);
+        if (internal != 0) {
+            if (prefetch and steady) {
+                credit = idleAdd(seq_wait, ahead +% 2, credit, @intCast(internal));
+            } else if (!prefetch) {
+                steady = false;
+                credit = 0;
+            }
+        }
+        const total = extra + data_extra + base;
+        cycles += total;
+        if (io_seq or rom_seq) {
+            // The access already settled prior pending cycles; charge this
+            // instruction and re-enter the straight-line loop with a fresh
+            // deadline when the machine is still quiet.
+            const remaining = total - io_at;
+            if (remaining != 0) bus.tick(@intCast(remaining));
+            pending = 0;
+            batch.pending = 0;
+            pc = next;
+            cpu.r[15] = next;
+            executed = true;
+            // Publish the same pipeline state the epilogue would write before the
+            // scheduler re-enters, then check the full entry gate for the new PC.
+            timing.next_fetch = if (steady) pc +% 4 else null;
+            timing.prefetch_credit = @intCast(@min(credit, 255));
+            timing.pipeline_active = true;
+            bus.fetch_pipe.valid = false;
+            if (remaining < deadline and bus.straightContinuable(cpu, 0x20) and thumbEntryOk(bus, cpu, pc)) {
+                const next_dl = bus.nextEventWide(deadline - @as(u16, @intCast(remaining)));
+                if (next_dl != 0) {
+                    deadline = next_dl;
+                    guard = @min(@as(u32, deadline), 0xff00);
+                    dl_out.* = next_dl;
+                    batch.barrier = false;
+                    continue;
+                }
+            }
+            io_done = true;
+            io_remaining = @intCast(remaining);
+            break;
+        }
+        pending += total;
+        pc = next;
+        cpu.r[15] = next;
+        executed = true;
+    }
+    if (!executed) return if (budget_hit) .budget else .fallthrough;
+    if (!refilled) timing.next_fetch = if (steady) pc +% 4 else null;
+    timing.prefetch_credit = @intCast(@min(credit, 255));
+    timing.pipeline_active = true;
+    bus.fetch_pipe.valid = false;
+    batch.pending = @intCast(pending);
+    cyc.* = cycles;
+    cpu.r[15] = pc;
+    if (io_done) {
+        io_span.* = io_remaining;
+        return .io;
+    }
+    return if (stop) .stop else if (budget_hit) .budget else .fallthrough;
+}

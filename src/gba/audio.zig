@@ -9,7 +9,7 @@ const Self = @This();
 const Fifo = struct {
     /// Eight 32-bit word slots written by the CPU or DMA. Both indices are 3-bit
     /// counters and a full ring (write wrapping onto read) is indistinguishable
-    /// from an empty one, leaving seven usable words as on hardware/mGBA; sound
+    /// from an empty one, leaving seven usable words as on hardware; sound
     /// DMA refills at <=3 unread words so ordinary playback never fills it.
     data: [8]u32 = @splat(0),
     write: u3 = 0,

@@ -210,6 +210,60 @@ test "GBA probe: Thumb prefetch overlap stops when DMA holds the cartridge bus" 
     try testing.expect(b.dma.overlap);
 }
 
+test "GBA probe: overlapping DMA reserves the final completion tail" {
+    const c = try testing.allocator.create(Core);
+    defer testing.allocator.destroy(c);
+    c.* = try .init(.gba, &.{ 0, 0, 0, 0 });
+    const b = &c.gba.bus;
+    b.write32(0x02000000, 0x12345678);
+    b.dma.channels[3] = .{ .src = 0x02000000, .dst = ram, .left = 1, .control = 0x4400 };
+    b.dma.ready = 1 << 3;
+    // Seven clocks cover the 32-bit EWRAM read (6) and IWRAM write (1), but
+    // not the two-clock completion tail: keep the budget for the next tick.
+    b.dma.background(b, 7);
+    try eq(7, b.dma.carry);
+    try eq(1, b.dma.channels[3].left);
+    try eq(0, b.dma.completion_irq);
+    b.dma.background(b, 2);
+    try eq(0, b.dma.carry);
+    try eq(0, b.dma.channels[3].left);
+    try eq(0x800, b.dma.completion_irq);
+    try eq(0x12345678, b.read32(ram));
+}
+
+test "GBA probe: instruction trace covers ARM and cached Thumb and is inert" {
+    const Trace = @import("../trace.zig").Digest;
+    if (!@import("../trace.zig").supported) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |thumb| {
+        const a = try testing.allocator.create(Core);
+        defer testing.allocator.destroy(a);
+        const b = try testing.allocator.create(Core);
+        defer testing.allocator.destroy(b);
+        a.* = try .init(.gba, &.{ 0, 0, 0, 0 });
+        b.* = try .init(.gba, &.{ 0, 0, 0, 0 });
+        for ([_]*Core{ a, b }) |c| {
+            c.gba.cpu.cpsr |= if (thumb) 0x20 else 0;
+            c.gba.cpu.r[15] = ram;
+            if (thumb) {
+                c.gba.bus.write16(ram, 0xe7fe); // b .
+            } else {
+                c.gba.bus.write32(ram, 0xeafffffe); // b .
+            }
+        }
+        var ta: Trace = .{};
+        var tb: Trace = .{};
+        a.gba.bus.trace = &ta;
+        b.gba.bus.trace = &tb;
+        const fa = try a.runFrame();
+        const fb = try b.runFrame();
+        try testing.expect(ta.count > 0);
+        try eq(ta.count, tb.count);
+        try eq(ta.hash, tb.hash);
+        try eq(a.gba.cycles, b.gba.cycles);
+        try testing.expectEqualSlices(u16, fa.pixels, fb.pixels);
+    }
+}
+
 test "GBA probe: STOP freezes timers and LCD until a keypad interrupt" {
     const c = try testing.allocator.create(Core);
     defer testing.allocator.destroy(c);

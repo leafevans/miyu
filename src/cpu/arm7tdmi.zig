@@ -127,7 +127,7 @@ pub inline fn shift(s: *Cpu, x: u32, kind: u2, amount: u32, reg: bool, set: bool
 
 // ARM7TDMI consumes one multiplier byte per internal cycle, terminating early
 // on zero high bytes (or all-ones for a negative signed multiplier).
-inline fn mulCycles(multiplier: u32, signed: bool, long: bool, accumulate: bool) u8 {
+pub inline fn mulCycles(multiplier: u32, signed: bool, long: bool, accumulate: bool) u8 {
     const bits = if (signed and multiplier & N != 0) ~multiplier else multiplier;
     const extra: u8 = if (bits <= 0xff) 1 else if (bits <= 0xffff) 2 else if (bits <= 0xffffff) 3 else 4;
     return 1 + extra + @as(u8, @intFromBool(long)) + @as(u8, @intFromBool(accumulate));
@@ -136,17 +136,17 @@ inline fn mulCycles(multiplier: u32, signed: bool, long: bool, accumulate: bool)
 // ARM7TDMI's Booth multiplier: with early termination, C is the final adder
 // carry, not a property of the result. It is set only when the decoded
 // multiplier still needs all four multiplier bytes.
-inline fn mulFull(multiplier: u32, signed: bool) bool {
+pub inline fn mulFull(multiplier: u32, signed: bool) bool {
     const bits = if (signed and multiplier & N != 0) ~multiplier else multiplier;
     return bits > 0xffffff;
 }
 
-fn multiplyCarrySimple(multiplier: u32) bool {
+pub fn multiplyCarrySimple(multiplier: u32) bool {
     // The final Booth addend is negative only when the top two bits are 10.
     return multiplier >> 30 == 2;
 }
 
-fn multiplyCarryLo(multiplicand: u32, multiplier: u32, accum: u32) bool {
+pub fn multiplyCarryLo(multiplicand: u32, multiplier: u32, accum: u32) bool {
     const multiplicand_ex = multiplicand | 1;
     var accum_ex = accum;
     var booth: i32 = @as(i32, @bitCast(multiplier << 31)) >> 31;
@@ -170,7 +170,7 @@ fn multiplyCarryLo(multiplicand: u32, multiplier: u32, accum: u32) bool {
     return carry >> 31 != 0;
 }
 
-fn multiplyCarryHiImpl(multiplicand: u32, multiplier: u32, accum_hi: u32) bool {
+pub fn multiplyCarryHiImpl(multiplicand: u32, multiplier: u32, accum_hi: u32) bool {
     const multiplicand_ex = multiplicand | 1;
     const carry: u32 = ~accum_hi & 0x20000000;
     var accum: u32 = accum_hi -% 0x08000000;
@@ -191,7 +191,7 @@ fn multiplyCarryHiImpl(multiplicand: u32, multiplier: u32, accum_hi: u32) bool {
     return (sum ^ accum) >> 31 != 0;
 }
 
-fn multiplyCarryHi(multiplicand: u32, multiplier: u32, accum_hi: u32, signed: bool) bool {
+pub fn multiplyCarryHi(multiplicand: u32, multiplier: u32, accum_hi: u32, signed: bool) bool {
     if (signed) {
         const a: i32 = @bitCast(multiplicand);
         const b: i32 = @bitCast(multiplier);
@@ -378,6 +378,20 @@ pub fn softReset(s: *Cpu, target: u32) void {
 fn undef(s: *Cpu) !u8 {
     try s.exception(0x1b, 4, s.r[15]);
     return 3;
+}
+
+/// Reads the CPSR/SPSR for an MRS instruction (user/system SPSR mirrors CPSR).
+pub fn readStatus(s: *Cpu, op: u32) u32 {
+    if (bit(op, 22) and hasSpsr(s.cpsr)) {
+        const psr = s.spsr() catch return s.cpsr;
+        return psr.*;
+    }
+    return s.cpsr;
+}
+
+/// Applies an MSR write using the same masks and mode banking as the baseline.
+pub fn writeStatus(s: *Cpu, op: u32, value: u32) void {
+    s.status(op, value) catch {};
 }
 
 fn status(s: *Cpu, op: u32, value: u32) !void {

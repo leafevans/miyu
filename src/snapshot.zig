@@ -743,10 +743,11 @@ fn fields(io: anytype, ptr: anytype) !void {
             }
             if (T == GBA) {
                 // Not serialized: rom, firmware, video_cache, the transient instruction
-                // pipeline cache, or the debug-console fields (enable/string/sink/context).
+                // pipeline cache, the debug-console fields (enable/string/sink/context),
+                // or the host-only instruction trace sink.
                 // Idle wake state is appended below; its probe/failure caches and counters stay
                 // host-local, as does gbp_detection (config, not guest state).
-                if (s.field_names.len != gba_fields.len + 17) @compileError("Review GBA snapshot fields");
+                if (s.field_names.len != gba_fields.len + 18) @compileError("Review GBA snapshot fields");
                 inline for (gba_fields) |name| try fields(io, &@field(ptr.*, name));
                 var wake: GbaIdle.Wake = if (writing) ptr.idle.wakeState() else .{};
                 try fields(io, &wake);
