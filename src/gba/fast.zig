@@ -303,7 +303,6 @@ noinline fn execLdmStm(comptime ram: bool, bus: anytype, cpu: anytype, raw: u32,
     const total = extra + data_extra + base_cycles;
     cycles.* += total;
     pending.* += total;
-
     credit.* = c;
     steady.* = st;
     return true;
@@ -1196,7 +1195,6 @@ pub fn runThumb(bus: anytype, cpu: anytype, cyc: *u64, batch: *Timing.Batch, dl:
     var fetch_extra: u32 = 0;
     // The ISA cannot change inside the loop; baseline mode switches set this.
     bus.cpu_thumb = true;
-
     while (true) {
         if (pending >= guard) {
             budget_hit = true;
@@ -1259,6 +1257,136 @@ pub fn runThumb(bus: anytype, cpu: anytype, cyc: *u64, batch: *Timing.Batch, dl:
         // Only instructions that can observe r15 need it published; plain ALU
         // groups never read the program counter.
         cpu.r[15] = pc;
+        // Branch, high-register and load-address forms never touch memory or
+        // block lists; decode them without the shared pre-decode block.
+        if (grp == 8 or grp == 20 or grp == 21 or grp == 26 or grp == 27 or grp == 28 or grp == 30 or grp == 31) {
+            if ((grp == 26 or grp == 27) and ((raw >> 8) & 15) >= 14) break;
+            const extra = applyFetch(2, false, seq_wait, first_wait, ewram_wait, ahead, &credit, &steady) orelse break;
+            if (comptime trace.supported) if (bus.trace) |t| t.instruction(pc, cycles, cpu.cpsr);
+            var base: u32 = 1;
+            var control = false;
+            var target: u32 = next;
+            var reuse_ok = true;
+            var refill_width: u32 = 2;
+            switch (grp) {
+                8 => {
+                    const src: u32 = (raw >> 3) & 15;
+                    const kind: u2 = @truncate((raw >> 8) & 3);
+                    if (kind == 3) {
+                        if (raw & 7 != 0) break;
+                        const v: u32 = if (src == 15) pc +% 4 else cpu.r[src];
+                        base = 3;
+                        control = true;
+                        if (v & 1 == 0) {
+                            ArmOps.flag(cpu, 0x20, false);
+                            target = v & 0xfffffffc;
+                            refill_width = 4;
+                            stop = true;
+                        } else {
+                            target = v & 0xfffffffe;
+                            reuse_ok = target != next;
+                        }
+                    } else {
+                        const dest: u32 = (raw & 7) | ((raw >> 4) & 8);
+                        const bval: u32 = if (src == 15) pc +% 4 else cpu.r[src];
+                        if (dest == 15) {
+                            switch (kind) {
+                                0 => {
+                                    const t = (pc +% 4 +% bval) & 0xfffffffe;
+                                    base = 3;
+                                    if (t != next) {
+                                        control = true;
+                                        target = t;
+                                    }
+                                },
+                                1 => {
+                                    base = 1;
+                                    _ = ArmOps.add(cpu, pc +% 4, ~bval, true, true);
+                                },
+                                2 => {
+                                    const t = bval & 0xfffffffe;
+                                    base = 3;
+                                    if (t != next) {
+                                        control = true;
+                                        target = t;
+                                    }
+                                },
+                                else => unreachable,
+                            }
+                        } else {
+                            ArmOps.thumbHiOp(cpu, dest, src, kind, pc +% 4);
+                        }
+                    }
+                },
+                20 => cpu.r[(raw >> 8) & 7] = ((pc +% 4) & 0xfffffffc) +% (@as(u32, raw & 255) * 4),
+                21 => cpu.r[(raw >> 8) & 7] = cpu.r[13] +% (@as(u32, raw & 255) * 4),
+                26, 27 => {
+                    if (ArmOps.cond(cpu, @intCast((raw >> 8) & 15))) {
+                        base = 3;
+                        const t = pc +% 4 +% (sx(8, raw) *% 2);
+                        if (t != next) {
+                            control = true;
+                            target = t;
+                        }
+                    }
+                },
+                28 => {
+                    base = 3;
+                    control = true;
+                    target = pc +% 4 +% (sx(11, raw) *% 2);
+                    reuse_ok = target != next;
+                },
+                30 => cpu.r[14] = pc +% 4 +% (sx(11, raw) *% 4096),
+                31 => {
+                    const t = (cpu.r[14] +% (@as(u32, raw & 0x7ff) * 2)) & 0xfffffffe;
+                    cpu.r[14] = pc +% 3;
+                    base = 3;
+                    if (t != next) {
+                        control = true;
+                        target = t;
+                    }
+                },
+                else => unreachable,
+            }
+            if (control) {
+                cpu.r[15] = target;
+                timing.next_fetch = ahead +% 2;
+                timing.prefetch_credit = @intCast(credit);
+                const refill = timing.refill(target, refill_width, reuse_ok);
+                refilled = true;
+                credit = timing.prefetch_credit;
+                const total = extra + refill + base;
+                cycles += total;
+                pending += total;
+                bus.idle.afterFast(pc, target);
+                pc = target;
+                executed = true;
+                if (stop or bus.idle.probe_active or !codeOkThumb(rom, target, gpio, agb) or target == bus.idle.loop_addr or
+                    (bus.idle.extra_count != 0 and bus.idle.isArmed(target)))
+                {
+                    break;
+                }
+                steady = true;
+                refilled = false;
+                continue;
+            }
+            const internal = base -| 1;
+            if (internal != 0) {
+                if (prefetch and steady) {
+                    credit = idleAdd(seq_wait, ahead +% 2, credit, @intCast(internal));
+                } else if (!prefetch) {
+                    steady = false;
+                    credit = 0;
+                }
+            }
+            const total = extra + base;
+            cycles += total;
+            pending += total;
+            pc = next;
+            cpu.r[15] = next;
+            executed = true;
+            continue;
+        }
         // Pre-decode data addresses and block lists; reject unsafe forms before timing.
         var mem = false;
         var addr: u32 = 0;
