@@ -311,6 +311,163 @@ noinline fn execLdmStm(comptime ram: bool, bus: anytype, cpu: anytype, raw: u32,
 
 const ArmSpace = enum { rom, ewram, iwram };
 
+/// ARM instruction classes used by the steady-state loop. The first 32
+/// entries enumerate data processing by opcode and form, so a single table
+/// lookup selects a comptime-specialized handler.
+const ArmClass = enum(u8) {
+    dp_imm_0,
+    dp_imm_1,
+    dp_imm_2,
+    dp_imm_3,
+    dp_imm_4,
+    dp_imm_5,
+    dp_imm_6,
+    dp_imm_7,
+    dp_imm_8,
+    dp_imm_9,
+    dp_imm_10,
+    dp_imm_11,
+    dp_imm_12,
+    dp_imm_13,
+    dp_imm_14,
+    dp_imm_15,
+    dp_reg_0,
+    dp_reg_1,
+    dp_reg_2,
+    dp_reg_3,
+    dp_reg_4,
+    dp_reg_5,
+    dp_reg_6,
+    dp_reg_7,
+    dp_reg_8,
+    dp_reg_9,
+    dp_reg_10,
+    dp_reg_11,
+    dp_reg_12,
+    dp_reg_13,
+    dp_reg_14,
+    dp_reg_15,
+    branch,
+    block,
+    mul,
+    transfer,
+    slow,
+};
+
+fn dpClass(imm: bool, k: u4) ArmClass {
+    return @fromBackingInt(@intCast((if (imm) @as(u8, 0) else 16) + @as(u8, k)));
+}
+
+/// Maps the bits that decide an ARM instruction's class: bits 27:20 (group,
+/// opcode, S bit) and 7:4 (shift form / transfer group).
+fn classifyArm(raw: u32) ArmClass {
+    const group = (raw >> 25) & 7;
+    const bit4 = raw & 0x10 != 0;
+    if (group == 1 or (group == 0 and !bit4)) {
+        const k: u4 = @truncate(raw >> 21);
+        const set = raw & (@as(u32, 1) << 20) != 0;
+        // S=0 test/compare opcodes and status-register transfers are not
+        // plain data processing; they stay on the exact slow path.
+        if (!set and k >= 8 and k <= 11) return .slow;
+        return dpClass(group == 1, k);
+    }
+    if (group == 5) return .branch;
+    if (group == 4) return .block;
+    if (group == 2 or group == 3) return .transfer;
+    if (group == 0 and (raw & 0x90) == 0x90) {
+        if ((raw & 0x0f8000f0) == 0x00000090 or (raw & 0x0f8000f0) == 0x00800090) return .mul;
+        return .transfer;
+    }
+    return .slow;
+}
+
+const arm_class_table: [4096]ArmClass = blk: {
+    @setEvalBranchQuota(20000);
+    var table: [4096]ArmClass = undefined;
+    for (&table, 0..) |*slot, index| {
+        const hi: u32 = @as(u32, @intCast(index)) >> 4;
+        const low: u32 = @as(u32, @intCast(index)) & 0xf;
+        slot.* = classifyArm((hi << 20) | (low << 4));
+    }
+    break :blk table;
+};
+
+inline fn armClassKey(raw: u32) usize {
+    return @intCast(((raw >> 16) & 0xff0) | ((raw >> 4) & 0xf));
+}
+
+const DpResult = enum { done, fallback, stop };
+
+/// Data processing with the opcode and addressing form known at compile time.
+/// `fallback` means the instruction must go through the exact slow path (PC
+/// destination); `stop` means the fetch left the fast region.
+inline fn armDataProcessing(
+    comptime space: ArmSpace,
+    comptime k: u4,
+    comptime imm: bool,
+    bus: anytype,
+    cpu: anytype,
+    pc: u32,
+    ahead: u32,
+    raw: u32,
+    seq_wait: [3]u8,
+    first_wait: [3]u8,
+    ewram_wait: u8,
+    fetch_extra: u32,
+    credit: *u16,
+    steady: *bool,
+    cycles: *u64,
+    pending: *u32,
+) DpResult {
+    const rd: usize = (raw >> 12) & 15;
+    if (rd == 15) return .fallback;
+    const rn: usize = (raw >> 16) & 15;
+    const set = bit(raw, 20);
+    const logic = comptime k < 2 or (k >= 8 and k <= 9) or k >= 12;
+    const cpsr_before = cpu.cpsr;
+    const lhs = if (rn == 15) pc +% 8 else cpu.r[rn];
+    var x: u32 = undefined;
+    if (comptime imm) {
+        const rot_bits: u32 = (raw >> 8) & 15;
+        x = ror(raw & 0xff, @truncate(rot_bits * 2));
+    } else {
+        const rm: usize = raw & 15;
+        const rm_value = if (rm == 15) pc +% 8 else cpu.r[rm];
+        const amount: u32 = (raw >> 7) & 31;
+        const kind: u2 = @truncate((raw >> 5) & 3);
+        x = ArmOps.shift(cpu, rm_value, kind, amount, false, set and logic);
+    }
+    const extra = armFetch(space, seq_wait, first_wait, ewram_wait, ahead, credit, steady, fetch_extra) orelse return .stop;
+    if (comptime trace.supported) if (bus.trace) |t| t.instruction(pc, cycles.*, cpsr_before);
+    if (comptime imm) {
+        if (set and logic and ((raw >> 8) & 15) != 0) {
+            ArmOps.flag(cpu, C, x & N != 0);
+        }
+    }
+    const carry = cpu.cpsr & C != 0;
+    const carry_value: u32 = @intFromBool(carry);
+    const result: u32 = switch (k) {
+        0, 8 => lhs & x,
+        1, 9 => lhs ^ x,
+        2, 10 => if (set) ArmOps.add(cpu, lhs, ~x, true, true) else lhs -% x,
+        3 => if (set) ArmOps.add(cpu, x, ~lhs, true, true) else x -% lhs,
+        4, 11 => if (set) ArmOps.add(cpu, lhs, x, false, true) else lhs +% x,
+        5 => if (set) ArmOps.add(cpu, lhs, x, carry, true) else lhs +% x +% carry_value,
+        6 => if (set) ArmOps.add(cpu, lhs, ~x, carry, true) else lhs +% ~x +% carry_value,
+        7 => if (set) ArmOps.add(cpu, x, ~lhs, carry, true) else x +% ~lhs +% carry_value,
+        12 => lhs | x,
+        13 => x,
+        14 => lhs & ~x,
+        15 => ~x,
+    };
+    if (set and logic) _ = ArmOps.nz(cpu, result);
+    if (comptime k < 8 or k >= 12) cpu.r[rd] = result;
+    const total = extra + 1;
+    cycles.* += total;
+    pending.* += total;
+    return .done;
+}
+
 pub fn runArm(bus: anytype, cpu: anytype, cyc: *u64, batch: *Timing.Batch, dl: u16, pc_in: u32) Result {
     return switch (pc_in >> 24) {
         2 => runArmSpace(.ewram, bus, cpu, cyc, batch, dl, pc_in),
@@ -381,7 +538,7 @@ fn runArmSpace(comptime space: ArmSpace, bus: anytype, cpu: anytype, cyc: *u64, 
     // The ISA cannot change inside the loop; baseline mode switches set this.
     bus.cpu_thumb = false;
 
-    while (true) {
+    arm_loop: while (true) {
         if (pending >= guard) {
             budget_hit = true;
             break;
@@ -440,65 +597,26 @@ fn runArmSpace(comptime space: ArmSpace, bus: anytype, cpu: anytype, cyc: *u64, 
 
             continue;
         }
-        const group = (raw >> 25) & 7;
-        // Data processing (most frequent class) is tried first. Register-shifted
-        // (bit 4) forms and PC destinations stay on the baseline.
-        var is_dp = group == 1 or (group == 0 and (raw & 0x90) != 0x90 and !bit(raw, 4));
-        if (is_dp) {
-            const set = bit(raw, 20);
-            const k: u4 = @truncate(raw >> 21);
-            const rd: usize = (raw >> 12) & 15;
-            const rn: usize = (raw >> 16) & 15;
-            if (rd == 15 or (!set and k >= 8 and k <= 11)) is_dp = false;
-            if (is_dp) {
-                const cpsr_before = cpu.cpsr;
-                const logic = k < 2 or (k >= 8 and k <= 9) or k >= 12;
-                const lhs = if (rn == 15) pc +% 8 else cpu.r[rn];
-                var x: u32 = undefined;
-                if (group == 1) {
-                    const rot_bits: u32 = (raw >> 8) & 15;
-                    x = ror(raw & 0xff, @truncate(rot_bits * 2));
-                } else {
-                    const rm: usize = raw & 15;
-                    const rm_value = if (rm == 15) pc +% 8 else cpu.r[rm];
-                    const amount: u32 = (raw >> 7) & 31;
-                    const kind: u2 = @truncate((raw >> 5) & 3);
-                    x = ArmOps.shift(cpu, rm_value, kind, amount, false, set and logic);
+        // One lookup selects a comptime-specialized data-processing handler;
+        // every other class keeps the exact slow-path dispatch below.
+        switch (arm_class_table[armClassKey(raw)]) {
+            inline else => |tag| {
+                if (comptime @backingInt(tag) < 32) {
+                    const k: u4 = @truncate(@backingInt(tag) & 15);
+                    const res = armDataProcessing(space, k, @backingInt(tag) < 16, bus, cpu, pc, ahead, raw, seq_wait, first_wait, ewram_wait, fetch_extra, &credit, &steady, &cycles, &pending);
+                    switch (res) {
+                        .done => {
+                            pc +%= 4;
+                            executed = true;
+                            continue :arm_loop;
+                        },
+                        .stop => break :arm_loop,
+                        .fallback => {},
+                    }
                 }
-                const extra = armFetch(space, seq_wait, first_wait, ewram_wait, ahead, &credit, &steady, fetch_extra) orelse {
-                    break;
-                };
-                if (comptime trace.supported) if (bus.trace) |t| t.instruction(pc, cycles, cpsr_before);
-                if (group == 1 and set and logic and ((raw >> 8) & 15) != 0) {
-                    ArmOps.flag(cpu, C, x & N != 0);
-                }
-                const carry = cpu.cpsr & C != 0;
-                const carry_value: u32 = @intFromBool(carry);
-                const result: u32 = switch (k) {
-                    0, 8 => lhs & x,
-                    1, 9 => lhs ^ x,
-                    2, 10 => if (set) ArmOps.add(cpu, lhs, ~x, true, true) else lhs -% x,
-                    3 => if (set) ArmOps.add(cpu, x, ~lhs, true, true) else x -% lhs,
-                    4, 11 => if (set) ArmOps.add(cpu, lhs, x, false, true) else lhs +% x,
-                    5 => if (set) ArmOps.add(cpu, lhs, x, carry, true) else lhs +% x +% carry_value,
-                    6 => if (set) ArmOps.add(cpu, lhs, ~x, carry, true) else lhs +% ~x +% carry_value,
-                    7 => if (set) ArmOps.add(cpu, x, ~lhs, carry, true) else x +% ~lhs +% carry_value,
-                    12 => lhs | x,
-                    13 => x,
-                    14 => lhs & ~x,
-                    15 => ~x,
-                };
-                if (set and logic) _ = ArmOps.nz(cpu, result);
-                if (k < 8 or k >= 12) cpu.r[rd] = result;
-                const total = extra + 1;
-                cycles += total;
-                pending += total;
-                pc +%= 4;
-                executed = true;
-
-                continue;
-            }
+            },
         }
+        const group = (raw >> 25) & 7;
         // B / BL
         if (group == 5) {
             const link = bit(raw, 24);
