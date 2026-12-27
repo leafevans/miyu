@@ -293,6 +293,23 @@ pub fn oamWrite(self: *Self, dest: *u8, value: u8) void {
         self.oam_line_gen = @splat(self.oam_change_seq);
         return;
     }
+    // Affine matrix words sit in the padding halfword (bytes 6..7) of entries
+    // 4n..4n+3, so they belong to matrix n rather than to the entry holding
+    // them. Invalidate the lines covered by every affine sprite sampling n.
+    if ((at - start) & 7 >= 6) {
+        const matrix = ((at - start) >> 5) & 31;
+        dest.* = value;
+        self.oam_change_seq +%= 1;
+        const stamp = self.oam_change_seq;
+        for (0..128) |i| {
+            const attr0 = std.mem.readInt(u16, base[i * 8 ..][0..2], .little);
+            if (attr0 & 0x100 == 0) continue;
+            const attr1 = std.mem.readInt(u16, base[i * 8 + 2 ..][0..2], .little);
+            if ((attr1 >> 9) & 31 != matrix) continue;
+            self.invalidateOamSpan(attr0, attr1, stamp);
+        }
+        return;
+    }
     // An OAM entry only affects a scanline its vertical extent covers, so
     // invalidate the lines covered by the entry before and after the write.
     const entry = (at - start) & ~@as(usize, 7);
@@ -453,4 +470,28 @@ test "invalidated lines become dirty and general while bitmap rows regain page t
     cache.bitmap(35, 0, 240);
     try std.testing.expect(cache.general[1] & 8 == 0);
     try std.testing.expect(cache.pages[0][1] & 8 != 0);
+}
+
+test "affine matrix writes invalidate only sprites sampling that matrix" {
+    var cache: Self = .{};
+    var oam: [0x400]u8 = @splat(0);
+    cache.oam_base = &oam;
+    cache.dirty = @splat(0);
+    // Entry 0 is affine on lines 10..17 (8x8) sampling matrix 1.
+    std.mem.writeInt(u16, oam[0..2], 10 | 0x100, .little);
+    std.mem.writeInt(u16, oam[2..4], 1 << 9, .little);
+    // Entry 1 is a non-affine sprite on lines 60..67.
+    std.mem.writeInt(u16, oam[8..10], 60, .little);
+    // Entry 2 is affine on lines 100..107 sampling matrix 2.
+    std.mem.writeInt(u16, oam[16..18], 100 | 0x100, .little);
+    std.mem.writeInt(u16, oam[18..20], 2 << 9, .little);
+    // Matrix 1's PA is the padding halfword of entry 4.
+    cache.oamWrite(&oam[4 * 8 + 6], 0x12);
+    try std.testing.expect(cache.dirty[0] & (1 << 10) != 0);
+    try std.testing.expect(cache.dirty[0] & (1 << 18) == 0);
+    try std.testing.expect(cache.dirty[1] & (1 << (60 - 32)) == 0);
+    try std.testing.expect(cache.dirty[3] & (1 << (100 - 96)) == 0);
+    try std.testing.expect(cache.oam_line_gen[10] != 0);
+    try std.testing.expectEqual(@as(u32, 0), cache.oam_line_gen[60]);
+    try std.testing.expectEqual(@as(u32, 0), cache.oam_line_gen[100]);
 }
