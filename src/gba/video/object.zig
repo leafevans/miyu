@@ -140,11 +140,39 @@ pub fn draw(bus: anytype, y: usize, sprites: *[240]u32, window: *[240]bool) bool
         if (y < 160) line_mask = vc.oam_lines[y];
     }
     var any = false;
-    for (0..128) |i| {
-        if (i != 0) cycles -= 2;
-        if (cycles <= 0) break;
+    var scan = line_mask;
+    var seq: usize = 0;
+    var prev: usize = 0;
+    while (true) {
+        var i: usize = undefined;
         if (comptime has_cache) {
-            if (y < 160 and line_mask[i >> 6] & (@as(u64, 1) << @intCast(i & 63)) == 0) continue;
+            if (y < 160) {
+                // Walk only the entries this line's candidate mask covers.
+                // Skipped entries still spend their two-cycle search slot, so
+                // the budget is charged for the whole index gap to each hit.
+                if (scan[0] != 0) {
+                    i = @as(usize, @ctz(scan[0]));
+                    scan[0] &= scan[0] - 1;
+                } else if (scan[1] != 0) {
+                    i = 64 + @as(usize, @ctz(scan[1]));
+                    scan[1] &= scan[1] - 1;
+                } else break;
+                cycles -= 2 * @as(i32, @intCast(i - prev));
+                prev = i;
+                if (cycles <= 0) break;
+            } else {
+                if (seq >= 128) break;
+                i = seq;
+                seq += 1;
+                if (i != 0) cycles -= 2;
+                if (cycles <= 0) break;
+            }
+        } else {
+            if (seq >= 128) break;
+            i = seq;
+            seq += 1;
+            if (i != 0) cycles -= 2;
+            if (cycles <= 0) break;
         }
         const attr0 = half(&bus.oam, i * 8);
         const affine = attr0 & 0x100 != 0;
