@@ -359,9 +359,6 @@ pub fn read8(self: *Self, addr: u32) u8 {
         else => {},
     }
     if (addr >= 0x04000060 and addr <= 0x040000a7) return self.audio.read(@truncate(addr));
-    if (addr >> 24 >= 8 and addr >> 24 <= 13) {
-        if (self.linear(u8, addr)) |value| return value;
-    }
     return switch (addr >> 24) {
         0 => blk: {
             // Synthetic `bx lr` at the BIOS tail for SWI 0x2A jump-list entries.
@@ -1160,7 +1157,7 @@ fn runCachedStraight(self: *Self, cpu: anytype, view: *Timing.View(Self), batch:
             }
             if (control) {
                 cpu.r[15] = target;
-                view.extra += if (self.timing.prefetch_enabled) self.timing.refill(target, w, reuse_ok) else self.timing.refillNoPrefetch(target, w, reuse_ok);
+                view.extra += self.timing.refillFast(target, w, reuse_ok, self.timing.prefetch_enabled);
                 self.fetch_pipe.valid = false;
                 const total = view.extra + base;
                 std.debug.assert(total <= 255);

@@ -127,6 +127,26 @@ pub fn refill(timing: *Timing, pc: u32, width: u32, reuse_ok: bool) u8 {
     return first + second - 2 + ahead_penalty;
 }
 
+/// Inline refill selector for the interpreter hot paths. Non-cartridge targets
+/// (BIOS, RAM, IO, palette/VRAM/OAM) can never reuse prefetched ROM credit, so
+/// their refill is a few field writes; everything else uses the exact path.
+pub inline fn refillFast(timing: *Timing, pc: u32, width: u32, reuse_ok: bool, prefetch: bool) u8 {
+    if (pc >> 25 < 4) {
+        timing.next_fetch = pc +% (2 * width);
+        timing.prefetch_credit = 0;
+        timing.pipeline_active = true;
+        const region = pc >> 24;
+        if (region == 2) {
+            const wait: u8 = if (width == 4) 2 * timing.ewram_wait + 2 else timing.ewram_wait + 1;
+            return 2 * wait - 2;
+        }
+        if (width == 4 and (region == 5 or region == 6)) return 2;
+        return 0;
+    }
+    if (!prefetch or timing.prefetch_credit == 0) return timing.refillNoPrefetch(pc, width, reuse_ok);
+    return timing.refill(pc, width, reuse_ok);
+}
+
 /// Refill for configurations with prefetch disabled: no credit or reuse,
 /// leaving only the in-flight Game Pak ahead penalty.
 pub inline fn refillNoPrefetch(timing: *Timing, pc: u32, width: u32, reuse_ok: bool) u8 {
