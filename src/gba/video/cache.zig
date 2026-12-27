@@ -19,6 +19,35 @@ const palette_count = 512;
 pub const color_mask: u16 = 0x7fff;
 pub const opaque_tag: u16 = 0x8000;
 
+/// Identity of one cached text-layer row: the layer's display state plus the
+/// palette/VRAM generations it was rendered from.
+pub const TextKey = struct {
+    control: u16 = 0,
+    hscroll: u16 = 0,
+    vscroll: u16 = 0,
+    mode: u8 = 0xff,
+    valid: bool = false,
+    palette_gen: u32 = 0,
+    vram_gen: u32 = 0,
+
+    pub inline fn matches(self: TextKey, other: TextKey) bool {
+        return self.valid and self.mode == other.mode and self.control == other.control and
+            self.hscroll == other.hscroll and self.vscroll == other.vscroll and
+            self.palette_gen == other.palette_gen and self.vram_gen == other.vram_gen;
+    }
+};
+
+/// Per-thread scratch holding the cached text rows and keys, owned by the
+/// cache instance whose address and epoch are recorded. Keeping the row store
+/// out of `Self` avoids inflating by-value Core frames in Debug builds.
+pub const RowCache = struct {
+    owner: usize = 0,
+    epoch: u32 = 0,
+    keys: [line_count][4]TextKey = @splat(@splat(.{})),
+    pixels: [line_count][4][240]u16 = undefined,
+};
+threadlocal var row_cache: RowCache = .{};
+
 const Line = struct {
     display: [4]u8,
     registers: [78]u8,
@@ -49,6 +78,13 @@ text4: [palette_count]u16 = undefined,
 text8: [palette_count]u16 = undefined,
 /// Set when palette memory changed and `colors` must be reloaded.
 palette_dirty: bool = true,
+/// Incremented when a BG palette byte (0x000-0x1ff) changes.
+palette_bg_gen: u32 = 1,
+/// Incremented when any VRAM byte changes.
+vram_gen: u32 = 1,
+/// Nonzero once the thread-local text-row scratch has been bound to this cache
+/// instance; reset to zero with the rest of the cache on a state load.
+row_epoch: u32 = 0,
 
 // Transient OAM summary: bit masks of entries whose vertical range covers each
 // visible line; invalidated by `oam_gen` after OAM writes and rebuilt lazily.
@@ -164,6 +200,7 @@ pub fn invalidateLine(self: *Self, y: usize) void {
 /// its 1 KiB page. A same-value write leaves the cache untouched.
 pub fn vramWrite(self: *Self, vram: *[0x18000]u8, offset: usize, value: u8) void {
     if (vram[offset] == value) return;
+    self.vram_gen +%= 1;
     vram[offset] = value;
     self.invalidatePage(offset / vram_page_size);
 }
@@ -174,6 +211,7 @@ pub fn vramWriteHalf(self: *Self, vram: *[0x18000]u8, offset: usize, value: u16)
     const lo: u8 = @truncate(value);
     const hi: u8 = @truncate(value >> 8);
     if (vram[offset] == lo and vram[offset + 1] == hi) return;
+    self.vram_gen +%= 1;
     vram[offset] = lo;
     vram[offset + 1] = hi;
     const first = offset / vram_page_size;
@@ -261,9 +299,27 @@ fn invalidateOamSpan(self: *Self, attr0: u16, attr1: u16) void {
 /// same-value write leaves both the cache and the color untouched.
 pub fn paletteWrite(self: *Self, palette: *[1024]u8, offset: usize, value: u8) void {
     if (palette[offset] == value) return;
+    if (offset < 512) self.palette_bg_gen +%= 1;
     self.store(&palette[offset], value);
     const index = offset / 2;
     self.setColor(index, decodeColor(palette, index));
+}
+
+/// Returns this thread's rasterized text-row scratch bound to this cache,
+/// clearing stale keys when another cache instance or a state reset took it.
+pub fn textRows(self: *Self) *RowCache {
+    const id = @intFromPtr(self);
+    if (self.row_epoch == 0) {
+        self.row_epoch = 1;
+        row_cache.keys = @splat(@splat(.{}));
+        row_cache.owner = id;
+        row_cache.epoch = self.row_epoch;
+    } else if (row_cache.owner != id or row_cache.epoch != self.row_epoch) {
+        row_cache.keys = @splat(@splat(.{}));
+        row_cache.owner = id;
+        row_cache.epoch = self.row_epoch;
+    }
+    return &row_cache;
 }
 
 /// Reloads the BGR555 palette mirror after palette memory or a state load.

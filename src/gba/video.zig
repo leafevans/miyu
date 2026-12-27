@@ -39,6 +39,12 @@ const dispcnt = 0x00;
 const dispcnt_hi = 0x01;
 const stereocnt = 0x02;
 const bg_control = 0x08;
+const bg_hscroll = 0x10;
+const bg_vscroll = 0x12;
+
+inline fn ioHalf(io: []const u8, at: usize) u16 {
+    return @as(u16, io[at]) | (@as(u16, io[at + 1]) << 8);
+}
 
 // Output pixels reach the palette/output stage at dot 47 + 4x, where hardware
 // samples STEREOCNT. BGR555 lays green out in bits 5-9, so a swap trades only
@@ -157,13 +163,33 @@ fn compose(bus: anytype, y: usize, io: []const u8, mode: u8, active: u8, row: *[
     const uniform_mask = effects.uniformMask(io, y);
     const no_effects = effects.disabled(io);
 
-    // Text layers are rasterised once per scanline as tagged rows.
-    var rows: [4][240]u16 = undefined;
-    var have_row: [4]bool = @splat(false);
+    // Text layers are rasterised once per scanline as tagged rows; unchanged
+    // layers reuse the row kept from the last time this line needed them.
+    const vc = &bus.video_cache;
+    const rows = vc.textRows();
+    var row_ptrs: [4]?*const [240]u16 = @splat(null);
     if (mode <= 1) {
         for (0..4) |id| {
             if (!layerEnabled(active, id)) continue;
-            if (background.textRow(bus, mode, id, y, &rows[id])) have_row[id] = true;
+            const key = cache.TextKey{
+                .control = ioHalf(io, bg_control + id * 2),
+                .hscroll = ioHalf(io, bg_hscroll + id * 4),
+                .vscroll = ioHalf(io, bg_vscroll + id * 4),
+                .mode = mode,
+                .valid = true,
+                .palette_gen = vc.palette_bg_gen,
+                .vram_gen = vc.vram_gen,
+            };
+            const pixels: *[240]u16 = &rows.pixels[y][id];
+            const slot = &rows.keys[y][id];
+            if (slot.matches(key)) {
+                row_ptrs[id] = pixels;
+            } else if (background.textRow(bus, mode, id, y, pixels)) {
+                slot.* = key;
+                row_ptrs[id] = pixels;
+            } else {
+                slot.valid = false;
+            }
         }
     }
 
@@ -176,7 +202,7 @@ fn compose(bus: anytype, y: usize, io: []const u8, mode: u8, active: u8, row: *[
         insertLayer(&layers, &count, .{
             .id = @intCast(id),
             .priority = @truncate(io[bg_control + 2 * id]),
-            .row = if (have_row[id]) &rows[id] else null,
+            .row = row_ptrs[id],
         });
     }
 
