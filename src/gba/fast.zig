@@ -511,10 +511,7 @@ inline fn armDataProcessing(
 pub fn runArm(bus: anytype, cpu: anytype, cyc: *u64, batch: *Timing.Batch, dl: u16, pc_in: u32) Result {
     return switch (pc_in >> 24) {
         2 => runArmSpaceImpl(.ewram, false, bus, cpu, cyc, batch, dl, pc_in),
-        3 => if (bus.timing.prefetch_enabled)
-            runArmSpaceImpl(.iwram, true, bus, cpu, cyc, batch, dl, pc_in)
-        else
-            runArmSpaceImpl(.iwram, false, bus, cpu, cyc, batch, dl, pc_in),
+        3 => runArmSpaceImpl(.iwram, true, bus, cpu, cyc, batch, dl, pc_in),
         else => runArmSpaceImpl(.rom, false, bus, cpu, cyc, batch, dl, pc_in),
     };
 }
@@ -584,7 +581,7 @@ fn runArmSpaceImpl(comptime space: ArmSpace, comptime allow_jit: bool, bus: anyt
     const jit_enabled = comptime allow_jit and jit.supported and jit.active and !trace.supported and space == .iwram and @hasField(@TypeOf(bus.*), "block_cache");
     const jit_cache = if (comptime jit_enabled) bus.block_cache else null;
     const hook_armed = if (comptime jit_enabled) hook.isArmed() else false;
-    const jit_ready = if (comptime jit_enabled) jit_cache != null and !hook_armed and prefetch else false;
+    const jit_ready = if (comptime jit_enabled) jit_cache != null and !hook_armed else false;
     const rom_cfg = if (comptime jit_enabled) jit.romConfig(first_wait, seq_wait, gpio, agb) else 0;
     var jit_env: jit.Env = undefined;
     if (comptime jit_enabled) {
@@ -1363,9 +1360,27 @@ inline fn thumbWidth(code: u3, addr: u32) u32 {
     };
 }
 
-/// Thumb fetch timing with the steady, credit-free sequential path inlined.
+/// Thumb fetch timing with the steady, credit-free sequential path inlined and
+/// the steady sequential credit path reduced to the same arithmetic the ALU
+/// loop uses (the sequential wait is constant inside a Game Pak bank).
 inline fn thumbFetch(seq_wait: [3]u8, first_wait: [3]u8, ewram_wait: u8, ahead: u32, credit: *u16, steady: *bool, cached: u32) ?u32 {
     if (steady.* and credit.* == 0) return cached;
+    if (steady.* and (ahead & 0x1ffff) != 0) {
+        const region = ahead >> 24;
+        if (region < 8 or region > 12) return null;
+        const sw: u16 = seq_wait[(region - 8) >> 1];
+        const c = credit.*;
+        if (c >= sw) {
+            const inc = c - sw + 1;
+            const cap = sw * 8;
+            const capped = if (inc > cap) cap else inc;
+            // Crossing into the next Game Pak bank restarts the buffer at one.
+            credit.* = if (ahead +% 2 >= (ahead & 0xfe000000) +% 0x02000000) 1 else capped;
+            return 0;
+        }
+        credit.* = 0;
+        return @as(u32, sw) - c - 1;
+    }
     return applyFetch(2, false, seq_wait, first_wait, ewram_wait, ahead, credit, steady);
 }
 
@@ -1436,6 +1451,12 @@ pub fn runThumb(bus: anytype, cpu: anytype, cyc: *u64, batch: *Timing.Batch, dl:
     var guard: u32 = @min(@as(u32, deadline), 0xff00);
     var limit: u32 = 0;
     var fetch_extra: u32 = 0;
+    // Cached credit parameters for the current limit segment: the sequential
+    // wait is constant within a 128 KiB page/32 MiB bank, and the prefetch
+    // buffer only refills inside the current Game Pak bank.
+    var seq_w: u16 = seq_wait[0];
+    var sw8: u16 = 0;
+    var bank_end: u32 = 0;
     // The ISA cannot change inside the loop; baseline mode switches set this.
     bus.cpu_thumb = true;
     while (true) {
@@ -1450,7 +1471,10 @@ pub fn runThumb(bus: anytype, cpu: anytype, cyc: *u64, batch: *Timing.Batch, dl:
             const bad = romLimit(pc, rom_len, gpio, agb);
             if (bad <= pc +% 4) break;
             limit = bad - 4;
-            fetch_extra = @as(u32, seq_wait[(pc >> 25) - 4]) - 1;
+            seq_w = seq_wait[(pc >> 25) - 4];
+            fetch_extra = @as(u32, seq_w) - 1;
+            sw8 = seq_w * 8;
+            bank_end = (pc & 0xfe000000) +% 0x02000000;
         }
         const ahead = pc +% 4;
         const raw = std.mem.readInt(u16, rom[(pc & 0x01ffffff)..][0..2], .little);
@@ -1475,15 +1499,17 @@ pub fn runThumb(bus: anytype, cpu: anytype, cyc: *u64, batch: *Timing.Batch, dl:
                     const bank = (((ahead_p >> 24) - 8) >> 1);
                     fextra = @as(u32, first_wait[bank]) - 1;
                 } else {
-                    const ahead_p = p +% 4;
-                    const sw: u16 = seq_wait[((ahead_p >> 25) - 4)];
-                    const spent = @min(credit, sw);
-                    var c: u16 = credit - spent;
-                    const next_p = ahead_p +% 2;
-                    if ((next_p >> 25) != (ahead_p >> 25)) c = 0;
-                    if (spent == sw) c = idleAdd(seq_wait, next_p, c, 1);
-                    credit = c;
-                    fextra = @max(@as(u16, 1), sw - spent) - 1;
+                    if (credit >= seq_w) {
+                        const inc = credit - seq_w + 1;
+                        const capped = if (inc > sw8) sw8 else inc;
+                        // Crossing into the next Game Pak bank restarts the
+                        // buffer at one cycle instead of carrying credit over.
+                        credit = if (p +% 6 >= bank_end) 1 else capped;
+                        fextra = 0;
+                    } else {
+                        fextra = seq_w - credit - 1;
+                        credit = 0;
+                    }
                 }
                 if (comptime trace.supported) if (bus.trace) |t| t.instruction(p, cycles, cpu.cpsr);
                 var base: u32 = 1;
