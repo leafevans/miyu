@@ -37,14 +37,35 @@ pub const TextKey = struct {
     }
 };
 
-/// Per-thread scratch holding the cached text rows and keys, owned by the
-/// cache instance whose address and epoch are recorded. Keeping the row store
-/// out of `Self` avoids inflating by-value Core frames in Debug builds.
+/// Identity of one cached sprite scanline: the OBJ display state, the OAM
+/// change stamp of the entries covering the line, and the OBJ palette/VRAM
+/// generations it was rendered from.
+pub const SpriteKey = struct {
+    control: u16 = 0,
+    mosaic: u8 = 0,
+    oam_stamp: u32 = 0,
+    palette_gen: u32 = 0,
+    vram_gen: u32 = 0,
+    any: bool = false,
+    valid: bool = false,
+
+    pub inline fn matches(self: SpriteKey, other: SpriteKey) bool {
+        return self.valid and self.control == other.control and self.mosaic == other.mosaic and
+            self.oam_stamp == other.oam_stamp and self.palette_gen == other.palette_gen and
+            self.vram_gen == other.vram_gen;
+    }
+};
+
+/// Per-thread scratch holding the cached text rows, sprite lines and keys,
+/// owned by the cache instance whose address and epoch are recorded. Keeping
+/// the stores out of `Self` avoids inflating by-value Core frames in Debug builds.
 pub const RowCache = struct {
     owner: usize = 0,
     epoch: u32 = 0,
     keys: [line_count][4]TextKey = @splat(@splat(.{})),
     pixels: [line_count][4][240]u16 = undefined,
+    sprite_keys: [line_count]SpriteKey = @splat(.{}),
+    sprites: [line_count][240]u32 = undefined,
 };
 threadlocal var row_cache: RowCache = .{};
 
@@ -80,8 +101,12 @@ text8: [palette_count]u16 = undefined,
 palette_dirty: bool = true,
 /// Incremented when a BG palette byte (0x000-0x1ff) changes.
 palette_bg_gen: u32 = 1,
+/// Incremented when an OBJ palette byte (0x200-0x3ff) changes.
+palette_obj_gen: u32 = 1,
 /// Incremented when any VRAM byte changes.
 vram_gen: u32 = 1,
+/// Incremented when an OBJ VRAM byte (0x10000-0x17fff) changes.
+vram_obj_gen: u32 = 1,
 /// Nonzero once the thread-local text-row scratch has been bound to this cache
 /// instance; reset to zero with the rest of the cache on a state load.
 row_epoch: u32 = 0,
@@ -95,6 +120,11 @@ oam_lines: [160][2]u64 = @splat(.{ 0, 0 }),
 // map the written byte back to its OAM entry so only lines that entry could
 // cover are invalidated; a null or stale base falls back to invalidating all.
 oam_base: ?[*]u8 = null,
+// Per-line OAM change stamps: a line's stamp advances only when an entry whose
+// vertical span covers that line changes, so cached sprite pixels for other
+// lines stay reusable.
+oam_change_seq: u32 = 0,
+oam_line_gen: [line_count]u32 = @splat(0),
 
 // STEREOCNT green-swap timeline for the current line.
 /// Green-swap state at dot 0 and the dots of its changes during the line. The
@@ -201,6 +231,7 @@ pub fn invalidateLine(self: *Self, y: usize) void {
 pub fn vramWrite(self: *Self, vram: *[0x18000]u8, offset: usize, value: u8) void {
     if (vram[offset] == value) return;
     self.vram_gen +%= 1;
+    if (offset >= 0x10000) self.vram_obj_gen +%= 1;
     vram[offset] = value;
     self.invalidatePage(offset / vram_page_size);
 }
@@ -212,6 +243,7 @@ pub fn vramWriteHalf(self: *Self, vram: *[0x18000]u8, offset: usize, value: u16)
     const hi: u8 = @truncate(value >> 8);
     if (vram[offset] == lo and vram[offset + 1] == hi) return;
     self.vram_gen +%= 1;
+    if (offset >= 0x10000) self.vram_obj_gen +%= 1;
     vram[offset] = lo;
     vram[offset + 1] = hi;
     const first = offset / vram_page_size;
@@ -245,6 +277,8 @@ pub fn oamWrite(self: *Self, dest: *u8, value: u8) void {
         dest.* = value;
         self.dirty = @splat(0xffffffff);
         self.oam_gen +%= 1;
+        self.oam_change_seq +%= 1;
+        self.oam_line_gen = @splat(self.oam_change_seq);
         return;
     };
     const at = @intFromPtr(dest);
@@ -253,6 +287,8 @@ pub fn oamWrite(self: *Self, dest: *u8, value: u8) void {
         dest.* = value;
         self.dirty = @splat(0xffffffff);
         self.oam_gen +%= 1;
+        self.oam_change_seq +%= 1;
+        self.oam_line_gen = @splat(self.oam_change_seq);
         return;
     }
     // An OAM entry only affects a scanline its vertical extent covers, so
@@ -263,8 +299,9 @@ pub fn oamWrite(self: *Self, dest: *u8, value: u8) void {
     dest.* = value;
     const new0 = std.mem.readInt(u16, base[entry..][0..2], .little);
     const new1 = std.mem.readInt(u16, base[entry + 2 ..][0..2], .little);
-    self.invalidateOamSpan(old0, old1);
-    self.invalidateOamSpan(new0, new1);
+    self.oam_change_seq +%= 1;
+    self.invalidateOamSpan(old0, old1, self.oam_change_seq);
+    self.invalidateOamSpan(new0, new1, self.oam_change_seq);
     self.oam_gen +%= 1;
 }
 
@@ -278,7 +315,7 @@ const oam_heights = [3][4]u32{
 
 /// Marks every visible line covered by an OAM entry with the given attribute
 /// words as needing a redraw. Entries the object search rejects cover none.
-fn invalidateOamSpan(self: *Self, attr0: u16, attr1: u16) void {
+fn invalidateOamSpan(self: *Self, attr0: u16, attr1: u16, stamp: u32) void {
     const shape: usize = attr0 >> 14;
     if (shape == 3) return;
     const affine = attr0 & 0x100 != 0;
@@ -289,7 +326,10 @@ fn invalidateOamSpan(self: *Self, attr0: u16, attr1: u16) void {
     var k: u32 = 0;
     while (k < span) : (k += 1) {
         const y = (y0 + k) & 255;
-        if (y < 160) self.dirty[lineGroup(y)] |= lineBit(y);
+        if (y < 160) {
+            self.dirty[lineGroup(y)] |= lineBit(y);
+            self.oam_line_gen[y] = stamp;
+        }
     }
 }
 
@@ -299,7 +339,7 @@ fn invalidateOamSpan(self: *Self, attr0: u16, attr1: u16) void {
 /// same-value write leaves both the cache and the color untouched.
 pub fn paletteWrite(self: *Self, palette: *[1024]u8, offset: usize, value: u8) void {
     if (palette[offset] == value) return;
-    if (offset < 512) self.palette_bg_gen +%= 1;
+    if (offset < 512) self.palette_bg_gen +%= 1 else self.palette_obj_gen +%= 1;
     self.store(&palette[offset], value);
     const index = offset / 2;
     self.setColor(index, decodeColor(palette, index));
@@ -312,10 +352,12 @@ pub fn textRows(self: *Self) *RowCache {
     if (self.row_epoch == 0) {
         self.row_epoch = 1;
         row_cache.keys = @splat(@splat(.{}));
+        row_cache.sprite_keys = @splat(.{});
         row_cache.owner = id;
         row_cache.epoch = self.row_epoch;
     } else if (row_cache.owner != id or row_cache.epoch != self.row_epoch) {
         row_cache.keys = @splat(@splat(.{}));
+        row_cache.sprite_keys = @splat(.{});
         row_cache.owner = id;
         row_cache.epoch = self.row_epoch;
     }

@@ -152,21 +152,51 @@ fn compose(bus: anytype, y: usize, io: []const u8, mode: u8, active: u8, row: *[
         if (mode >= 3 and background.bitmapRow(bus, mode, y, row, backdrop.color)) return;
     }
 
-    var sprites: [240]u32 = @splat(0);
+    const vc = &bus.video_cache;
+    const rows = vc.textRows();
+    var sprite_buf: [240]u32 = undefined;
+    var sprite_ptr: *const [240]u32 = &sprite_buf;
     const obj_window = io[dispcnt_hi] & 0x80 != 0;
     var window: [240]bool = undefined;
     if (obj_window) @memset(&window, false);
     var sprite_any = false;
     if (io[dispcnt_hi] & effects.obj_bit != 0) {
-        sprite_any = object.draw(bus, y, &sprites, &window);
+        const control = ioHalf(io, 0);
+        if (control & 0x8000 == 0) {
+            // OBJ window off: sprite pixels depend only on OBJ state, so reuse
+            // the rendered line while the entries covering it, the OBJ palette
+            // and OBJ VRAM are unchanged.
+            const skey = cache.SpriteKey{
+                .control = control,
+                .mosaic = bus.io[0x4d],
+                .oam_stamp = vc.oam_line_gen[y],
+                .palette_gen = vc.palette_obj_gen,
+                .vram_gen = vc.vram_obj_gen,
+                .valid = true,
+            };
+            const slot = &rows.sprite_keys[y];
+            if (slot.matches(skey)) {
+                sprite_any = slot.any;
+            } else {
+                @memset(&rows.sprites[y], 0);
+                sprite_any = object.draw(bus, y, &rows.sprites[y], &window);
+                slot.* = skey;
+                slot.any = sprite_any;
+            }
+            sprite_ptr = &rows.sprites[y];
+        } else {
+            @memset(&sprite_buf, 0);
+            sprite_any = object.draw(bus, y, &sprite_buf, &window);
+        }
+    } else {
+        @memset(&sprite_buf, 0);
     }
+    const sprites: *const [240]u32 = sprite_ptr;
     const uniform_mask = effects.uniformMask(io, y);
     const no_effects = effects.disabled(io);
 
     // Text layers are rasterised once per scanline as tagged rows; unchanged
     // layers reuse the row kept from the last time this line needed them.
-    const vc = &bus.video_cache;
-    const rows = vc.textRows();
     var row_ptrs: [4]?*const [240]u16 = @splat(null);
     if (mode <= 1) {
         for (0..4) |id| {
@@ -238,18 +268,18 @@ fn compose(bus: anytype, y: usize, io: []const u8, mode: u8, active: u8, row: *[
                 if (all_rows) {
                     if (sprite_any) {
                         switch (count) {
-                            1 => mergeRows(true, 1, &rasters, &layers, &sprites, row, bg),
-                            2 => mergeRows(true, 2, &rasters, &layers, &sprites, row, bg),
-                            3 => mergeRows(true, 3, &rasters, &layers, &sprites, row, bg),
-                            4 => mergeRows(true, 4, &rasters, &layers, &sprites, row, bg),
+                            1 => mergeRows(true, 1, &rasters, &layers, sprites, row, bg),
+                            2 => mergeRows(true, 2, &rasters, &layers, sprites, row, bg),
+                            3 => mergeRows(true, 3, &rasters, &layers, sprites, row, bg),
+                            4 => mergeRows(true, 4, &rasters, &layers, sprites, row, bg),
                             else => unreachable,
                         }
                     } else {
                         switch (count) {
-                            1 => mergeRows(false, 1, &rasters, &layers, &sprites, row, bg),
-                            2 => mergeRows(false, 2, &rasters, &layers, &sprites, row, bg),
-                            3 => mergeRows(false, 3, &rasters, &layers, &sprites, row, bg),
-                            4 => mergeRows(false, 4, &rasters, &layers, &sprites, row, bg),
+                            1 => mergeRows(false, 1, &rasters, &layers, sprites, row, bg),
+                            2 => mergeRows(false, 2, &rasters, &layers, sprites, row, bg),
+                            3 => mergeRows(false, 3, &rasters, &layers, sprites, row, bg),
+                            4 => mergeRows(false, 4, &rasters, &layers, sprites, row, bg),
                             else => unreachable,
                         }
                     }
