@@ -652,7 +652,7 @@ fn runArmSpace(comptime space: ArmSpace, bus: anytype, cpu: anytype, cyc: *u64, 
         // every other class keeps the exact slow-path dispatch below.
         const cls = arm_class_table[armClassKey(raw)];
         if (@backingInt(cls) < 32) {
-            if (comptime jit.supported and !trace.supported) {
+            if (comptime jit.supported and jit.active and !trace.supported) {
                 if (comptime space == .iwram and @hasField(@TypeOf(bus.*), "block_cache")) {
                     const next_pc = pc +% 4;
                     if (queue_n == 0 and steady and credit == 0 and (next_pc >> 24) == 3 and

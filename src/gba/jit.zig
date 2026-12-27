@@ -10,6 +10,10 @@ const Cpu = @import("../cpu/arm7tdmi.zig");
 
 pub const supported = builtin.cpu.arch == .x86_64 and builtin.os.tag == .windows;
 
+/// Off until the JIT covers memory, multiply and Thumb blocks: the first ARM
+/// data-processing slice was verified correct but measured neutral.
+pub const active = false;
+
 const win = if (supported) struct {
     extern "kernel32" fn VirtualAlloc(lpAddress: ?*anyopaque, dwSize: usize, flAllocationType: u32, flProtect: u32) callconv(.winapi) ?*anyopaque;
 } else struct {};
