@@ -1403,14 +1403,14 @@ pub fn runThumb(bus: anytype, cpu: anytype, cyc: *u64, batch: *Timing.Batch, dl:
             var r = raw;
             while (true) {
                 var fextra: u32 = undefined;
-                if (!steady) {
+                if (steady and credit == 0) {
+                    fextra = fetch_extra;
+                } else if (!steady) {
                     steady = true;
                     credit = 0;
                     const ahead_p = p +% 4;
                     const bank = (((ahead_p >> 24) - 8) >> 1);
                     fextra = @as(u32, first_wait[bank]) - 1;
-                } else if (credit == 0) {
-                    fextra = fetch_extra;
                 } else {
                     const ahead_p = p +% 4;
                     const sw: u16 = seq_wait[((ahead_p >> 25) - 4)];
@@ -1746,7 +1746,7 @@ pub fn runThumb(bus: anytype, cpu: anytype, cyc: *u64, batch: *Timing.Batch, dl:
                 }
             }
         }
-        const extra = applyFetch(2, false, seq_wait, first_wait, ewram_wait, ahead, &credit, &steady) orelse break;
+        const extra = thumbFetch(seq_wait, first_wait, ewram_wait, ahead, &credit, &steady, fetch_extra) orelse break;
         if (comptime trace.supported) if (bus.trace) |t| t.instruction(pc, cycles, cpu.cpsr);
         var base: u32 = 1;
         var control = false;
