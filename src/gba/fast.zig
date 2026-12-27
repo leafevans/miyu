@@ -506,27 +506,6 @@ inline fn armDataProcessing(
     return .done;
 }
 
-const DpOut = struct { res: DpResult, credit: u16, steady: bool, cycles: u64, pending: u32 };
-
-/// Out-of-line data-processing dispatch for paths outside the steady IWRAM
-/// loop, keeping the tight loop's register state from escaping.
-noinline fn armDpSlow(comptime space: ArmSpace, tag: u8, bus: anytype, cpu: anytype, pc: u32, ahead: u32, raw: u32, seq_wait: [3]u8, first_wait: [3]u8, ewram_wait: u8, fetch_extra: u32, credit_in: u16, steady_in: bool, cycles_in: u64, pending_in: u32) DpOut {
-    var credit = credit_in;
-    var steady = steady_in;
-    var cycles = cycles_in;
-    var pending = pending_in;
-    var res: DpResult = .fallback;
-    switch (@as(ArmClass, @fromBackingInt(@intCast(tag)))) {
-        inline else => |t| {
-            if (comptime @backingInt(t) < 32) {
-                const k: u4 = @truncate(@backingInt(t) & 15);
-                res = armDataProcessing(space, k, @backingInt(t) < 16, bus, cpu, pc, ahead, raw, seq_wait, first_wait, ewram_wait, fetch_extra, &credit, &steady, &cycles, &pending);
-            }
-        },
-    }
-    return .{ .res = res, .credit = credit, .steady = steady, .cycles = cycles, .pending = pending };
-}
-
 pub fn runArm(bus: anytype, cpu: anytype, cyc: *u64, batch: *Timing.Batch, dl: u16, pc_in: u32) Result {
     return switch (pc_in >> 24) {
         2 => runArmSpace(.ewram, bus, cpu, cyc, batch, dl, pc_in),
@@ -598,53 +577,6 @@ fn runArmSpace(comptime space: ArmSpace, bus: anytype, cpu: anytype, cyc: *u64, 
     bus.cpu_thumb = false;
 
     arm_loop: while (true) {
-        if (comptime space == .iwram) {
-            if (steady and credit == 0 and queue_n == 0) {
-                // Steady IWRAM DP loop: fetches are free and pipeline state is
-                // unchanged, so only the budget/limit guards and the class
-                // dispatch remain per instruction.
-                while (true) {
-                    if (pending >= guard) {
-                        budget_hit = true;
-                        if (executed) bus.cpu_fallthrough = pc;
-                        break :arm_loop;
-                    }
-                    if (pc >= limit) {
-                        if (executed) bus.cpu_fallthrough = pc;
-                        break;
-                    }
-                    const ahead = pc +% 8;
-                    const raw = std.mem.readInt(u32, bus.iwram[(pc & 0x7ffc)..][0..4], .little);
-                    const off = pc & 63;
-                    if (off == 0 or off == 56) bus.noteFastCode(pc);
-                    const cond: u4 = @truncate(raw >> 28);
-                    if (cond != 0xe and !ArmOps.cond(cpu, cond)) {
-                        if (comptime trace.supported) if (bus.trace) |t| t.instruction(pc, cycles, cpu.cpsr);
-                        cycles += 1;
-                        pending += 1;
-                        pc +%= 4;
-                        executed = true;
-                        continue;
-                    }
-                    var done = false;
-                    switch (arm_class_table[armClassKey(raw)]) {
-                        inline else => |tag| {
-                            if (comptime @backingInt(tag) < 32) {
-                                const k: u4 = @truncate(@backingInt(tag) & 15);
-                                const res = armDataProcessing(space, k, @backingInt(tag) < 16, bus, cpu, pc, ahead, raw, seq_wait, first_wait, ewram_wait, fetch_extra, &credit, &steady, &cycles, &pending);
-                                done = res == .done;
-                            }
-                        },
-                    }
-                    if (!done) {
-                        if (executed) bus.cpu_fallthrough = pc;
-                        break;
-                    }
-                    pc +%= 4;
-                    executed = true;
-                }
-            }
-        }
         if (pending >= guard) {
             budget_hit = true;
             break;
@@ -706,21 +638,22 @@ fn runArmSpace(comptime space: ArmSpace, bus: anytype, cpu: anytype, cyc: *u64, 
         // One lookup selects a comptime-specialized data-processing handler;
         // every other class keeps the exact slow-path dispatch below.
         const cls = arm_class_table[armClassKey(raw)];
-        if (@backingInt(cls) < 32) {
-            const out = armDpSlow(space, @backingInt(cls), bus, cpu, pc, ahead, raw, seq_wait, first_wait, ewram_wait, fetch_extra, credit, steady, cycles, pending);
-            credit = out.credit;
-            steady = out.steady;
-            cycles = out.cycles;
-            pending = out.pending;
-            switch (out.res) {
-                .done => {
-                    pc +%= 4;
-                    executed = true;
-                    continue :arm_loop;
-                },
-                .stop => break :arm_loop,
-                .fallback => {},
-            }
+        switch (cls) {
+            inline else => |tag| {
+                if (comptime @backingInt(tag) < 32) {
+                    const k: u4 = @truncate(@backingInt(tag) & 15);
+                    const res = armDataProcessing(space, k, @backingInt(tag) < 16, bus, cpu, pc, ahead, raw, seq_wait, first_wait, ewram_wait, fetch_extra, &credit, &steady, &cycles, &pending);
+                    switch (res) {
+                        .done => {
+                            pc +%= 4;
+                            executed = true;
+                            continue :arm_loop;
+                        },
+                        .stop => break :arm_loop,
+                        .fallback => {},
+                    }
+                }
+            },
         }
         if (comptime space == .iwram) {
             if (cls == .transfer) xfer_fast: {
@@ -917,15 +850,7 @@ fn runArmSpace(comptime space: ArmSpace, bus: anytype, cpu: anytype, cyc: *u64, 
                 ldm_next = if (queue_n != 0) q0 else readRam32(bus, pc +% 4) orelse break;
                 ldm_follow = readRam32(bus, pc +% 8) orelse break;
             }
-            var ldm_credit = credit;
-            var ldm_steady = steady;
-            var ldm_cycles = cycles;
-            var ldm_pending = pending;
-            if (execLdmStm(ram, bus, cpu, raw, pc, ahead, seq_wait, first_wait, ewram_wait, prefetch, &ldm_credit, &ldm_steady, &ldm_cycles, &ldm_pending)) {
-                credit = ldm_credit;
-                steady = ldm_steady;
-                cycles = ldm_cycles;
-                pending = ldm_pending;
+            if (execLdmStm(ram, bus, cpu, raw, pc, ahead, seq_wait, first_wait, ewram_wait, prefetch, &credit, &steady, &cycles, &pending)) {
                 pc +%= 4;
                 executed = true;
                 if (ram and !bit(raw, 20) and bus.fastSmcTakeover(pc, 4, ldm_next, ldm_follow)) {
