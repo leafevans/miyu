@@ -96,7 +96,7 @@ const ObjectTiles = struct {
     bank: usize,
     eight_bpp: bool,
 
-    fn sampleIndex(self: ObjectTiles, vram: []const u8, x: usize, y: usize) usize {
+    inline fn sampleIndex(self: ObjectTiles, vram: []const u8, x: usize, y: usize) usize {
         // A 2D map wraps within a 32-tile row: a sprite based near the row end
         // continues at its start, while a 1D map keeps the full 1024-tile
         // index.
@@ -214,7 +214,34 @@ pub fn draw(bus: anytype, y: usize, sprites: *[240]u32, window: *[240]bool) bool
         const pd = if (affine) coeff(&bus.oam, matrix + 24) else 0;
 
         var x: i32 = @max(left, 0);
-        while (x < right) : (x += 1) {
+        if (!affine and mosaic_x == 1) {
+            // Common path: no affine matrix, no horizontal mosaic. The source
+            // row is fixed for the whole sprite and column flips are hoisted.
+            const flip_x = attr1 & 0x1000 != 0;
+            const v: usize = @intCast(if (attr1 & 0x2000 != 0) height - 1 - row else row);
+            const w: usize = @intCast(width);
+            while (x < right) : (x += 1) {
+                const out: usize = @intCast(x);
+                if (mode != 2) {
+                    const old = sprites[out];
+                    if (old & present_bit != 0 and priorityOf(old) <= priority) continue;
+                }
+                const raw_u: usize = @intCast(x - left);
+                const u: usize = if (flip_x) w - 1 - raw_u else raw_u;
+                const index = tiles.sampleIndex(&bus.vram, u, v);
+                if (index == 0) continue;
+                if (mode == 2) {
+                    window[out] = true;
+                } else {
+                    sprites[out] = pack(.{
+                        .color = cache.color(bus, 256 + index),
+                        .priority = priority,
+                        .semi = mode == 1,
+                    });
+                    any = true;
+                }
+            }
+        } else while (x < right) : (x += 1) {
             const out: usize = @intCast(x);
             // Earlier OAM entries win equal-priority ties, and OBJ-window
             // entries are tracked separately from visible pixels.
