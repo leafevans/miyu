@@ -730,6 +730,74 @@ def main():
     lib.retro_run()
     lib.retro_unload_game()
 
+    # ---- Direct GBA battery view: SAVE_RAM/RTC edits, snapshot, save kinds ----
+    front.reset_video_audio()
+    assert front.load(
+        rtc_rom,
+        {"miyu_save_kind": "flash128", "miyu_rtc_mode": "host"},
+        path="rtc.gba",
+    )
+    lib.retro_run()
+    save_ptr = lib.retro_get_memory_data(0)
+    rtc_ptr = lib.retro_get_memory_data(1)
+    assert save_ptr and rtc_ptr
+    pattern = bytes((i * 37 + 11) & 0xFF for i in range(256))
+    ctypes.memmove(save_ptr, pattern, len(pattern))
+    lib.retro_run()
+    # The live battery pointer and the RTC save image agree after the frame.
+    assert bytes(ctypes.string_at(save_ptr, len(pattern))) == pattern
+    assert bytes(ctypes.string_at(rtc_ptr, len(pattern))) == pattern
+
+    # Frontend writes to RTC memory win before the next state-changing call.
+    rtc_pattern = bytes((i * 53 + 5) & 0xFF for i in range(256))
+    ctypes.memmove(rtc_ptr, rtc_pattern, len(rtc_pattern))
+    lib.retro_run()
+    assert bytes(ctypes.string_at(save_ptr, len(rtc_pattern))) == rtc_pattern
+    assert bytes(ctypes.string_at(rtc_ptr, len(rtc_pattern))) == rtc_pattern
+
+    # Snapshot restore replaces the battery in place; the direct view stays valid.
+    state_size = lib.retro_serialize_size()
+    state = (ctypes.c_ubyte * state_size)()
+    assert lib.retro_serialize(ctypes.cast(state, ctypes.c_void_p), state_size)
+    before = bytes(ctypes.string_at(save_ptr, 131072))
+    ctypes.memmove(save_ptr, b"\xa5" * 256, 256)
+    lib.retro_run()
+    assert bytes(ctypes.string_at(save_ptr, 256)) == b"\xa5" * 256
+    assert lib.retro_unserialize(ctypes.cast(state, ctypes.c_void_p), state_size)
+    assert lib.retro_get_memory_data(0) == save_ptr
+    assert bytes(ctypes.string_at(save_ptr, 131072)) == before
+    lib.retro_run()
+    assert bytes(ctypes.string_at(rtc_ptr, 131072)) == before
+    lib.retro_unload_game()
+
+    # Every GBA save kind keeps the battery contiguous and survives frames.
+    for kind, size in (
+        ("sram", 32768),
+        ("sram64", 65536),
+        ("flash64", 65536),
+        ("flash128", 131072),
+        ("eeprom512", 512),
+        ("eeprom8k", 8192),
+    ):
+        front.reset_video_audio()
+        assert front.load(
+            rtc_rom, {"miyu_save_kind": kind, "miyu_rtc_mode": "host"}, path="rtc.gba"
+        )
+        assert lib.retro_get_memory_size(0) == size, (
+            kind,
+            lib.retro_get_memory_size(0),
+        )
+        assert lib.retro_get_memory_size(1) == size + 16
+        save_ptr = lib.retro_get_memory_data(0)
+        rtc_ptr = lib.retro_get_memory_data(1)
+        assert save_ptr and rtc_ptr
+        marker = bytes((i * 29 + 3) & 0xFF for i in range(16))
+        ctypes.memmove(save_ptr, marker, len(marker))
+        lib.retro_run()
+        assert bytes(ctypes.string_at(save_ptr, len(marker))) == marker
+        assert bytes(ctypes.string_at(rtc_ptr, len(marker))) == marker
+        lib.retro_unload_game()
+
     # ---- Error paths are reported via SET_MESSAGE ----
     front.reset_video_audio()
     assert not front.load(rtc_rom, {"miyu_model": "bogus"})
