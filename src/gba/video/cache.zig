@@ -27,12 +27,14 @@ pub const TextKey = struct {
     vscroll: u16 = 0,
     mode: u8 = 0xff,
     valid: bool = false,
+    circular: bool = false,
     palette_gen: u32 = 0,
     vram_gen: u32 = 0,
 
     pub inline fn matches(self: TextKey, other: TextKey) bool {
         return self.valid and self.mode == other.mode and self.control == other.control and
             self.hscroll == other.hscroll and self.vscroll == other.vscroll and
+            self.circular == other.circular and
             self.palette_gen == other.palette_gen and self.vram_gen == other.vram_gen;
     }
 };
@@ -63,7 +65,7 @@ pub const RowCache = struct {
     owner: usize = 0,
     epoch: u32 = 0,
     keys: [line_count][4]TextKey = @splat(@splat(.{})),
-    pixels: [line_count][4][240]u16 = undefined,
+    pixels: [line_count][4][256]u16 = undefined,
     sprite_keys: [line_count]SpriteKey = @splat(.{}),
     sprites: [line_count][240]u32 = undefined,
 };

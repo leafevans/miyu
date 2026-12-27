@@ -46,6 +46,24 @@ inline fn ioHalf(io: []const u8, at: usize) u16 {
     return @as(u16, io[at]) | (@as(u16, io[at + 1]) << 8);
 }
 
+/// Copies a 240-pixel circular slice of a cached 256-pixel tile-map row.
+inline fn copyCircularRow(src: *const [256]u16, dst: *[240]u16, hscroll: u16) void {
+    const start: usize = hscroll & 255;
+    const first = @min(@as(usize, 240), 256 - start);
+    copyRowPixels(dst[0..first], src[start..][0..first]);
+    if (first < 240) copyRowPixels(dst[first..240], src[0..][0 .. 240 - first]);
+}
+
+inline fn copyRowPixels(dst: []u16, src: []const u16) void {
+    const Lanes = @Vector(16, u16);
+    var i: usize = 0;
+    while (i + 16 <= dst.len) : (i += 16) {
+        const value: Lanes = src[i..][0..16].*;
+        dst[i..][0..16].* = value;
+    }
+    while (i < dst.len) : (i += 1) dst[i] = src[i];
+}
+
 // Output pixels reach the palette/output stage at dot 47 + 4x, where hardware
 // samples STEREOCNT. BGR555 lays green out in bits 5-9, so a swap trades only
 // that field between a pixel and its pair neighbour.
@@ -197,28 +215,60 @@ fn compose(bus: anytype, y: usize, io: []const u8, mode: u8, active: u8, row: *[
 
     // Text layers are rasterised once per scanline as tagged rows; unchanged
     // layers reuse the row kept from the last time this line needed them.
+    // A 32x32 map keeps a circular 256-pixel row keyed without the horizontal
+    // scroll, so horizontal scrolling takes a circular slice instead of
+    // decoding the tiles again.
     var row_ptrs: [4]?*const [240]u16 = @splat(null);
+    var shifted_rows: [4][240]u16 = undefined;
     if (mode <= 1) {
         for (0..4) |id| {
             if (!layerEnabled(active, id)) continue;
-            const key = cache.TextKey{
-                .control = ioHalf(io, bg_control + id * 2),
-                .hscroll = ioHalf(io, bg_hscroll + id * 4),
-                .vscroll = ioHalf(io, bg_vscroll + id * 4),
-                .mode = mode,
-                .valid = true,
-                .palette_gen = vc.palette_bg_gen,
-                .vram_gen = vc.vram_gen,
-            };
-            const pixels: *[240]u16 = &rows.pixels[y][id];
+            const control = ioHalf(io, bg_control + id * 2);
+            const hscroll = ioHalf(io, bg_hscroll + id * 4);
+            const vscroll = ioHalf(io, bg_vscroll + id * 4);
+            const pixels_all: *[256]u16 = &rows.pixels[y][id];
             const slot = &rows.keys[y][id];
-            if (slot.matches(key)) {
-                row_ptrs[id] = pixels;
-            } else if (background.textRow(bus, mode, id, y, pixels)) {
-                slot.* = key;
-                row_ptrs[id] = pixels;
+            const circular_ok = (control & 0xc040) == 0 and (mode == 0 or id < 2);
+            if (circular_ok) {
+                const ckey = cache.TextKey{
+                    .control = control,
+                    .hscroll = 0,
+                    .vscroll = vscroll,
+                    .mode = mode,
+                    .valid = true,
+                    .circular = true,
+                    .palette_gen = vc.palette_bg_gen,
+                    .vram_gen = vc.vram_gen,
+                };
+                if (!slot.matches(ckey)) {
+                    if (background.textRowCircular(bus, mode, id, y, pixels_all)) {
+                        slot.* = ckey;
+                    } else {
+                        slot.valid = false;
+                        continue;
+                    }
+                }
+                copyCircularRow(pixels_all, &shifted_rows[id], hscroll);
+                row_ptrs[id] = &shifted_rows[id];
             } else {
-                slot.valid = false;
+                const key = cache.TextKey{
+                    .control = control,
+                    .hscroll = hscroll,
+                    .vscroll = vscroll,
+                    .mode = mode,
+                    .valid = true,
+                    .palette_gen = vc.palette_bg_gen,
+                    .vram_gen = vc.vram_gen,
+                };
+                const pixels: *[240]u16 = @ptrCast(pixels_all);
+                if (slot.matches(key)) {
+                    row_ptrs[id] = pixels;
+                } else if (background.textRow(bus, mode, id, y, pixels)) {
+                    slot.* = key;
+                    row_ptrs[id] = pixels;
+                } else {
+                    slot.valid = false;
+                }
             }
         }
     }

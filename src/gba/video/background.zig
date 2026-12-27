@@ -221,8 +221,11 @@ inline fn emitSpan(
         // or past 0x10000 (the char-data limit), so a full 8-pixel row is in
         // range. Decode all eight pixels from one 64-bit load.
         const word = std.mem.readInt(u64, vram[start..][0..8], .little);
+        if (word == 0) {
+            if (!overlay) @memset(out[x..][0..count], 0);
+            return;
+        }
         if (first_px == 0 and count == 8) {
-            if (overlay and word == 0) return;
             inline for (0..8) |i| {
                 const px = if (flip) 7 - i else i;
                 const at = x + i;
@@ -251,8 +254,11 @@ inline fn emitSpan(
         return;
     }
     const word = std.mem.readInt(u32, vram[start..][0..4], .little);
+    if (word == 0) {
+        if (!overlay) @memset(out[x..][0..count], 0);
+        return;
+    }
     if (first_px == 0 and count == 8) {
-        if (overlay and word == 0) return;
         inline for (0..8) |i| {
             const px = if (flip) 7 - i else i;
             const at = x + i;
@@ -311,7 +317,7 @@ inline fn emitFullTile(
     comptime eight_bpp: bool,
     comptime flip: bool,
     bus: anytype,
-    out: *[240]u16,
+    out: anytype,
     priorities: ?*[240]u8,
     priority: u2,
     x: usize,
@@ -322,7 +328,10 @@ inline fn emitFullTile(
     const vram = &bus.vram;
     if (eight_bpp) {
         const word = std.mem.readInt(u64, vram[start..][0..8], .little);
-        if (overlay and word == 0) return;
+        if (word == 0) {
+            if (!overlay) @memset(out[x..][0..8], 0);
+            return;
+        }
         inline for (0..8) |i| {
             const px = if (flip) 7 - i else i;
             const at = x + i;
@@ -337,7 +346,10 @@ inline fn emitFullTile(
         return;
     }
     const word = std.mem.readInt(u32, vram[start..][0..4], .little);
-    if (overlay and word == 0) return;
+    if (word == 0) {
+        if (!overlay) @memset(out[x..][0..8], 0);
+        return;
+    }
     inline for (0..8) |i| {
         const px = if (flip) 7 - i else i;
         const at = x + i;
@@ -457,6 +469,57 @@ fn rasterTextRow(comptime overlay: bool, bus: anytype, mode: u8, bg: usize, y: u
 /// caller falls back to per-pixel `sample`.
 pub fn textRow(bus: anytype, mode: u8, bg: usize, y: usize, out: *[240]u16) bool {
     return rasterTextRow(false, bus, mode, bg, y, out, null, 0);
+}
+
+/// Renders the complete 256-pixel circular row of a 32x32 text map (all 32
+/// tile columns at the current vertical scroll). Any 240-pixel scanline with
+/// the same vertical scroll is a circular slice of this row.
+pub fn textRowCircular(bus: anytype, mode: u8, bg: usize, y: usize, out: *[256]u16) bool {
+    if (!(mode == 0 or (mode == 1 and bg < 2))) return false;
+    const io = &bus.io;
+    const vram = &bus.vram;
+    const control: usize = half(io, bg_control + bg * 2);
+    if (control & 0xc040 != 0) return false;
+    const v = y + half(io, bg_vscroll + bg * 4);
+    const row_base = ((v >> 3) & 31) * 32;
+    const y_base = v & 7;
+    const char_base = ((control >> 2) & 3) * 0x4000;
+    const screen_base = (control >> 8) & 31;
+    const eight_bpp = control & 0x80 != 0;
+    const map_row = screen_base * 2048 + row_base * 2;
+    var col: usize = 0;
+    while (col < 32) : (col += 1) {
+        const entry: usize = half(vram, map_row + col * 2);
+        const flip = entry & 0x400 != 0;
+        const py = y_base ^ (if (entry & 0x800 != 0) @as(usize, 7) else 0);
+        const tile = entry & 0x3ff;
+        const x = col * 8;
+        if (eight_bpp) {
+            const start = char_base + tile * 64 + py * 8;
+            if (start + 8 <= 0x10000) {
+                if (flip) {
+                    emitFullTile(false, true, true, bus, out, null, 0, x, start, 0);
+                } else {
+                    emitFullTile(false, true, false, bus, out, null, 0, x, start, 0);
+                }
+            } else {
+                @memset(out[x..][0..8], 0);
+            }
+        } else {
+            const start = char_base + tile * 32 + py * 4;
+            const palette_base = (entry >> 12) * 16;
+            if (start + 4 <= 0x10000) {
+                if (flip) {
+                    emitFullTile(false, false, true, bus, out, null, 0, x, start, palette_base);
+                } else {
+                    emitFullTile(false, false, false, bus, out, null, 0, x, start, palette_base);
+                }
+            } else {
+                @memset(out[x..][0..8], 0);
+            }
+        }
+    }
+    return true;
 }
 
 /// Renders a text layer over pixels still transparent in `out`. Opaque pixels
