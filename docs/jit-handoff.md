@@ -1,0 +1,67 @@
+# Miyu GBA JIT 续作交接（2026-12-27）
+
+本文件供新会话接手 JIT 重写使用。仓库根：`C:\Users\31866\Code\miyu`（Windows，Zig 0.17.1，权威基准固定 CPU 14）。当前 HEAD：`652ec1b`（代码状态 `88eee71`），工作区干净；默认 ReleaseFast 构建**不启用** JIT（`src/gba/jit.zig` 中 `active = false`），因此默认性能仍等于阶段 8 基线。
+
+## 1. 当前性能与关键事实
+
+- 唯一一对主基准 FireRed（`.cache/debug-222.gba`）与 Mercury（`.zig-cache/team/lead/mercury.gba`）是**同一个 ROM 镜像**（SHA-256 `9801866280284A8AC12650666B8526FF3D07AA455F8DC623C2C56C0537313EC4`）。阶段 6 权威 15 对结果：FireRed 中位 0.5903 ms vs 参考 0.3993 ms = 1.478×，min 0.5642 vs 0.3212 = 1.757×；Mercury 1.447× / 1.737×。**min 仍高于 1.5×**。
+- 第二款真实游戏 Balatro（`.zig-cache/Game/balatro-gba-v0.3.1.gba`）：阶段 8 后约 **3.0×**（原 3.64×）。参考核心 DLL：`.zig-cache/reference/mgba_libretro.dll`（libretro 0.11-199），参考源码 `.zig-cache/reference/mgba-src`。
+- 主机计时噪声很大（其他桌面应用占 CPU）：同一对比较在不同时间可摆动 ±2–4%。**判定必须用多对（至少 15、最好 21 对）原始数据计算 paired ratio 中位数与几何均值，并做 A/A 校准；不要只信一次 7–9 对的 mean/median。**
+- 阶段 8 保留的改动：`f951eeb`（IntrWait/VBlankIntrWait 处理期间放行 ARM/Thumb/cached 快路径，Balatro −6~8%，FireRed 中性）；`d24a032`（窗口掩码行合并向量化 `maskedMergeRows`，FireRed compose 8.6%→3.1%，Balatro −2.6%）。W2 Thumb region 复用（`4872d92`）因 FireRed +3–4% 已用 `0370065` 回退。
+- 阶段 9 已试过并回退：ARM DP 预译码块执行器（4 种实现，FireRed +5.4~9%）、cached-Thumb 作为 Thumb 主路径（FireRed +9.9%）。细节见 `docs/verification.md` 的 Stage 9 行。**不要重复这些方向**；结论是短块/二次分发/函数调用开销超过省下的外层检查。
+
+## 2. 阶段 10 JIT 原型现状（已提交、已验证、默认关闭）
+
+提交：`9354db8`（JIT 实现）、`88eee71`（关闭启用开关 `active = false`）、`652ec1b`（文档）。
+
+- 文件：
+  - `src/gba/jit.zig`：x86-64 JIT 全部实现 + 测试（可执行内存池、最小编码器、预译码、ARM DP 代码生成、差分测试）。
+  - `src/gba/block_cache.zig`：`bcache.Cache` 增加 `JitEntry` 与 `jit_entries: [1024]JitEntry`（缓存随 block cache 一起分配/释放/置零；行 generation 做 SMC 失效）。
+  - `src/gba/fast.zig`：`runArmSpace` 中的接入点（`if (comptime jit.supported and jit.active and !trace.supported)`），以及 `isArmDpRaw`。
+- 当前支持与限制：
+  - 仅 `x86_64` + `windows` + **ReleaseFast**（`!trace.supported`）；Debug/ReleaseSafe 走解释器 trace。
+  - 仅 **IWRAM ARM 连续 DP 段**（`space == .iwram`、`queue_n == 0 && steady && credit == 0`、块不超过事件预算），并且接入点要求当前指令及下三条原始指令都是合法 DP（即块长 ≥4；FireRed 上有效只命中长度 7 的段）。每块最多 16 条；每指令固定 1 周期（IWRAM ARM DP 的 `armFetch` 为 0）；条件失败也计 1 周期。
+  - 覆盖：FireRed 稳态 12,022 条 ARM 指令/帧中约 3,130 条（约 26% ARM；ARM 本身约占 41% 帧时间）。
+  - 语义：ARM DP 的 k=0..15、立即数/寄存器立即移位、S=0/1、条件码 EQ..LE/NV、全部 N/Z/C/V 与 shifter carry；`rd != 15`；rd 为 15 的指令交给解释器。已用 20,000 条随机 DP 编码与 `ArmOps` 参考做逐位差分测试（测试内含 `refDp`）。
+- 测量结论（21 对，`perf_compare.py`，1800 帧 + 120 预热，CPU 14）：相对阶段 8 基线，FireRed paired ratio 中位 1.013、几何均值 1.002；Balatro 中位 0.991、几何均值 0.996——**中性**。所以默认关闭。
+- 正确性门禁全部通过：五窗口 Debug trace 哈希/计数不变；FireRed/Mercury 1800 `--verify` PASS；Balatro 0–2499 帧视频/音频与 stage8 基线逐字节一致；244 ROM 语料 244/244；Debug/ReleaseFast `test`、`test-core`、`test-libretro`、8 个 Python 测试、Ruff、`zig fmt` 全过。
+
+## 3. 下一步 JIT 里程碑（建议顺序）
+
+目标：让 JIT 块跨越完整基本块甚至循环，使覆盖率 >60–70% 的 ARM（长期再加 Thumb），并且 JIT 生成代码每指令接近/超过解释器，目标稳定获得 FireRed **≥5–10%**、最好接近 min ≤1.5× 所需的 ~15%。
+
+1. **块内纳入 MUL/MLA**：FireRed MUL 约 1,574 条/帧（13% ARM）。难点：`mulCycles` 依赖乘数；建议 JIT 函数返回额外周期或在 `Cpu` 侧传 `*JitState { extra_cycles, pc, ... }`，解释器把额外周期计入 `cycles`/`pending` 并做 guard 校验。需精确实现 `mulCycles`、C 标志、有符号/长乘。
+2. **块内纳入 ARM 内存传输（LDR/STR 等）**：FireRed transfer 2,724 条/帧（23% ARM）。建议 JIT→Zig helper 调用（注意 Windows x64 ABI：第一参数 RCX；当前 JIT 使用 volatile 寄存器 RAX/RCX/RDX/R8-R11，不碰 callee-saved；调用 helper 前需保存/恢复计算所需状态，或把状态放在 JIT 栈/`JitState` 中）。Helper 必须复现 `runArmSpace` 的数据周期、`Timing` 状态（next_fetch/prefetch_credit/steady）、`batch` barrier、`cpu_fallthrough`、debug hook、SMC/code-write 与 IO 退出语义；普通 RAM/ROM 读写可先做快路径，IO/外围/异常一律退出回解释器。
+3. **分支/调用（B/BL/BX/条件分支）**：FireRed branch 约 672 条/帧（5.6%）。建议将分支作为块终结：JIT 计算 target 并通过 `JitState.pc` 返回；refill 周期按 `timing.refillFast` 规则由解释器处理（或先在 JIT 内只处理确定区 Wait 的情况）。条件分支也需精确的条件码评估。
+4. **Thumb JIT（FireRed 约 27.5% 帧时间 + cached 4.9%）**：`runThumb` 只处理 ROM Thumb，时序依赖 prefetch credit/seq wait/first wait；建议先 JIT **IWRAM/EWRAM Thumb**（若存在）或只在 `steady && credit == 0` 等规范状态生成固定成本块，其余退出解释器；用五窗口 trace（Debug 下 JIT 关闭）和真实 ROM 音频/视频对比验证。
+5. **代码生成质量**：当前每个 S=1 指令用 4×SETcc + movzx/shift/or 组装标志（约 20 条宿主指令），且所有 guest 寄存器都在内存；可以考虑：用 host 寄存器缓存 r0–r12（长块），用 `lahf`/`seto` 降低标志物化成本，直接以 cpsr 位做 Jcc 条件跳过避免物化 r8d，减少 prologue/epilogue 与间接调用开销。先用微基准（`measures`/perf_compare）确认，再上真实 ROM。
+6. **接入与阈值**：`fast.zig` 的接入点应支持在块起始处直接命中 JIT（目前只从 class DP 分支进入，第一个指令的外层取指/条件/查表成本已付出）。可考虑在循环顶部用 1–2 项 PC hint 或更便宜的缓存标签检查；阈值/策略必须由 21 对测量决定，不要凭单次 7 对结果。
+
+## 4. 必跑门禁（每个保留候选）
+
+1. 五窗口 Debug trace（哈希/计数完全一致）：
+   - 构建：`zig build measure -Doptimize=Debug -- gba .cache/debug-222.gba 1 1`，取最新 `.zig-cache/o/*/measure.exe` 直接运行 `exe gba <rom> <warmup> <frames>`，看 JSON 的 `trace`。
+   - FireRed `.cache/debug-222.gba` 5+30 → `hash=6842642636890126697 count=1227020`；300+10 → `hash=10623314293354204260 count=5837393`。
+   - Mercury `.zig-cache/team/lead/mercury.gba` 60+120 → `hash=1881968775438198977 count=2024770`。
+   - ARM `.cache/micro-arm-alu.gba` 0+10 → `hash=17221670260393785472 count=446017`；Thumb `.cache/micro-thumb-alu.gba` 0+10 → `hash=6838161609053560305 count=894460`。
+2. FireRed/Mercury 1800 帧 `--verify`（vs golden `.cache/miyu-fastromprefetch.dll`）：`python tools/perf_compare.py --a .cache/miyu-fastromprefetch.dll --b <dll> --rom .cache/debug-222.gba --frames 1800 --warmup 120 --verify --model gba` → PASS（digest `c8b57f3a…`, video_calls=1920, audio_frames=1543007）。
+3. Balatro 逐帧对比：`python .cache/cmp_av.py <base.dll> <cand.dll> .zig-cache/Game/balatro-gba-v0.3.1.gba 0 2500` → `first_video_diff=None first_audio_diff=None`（相对 stage8 基线 `.cache/miyu-stage8b.dll` 或自己重新构建的基线）。注意：golden 相对当前在 Balatro 音频帧 638 有既有差异，golden 只适合做视频对比；音频对比请用 stage8 基线。
+4. 244 ROM 语料：改 `.cache/corpus_verify.py` 的两个参数（A=基线 DLL，B=候选 DLL）运行，期望 `DONE passed 244 failed 0`（约 5–8 分钟）。
+5. 全量测试：`zig build test -Doptimize=Debug`、`zig build test -Doptimize=ReleaseFast`、`zig build test-core -Doptimize=ReleaseFast`（Debug 也跑，确保 jit 单测/差分测试通过）、`zig build test-libretro`；`python tools/test_c_abi.py`、`test_libretro.py`、`test_save.py`、`test_battery.py`、`test_exchange.py`、`test_cli_cheats.py`、`test_png.py`、`test_cli_flags.py`；`zig fmt --check build.zig build.zig.zon src`、`python -m ruff check tools`、`python -m ruff format --check tools`、`python -m compileall -q tools`。
+6. 性能（安静时）：筛选 7–9 对，最终至少 15–21 对；记录 paired ratio 中位数与几何均值；做 A/A 校准；A=基线 DLL、B=候选 DLL。权威基线：`.cache/miyu-stage8b.dll`（当前默认代码 0370065/5531625 的构建，未启用 JIT）；启用 JIT 的参考构建：`.cache/miyu-jit3.dll`（打开 active、阈值≥4 的版本）。
+
+## 5. 约束与易踩坑
+
+- 代码或注释中不得出现参考项目名（仅 `src/cli/suite.zig`、`tools/suite.py` 例外）；交流用简体中文。
+- 不留调试 print/计数器；代码简洁、注释短、风格现代；JIT 实验开关/平台守卫必须保持（非 Windows/x86_64 和非 ReleaseFast 不进入 JIT）。
+- 快照 wire 不变；`bcache.Cache` 是 host-transient（快照/重置会释放），新增字段必须仍可被 `@memset(...,0)` 零初始化。
+- 测量与构建/测试不要并发；其他桌面应用会造成 ±2–4% 噪声，务必 21 对 + paired 几何均值/A/A 校准。
+- 保留的 JIT 代码需要在 `zig build test-core -Doptimize=Debug` 下跑 jit.zig 的随机差分测试；如果修改 `Cpu` 布局，`jit.zig` 顶部有 `@offsetOf(Cpu, "cpsr")` 的 comptime 断言（当前 `r` 偏移 0、`cpsr` 偏移 64）。
+- 失败的实验要回退并在 `docs/verification.md` / `CHANGELOG.md` 记录（格式参考阶段 9/10 行）。
+
+## 6. 常用文件与临时产物
+
+- 基线/候选 DLL：`.cache/miyu-stage8b.dll`（默认基线）、`.cache/miyu-jit3.dll`（JIT 阈值4，active 前版本）、`.cache/miyu-fastromprefetch.dll`（golden，stage6 验证用）、`.cache/miyu-base.dll`（阶段 8 前基线 cc2f25a）。
+- 测量脚本：`.cache/cmp_av.py`（逐帧视频/音频独立对比）、`.cache/corpus_verify.py`（244 ROM，参数 A B）、`.cache/compare_frames.py`（首个差异帧，注意它遇到首个音频差异会停）、`.cache/measure-base.exe`/`measure-debug-stage8.exe` 等旧工具可选。
+- 源文档：`docs/verification.md`（Stage 8/9/10 行记录了全部保留/回退实验、验证与噪声说明）、`CHANGELOG.md`（Unreleased → Changed 里有 JIT 原型条目）。
+- 性能参考行：阶段 6 权威 15 对（FireRed/ Mercury 同 ROM）1.478×/1.447× 中位、min 1.757×/1.737×；阶段 8 后 Balatro ≈3.0×（原 3.64×）。
