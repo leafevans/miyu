@@ -144,6 +144,10 @@ const State = struct {
     /// failed read zeroes the buffer and must not be written back as if the
     /// frontend had edited it.
     save_ready: bool = false,
+    /// Direct battery view when the core keeps the battery contiguous (GBA):
+    /// SAVE_RAM points into the live core memory and needs no per-frame copy.
+    save_ptr: ?[*]u8 = null,
+    save_direct: bool = false,
     rumble_active: bool = false,
     message_buf: [256]u8 = @splat(0),
     save_buf: [MAX_SAVE]u8 = undefined,
@@ -273,9 +277,19 @@ fn refreshBuffers(core: *api.Handle) void {
     g.rtc_len = if (total <= MAX_SAVE) total else 0;
     g.has_rtc = g.rtc_len > g.save_len;
     if (g.save_len > 0) {
-        g.save_ready = api.miyu_read_battery(core, g.save_buf[0..].ptr, g.save_len) == MIYU_OK;
-        if (!g.save_ready) @memset(g.save_buf[0..g.save_len], 0);
+        if (api.miyu_battery_ptr(core)) |ptr| {
+            g.save_ptr = ptr;
+            g.save_direct = true;
+            g.save_ready = true;
+        } else {
+            g.save_ptr = null;
+            g.save_direct = false;
+            g.save_ready = api.miyu_read_battery(core, g.save_buf[0..].ptr, g.save_len) == MIYU_OK;
+            if (!g.save_ready) @memset(g.save_buf[0..g.save_len], 0);
+        }
     } else {
+        g.save_ptr = null;
+        g.save_direct = false;
         g.save_ready = false;
     }
     if (g.has_rtc) {
@@ -294,13 +308,13 @@ fn refreshBuffers(core: *api.Handle) void {
 fn syncBeforeRun(core: *api.Handle) void {
     if (g.has_rtc and g.rtc_len > 0 and !std.mem.eql(u8, g.rtc_buf[0..g.rtc_len], g.rtc_shadow[0..g.rtc_len])) {
         if (api.miyu_load_save(core, g.rtc_buf[0..].ptr, g.rtc_len, nowSeconds()) == MIYU_OK) {
-            if (g.save_len > 0) {
+            if (!g.save_direct and g.save_len > 0) {
                 g.save_ready = api.miyu_read_battery(core, g.save_buf[0..].ptr, g.save_len) == MIYU_OK;
                 if (!g.save_ready) @memset(g.save_buf[0..g.save_len], 0);
             }
             @memcpy(g.rtc_shadow[0..g.rtc_len], g.rtc_buf[0..g.rtc_len]);
         }
-    } else if (g.save_len > 0 and g.save_ready) {
+    } else if (!g.save_direct and g.save_len > 0 and g.save_ready) {
         _ = api.miyu_write_battery(core, g.save_buf[0..].ptr, g.save_len);
     }
 }
@@ -335,6 +349,8 @@ fn unloadGame() void {
     g.rtc_len = 0;
     g.has_rtc = false;
     g.save_ready = false;
+    g.save_ptr = null;
+    g.save_direct = false;
     g.serialize_size = 0;
     g.width = 0;
     g.height = 0;
@@ -351,10 +367,10 @@ fn presentVideo(core: *api.Handle) void {
     const count: usize = @as(usize, width) * @as(usize, height);
     const pixels = pixels_ptr[0..count];
     if (g.pixel_format == .rgb565) {
-        for (pixels, 0..) |pixel, i| g.rgb565_buf[i] = util.bgr555ToRgb565(pixel);
+        util.convertBgr555ToRgb565(pixels, g.rgb565_buf[0..count]);
         refresh(@ptrCast(&g.rgb565_buf), width, height, @as(usize, width) * 2);
     } else {
-        for (pixels, 0..) |pixel, i| g.xrgb_buf[i] = util.bgr555ToXrgb(pixel);
+        util.convertBgr555ToXrgb(pixels, g.xrgb_buf[0..count]);
         refresh(@ptrCast(&g.xrgb_buf), width, height, @as(usize, width) * 4);
     }
 }
@@ -638,7 +654,10 @@ export fn retro_get_region() callconv(.c) c_uint {
 export fn retro_get_memory_data(id: c_uint) callconv(.c) ?*anyopaque {
     switch (id) {
         0 => {
-            if (g.loaded and g.save_len > 0) return @ptrCast(&g.save_buf);
+            if (g.loaded and g.save_len > 0) {
+                if (g.save_direct) return @ptrCast(g.save_ptr);
+                return @ptrCast(&g.save_buf);
+            }
         },
         1 => {
             if (g.loaded and g.has_rtc and g.rtc_len > 0) return @ptrCast(&g.rtc_buf);

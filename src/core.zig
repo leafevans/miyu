@@ -482,6 +482,17 @@ pub const Core = union(enum) {
         };
     }
 
+    /// Borrows the live raw battery bytes when the machine keeps them
+    /// contiguous (GBA): the address is stable for the core's lifetime and the
+    /// length is `batterySize()`. GB machines keep SRAM and flash in separate
+    /// buffers and return null.
+    pub fn batteryPtr(self: *Core) ?[*]u8 {
+        return switch (self.*) {
+            .gb => null,
+            .gba => |*m| m.bus.save.bytes().ptr,
+        };
+    }
+
     /// Copies raw battery bytes into `out` (must be `batterySize()` bytes).
     /// Clock/RTC trailers not included; use `writeSave` for full image.
     pub fn readBattery(self: *Core, out: []u8) !void {

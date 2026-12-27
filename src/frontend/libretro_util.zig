@@ -49,6 +49,46 @@ pub fn bgr555ToRgb565(pixel: u16) u16 {
     return (r5 << 11) | (g6 << 5) | b5;
 }
 
+const V16u16 = @Vector(16, u16);
+const V16u32 = @Vector(16, u32);
+const V16u5 = @Vector(16, u5);
+const V16u4 = @Vector(16, u4);
+
+/// Converts a whole BGR555 frame to XRGB8888, sixteen pixels per vector step.
+pub fn convertBgr555ToXrgb(src: []const u16, dst: []u32) void {
+    var i: usize = 0;
+    while (i + 16 <= src.len) : (i += 16) {
+        const p: V16u16 = src[i..][0..16].*;
+        const w: V16u32 = @intCast(p);
+        const mask: V16u32 = @splat(0x1f);
+        const r5 = w & mask;
+        const g5 = (w >> @as(V16u5, @splat(5))) & mask;
+        const b5 = (w >> @as(V16u5, @splat(10))) & mask;
+        const r8 = (r5 << @as(V16u5, @splat(3))) | (r5 >> @as(V16u5, @splat(2)));
+        const g8 = (g5 << @as(V16u5, @splat(3))) | (g5 >> @as(V16u5, @splat(2)));
+        const b8 = (b5 << @as(V16u5, @splat(3))) | (b5 >> @as(V16u5, @splat(2)));
+        const out = @as(V16u32, @splat(0xff000000)) | (r8 << @as(V16u5, @splat(16))) | (g8 << @as(V16u5, @splat(8))) | b8;
+        dst[i..][0..16].* = out;
+    }
+    while (i < src.len) : (i += 1) dst[i] = bgr555ToXrgb(src[i]);
+}
+
+/// Converts a whole BGR555 frame to RGB565, sixteen pixels per vector step.
+pub fn convertBgr555ToRgb565(src: []const u16, dst: []u16) void {
+    var i: usize = 0;
+    while (i + 16 <= src.len) : (i += 16) {
+        const p: V16u16 = src[i..][0..16].*;
+        const mask: V16u16 = @splat(0x1f);
+        const r5 = p & mask;
+        const g5 = (p >> @as(V16u4, @splat(5))) & mask;
+        const b5 = (p >> @as(V16u4, @splat(10))) & mask;
+        const g6 = (g5 << @as(V16u4, @splat(1))) | (g5 >> @as(V16u4, @splat(4)));
+        const out = (r5 << @as(V16u4, @splat(11))) | (g6 << @as(V16u4, @splat(5))) | b5;
+        dst[i..][0..16].* = out;
+    }
+    while (i < src.len) : (i += 1) dst[i] = bgr555ToRgb565(src[i]);
+}
+
 test "libretro pad mapping covers every Miyu key bit" {
     const Mock = struct {
         var pressed: u16 = 0;
@@ -85,4 +125,27 @@ test "libretro BGR555 conversion to XRGB8888 and RGB565" {
     try std.testing.expectEqual(@as(u16, 0x001f), bgr555ToRgb565(0x7c00));
     try std.testing.expectEqual(@as(u16, 0xffff), bgr555ToRgb565(0x7fff));
     try std.testing.expectEqual(@as(u16, 0x8430), bgr555ToRgb565((16 << 10) | (16 << 5) | 16));
+}
+
+test "libretro slice conversions match the scalar helpers" {
+    var src: [64]u16 = undefined;
+    var xrgb: [64]u32 = undefined;
+    var rgb565: [64]u16 = undefined;
+    for (&src, 0..) |*p, i| p.* = @truncate(i * 1031 + 7);
+    convertBgr555ToXrgb(&src, &xrgb);
+    convertBgr555ToRgb565(&src, &rgb565);
+    for (src, 0..) |p, i| {
+        try std.testing.expectEqual(bgr555ToXrgb(p), xrgb[i]);
+        try std.testing.expectEqual(bgr555ToRgb565(p), rgb565[i]);
+    }
+    var all: [65536]u16 = undefined;
+    var out_x: [65536]u32 = undefined;
+    var out_5: [65536]u16 = undefined;
+    for (&all, 0..) |*p, i| p.* = @truncate(i);
+    convertBgr555ToXrgb(&all, &out_x);
+    convertBgr555ToRgb565(&all, &out_5);
+    for (all, 0..) |p, i| {
+        try std.testing.expectEqual(bgr555ToXrgb(p), out_x[i]);
+        try std.testing.expectEqual(bgr555ToRgb565(p), out_5[i]);
+    }
 }

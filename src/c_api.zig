@@ -536,6 +536,17 @@ pub export fn miyu_battery_size(core: ?*const Handle) callconv(.c) usize {
     return c.batterySize();
 }
 
+/// Live battery pointer for machines that keep the battery contiguous (GBA);
+/// valid until the handle is destroyed or reloaded. Length is batterySize().
+/// Returns null when unloaded, for GB machines (separate SRAM/flash buffers),
+/// or when the battery is empty.
+pub export fn miyu_battery_ptr(core: ?*Handle) callconv(.c) ?[*]u8 {
+    const h = core orelse return null;
+    const c = h.core orelse return null;
+    if (c.batterySize() == 0) return null;
+    return c.batteryPtr();
+}
+
 pub export fn miyu_save_size(core: ?*const Handle) callconv(.c) usize {
     const h = core orelse return 0;
     const c = h.core orelse return 0;
@@ -1001,6 +1012,13 @@ test "C ABI BIOS boot, save kinds and battery images" {
     try testing.expectEqual(@as(c_int, STATUS_OK), miyu_set_save_kind(h, 5));
     try testing.expectEqual(@as(usize, 131072), miyu_battery_size(h));
     try testing.expectEqual(@as(usize, 131088), miyu_save_size(h));
+    const direct = miyu_battery_ptr(h) orelse return error.TestUnexpectedResult;
+    direct[3] = 0x5a;
+    const battery_copy = try testing.allocator.alloc(u8, 131072);
+    defer testing.allocator.free(battery_copy);
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_read_battery(h, battery_copy.ptr, battery_copy.len));
+    try testing.expectEqual(@as(u8, 0x5a), battery_copy[3]);
+    direct[3] = 0xff;
     try testing.expectEqual(@as(c_int, STATUS_OK), miyu_run_frame(h));
     try testing.expectEqual(@as(c_int, STATUS_SAVE_OVERRIDE), miyu_set_save_kind(h, 2));
 
@@ -1008,6 +1026,7 @@ test "C ABI BIOS boot, save kinds and battery images" {
     var mbc3 = testMbc3Rom();
     try testing.expectEqual(@as(c_int, STATUS_OK), miyu_load_rom(h, &mbc3, mbc3.len, 1, 0));
     try testing.expectEqual(@as(usize, 8192), miyu_battery_size(h));
+    try testing.expectEqual(@as(?[*]u8, null), miyu_battery_ptr(h));
     try testing.expectEqual(@as(usize, 8240), miyu_save_size(h));
     try testing.expectEqual(@as(c_int, STATUS_RTC_UNAVAILABLE), miyu_set_rtc_time(h, 946684800));
     try testing.expectEqual(@as(c_int, STATUS_RTC_UNAVAILABLE), miyu_set_rtc_utc_offset_minutes(h, 60));

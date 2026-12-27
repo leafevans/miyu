@@ -214,6 +214,14 @@ const char *miyu_last_error(const miyu_core *core);
  */
 miyu_status miyu_set_save_kind(miyu_core *core, miyu_save_kind kind);
 size_t miyu_battery_size(const miyu_core *core);
+/*
+ * Live battery bytes when the machine stores them contiguously (GBA), length
+ * miyu_battery_size(). The pointer stays valid until the core is destroyed or
+ * a different ROM loads; frontend writes take effect immediately. Returns NULL
+ * when unloaded, for GB machines (separate SRAM/flash buffers), or when the
+ * battery is empty.
+ */
+uint8_t *miyu_battery_ptr(miyu_core *core);
 size_t miyu_save_size(const miyu_core *core);
 miyu_status miyu_read_battery(miyu_core *core, uint8_t *out, size_t out_len);
 miyu_status miyu_write_battery(miyu_core *core, const uint8_t *data, size_t data_len);
