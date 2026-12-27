@@ -10,6 +10,7 @@ const Idle = @import("idle.zig").Idle;
 pub const Result = enum { fallthrough, stop, io, budget };
 const hook = @import("../debugger/hook.zig");
 const trace = @import("../trace.zig");
+const jit = @import("jit.zig");
 
 const N: u32 = 1 << 31;
 const Z: u32 = 1 << 30;
@@ -17,6 +18,17 @@ const C: u32 = 1 << 29;
 
 inline fn bit(x: u32, n: u5) bool {
     return x & (@as(u32, 1) << n) != 0;
+}
+
+/// True for a register-only ARM data-processing instruction.
+inline fn isArmDpRaw(raw: u32) bool {
+    const group = (raw >> 25) & 7;
+    const imm_form = group == 1;
+    if (!imm_form and !(group == 0 and raw & 0x10 == 0)) return false;
+    const k: u4 = @truncate(raw >> 21);
+    const set = raw & 0x100000 != 0;
+    if (!set and k >= 8 and k <= 11) return false;
+    return ((raw >> 12) & 15) != 15;
 }
 
 inline fn sx(comptime width: comptime_int, x: u32) u32 {
@@ -639,6 +651,35 @@ fn runArmSpace(comptime space: ArmSpace, bus: anytype, cpu: anytype, cyc: *u64, 
         // One lookup selects a comptime-specialized data-processing handler;
         // every other class keeps the exact slow-path dispatch below.
         const cls = arm_class_table[armClassKey(raw)];
+        if (@backingInt(cls) < 32) {
+            if (comptime jit.supported and !trace.supported) {
+                if (comptime space == .iwram and @hasField(@TypeOf(bus.*), "block_cache")) {
+                    const next_pc = pc +% 4;
+                    if (queue_n == 0 and steady and credit == 0 and (next_pc >> 24) == 3 and
+                        isArmDpRaw(raw) and
+                        isArmDpRaw(std.mem.readInt(u32, bus.iwram[((pc +% 4) & 0x7ffc)..][0..4], .little)) and
+                        isArmDpRaw(std.mem.readInt(u32, bus.iwram[((pc +% 8) & 0x7ffc)..][0..4], .little)) and
+                        isArmDpRaw(std.mem.readInt(u32, bus.iwram[((pc +% 12) & 0x7ffc)..][0..4], .little)) and
+                        ((pc +% 12) >> 24) == 3)
+                    {
+                        if (bus.block_cache) |cache| {
+                            if (jit.getBlock(cache, bus.iwram[0..], pc)) |jb| {
+                                const n: u32 = jb.len;
+                                if (n <= guard - pending) {
+                                    jit.run(jb, cpu);
+                                    pending += n;
+                                    cycles += n;
+                                    pc +%= 4 * n;
+                                    executed = true;
+                                    bus.cpu_fallthrough = pc;
+                                    continue :arm_loop;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         switch (cls) {
             inline else => |tag| {
                 if (comptime @backingInt(tag) < 32) {

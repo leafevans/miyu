@@ -78,8 +78,20 @@ pub const Block = struct {
     raw: [max_ops]u32 = @splat(0),
 };
 
+pub const jit_entry_count = 1024;
+
+/// One compiled ARM data-processing block: PC, instruction count, source line
+/// generations and the host entry point.
+pub const JitEntry = struct {
+    pc: u32 = 0xffffffff,
+    len: u8 = 0,
+    gen: [2]u32 = @splat(0),
+    code: ?*const anyopaque = null,
+};
+
 pub const Cache = struct {
     entries: [entry_count]Block = @splat(.{}),
+    jit_entries: [jit_entry_count]JitEntry = @splat(.{}),
     /// Per-64-byte-line write generations (EWRAM lines first, then IWRAM).
     line_gen: [total_lines]u32 = @splat(0),
     /// Bitmap of lines that have ever held cached code; writes to other lines
