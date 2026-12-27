@@ -352,6 +352,37 @@ fn compose(bus: anytype, y: usize, io: []const u8, mode: u8, active: u8, row: *[
                 return;
             }
         }
+        var raster_rows = true;
+        for (layers[0..count]) |layer| {
+            if (layer.row == null) {
+                raster_rows = false;
+                break;
+            }
+        }
+        if (raster_rows) {
+            const masks_ptr: ?*const [240]u8 = if (uniform_mask == null) &masks else null;
+            const uniform = uniform_mask orelse 0;
+            if (sprite_any) {
+                switch (count) {
+                    0 => maskedMergeRows(true, 0, &layers, sprites, row, backdrop.color, masks_ptr, uniform),
+                    1 => maskedMergeRows(true, 1, &layers, sprites, row, backdrop.color, masks_ptr, uniform),
+                    2 => maskedMergeRows(true, 2, &layers, sprites, row, backdrop.color, masks_ptr, uniform),
+                    3 => maskedMergeRows(true, 3, &layers, sprites, row, backdrop.color, masks_ptr, uniform),
+                    4 => maskedMergeRows(true, 4, &layers, sprites, row, backdrop.color, masks_ptr, uniform),
+                    else => unreachable,
+                }
+            } else {
+                switch (count) {
+                    0 => maskedMergeRows(false, 0, &layers, sprites, row, backdrop.color, masks_ptr, uniform),
+                    1 => maskedMergeRows(false, 1, &layers, sprites, row, backdrop.color, masks_ptr, uniform),
+                    2 => maskedMergeRows(false, 2, &layers, sprites, row, backdrop.color, masks_ptr, uniform),
+                    3 => maskedMergeRows(false, 3, &layers, sprites, row, backdrop.color, masks_ptr, uniform),
+                    4 => maskedMergeRows(false, 4, &layers, sprites, row, backdrop.color, masks_ptr, uniform),
+                    else => unreachable,
+                }
+            }
+            return;
+        }
         for (row, 0..) |*pixel, x| {
             const mask = uniform_mask orelse masks[x];
             const sprite: u32 = if (mask & effects.obj_bit != 0) sprites[x] else 0;
@@ -450,6 +481,56 @@ fn mergeRows(comptime with_sprites: bool, comptime count: usize, rasters: *const
             // A layer shows through where the sprite is absent or sits above it.
             const win = solid & (!present | above);
             out = @select(u16, win, value & mask, out);
+        }
+        row[x..][0..16].* = out;
+    }
+}
+
+/// Merges rasterized rows with a per-pixel window mask (or one uniform mask),
+/// in the same priority order as the scalar loop in `compose`.
+fn maskedMergeRows(comptime with_sprites: bool, comptime count: usize, layers: *const [4]BgLayer, sprites: *const [240]u32, row: *[240]u16, backdrop: u16, masks: ?*const [240]u8, uniform: u8) void {
+    const Lanes = @Vector(16, u16);
+    const Bytes = @Vector(16, u8);
+    const Packed = @Vector(8, u32);
+    const Half = @Vector(8, u16);
+    const tag: Lanes = @splat(cache.opaque_tag);
+    const maskbits: Lanes = @splat(cache.color_mask);
+    const zero: Lanes = @splat(0);
+    const bg: Lanes = @splat(backdrop);
+    const shift16: @Vector(8, u5) = @splat(16);
+    const three: Packed = @splat(3);
+    const concat = [16]i32{ 0, 1, 2, 3, 4, 5, 6, 7, -1, -2, -3, -4, -5, -6, -7, -8 };
+    var x: usize = 0;
+    while (x < 240) : (x += 16) {
+        const mask_vec: Bytes = if (masks) |m| m[x..][0..16].* else @splat(uniform);
+        var present: @Vector(16, bool) = @splat(false);
+        var priority: Lanes = @splat(3);
+        var sprite: Lanes = @splat(0);
+        if (with_sprites) {
+            const lo: Packed = sprites[x..][0..8].*;
+            const hi: Packed = sprites[x + 8 ..][0..8].*;
+            const color_lo: Half = @truncate(lo);
+            const color_hi: Half = @truncate(hi);
+            const prio_lo: Half = @truncate((lo >> shift16) & three);
+            const prio_hi: Half = @truncate((hi >> shift16) & three);
+            sprite = @shuffle(u16, color_lo, color_hi, concat);
+            priority = @shuffle(u16, prio_lo, prio_hi, concat);
+            const obj_on = (mask_vec & @as(Bytes, @splat(effects.obj_bit))) != @as(Bytes, @splat(0));
+            present = ((sprite & tag) != zero) & obj_on;
+        }
+        var out: Lanes = bg;
+        if (with_sprites) out = @select(u16, present, sprite & maskbits, bg);
+        inline for (0..count) |j| {
+            const i = count - 1 - j;
+            const value: Lanes = layers[i].row.?[x..][0..16].*;
+            const on = (mask_vec & @as(Bytes, @splat(@as(u8, 1) << layers[i].id))) != @as(Bytes, @splat(0));
+            const solid = ((value & tag) != zero) & on;
+            if (with_sprites) {
+                const above = priority > @as(Lanes, @splat(@as(u16, layers[i].priority)));
+                out = @select(u16, solid & (!present | above), value & maskbits, out);
+            } else {
+                out = @select(u16, solid, value & maskbits, out);
+            }
         }
         row[x..][0..16].* = out;
     }
