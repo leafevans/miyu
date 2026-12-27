@@ -145,6 +145,7 @@ inline fn armFetch(comptime space: ArmSpace, seq_wait: [3]u8, first_wait: [3]u8,
     if (comptime space == .iwram) {
         // IWRAM has no wait states: the fetch itself adds nothing, and the
         // prefetched credit stream just loses one step per instruction.
+        if (steady.* and credit.* == 0 and (ahead & 0x1ffff) != 0) return 0;
         var c = credit.*;
         if (steady.* and (ahead & 0x1ffff) != 0) {
             if (c != 0) {
