@@ -982,6 +982,13 @@ fn cachedBlockAt(self: *Self, cache: *bcache.Cache, pc: u32) ?*bcache.Block {
 
 /// Executes predecoded Thumb blocks until the deadline, a probe/guard exit, or
 /// an instruction/data address that must go through the baseline decoder.
+inline fn cachedAluTag(tag: bcache.Tag) bool {
+    return switch (tag) {
+        .shift_imm, .addsub, .mov_imm, .cmp_imm, .add_imm, .sub_imm, .alu8, .hi, .load_addr_pc, .load_addr_sp, .sp_adjust, .bl_prefix => true,
+        else => false,
+    };
+}
+
 fn runCachedStraight(self: *Self, cpu: anytype, view: *Timing.View(Self), batch: *Timing.Batch, cyc: *u64, dl: *u16, io_span: *u16) CachedResult {
     const bc = self.blockCacheFor() orelse {
         return .fallback;
@@ -1000,8 +1007,72 @@ fn runCachedStraight(self: *Self, cpu: anytype, view: *Timing.View(Self), batch:
         // Cached ops bypass the two-slot opcode pipe; a normal exit leaves it
         // invalid so the baseline reloads from live memory (SMC exits rebuild it).
         self.fetch_pipe.valid = false;
+        self.cpu_thumb = true;
+        view.thumb = true;
         var i: usize = 0;
         while (i < b.len) : (i += 1) {
+            // Run the block's consecutive register-only ALU ops without the
+            // per-op view/store bookkeeping; memory and control ops drop to
+            // the full path below.
+            {
+                var j = i;
+                while (j < b.len) : (j += 1) {
+                    const op0 = b.ops[j];
+                    if (!cachedAluTag(op0.tag)) break;
+                    self.traceInstruction(pc, cycles_here, cpu.cpsr);
+                    const fetch_extra: u32 = self.cachedFetch(pc, w);
+                    cpu.r[15] = pc +% w;
+                    var base: u8 = 1;
+                    switch (op0.tag) {
+                        .shift_imm => {
+                            const kind: u2 = @intCast(op0.imm >> 8);
+                            ArmOps.thumbShiftImmOp(cpu, op0.a, op0.b, kind, op0.imm & 31);
+                        },
+                        .addsub => ArmOps.thumbAddSubOp(cpu, op0.a, op0.b, op0.c, (op0.imm & 1) != 0, (op0.imm & 2) != 0),
+                        .mov_imm => cpu.r[op0.a] = ArmOps.nz(cpu, op0.imm),
+                        .cmp_imm => _ = ArmOps.add(cpu, cpu.r[op0.a], ~op0.imm, true, true),
+                        .add_imm => cpu.r[op0.a] = ArmOps.add(cpu, cpu.r[op0.a], op0.imm, false, true),
+                        .sub_imm => cpu.r[op0.a] = ArmOps.add(cpu, cpu.r[op0.a], ~op0.imm, true, true),
+                        .alu8 => base = ArmOps.thumbAluLowOp(cpu, op0.a, op0.b, @intCast(op0.imm)),
+                        .hi => ArmOps.thumbHiOp(cpu, op0.a, op0.b, op0.imm, pc +% 4),
+                        .load_addr_pc => cpu.r[op0.a] = op0.imm,
+                        .load_addr_sp => cpu.r[op0.a] = cpu.r[13] +% op0.imm,
+                        .sp_adjust => cpu.r[13] = if (op0.a != 0) cpu.r[13] -% op0.imm else cpu.r[13] +% op0.imm,
+                        .bl_prefix => cpu.r[14] = pc +% 4 +% op0.imm,
+                        else => unreachable,
+                    }
+                    const internal: u8 = if (base > 1) base - 1 else 0;
+                    if (internal != 0) {
+                        if (self.timing.prefetch_enabled) {
+                            Timing.prefetchIdle(&self.timing, internal);
+                        } else {
+                            self.timing.next_fetch = null;
+                            self.timing.prefetch_credit = 0;
+                        }
+                    }
+                    const total = fetch_extra + base;
+                    std.debug.assert(total <= 255);
+                    const elapsed: u8 = @intCast(@min(total, 255));
+                    cycles_here +%= elapsed;
+                    const span: u16 = pending + @as(u16, elapsed);
+                    if (span >= deadline) {
+                        const d = deadline;
+                        cpu.r[15] = pc +% w;
+                        self.cpu_fallthrough = pc +% w;
+                        self.advance(d);
+                        if (span > d) self.tick(span - d);
+                        batch.pending = 0;
+                        return .deadline;
+                    }
+                    pending = span;
+                    pc += w;
+                }
+                i = j;
+                if (i >= b.len) {
+                    cpu.r[15] = pc;
+                    break;
+                }
+            }
             const op = b.ops[i];
             const opc = pc;
             const next = pc +% w;
