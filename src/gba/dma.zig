@@ -271,13 +271,38 @@ inline fn dmaVideoOffset(bus: anytype, addr: u32) ?usize {
     return i - 0x8000;
 }
 
-/// Halfword read for DMA sources in IWRAM or VRAM (no device side effects),
-/// matching the generic read16 path for those regions.
+/// Halfword read for DMA sources in EWRAM, IWRAM or VRAM (no device side
+/// effects), matching the generic read16 path for those regions.
 inline fn dmaReadHalf(bus: anytype, addr: u32) u16 {
-    if (addr >> 24 == 3) return std.mem.readInt(u16, bus.iwram[(addr & 0x7fff)..][0..2], .little);
+    const region = addr >> 24;
+    if (region == 2) return std.mem.readInt(u16, bus.ewram[(addr & 0x3ffff)..][0..2], .little);
+    if (region == 3) return std.mem.readInt(u16, bus.iwram[(addr & 0x7fff)..][0..2], .little);
     const lo = dmaVramByte(bus, addr);
     const hi = dmaVramByte(bus, addr + 1);
     return @as(u16, lo) | (@as(u16, hi) << 8);
+}
+
+/// Word read for DMA sources in EWRAM or IWRAM (the Direct Sound FIFO path).
+inline fn dmaReadWord(bus: anytype, addr: u32) u32 {
+    const a = addr & ~@as(u32, 3);
+    if (a >> 24 == 2) return std.mem.readInt(u32, bus.ewram[(a & 0x3ffff)..][0..4], .little);
+    return std.mem.readInt(u32, bus.iwram[(a & 0x7fff)..][0..4], .little);
+}
+
+/// Finishes a fast-path beat that exhausted its channel: clears ready/owner,
+/// queues the completion IRQ, adds the completion tail and applies the
+/// repeat/disable control rules exactly like the generic beat tail.
+inline fn finishFastBeat(self: *Dma, bus: anytype, ch: u2, control: u16, dst_mode: u32, src: u32, dst: u32, middle: u8) u8 {
+    if (self.ready & bit(ch) == 0) return middle;
+    self.ready &= ~bit(ch);
+    self.owner = null;
+    if (control & 0x4000 != 0) self.completion_irq = @as(u16, 0x100) << ch;
+    const cycles: u8 = middle + completionTail(src, dst);
+    const video_last_line = ch == 3 and (control >> 12) & 3 == @backingInt(Trigger.special) and bus.io[registers.vcount] == registers.capture_last_line;
+    if (control & 0x3000 == 0 or control & 0x200 == 0 or video_last_line) {
+        bus.io[(base(ch) & 0x3ff) + 11] &= 0x7f;
+    } else if (dst_mode == 3) self.channels[ch].dst = self.channels[ch].reload;
+    return cycles;
 }
 
 inline fn dmaVramByte(bus: anytype, addr: u32) u8 {
@@ -288,6 +313,12 @@ inline fn dmaVramByte(bus: anytype, addr: u32) u8 {
 /// Halfword write for DMA destinations in palette or VRAM, matching write16:
 /// one fetch-pipe invalidation, palette byte writes through the cache color
 /// mirror, and a single cached VRAM halfword invalidation.
+/// 32-bit write into the Direct Sound FIFO registers (the sound DMA target).
+inline fn dmaWriteFifoWord(bus: anytype, addr: u32, value: u32) void {
+    if (!bus.dma.cpu_write) bus.fetch_pipe.valid = false;
+    bus.audio.writeFifoWord(if (addr == 0x040000a4) 1 else 0, value);
+}
+
 inline fn dmaWriteHalf(bus: anytype, addr: u32, value: u16) void {
     if (!bus.dma.cpu_write) bus.fetch_pipe.valid = false;
     const a = addr & ~@as(u32, 1);
@@ -313,6 +344,20 @@ fn beatCost(self: *const Dma, bus: anytype, ch: u2, sequential: bool) u8 {
     const width: u32 = if (control & 0x400 != 0) 4 else 2;
     const src = c.src & ~(width - 1);
     const dst = c.dst & ~(width - 1);
+    // Plain internal transfers: fixed per-access clocks, no ROM/IO waits.
+    const sr = src >> 24;
+    const dr = dst >> 24;
+    if ((sr == 2 or sr == 3 or sr == 6) and (dr == 5 or dr == 6)) {
+        const rc: u8 = if (width == 4)
+            (if (sr == 2) 2 * bus.timing.ewram_wait + 2 else if (sr == 6) 2 else 1)
+        else
+            (if (sr == 2) bus.timing.ewram_wait + 1 else 1);
+        return rc + @as(u8, if (width == 4) 2 else 1);
+    }
+    if (width == 4 and (sr == 2 or sr == 3) and (dst == 0x040000a0 or dst == 0x040000a4)) {
+        const rc: u8 = if (sr == 2) 2 * bus.timing.ewram_wait + 2 else 1;
+        return rc + 1;
+    }
     const cart_src = src >= 0x08000000 and src < 0x0e000000;
     const cart_dst = dst >= 0x08000000 and dst < 0x0e000000;
     const seq = sequential and !c.glitch;
@@ -422,11 +467,72 @@ fn beat(self: *Dma, bus: anytype, ch: u2, sequential: bool, exclusive: bool) u8 
     self.owner = ch;
     const control = c.control;
     const width: u32 = if (control & 0x400 != 0) 4 else 2;
-    const steps = [_]u32{ width, 0 -% width, 0, width };
-    const src_mode = (control >> 7) & 3;
-    const dst_mode = (control >> 5) & 3;
+    const src_mode: u32 = (control >> 7) & 3;
+    const dst_mode: u32 = (control >> 5) & 3;
+    const src_step: u32 = switch (src_mode) {
+        0, 3 => width,
+        1 => 0 -% width,
+        else => 0,
+    };
+    const dst_step: u32 = switch (dst_mode) {
+        0, 3 => width,
+        1 => 0 -% width,
+        else => 0,
+    };
     const src = c.src & ~(width - 1);
     const dst = c.dst & ~(width - 1);
+    const glitch = c.glitch;
+    c.glitch = false;
+    const src_region = src >> 24;
+    const dst_region = dst >> 24;
+    // Complete fast paths for the dominant plain transfers: halfword
+    // EWRAM/IWRAM/VRAM -> palette/VRAM beats, and word EWRAM/IWRAM beats into
+    // a Direct Sound FIFO. These regions are never Game Pak ROM, so no ROM
+    // latch or wait-state bookkeeping applies. Event-timed beats (HBlank/
+    // VBlank/FIFO, timing bits non-zero) never take over the CPU pipeline, so
+    // only the first-beat prefetch flush remains to replicate.
+    const can_fast = !exclusive or sequential or control & 0x3000 != 0;
+    if (!glitch and can_fast) {
+        if (width == 2 and (src_region == 2 or src_region == 3 or src_region == 6) and
+            (dst_region == 5 or dst_region == 6))
+        {
+            const read_cost: u8 = if (src_region == 2) bus.timing.ewram_wait + 1 else 1;
+            if (exclusive and !sequential) {
+                if (!bus.timing.prefetch_enabled or bus.timing.prefetch_credit == 0) bus.timing.flush();
+            }
+            c.glitch = boundaryGlitch(c.intern, 2);
+            c.intern +%= src_step;
+            c.src +%= src_step;
+            const h = dmaReadHalf(bus, src);
+            c.latch = @as(u32, h) * 0x10001;
+            c.left -= 1;
+            dmaWriteHalf(bus, dst, h);
+            self.bus_value = (c.latch & 0xffff) | (c.latch << 16);
+            c.dst +%= dst_step;
+            const middle = read_cost + 1;
+            if (c.left != 0) return middle;
+            return finishFastBeat(self, bus, ch, control, dst_mode, src, dst, middle);
+        }
+        if (width == 4 and (src_region == 2 or src_region == 3) and
+            (dst == 0x040000a0 or dst == 0x040000a4))
+        {
+            const read_cost: u8 = if (src_region == 2) 2 * bus.timing.ewram_wait + 2 else 1;
+            if (exclusive and !sequential) {
+                if (!bus.timing.prefetch_enabled or bus.timing.prefetch_credit == 0) bus.timing.flush();
+            }
+            c.glitch = boundaryGlitch(c.intern, 4);
+            c.intern +%= src_step;
+            c.src +%= src_step;
+            c.latch = dmaReadWord(bus, src);
+            c.left -= 1;
+            dmaWriteFifoWord(bus, dst, c.latch);
+            self.bus_value = c.latch;
+            c.dst +%= dst_step;
+            const middle = read_cost + 1;
+            if (c.left != 0) return middle;
+            return finishFastBeat(self, bus, ch, control, dst_mode, src, dst, middle);
+        }
+    }
     // Game Pak windows only: 0x0e000000..0x0fffffff is the SRAM/save window,
     // which has no generic ROM wait entry (and EEPROM at 0x0d is serial save IO).
     const src_rom = isRomAccess(bus, src);
@@ -436,8 +542,6 @@ fn beat(self: *Dma, bus: anytype, ch: u2, sequential: bool, exclusive: bool) u8 
     // A boundary-adjacent ROM read forces the following access to pay
     // first-access waits; with a fixed/decrementing internal address that is
     // every beat.
-    const glitch = c.glitch;
-    c.glitch = false;
     const seq = sequential and !glitch;
     // When the enabling store overlaps startup, DMA still needs two handoff
     // clocks to take the bus from an active CPU pipeline.
@@ -463,8 +567,8 @@ fn beat(self: *Dma, bus: anytype, ch: u2, sequential: bool, exclusive: bool) u8 
     // Internal source address before this beat decides the next access's
     // sequential penalty when it sits on a 0x20000 boundary.
     c.glitch = boundaryGlitch(c.intern, width);
-    c.intern +%= steps[src_mode];
-    c.src +%= if (src >= 0x08000000 and src < 0x0e000000) width else steps[src_mode];
+    c.intern +%= src_step;
+    c.src +%= if (src >= 0x08000000 and src < 0x0e000000) width else src_step;
     // DMA can't read BIOS. An inaccessible source leaves this channel's data
     // latch intact.
     if (src >= 0x02000000) {
@@ -494,7 +598,7 @@ fn beat(self: *Dma, bus: anytype, ch: u2, sequential: bool, exclusive: bool) u8 
         self.bus_value = (c.latch & 0xffff) | (c.latch << 16);
     }
     if (dst_rom) c.rom_addr +%= width;
-    c.dst +%= steps[dst_mode];
+    c.dst +%= dst_step;
     if (isRomAccess(bus, c.dst)) {
         if (!c.rom_used) c.rom_addr = c.dst;
         c.rom_used = true;

@@ -1599,6 +1599,152 @@ inline fn executeCpu(self: *Self, cpu: anytype, view: *Timing.View(Self), compti
     return elapsed;
 }
 
+/// Direct 32-bit read for HLE BIOS transfers from EWRAM/IWRAM.
+inline fn transferRead32(self: *const Self, addr: u32) u32 {
+    const a = addr & ~@as(u32, 3);
+    if (a >> 24 == 2) return std.mem.readInt(u32, self.ewram[(a & 0x3ffff)..][0..4], .little);
+    return std.mem.readInt(u32, self.iwram[(a & 0x7fff)..][0..4], .little);
+}
+
+/// Direct 16-bit read for HLE BIOS transfers from EWRAM/IWRAM.
+inline fn transferRead16(self: *const Self, addr: u32) u16 {
+    const a = addr & ~@as(u32, 1);
+    if (a >> 24 == 2) return std.mem.readInt(u16, self.ewram[(a & 0x3ffff)..][0..2], .little);
+    return std.mem.readInt(u16, self.iwram[(a & 0x7fff)..][0..2], .little);
+}
+
+inline fn transferWrite16Vram(self: *Self, addr: u32, v: u16) void {
+    const a = addr & ~@as(u32, 1);
+    const offset = self.videoOffset(a) orelse {
+        self.writeByte(a, @truncate(v));
+        self.writeByte(a + 1, @truncate(v >> 8));
+        return;
+    };
+    if (offset < 0x17fff and self.videoOffset(a + 1) == offset + 1) {
+        self.video_cache.vramWriteHalf(&self.vram, offset, v);
+    } else {
+        self.writeByte(a, @truncate(v));
+        self.writeByte(a + 1, @truncate(v >> 8));
+    }
+}
+
+/// Direct halfword store for HLE BIOS transfers into EWRAM/IWRAM/VRAM/OAM,
+/// mirroring write16's fetch-pipe invalidation, code-write notes and cache
+/// updates for those regions.
+inline fn transferWrite16(self: *Self, addr: u32, v: u16) void {
+    if (!self.dma.cpu_write) self.fetch_pipe.valid = false;
+    const region = addr >> 24;
+    const a = addr & ~@as(u32, 1);
+    if (region == 2) {
+        self.noteCodeWrite(a, 1);
+        self.ewram[a & 0x3ffff] = @truncate(v);
+        self.noteCodeWrite(a + 1, 1);
+        self.ewram[(a + 1) & 0x3ffff] = @truncate(v >> 8);
+        return;
+    }
+    if (region == 3) {
+        self.noteCodeWrite(a, 1);
+        self.iwram[a & 0x7fff] = @truncate(v);
+        self.noteCodeWrite(a + 1, 1);
+        self.iwram[(a + 1) & 0x7fff] = @truncate(v >> 8);
+        return;
+    }
+    if (region == 6) {
+        self.transferWrite16Vram(a, v);
+        return;
+    }
+    self.video_cache.oamWrite(&self.oam[a & 0x3ff], @truncate(v));
+    self.video_cache.oamWrite(&self.oam[(a + 1) & 0x3ff], @truncate(v >> 8));
+}
+
+/// Direct word store for HLE BIOS transfers into EWRAM/IWRAM/VRAM/OAM,
+/// mirroring write32 -> write16 -> writeByte side effects in that order.
+inline fn transferWrite32(self: *Self, addr: u32, v: u32) void {
+    if (!self.dma.cpu_write) self.fetch_pipe.valid = false;
+    const region = addr >> 24;
+    const a = addr & ~@as(u32, 3);
+    if (region == 2) {
+        inline for (0..4) |i| {
+            const ba = a + @as(u32, @intCast(i));
+            self.noteCodeWrite(ba, 1);
+            self.ewram[ba & 0x3ffff] = @truncate(v >> @intCast(i * 8));
+        }
+        return;
+    }
+    if (region == 3) {
+        inline for (0..4) |i| {
+            const ba = a + @as(u32, @intCast(i));
+            self.noteCodeWrite(ba, 1);
+            self.iwram[ba & 0x7fff] = @truncate(v >> @intCast(i * 8));
+        }
+        return;
+    }
+    if (region == 6) {
+        self.transferWrite16Vram(a, @truncate(v));
+        self.transferWrite16Vram(a + 2, @truncate(v >> 16));
+        return;
+    }
+    inline for (0..4) |i| {
+        self.video_cache.oamWrite(&self.oam[(a + @as(u32, @intCast(i))) & 0x3ff], @truncate(v >> @intCast(i * 8)));
+    }
+}
+
+/// Fast path for the dominant HLE BIOS transfers (CpuSet/CpuFastSet between
+/// EWRAM/IWRAM and EWRAM/IWRAM/VRAM/OAM). Returns the same clocks as
+/// Transfer.advance, or null when the shape needs the generic implementation.
+fn advanceTransferFast(self: *Self, t: *bios.Transfer) ?u8 {
+    if (self.matrix != null) return null;
+    const width = t.width;
+    if (width != 2 and width != 4) return null;
+    if (t.fast and width != 4) return null;
+    const count: u32 = @min(t.remaining, 8);
+    if (count == 0) return null;
+    const src_region = t.src >> 24;
+    const dst_region = t.dst >> 24;
+    if (src_region != 2 and src_region != 3) return null;
+    if (dst_region != 2 and dst_region != 3 and dst_region != 6 and dst_region != 7) return null;
+    const span = (count - 1) * width;
+    if ((t.src +% span) >> 24 != src_region) return null;
+    if ((t.dst +% span) >> 24 != dst_region) return null;
+    // Non-ROM regions charge the same cost regardless of sequential order.
+    const src_cost: u32 = if (t.fill == null) self.timing.cost(t.src, width, false) else 0;
+    const dst_cost: u32 = self.timing.cost(t.dst, width, false);
+    const loops: u16 = if (t.fast) 1 else @intCast(count);
+    var cycles: u16 = loops * @as(u16, if (t.fill == null) 7 else 5);
+    cycles +%= @intCast(count * (src_cost + dst_cost));
+    if (t.fast) {
+        var words: [8]u32 = undefined;
+        for (0..count) |i| {
+            words[i] = t.fill orelse self.transferRead32(t.src);
+            t.src +%= 4;
+        }
+        for (0..count) |i| {
+            self.transferWrite32(t.dst, words[i]);
+            t.dst +%= 4;
+        }
+    } else if (width == 4) {
+        var i: u32 = 0;
+        while (i < count) : (i += 1) {
+            const value = t.fill orelse self.transferRead32(t.src);
+            self.transferWrite32(t.dst, value);
+            t.src +%= 4;
+            t.dst +%= 4;
+        }
+    } else {
+        var i: u32 = 0;
+        while (i < count) : (i += 1) {
+            const raw = t.fill orelse transferRead16(self, t.src);
+            const value: u16 = @truncate(if (t.src & 1 != 0) raw >> 8 else raw);
+            self.transferWrite16(t.dst, value);
+            t.src +%= 2;
+            t.dst +%= 2;
+        }
+    }
+    t.remaining -= count;
+    self.timing.timing_debt += cycles -| 255;
+    return @intCast(@min(cycles, 255));
+}
+
 /// Handles what must run between instructions: timing debt, DMA, queued BIOS
 /// transfer, IntrWait wake, or IRQ. Returns cycles to charge before the next
 /// step, or null when the CPU may run normally.
@@ -1647,7 +1793,7 @@ pub fn servicePending(self: *Self, cpu: anytype) !?u8 {
         // HLE BIOS services run in BIOS context: POSTFLG stays write-once and
         // a CpuSet-queued HALTCNT write can halt the CPU.
         self.cpu_bios_write = true;
-        const cycles = transfer_state.advance(self);
+        const cycles = self.advanceTransferFast(transfer_state) orelse transfer_state.advance(self);
         self.cpu_bios_write = false;
         if (transfer_state.remaining == 0) self.pending = null;
         return cycles;
@@ -1743,8 +1889,10 @@ pub fn servicePending(self: *Self, cpu: anytype) !?u8 {
 }
 
 inline fn irqPending(self: *const Self) bool {
-    const flags = half(&self.io, registers.iflag) | self.irq_gather;
-    return half(&self.io, registers.ie) & flags != 0;
+    // IE (0x200) and IF (0x202) are adjacent: one word load covers both.
+    const word = std.mem.readInt(u32, self.io[registers.ie..][0..4], .little);
+    const flags = @as(u16, @truncate(word >> 16)) | self.irq_gather;
+    return @as(u16, @truncate(word)) & flags != 0;
 }
 
 const shifts = [_]u5{ 0, 6, 8, 10 };
@@ -1762,10 +1910,15 @@ inline fn nextEvent(self: *const Self, limit: u8) u8 {
 pub inline fn nextEventWide(self: *const Self, limit: u16) u16 {
     const edge: u16 = if (self.dot < registers.hblank_start) registers.hblank_start else registers.cycles_per_line;
     var left: u32 = @min(@as(u32, limit), edge - self.dot);
-    // Stop the halted wait at a scheduled idle VCOUNT wake before its boundary.
-    if (self.idle.poll_pending != 0) left = @min(left, self.idle.poll_pending);
-    if (self.sio.remaining != 0) left = @min(left, self.sio.remaining);
+    // Stop the halted wait at a scheduled idle VCOUNT wake before its boundary;
+    // poll and serial deadlines are both normally zero, so test them together.
+    if ((self.idle.poll_pending | self.sio.remaining) != 0) {
+        @branchHint(.unlikely);
+        if (self.idle.poll_pending != 0) left = @min(left, self.idle.poll_pending);
+        if (self.sio.remaining != 0) left = @min(left, self.sio.remaining);
+    }
     if (self.multicart) |mc| {
+        @branchHint(.unlikely);
         if (mc.settle != 0) left = @min(left, mc.settle);
     }
     if (self.timers_enabled != 0) {
@@ -2209,7 +2362,8 @@ inline fn tickTimers(self: *Self, cycles: u16) void {
                 const shift = shifts[self.io[0x10e] & 3];
                 if (shift != 0) {
                     const off: u32 = self.timer_offset[3];
-                    if (((end + 1024 - off) >> shift) == ((start + 1024 - off) >> shift)) {
+                    const mask = (@as(u32, 1) << shift) - 1;
+                    if ((((start + 1024 - off) & mask) + cycles) <= mask) {
                         std.mem.writeInt(u16, self.io[0x100..][0..2], @truncate(value), .little);
                         return;
                     }
@@ -2292,12 +2446,14 @@ inline fn propagateIrq(self: *Self, span: u16) void {
 }
 
 inline fn finishTick(self: *Self) void {
-    if (self.dma.ready == 0 and self.dma.overlap) self.dma.overlap = false;
-    // Final beat must finish before its IRQ propagates.
-    if (self.dma.completion_irq != 0) {
+    if (self.dma.completion_irq != 0 or (self.dma.ready == 0 and self.dma.overlap)) {
         @branchHint(.unlikely);
-        self.raiseIrq(self.dma.completion_irq);
-        self.dma.completion_irq = 0;
+        if (self.dma.ready == 0) self.dma.overlap = false;
+        // Final beat must finish before its IRQ propagates.
+        if (self.dma.completion_irq != 0) {
+            self.raiseIrq(self.dma.completion_irq);
+            self.dma.completion_irq = 0;
+        }
     }
 }
 
