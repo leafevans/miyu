@@ -236,6 +236,29 @@ inline fn fastStore(bus: anytype, addr: u32, width: u32, value: u32) void {
     }
 }
 
+inline fn fastLoadIwram(bus: anytype, addr: u32, comptime width: u32) u32 {
+    return switch (width) {
+        1 => bus.iwram[addr & 0x7fff],
+        2 => std.mem.readInt(u16, bus.iwram[(addr & ~@as(u32, 1)) & 0x7fff ..][0..2], .little),
+        4 => std.mem.readInt(u32, bus.iwram[(addr & ~@as(u32, 3)) & 0x7fff ..][0..4], .little),
+        else => unreachable,
+    };
+}
+
+inline fn fastLoadAt(comptime width: u32, rom: bool, bus: anytype, addr: u32) u32 {
+    return if (rom) fastLoad(bus, addr, width) else fastLoadIwram(bus, addr, width);
+}
+
+inline fn fastStoreIwram(bus: anytype, addr: u32, comptime width: u32, value: u32) void {
+    const a = (addr & ~@as(u32, width - 1)) & 0x7fff;
+    switch (width) {
+        1 => bus.iwram[a] = @truncate(value),
+        2 => std.mem.writeInt(u16, bus.iwram[a..][0..2], @truncate(value), .little),
+        4 => std.mem.writeInt(u32, bus.iwram[a..][0..4], value, .little),
+        else => unreachable,
+    }
+}
+
 noinline fn execLdmStm(comptime ram: bool, bus: anytype, cpu: anytype, raw: u32, pc: u32, ahead: u32, seq_wait: [3]u8, first_wait: [3]u8, ewram_wait: u8, prefetch: bool, credit: *u16, steady: *bool, cycles: *u64, pending: *u32) bool {
     var c = credit.*;
     var st = steady.*;
@@ -598,7 +621,8 @@ fn runArmSpace(comptime space: ArmSpace, bus: anytype, cpu: anytype, cyc: *u64, 
         }
         // One lookup selects a comptime-specialized data-processing handler;
         // every other class keeps the exact slow-path dispatch below.
-        switch (arm_class_table[armClassKey(raw)]) {
+        const cls = arm_class_table[armClassKey(raw)];
+        switch (cls) {
             inline else => |tag| {
                 if (comptime @backingInt(tag) < 32) {
                     const k: u4 = @truncate(@backingInt(tag) & 15);
@@ -614,6 +638,140 @@ fn runArmSpace(comptime space: ArmSpace, bus: anytype, cpu: anytype, cyc: *u64, 
                     }
                 }
             },
+        }
+        if (comptime space == .iwram) {
+            if (cls == .transfer) xfer_fast: {
+                const rd: usize = (raw >> 12) & 15;
+                const rn: usize = (raw >> 16) & 15;
+                if (rd == 15) break :xfer_fast;
+                const pre = bit(raw, 24);
+                const up = bit(raw, 23);
+                const wb = bit(raw, 21);
+                if (rn == 15 and (wb or !pre)) break :xfer_fast;
+                const group = (raw >> 25) & 7;
+                var code: u3 = undefined;
+                var offset: u32 = 0;
+                if (group == 2) {
+                    code = if (bit(raw, 20)) (if (bit(raw, 22)) 6 else 4) else (if (bit(raw, 22)) 2 else 0);
+                    offset = raw & 0xfff;
+                } else if (group == 3 and !bit(raw, 4)) {
+                    const rm: usize = raw & 15;
+                    const rm_value = if (rm == 15) pc +% 8 else cpu.r[rm];
+                    const kind: u2 = @truncate((raw >> 5) & 3);
+                    const amount: u32 = (raw >> 7) & 31;
+                    offset = ArmOps.shift(cpu, rm_value, kind, amount, false, false);
+                    code = if (bit(raw, 20)) (if (bit(raw, 22)) 6 else 4) else (if (bit(raw, 22)) 2 else 0);
+                } else if (group == 0 and (raw & 0x90) == 0x90) {
+                    const kind_bits = (raw >> 5) & 3;
+                    if (kind_bits == 0) break :xfer_fast;
+                    const load = bit(raw, 20);
+                    code = switch (kind_bits) {
+                        1 => if (load) 5 else 1,
+                        2 => if (load) 3 else 2,
+                        3 => if (load) 7 else 1,
+                        else => unreachable,
+                    };
+                    if (bit(raw, 22)) {
+                        offset = ((raw >> 4) & 0xf0) | (raw & 0xf);
+                    } else {
+                        const rm: usize = raw & 15;
+                        offset = if (rm == 15) pc +% 8 else cpu.r[rm];
+                    }
+                } else break :xfer_fast;
+                const base = if (rn == 15) pc +% 8 else cpu.r[rn];
+                const dest = if (up) base +% offset else base -% offset;
+                const addr = if (pre) dest else base;
+                const is_load = code >= 3;
+                const width: u32 = if (code == 7)
+                    (if (addr & 1 != 0) 1 else 2)
+                else
+                    @as(u32, 4) >> @intCast(@min(code & 3, 2));
+                const region = addr >> 24;
+                var rom_load = false;
+                if (region != 3) {
+                    if (!is_load or region < 8 or region > 12 or credit != 0) break :xfer_fast;
+                    rom_load = true;
+                }
+                const wb_eff = (wb or !pre) and !(is_load and rd == rn);
+                const smc_candidate = !is_load and bus.codeLineHit(addr, width);
+                var store_next: u32 = 0;
+                var store_follow: u32 = 0;
+                if (smc_candidate) {
+                    store_next = if (queue_n != 0) q0 else readRam32(bus, pc +% 4) orelse break :xfer_fast;
+                    store_follow = readRam32(bus, pc +% 8) orelse break :xfer_fast;
+                }
+                const extra = armFetch(space, seq_wait, first_wait, ewram_wait, ahead, &credit, &steady, fetch_extra) orelse break :arm_loop;
+                if (comptime trace.supported) if (bus.trace) |t| t.instruction(pc, cycles, cpu.cpsr);
+                if (is_load) {
+                    switch (code) {
+                        3 => {
+                            const v = fastLoadAt(1, rom_load, bus, addr);
+                            hook.note(bus, addr, 1, false, v);
+                            cpu.r[rd] = sx(8, v);
+                        },
+                        4 => {
+                            const v = fastLoadAt(4, rom_load, bus, addr);
+                            hook.note(bus, addr, 4, false, v);
+                            cpu.r[rd] = ror(v, @truncate(addr << 3));
+                        },
+                        5 => {
+                            const v = fastLoadAt(2, rom_load, bus, addr);
+                            hook.note(bus, addr, 2, false, v);
+                            cpu.r[rd] = ror(v, @truncate((addr & 1) << 3));
+                        },
+                        6 => {
+                            const v = fastLoadAt(1, rom_load, bus, addr);
+                            hook.note(bus, addr, 1, false, v);
+                            cpu.r[rd] = v;
+                        },
+                        7 => if (addr & 1 != 0) {
+                            const v = fastLoadAt(1, rom_load, bus, addr);
+                            hook.note(bus, addr, 1, false, v);
+                            cpu.r[rd] = sx(8, v);
+                        } else {
+                            const v = fastLoadAt(2, rom_load, bus, addr);
+                            hook.note(bus, addr, 2, false, v);
+                            cpu.r[rd] = sx(16, v);
+                        },
+                        else => unreachable,
+                    }
+                } else {
+                    const value = cpu.r[rd];
+                    if (smc_candidate) bus.noteCodeWrite(addr & ~@as(u32, width - 1), width);
+                    switch (code) {
+                        0 => fastStoreIwram(bus, addr, 4, value),
+                        1 => fastStoreIwram(bus, addr, 2, value),
+                        else => fastStoreIwram(bus, addr, 1, value),
+                    }
+                    hook.note(bus, addr, @intCast(width), true, if (width < 4) @as(u32, @truncate(value)) else value);
+                }
+                if (wb_eff) cpu.r[rn] = dest;
+                var total: u32 = undefined;
+                if (rom_load) {
+                    const bank = (region - 8) >> 1;
+                    const dcycles: u32 = if (width == 4) @as(u32, first_wait[bank]) + seq_wait[bank] else first_wait[bank];
+                    total = extra + (dcycles - 1) + 3;
+                    steady = false;
+                    credit = 0;
+                } else {
+                    total = extra + @as(u32, if (is_load) 3 else 2);
+                    if (!prefetch) {
+                        steady = false;
+                        credit = 0;
+                    }
+                }
+                cycles += total;
+                pending += total;
+                pc +%= 4;
+                executed = true;
+                if (!is_load and smc_candidate) {
+                    if (bus.fastSmcTakeover(pc, 4, store_next, store_follow)) {
+                        smc_pipe = true;
+                        break :arm_loop;
+                    }
+                }
+                continue :arm_loop;
+            }
         }
         const group = (raw >> 25) & 7;
         // B / BL
@@ -643,7 +801,7 @@ fn runArmSpace(comptime space: ArmSpace, bus: anytype, cpu: anytype, cyc: *u64, 
             const reuse_ok = if (cond == 0xe) target != pc +% 4 else true;
             timing.next_fetch = ahead +% 4;
             timing.prefetch_credit = @intCast(credit);
-            const refill = timing.refill(target, 4, reuse_ok);
+            const refill = if (prefetch) timing.refill(target, 4, reuse_ok) else timing.refillNoPrefetch(target, 4, reuse_ok);
             refilled = true;
             credit = timing.prefetch_credit;
             const total = extra + refill + 3;
@@ -902,7 +1060,7 @@ fn runArmSpace(comptime space: ArmSpace, bus: anytype, cpu: anytype, cyc: *u64, 
                     }
                     timing.next_fetch = ahead +% 4;
                     timing.prefetch_credit = @intCast(credit);
-                    const refill = timing.refill(target, 4, true);
+                    const refill = if (prefetch) timing.refill(target, 4, true) else timing.refillNoPrefetch(target, 4, true);
                     refilled = true;
                     credit = timing.prefetch_credit;
                     const total = extra + refill + branch_base;
@@ -967,7 +1125,8 @@ fn runArmSpace(comptime space: ArmSpace, bus: anytype, cpu: anytype, cyc: *u64, 
         const wb_eff = (wb or !pre) and !(load and rd == rn);
         var store_next: u32 = 0;
         var store_follow: u32 = 0;
-        if (ram and is_store) {
+        const smc_candidate = ram and is_store and bus.codeLineHit(addr, width);
+        if (smc_candidate) {
             store_next = if (queue_n != 0) q0 else readRam32(bus, pc +% 4) orelse break;
             store_follow = readRam32(bus, pc +% 8) orelse break;
         }
@@ -1089,7 +1248,7 @@ fn runArmSpace(comptime space: ArmSpace, bus: anytype, cpu: anytype, cyc: *u64, 
         pc +%= 4;
         executed = true;
 
-        if (ram and is_store and bus.fastSmcTakeover(pc, 4, store_next, store_follow)) {
+        if (smc_candidate and bus.fastSmcTakeover(pc, 4, store_next, store_follow)) {
             smc_pipe = true;
             break;
         }
@@ -1261,7 +1420,7 @@ pub fn runThumb(bus: anytype, cpu: anytype, cyc: *u64, batch: *Timing.Batch, dl:
         // block lists; decode them without the shared pre-decode block.
         if (grp == 8 or grp == 20 or grp == 21 or grp == 26 or grp == 27 or grp == 28 or grp == 30 or grp == 31) {
             if ((grp == 26 or grp == 27) and ((raw >> 8) & 15) >= 14) break;
-            const extra = applyFetch(2, false, seq_wait, first_wait, ewram_wait, ahead, &credit, &steady) orelse break;
+            const extra = thumbFetch(seq_wait, first_wait, ewram_wait, ahead, &credit, &steady, fetch_extra) orelse break;
             if (comptime trace.supported) if (bus.trace) |t| t.instruction(pc, cycles, cpu.cpsr);
             var base: u32 = 1;
             var control = false;
@@ -1352,7 +1511,7 @@ pub fn runThumb(bus: anytype, cpu: anytype, cyc: *u64, batch: *Timing.Batch, dl:
                 cpu.r[15] = target;
                 timing.next_fetch = ahead +% 2;
                 timing.prefetch_credit = @intCast(credit);
-                const refill = timing.refill(target, refill_width, reuse_ok);
+                const refill = if (prefetch) timing.refill(target, refill_width, reuse_ok) else timing.refillNoPrefetch(target, refill_width, reuse_ok);
                 refilled = true;
                 credit = timing.prefetch_credit;
                 const total = extra + refill + base;
@@ -1794,7 +1953,7 @@ pub fn runThumb(bus: anytype, cpu: anytype, cyc: *u64, batch: *Timing.Batch, dl:
             cpu.r[15] = target;
             timing.next_fetch = ahead +% 2;
             timing.prefetch_credit = @intCast(credit);
-            const refill = timing.refill(target, refill_width, reuse_ok);
+            const refill = if (prefetch) timing.refill(target, refill_width, reuse_ok) else timing.refillNoPrefetch(target, refill_width, reuse_ok);
             refilled = true;
             credit = timing.prefetch_credit;
             const total = extra + data_extra + refill + base;

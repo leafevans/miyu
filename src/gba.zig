@@ -359,6 +359,9 @@ pub fn read8(self: *Self, addr: u32) u8 {
         else => {},
     }
     if (addr >= 0x04000060 and addr <= 0x040000a7) return self.audio.read(@truncate(addr));
+    if (addr >> 24 >= 8 and addr >> 24 <= 13) {
+        if (self.linear(u8, addr)) |value| return value;
+    }
     return switch (addr >> 24) {
         0 => blk: {
             // Synthetic `bx lr` at the BIOS tail for SWI 0x2A jump-list entries.
@@ -553,6 +556,14 @@ inline fn dmaOverlapEligible(self: *const Self, cpu: anytype) bool {
 /// held cached code, and records the stale prefetch window.
 pub inline fn noteCodeWrite(self: *Self, addr: u32, size: u32) void {
     if (self.block_cache) |cache| _ = cache.touchWrite(addr, size);
+}
+
+/// True when a store to `[addr, addr+size)` can hit a line holding known code.
+pub inline fn codeLineHit(self: *Self, addr: u32, size: u32) bool {
+    const cache = self.block_cache orelse return false;
+    if (cache.lineHasCode(addr)) return true;
+    if (size > 1 and cache.lineHasCode(addr +% size - 1)) return true;
+    return false;
 }
 
 /// Marks the two prefetched instructions ahead of `pc` as code so a store
@@ -764,6 +775,24 @@ const CachedResult = enum { fallback, stop, deadline, io };
 inline fn cachedFetch(self: *Self, pc: u32, width: u32) u32 {
     const timing = &self.timing;
     const ahead = pc +% (2 * width);
+    // Prefetch-disabled steady fetch: the credit path is unreachable.
+    if (width == 2 and !timing.prefetch_enabled and timing.pipeline_active and
+        timing.next_fetch == ahead and (ahead & 0x1ffff) != 0)
+    {
+        const region = ahead >> 24;
+        if (region == 3) {
+            timing.next_fetch = ahead +% 2;
+            return 0;
+        }
+        if (region == 2) {
+            timing.next_fetch = ahead +% 2;
+            return timing.ewram_wait;
+        }
+        if (region >= 8 and region <= 13) {
+            timing.next_fetch = ahead +% 2;
+            return @as(u32, timing.seq_wait[(region - 8) >> 1]) - 1;
+        }
+    }
     // Steady sequential Thumb fetch: the pipeline already tracks `ahead` inside
     // a 128 KiB page of a wait-stated region. This mirrors the generic path
     // below for the dominant game-code banks without the flush/seq_ok checks.
@@ -1131,7 +1160,7 @@ fn runCachedStraight(self: *Self, cpu: anytype, view: *Timing.View(Self), batch:
             }
             if (control) {
                 cpu.r[15] = target;
-                view.extra += self.timing.refill(target, w, reuse_ok);
+                view.extra += if (self.timing.prefetch_enabled) self.timing.refill(target, w, reuse_ok) else self.timing.refillNoPrefetch(target, w, reuse_ok);
                 self.fetch_pipe.valid = false;
                 const total = view.extra + base;
                 std.debug.assert(total <= 255);

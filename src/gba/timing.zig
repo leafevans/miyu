@@ -127,6 +127,31 @@ pub fn refill(timing: *Timing, pc: u32, width: u32, reuse_ok: bool) u8 {
     return first + second - 2 + ahead_penalty;
 }
 
+/// Refill for configurations with prefetch disabled: no credit or reuse,
+/// leaving only the in-flight Game Pak ahead penalty.
+pub inline fn refillNoPrefetch(timing: *Timing, pc: u32, width: u32, reuse_ok: bool) u8 {
+    var ahead_penalty: u8 = 0;
+    if (reuse_ok) {
+        if (timing.next_fetch) |next| {
+            const region = next >> 25;
+            if (region == pc >> 25 and region >= 4 and region <= 6 and pc & 0x1ffff != 0 and
+                pc > next and pc - next == 4)
+            {
+                ahead_penalty = 4;
+            }
+        }
+    }
+    timing.next_fetch = null;
+    timing.prefetch_credit = 0;
+    timing.pipeline_active = false;
+    const first = timing.cost(pc, width, false);
+    const second_addr = pc +% width;
+    const second = timing.cost(second_addr, width, second_addr & 0x1ffff != 0);
+    timing.next_fetch = second_addr +% width;
+    timing.pipeline_active = true;
+    return first + second - 2 + ahead_penalty;
+}
+
 /// Cost of the next instruction fetch at `pc` from the current fetch state,
 /// without consuming it. An IRQ accepted from running code pays this for the
 /// abandoned fetch at its return address before the BIOS vector is fetched.
