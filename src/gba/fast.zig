@@ -534,7 +534,7 @@ fn runArmSpace(comptime space: ArmSpace, bus: anytype, cpu: anytype, cyc: *u64, 
     }
     if (bus.dma.takeover_valid or bus.dma.ready != 0 or bus.dma.overlap) return .fallthrough;
     if (timing.timing_debt != 0 or bus.irq_gather != 0 or bus.irq_inflight or cpu.irq_unmasked) return .fallthrough;
-    if (bus.halted or bus.stopped or bus.pending != null or bus.wait_mask != null) return .fallthrough;
+    if (bus.halted or bus.stopped or bus.pending != null) return .fallthrough;
     if (bus.idle.probe_active or bus.idle.override_addr != Idle.none) return .fallthrough;
     if (pc_in == bus.idle.loop_addr or (bus.idle.extra_count != 0 and bus.idle.isArmed(pc_in))) return .fallthrough;
     if (bus.matrix != null or bus.vfame != null or bus.multicart != null or bus.reader != null) return .fallthrough;
@@ -1337,7 +1337,7 @@ inline fn thumbEntryOk(bus: anytype, cpu: anytype, pc_in: u32) bool {
     }
     if (bus.fetch_pipe.valid or bus.dma.takeover_valid or bus.dma.ready != 0 or bus.dma.overlap) return false;
     if (timing.timing_debt != 0 or bus.irq_gather != 0 or bus.irq_inflight or cpu.irq_unmasked) return false;
-    if (bus.halted or bus.stopped or bus.pending != null or bus.wait_mask != null) return false;
+    if (bus.halted or bus.stopped or bus.pending != null) return false;
     if (bus.idle.probe_active or bus.idle.override_addr != Idle.none) return false;
     if (pc_in == bus.idle.loop_addr or (bus.idle.extra_count != 0 and bus.idle.isArmed(pc_in))) return false;
     if (bus.matrix != null or bus.vfame != null or bus.multicart != null or bus.reader != null) return false;

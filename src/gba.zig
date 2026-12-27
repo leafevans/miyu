@@ -531,6 +531,14 @@ pub fn swiWithCpu(self: *Self, cpu: anytype, id: u8) !u32 {
     return 3;
 }
 
+/// True when a suspended IntrWait/VBlankIntrWait can resume: the CPU is back
+/// outside the IRQ handler, interrupts are unmasked and IME is set, so the
+/// BIOS wait flags can be acknowledged at the next scheduler round.
+inline fn waitClearable(self: *const Self, cpu: anytype) bool {
+    return self.wait_mask != null and !self.halted and cpu.cpsr & 31 != 0x12 and
+        cpu.cpsr & 0x80 == 0 and self.io[registers.ime] != 0;
+}
+
 /// Inline gate for the common "nothing scheduled" state; mirrors the early
 /// null returns at the top of `servicePending`.
 inline fn needsService(self: *const Self, cpu: anytype) bool {
@@ -697,7 +705,7 @@ pub fn runUntil(self: *Self, cpu: anytype, cycles: *u64, budget: u64) !void {
         const remaining = budget - (cycles.* -% start);
         const deadline = self.nextEventWide(@intCast(@min(remaining, 0xffff)));
         if (self.multicart != null) batch = .{};
-        const single = self.irq_delay != 7 or self.irqPending() or self.irq_inflight or self.wait_mask != null or self.dma.ready != 0 or self.multicart != null;
+        const single = self.irq_delay != 7 or self.irqPending() or self.irq_inflight or self.dma.ready != 0 or self.multicart != null;
         if (cpu.cpsr & 0x20 != 0) {
             try self.runInstructions(cpu, cycles, &batch, deadline, single, true);
         } else {
@@ -744,7 +752,9 @@ fn runInstructions(self: *Self, cpu: anytype, cycles: *u64, batch: *Timing.Batch
         self.commitIrqGather();
         const due = elapsed - view.synced;
         const span = @as(u16, batch.pending) + due;
-        if (batch.barrier or single or (irq_committed and self.irqPending()) or self.timing.timing_debt != 0 or (cpu.cpsr & 0x20 != 0) != thumb or span >= deadline) {
+        if (batch.barrier or single or (irq_committed and self.irqPending()) or self.timing.timing_debt != 0 or
+            self.waitClearable(cpu) or (cpu.cpsr & 0x20 != 0) != thumb or span >= deadline)
+        {
             // No MMIO/IRQ: deadline already covers every peripheral edge, so
             // only an instruction overrun needs another lookup.
             if (!single and !batch.barrier and span >= deadline) {
@@ -1588,7 +1598,7 @@ fn runStraight(self: *Self, cpu: anytype, cycles: *u64, batch: *Timing.Batch, de
                 return true;
             }
             if ((irq_committed and self.irqPending()) or self.timing.timing_debt != 0 or
-                (cpu.cpsr & 0x20) != thumb_bit or span >= dl)
+                self.waitClearable(cpu) or (cpu.cpsr & 0x20) != thumb_bit or span >= dl)
             {
                 if (span >= dl) {
                     self.advance(dl);
@@ -1871,7 +1881,7 @@ pub fn servicePending(self: *Self, cpu: anytype) !?u8 {
         // that switch to System mode (e.g. the TonC dispatcher) keep CPSR.I and
         // IME clear while running, so re-halt only after interrupts are
         // actually unmasked again post-return.
-        if (!self.halted and cpu.cpsr & 31 != 0x12 and cpu.cpsr & 0x80 == 0 and self.io[registers.ime] != 0) {
+        if (self.waitClearable(cpu)) {
             self.io[registers.ime] = 1;
             if (self.consumeFlags(mask)) {
                 self.wait_mask = null;
