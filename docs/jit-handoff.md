@@ -1,6 +1,8 @@
 # Miyu GBA JIT 续作交接（2026-12-27）
 
-本文件供新会话接手 JIT 重写使用。仓库根：`C:\Users\31866\Code\miyu`（Windows，Zig 0.17.1，权威基准固定 CPU 14）。当前 HEAD：`652ec1b`（代码状态 `88eee71`），工作区干净；默认 ReleaseFast 构建**不启用** JIT（`src/gba/jit.zig` 中 `active = false`），因此默认性能仍等于阶段 8 基线。
+> **阶段 11 结果（2026-12-27）**：已把 JIT 扩展为整块 IWRAM ARM（DP、MUL/MLA/长乘、单字/半字 RAM 传输、MRS/MSR、B/BL），并在 `runArmSpace` 顶部直接命中，`jit.active = true` 在 ReleaseFast/Windows x86-64 默认启用；WAITCNT 未开 prefetch 时 `runArm` 走 comptime 无 JIT 版本（Balatro 等不受影响）。负缓存、32B 4096 项缓存、4 行 generation、inline hit + out-of-line `compileBlock`；条件码改为直接 `bt`/`jcc` 跳过。FireRed 21 对配对中位 **0.8835（−11.6%）**、几何 **0.8733（−12.7%）**；相对参考核心 15 对中位 **1.255×**、min **1.568×**（阶段 6 基线 1.478×/1.757×），min ≤1.5× 仍差约 5–15%。五窗口 trace、FireRed/Mercury 1800 verify、Balatro 0–2499 音视频、244/244 语料、Debug/ReleaseFast 全量测试与 Ruff/fmt 均通过，详见 `docs/verification.md` 的 Stage 11 行。下一步优先 Thumb JIT（FireRed 采样约 37% 在 `runThumb`）与 ARM 块间分派/代码生成余量。
+
+本文件供新会话接手 JIT 重写使用。仓库根：`C:\Users\31866\Code\miyu`（Windows，Zig 0.17.1，权威基准固定 CPU 14）。阶段 11 之前的基线为 `652ec1b`（阶段 10 代码状态 `88eee71`）；阶段 11（2026-12-27）已把 JIT 扩展到整块 ARM 并默认启用（`src/gba/jit.zig` 中 `active = true`，仅 Windows x86-64 ReleaseFast；文首为阶段 11 结果摘要，下文第 2 节保留阶段 10 历史状态）。
 
 ## 1. 当前性能与关键事实
 

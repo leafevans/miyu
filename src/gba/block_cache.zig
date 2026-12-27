@@ -78,20 +78,25 @@ pub const Block = struct {
     raw: [max_ops]u32 = @splat(0),
 };
 
-pub const jit_entry_count = 1024;
+pub const jit_entry_count = 4096;
 
-/// One compiled ARM data-processing block: PC, instruction count, source line
-/// generations and the host entry point.
+/// Longest compiled ARM block in 64-byte source lines (48 instructions are 192
+/// bytes, so a block starting at the last word of a line still fits in four).
+pub const jit_max_lines = 4;
+
+/// One compiled ARM block: PC, instruction count, source line generations,
+/// cycle bound and the host entry point.
 pub const JitEntry = struct {
+    code: ?*const anyopaque = null,
+    gen: [jit_max_lines]u32 = @splat(0),
     pc: u32 = 0xffffffff,
     len: u8 = 0,
-    gen: [2]u32 = @splat(0),
-    code: ?*const anyopaque = null,
+    ewram_wait: u8 = 0,
+    max_cycles: u16 = 0,
 };
 
 pub const Cache = struct {
     entries: [entry_count]Block = @splat(.{}),
-    jit_entries: [jit_entry_count]JitEntry = @splat(.{}),
     /// Per-64-byte-line write generations (EWRAM lines first, then IWRAM).
     line_gen: [total_lines]u32 = @splat(0),
     /// Bitmap of lines that have ever held cached code; writes to other lines
@@ -103,6 +108,9 @@ pub const Cache = struct {
     smc_bypass: u8 = 0,
     /// Set by a write that hit a cached-code line during the current instruction.
     smc_fresh: bool = false,
+    /// Compiled ARM blocks live last so the interpreter/Thumb block cache's hot
+    /// fields stay close to the front of the allocation.
+    jit_entries: [jit_entry_count]JitEntry = @splat(.{}),
 
     /// Drops every cached ROM block. Called when the cartridge read view
     /// changes in a way `linear()` reflects only at access time (AGB Print

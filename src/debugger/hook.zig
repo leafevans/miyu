@@ -56,6 +56,13 @@ pub inline fn note(bus: *anyopaque, address: u32, size: u8, is_write: bool, valu
     cb(slot.ctx.?, .{ .address = address, .size = size, .is_write = is_write, .value = value });
 }
 
+/// True while any debugger on any thread has an access hook armed; the GBA JIT
+/// bails to the interpreter so watchpoints and access logs still observe every
+/// data access.
+pub inline fn isArmed() bool {
+    return active != 0;
+}
+
 test "hook ignores unrelated buses and disarms cleanly" {
     const State = struct {
         hits: usize = 0,

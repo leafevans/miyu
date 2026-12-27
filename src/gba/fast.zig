@@ -20,17 +20,6 @@ inline fn bit(x: u32, n: u5) bool {
     return x & (@as(u32, 1) << n) != 0;
 }
 
-/// True for a register-only ARM data-processing instruction.
-inline fn isArmDpRaw(raw: u32) bool {
-    const group = (raw >> 25) & 7;
-    const imm_form = group == 1;
-    if (!imm_form and !(group == 0 and raw & 0x10 == 0)) return false;
-    const k: u4 = @truncate(raw >> 21);
-    const set = raw & 0x100000 != 0;
-    if (!set and k >= 8 and k <= 11) return false;
-    return ((raw >> 12) & 15) != 15;
-}
-
 inline fn sx(comptime width: comptime_int, x: u32) u32 {
     const s: i32 = @bitCast(x << (32 - width));
     return @bitCast(s >> (32 - width));
@@ -521,13 +510,16 @@ inline fn armDataProcessing(
 
 pub fn runArm(bus: anytype, cpu: anytype, cyc: *u64, batch: *Timing.Batch, dl: u16, pc_in: u32) Result {
     return switch (pc_in >> 24) {
-        2 => runArmSpace(.ewram, bus, cpu, cyc, batch, dl, pc_in),
-        3 => runArmSpace(.iwram, bus, cpu, cyc, batch, dl, pc_in),
-        else => runArmSpace(.rom, bus, cpu, cyc, batch, dl, pc_in),
+        2 => runArmSpaceImpl(.ewram, false, bus, cpu, cyc, batch, dl, pc_in),
+        3 => if (bus.timing.prefetch_enabled)
+            runArmSpaceImpl(.iwram, true, bus, cpu, cyc, batch, dl, pc_in)
+        else
+            runArmSpaceImpl(.iwram, false, bus, cpu, cyc, batch, dl, pc_in),
+        else => runArmSpaceImpl(.rom, false, bus, cpu, cyc, batch, dl, pc_in),
     };
 }
 
-fn runArmSpace(comptime space: ArmSpace, bus: anytype, cpu: anytype, cyc: *u64, batch: *Timing.Batch, dl: u16, pc_in: u32) Result {
+fn runArmSpaceImpl(comptime space: ArmSpace, comptime allow_jit: bool, bus: anytype, cpu: anytype, cyc: *u64, batch: *Timing.Batch, dl: u16, pc_in: u32) Result {
     const ram = comptime space != .rom;
     const region_const: u32 = switch (space) {
         .ewram => 2,
@@ -575,6 +567,7 @@ fn runArmSpace(comptime space: ArmSpace, bus: anytype, cpu: anytype, cyc: *u64, 
     var q1: u32 = 0;
     var smc_pipe = false;
     var budget_hit = false;
+    var jit_skip_pc: u32 = 0xffffffff;
     const guard: u32 = @min(@as(u32, dl), 0xff00);
     var limit: u32 = 0;
     var fetch_extra: u32 = 0;
@@ -588,11 +581,61 @@ fn runArmSpace(comptime space: ArmSpace, bus: anytype, cpu: anytype, cyc: *u64, 
     }
     // The ISA cannot change inside the loop; baseline mode switches set this.
     bus.cpu_thumb = false;
+    const jit_enabled = comptime allow_jit and jit.supported and jit.active and !trace.supported and space == .iwram and @hasField(@TypeOf(bus.*), "block_cache");
+    const jit_cache = if (comptime jit_enabled) bus.block_cache else null;
+    const hook_armed = if (comptime jit_enabled) hook.isArmed() else false;
+    const jit_ready = if (comptime jit_enabled) jit_cache != null and !hook_armed and prefetch else false;
+    var jit_env: jit.Env = undefined;
+    if (comptime jit_enabled) {
+        if (jit_cache) |cache| jit_env = .{ .iwram = bus.iwram[0..].ptr, .ewram = bus.ewram[0..].ptr, .cache = cache, .cycles = 0, .pc = pc_in, .ewram_wait = ewram_wait, .stop = 0, .branched = 0, .branch_pc = 0 };
+    }
 
     arm_loop: while (true) {
         if (pending >= guard) {
             budget_hit = true;
             break;
+        }
+        if (comptime jit_enabled) {
+            if (jit_ready and queue_n == 0 and steady and credit == 0 and (pc >> 24) == 3 and pc != jit_skip_pc) {
+                const cache = jit_cache.?;
+                if (jit.getBlock(cache, bus.iwram[0..], pc, ewram_wait)) |jb| {
+                    if (@as(u32, pending) + @as(u32, jb.max_cycles) <= guard) {
+                        jit.run(jb, cpu, &jit_env);
+                        if (jit_env.cycles != 0) {
+                            const adv = jit_env.cycles;
+                            pending += adv;
+                            cycles += adv;
+                            if (jit_env.branched != 0) {
+                                const bfrom = jit_env.branch_pc;
+                                pc = jit_env.pc;
+                                executed = true;
+                                bus.cpu_fallthrough = bfrom +% 4;
+                                bus.idle.afterFast(bfrom, pc);
+                                if (bus.idle.probe_active or pc == bus.idle.loop_addr or (bus.idle.extra_count != 0 and bus.idle.isArmed(pc))) {
+                                    break :arm_loop;
+                                }
+                                bus.noteFastCode(pc);
+                                limit = 0;
+                                steady = true;
+                                refilled = false;
+                                queue_n = 0;
+                            } else {
+                                pc = jit_env.pc;
+                                executed = true;
+                                bus.cpu_fallthrough = pc;
+                                if (jit_env.stop != 0) {
+                                    stop = true;
+                                    break :arm_loop;
+                                }
+                            }
+                            continue :arm_loop;
+                        }
+                        jit_skip_pc = pc;
+                    }
+                } else {
+                    jit_skip_pc = pc;
+                }
+            }
         }
         const ahead = pc +% 8;
         var raw: u32 = undefined;
@@ -651,35 +694,6 @@ fn runArmSpace(comptime space: ArmSpace, bus: anytype, cpu: anytype, cyc: *u64, 
         // One lookup selects a comptime-specialized data-processing handler;
         // every other class keeps the exact slow-path dispatch below.
         const cls = arm_class_table[armClassKey(raw)];
-        if (@backingInt(cls) < 32) {
-            if (comptime jit.supported and jit.active and !trace.supported) {
-                if (comptime space == .iwram and @hasField(@TypeOf(bus.*), "block_cache")) {
-                    const next_pc = pc +% 4;
-                    if (queue_n == 0 and steady and credit == 0 and (next_pc >> 24) == 3 and
-                        isArmDpRaw(raw) and
-                        isArmDpRaw(std.mem.readInt(u32, bus.iwram[((pc +% 4) & 0x7ffc)..][0..4], .little)) and
-                        isArmDpRaw(std.mem.readInt(u32, bus.iwram[((pc +% 8) & 0x7ffc)..][0..4], .little)) and
-                        isArmDpRaw(std.mem.readInt(u32, bus.iwram[((pc +% 12) & 0x7ffc)..][0..4], .little)) and
-                        ((pc +% 12) >> 24) == 3)
-                    {
-                        if (bus.block_cache) |cache| {
-                            if (jit.getBlock(cache, bus.iwram[0..], pc)) |jb| {
-                                const n: u32 = jb.len;
-                                if (n <= guard - pending) {
-                                    jit.run(jb, cpu);
-                                    pending += n;
-                                    cycles += n;
-                                    pc +%= 4 * n;
-                                    executed = true;
-                                    bus.cpu_fallthrough = pc;
-                                    continue :arm_loop;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
         switch (cls) {
             inline else => |tag| {
                 if (comptime @backingInt(tag) < 32) {
