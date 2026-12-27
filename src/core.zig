@@ -319,6 +319,15 @@ pub const Core = union(enum) {
         try Snapshot.decode(allocator, self, data);
     }
 
+    /// Materializes a deferred GBA DAC grid sample so host-visible audio state
+    /// matches the eager per-grid reference at this API boundary.
+    inline fn flushAudioPending(self: *Core) void {
+        switch (self.*) {
+            .gb => {},
+            .gba => |*m| m.bus.audio.psg.flushGbaPending(&m.bus.audio.dac),
+        }
+    }
+
     /// Program counter of the next instruction or fetch address.
     pub fn pc(self: *const Core) u32 {
         return switch (self.*) {
@@ -332,7 +341,9 @@ pub const Core = union(enum) {
         switch (self.*) {
             inline else => |*machine| {
                 if (machine.step_hook) |hook| hook.callback(hook.context, self);
-                return machine.step();
+                const elapsed = try machine.step();
+                self.flushAudioPending();
+                return elapsed;
             },
         }
     }
@@ -374,6 +385,7 @@ pub const Core = union(enum) {
                 },
             },
         }
+        self.flushAudioPending();
         return self.frame();
     }
 
@@ -391,6 +403,7 @@ pub const Core = union(enum) {
 
     /// Moves up to `out.len` stereo frames into `out`; returns frames written.
     pub fn drainAudio(self: *Core, out: [][2]i16) usize {
+        self.flushAudioPending();
         return switch (self.*) {
             inline else => |*m| m.bus.audio.drain(out),
         };
@@ -399,6 +412,7 @@ pub const Core = union(enum) {
     /// Selects the output sample rate (8,000–192,000 Hz); queued frames at the
     /// old rate are dropped.
     pub fn setAudioSampleRate(self: *Core, rate: u32) error{InvalidSampleRate}!void {
+        self.flushAudioPending();
         switch (self.*) {
             .gb => |*m| try m.bus.audio.setSampleRate(rate),
             .gba => |*m| try m.bus.audio.psg.setSampleRate(rate),

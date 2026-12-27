@@ -12,7 +12,7 @@
 const std = @import("std");
 const Self = @This();
 const clock = 4194304;
-const clock_units = clock * 2;
+pub const clock_units = clock * 2;
 /// Default output sample rate (Hz); hosts may pick 8000..192000 per core.
 pub const default_sample_rate = 48000;
 /// Inclusive sample-rate range; 192 kHz still fits the 4096-frame ring.
@@ -20,7 +20,7 @@ pub const min_sample_rate = 8000;
 pub const max_sample_rate = 192000;
 const capacity = 4096;
 /// One frame-sequencer step: 8192 base-clock dots = 16384 half-dots.
-const frame_units = 16384;
+pub const frame_units = 16384;
 /// Read masks for 0xff10-0xff25 in address order.
 const read_masks = [_]u8{
     0x80, 0x3f, 0,    0xff, 0xbf,
@@ -52,6 +52,17 @@ pub const Gba = struct {
     /// False until the first grid sample (or after silence/resolution changes),
     /// so a fresh SOUNDBIAS/FIFO value is visible at the current time.
     dac_valid: bool = false,
+    /// Deferred internal DAC grid sample: when set, the voice state and output
+    /// for the grid at `pending_time` have not been materialized yet. The
+    /// baseline settles every grid point; this host-local scheduling state
+    /// defers that to the next host sample or explicit flush. Never serialized.
+    pending: bool = false,
+    /// Absolute PSG half-dot timestamp of the deferred grid point.
+    pending_time: u32 = 0,
+    /// Direct Sound PCM captured when the deferred grid point was reached
+    /// (two FIFO channels of signed 8-bit samples, scaled by 2 or 4).
+    pending_left: i16 = 0,
+    pending_right: i16 = 0,
 
     /// SOUNDBIAS resolution field: 0..3 selects 32.768, 65.536, 131.072 or
     /// 262.144 kHz for the internal DAC grid.
@@ -798,28 +809,18 @@ inline fn runNoiseGba(self: *Self, now: u32) void {
     voice.sample = if (voice.high) voice.volume else 0;
 }
 
-/// Settles every GBA voice at the current DAC grid point and mixes the result:
-/// the fused form of run(0x1F, gba) followed by mixValue(..., gba) for a
-/// GBA-style PSG. Inactive voices with no wrap due are left untouched, just as
-/// run() would, and the voice order is unchanged.
-inline fn settleMixGba(self: *Self, left: i32, right: i32, gba: *Gba) [2]i16 {
-    const now = self.now;
-    self.runSquareGba(0, now);
-    self.runSquareGba(1, now);
-    if (self.voices[2].active) self.runWave(now, gba);
-    self.runNoiseGba(now);
+/// Mixes already-settled GBA voice state with external PCM and the SOUNDBIAS
+/// DAC: the mixing half of settleMixGba / mixValue(..., gba).
+inline fn mixGba(self: *Self, left: i32, right: i32, gba: *const Gba) [2]i16 {
     var sl: i32 = 0;
     var sr: i32 = 0;
     const routing = self.regs[21];
     if (routing & 0xff != 0) {
         inline for (&self.voices, 0..) |*voice, i| {
             if (voice.active) {
-                const amplitude: i32 = if (i == 2)
-                    self.level(2, gba)
-                else if (voice.high)
-                    @as(i32, voice.volume)
-                else
-                    0;
+                // Square/noise voice.sample is already volume when high, 0
+                // otherwise, so it doubles as the GBA amplitude.
+                const amplitude: i32 = if (i == 2) self.level(2, gba) else @as(i32, voice.sample);
                 if (routing & (0x10 << i) != 0) sl += amplitude;
                 if (routing & (1 << i) != 0) sr += amplitude;
             }
@@ -837,6 +838,54 @@ inline fn settleMixGba(self: *Self, left: i32, right: i32, gba: *Gba) [2]i16 {
         @intCast(std.math.clamp((dac_l - b) * 48, -32768, 32767)),
         @intCast(std.math.clamp((dac_r - b) * 48, -32768, 32767)),
     };
+}
+
+/// Settles every GBA voice at the current DAC grid point and mixes the result:
+/// the fused form of run(0x1F, gba) followed by mixValue(..., gba) for a
+/// GBA-style PSG. Inactive voices with no wrap due are left untouched, just as
+/// run() would, and the voice order is unchanged.
+inline fn settleMixGba(self: *Self, left: i32, right: i32, gba: *Gba) [2]i16 {
+    const now = self.now;
+    self.runSquareGba(0, now);
+    self.runSquareGba(1, now);
+    if (self.voices[2].active) self.runWave(now, gba);
+    self.runNoiseGba(now);
+    return self.mixGba(left, right, gba);
+}
+
+/// Deferred grid variant of runSquareGba. An inactive voice idle past the
+/// long-idle wrap window would have stepped at the first DAC grid past the
+/// threshold in the baseline, which can precede the latest grid a deferred
+/// materialization represents; step at that grid so the wrap timing is exact.
+inline fn runSquareGbaDeferred(self: *Self, comptime i: usize, now: u32, interval: u32) void {
+    const voice = &self.voices[i];
+    const diff: i32 = @bitCast(now -% voice.last_update);
+    if (diff > 0x40000000 and !(voice.active and voice.dead != 2)) {
+        const t0 = voice.last_update +% 0x40000000;
+        const delta: u32 = now -% t0;
+        const shift: u5 = @intCast(@ctz(interval));
+        const k: u32 = (delta - 1) >> shift;
+        self.runSquareGba(i, now -% k * interval);
+        return;
+    }
+    self.runSquareGba(i, now);
+}
+
+/// Materializes a deferred GBA DAC grid sample, if any: settles the voices at
+/// the grid timestamp (not at the current time) and mixes with the FIFO PCM
+/// captured when the grid was reached. Cheap when nothing is pending.
+pub inline fn flushGbaPending(self: *Self, gba: *Gba) void {
+    if (!gba.pending) return;
+    gba.pending = false;
+    const at = gba.pending_time;
+    const interval: u32 = gba.sampleInterval();
+    self.runSquareGbaDeferred(0, at, interval);
+    self.runSquareGbaDeferred(1, at, interval);
+    if (self.voices[2].active) self.runWave(at, gba);
+    self.runNoiseGba(at);
+    const out = self.mixGba(gba.pending_left, gba.pending_right, gba);
+    gba.dac_left = out[0];
+    gba.dac_right = out[1];
 }
 
 /// Advances masked channels to absolute time `now`. Mask bits: 1/2/4/8 per
@@ -1762,8 +1811,12 @@ pub fn tickGba(self: *Self, cycles: u16, left: i32, right: i32, gba: *Gba) void 
     const units: u32 = @as(u32, cycles) * 2;
     if (units == 0) return;
     // Most GBA bus ticks are small enough that no boundary falls inside them.
-    if (self.advanceGbaIfIdle(units, gba)) return;
+    if (self.advanceGbaIfIdle(units, gba)) {
+        self.flushGbaPending(gba);
+        return;
+    }
     self.tickGbaActive(units, left, right, gba);
+    self.flushGbaPending(gba);
 }
 
 /// Boundary loop for a GBA tick whose span is known to cross a host sample,
@@ -1771,6 +1824,7 @@ pub fn tickGba(self: *Self, cycles: u16, left: i32, right: i32, gba: *Gba) void 
 pub fn tickGbaActive(self: *Self, units: u32, left: i32, right: i32, gba: *Gba) void {
     const powered = self.powered;
     if (!gba.dac_valid) {
+        if (gba.pending) self.flushGbaPending(gba);
         if (powered) {
             const first = self.settleMixGba(left, right, gba);
             gba.dac_left = first[0];
@@ -1793,11 +1847,14 @@ pub fn tickGbaActive(self: *Self, units: u32, left: i32, right: i32, gba: *Gba) 
     }
 }
 
-/// Splits a GBA PSG span at host-sample, DAC-grid and frame-sequencer
-/// boundaries. `fixed_rate` pins the host sample rate at compile time when it
-/// matches a common output rate so the boundary ceiling becomes a multiply.
+/// Splits a GBA PSG span at host-sample and frame-sequencer boundaries. DAC
+/// grid points are folded into a deferred sample: only the latest grid before
+/// each host sample (or flush point) is materialized, at its own timestamp.
+/// `fixed_rate` pins the host sample rate at compile time when it matches a
+/// common output rate so the boundary ceiling becomes a multiply.
 fn tickGbaBoundaries(self: *Self, units: u32, left: i32, right: i32, gba: *Gba, comptime fixed_rate: ?u32) void {
     const interval: u32 = gba.sampleInterval();
+    const mask: u32 = interval - 1;
     const powered = self.powered;
     const rate: u32 = fixed_rate orelse self.sample_rate;
     // Keep the hot accumulators in registers across voice settling and mixing.
@@ -1808,72 +1865,111 @@ fn tickGbaBoundaries(self: *Self, units: u32, left: i32, right: i32, gba: *Gba, 
     var dac_phase: u32 = gba.dac_phase;
     if (dac_phase >= interval) dac_phase = 0;
     if (frame_cycles + remaining < frame_units) {
-        // Common span: no frame-sequencer edge inside, so host-sample and DAC
-        // grid boundaries alone split the loop.
+        // Common span: no frame-sequencer edge inside, so host-sample
+        // boundaries alone split the loop; grids defer to the pending sample.
         while (remaining != 0) {
-            const to_host: u32 = if (@as(u64, sample_phase) + @as(u64, remaining) * rate < clock_units)
+            const to_host: u32 = if (comptime fixed_rate != null)
+                (clock_units - sample_phase + rate - 1) / rate
+            else if (@as(u64, sample_phase) + @as(u64, remaining) * rate < clock_units)
                 remaining
             else
                 (clock_units - sample_phase + rate - 1) / rate;
-            const to_dac: u32 = interval - dac_phase;
-            const step: u32 = @min(remaining, @min(to_host, to_dac));
+            const step: u32 = @min(remaining, to_host);
             now +%= step;
             sample_phase += step * rate;
-            dac_phase += step;
             frame_cycles += step;
             remaining -= step;
-            if (dac_phase >= interval) {
-                dac_phase = 0;
+            const total: u32 = dac_phase + step;
+            const rem: u32 = total & mask;
+            dac_phase = rem;
+            if (total >= interval) {
                 if (powered) {
-                    self.now = now;
-                    const out = self.settleMixGba(left, right, gba);
-                    gba.dac_left = out[0];
-                    gba.dac_right = out[1];
+                    gba.pending = true;
+                    gba.pending_time = now -% rem;
+                    gba.pending_left = @intCast(left);
+                    gba.pending_right = @intCast(right);
                 } else {
+                    gba.pending = false;
                     gba.dac_left = 0;
                     gba.dac_right = 0;
                 }
             }
             if (sample_phase >= clock_units) {
                 sample_phase -= clock_units;
+                self.flushGbaPending(gba);
                 self.pushSample(gba.dac_left, gba.dac_right);
             }
         }
     } else {
         while (remaining != 0) {
-            const to_host: u32 = if (@as(u64, sample_phase) + @as(u64, remaining) * rate < clock_units)
+            const to_host: u32 = if (comptime fixed_rate != null)
+                (clock_units - sample_phase + rate - 1) / rate
+            else if (@as(u64, sample_phase) + @as(u64, remaining) * rate < clock_units)
                 remaining
             else
                 (clock_units - sample_phase + rate - 1) / rate;
-            const to_dac: u32 = interval - dac_phase;
             const to_frame: u32 = frame_units - frame_cycles;
-            const step: u32 = @min(remaining, @min(to_host, @min(to_dac, to_frame)));
+            const step: u32 = @min(remaining, @min(to_host, to_frame));
             now +%= step;
             sample_phase += step * rate;
-            dac_phase += step;
             frame_cycles += step;
             remaining -= step;
-            // Frame-sequencer edges take effect before samples at the same time.
+            const total: u32 = dac_phase + step;
+            const rem: u32 = total & mask;
+            dac_phase = rem;
+            // Frame-sequencer edges take effect before samples at the same time;
+            // a grid exactly at the edge settles after it.
             if (frame_cycles >= frame_units) {
-                frame_cycles = 0;
-                self.now = now;
-                self.frame_cycles = 0;
-                self.frameEdgeGba(gba);
-            }
-            if (dac_phase >= interval) {
-                dac_phase = 0;
-                if (powered) {
+                if (total >= interval and rem == 0) {
+                    self.flushGbaPending(gba);
+                    frame_cycles = 0;
                     self.now = now;
-                    const out = self.settleMixGba(left, right, gba);
-                    gba.dac_left = out[0];
-                    gba.dac_right = out[1];
+                    self.frame_cycles = 0;
+                    self.frameEdgeGba(gba);
+                    if (powered) {
+                        gba.pending = true;
+                        gba.pending_time = now;
+                        gba.pending_left = @intCast(left);
+                        gba.pending_right = @intCast(right);
+                    } else {
+                        gba.pending = false;
+                        gba.dac_left = 0;
+                        gba.dac_right = 0;
+                    }
                 } else {
+                    if (total >= interval) {
+                        if (powered) {
+                            gba.pending = true;
+                            gba.pending_time = now -% rem;
+                            gba.pending_left = @intCast(left);
+                            gba.pending_right = @intCast(right);
+                        } else {
+                            gba.pending = false;
+                            gba.dac_left = 0;
+                            gba.dac_right = 0;
+                        }
+                    }
+                    self.flushGbaPending(gba);
+                    frame_cycles = 0;
+                    self.now = now;
+                    self.frame_cycles = 0;
+                    self.frameEdgeGba(gba);
+                }
+            } else if (total >= interval) {
+                if (powered) {
+                    gba.pending = true;
+                    gba.pending_time = now -% rem;
+                    gba.pending_left = @intCast(left);
+                    gba.pending_right = @intCast(right);
+                } else {
+                    gba.pending = false;
                     gba.dac_left = 0;
                     gba.dac_right = 0;
                 }
             }
             if (sample_phase >= clock_units) {
                 sample_phase -= clock_units;
+                self.flushGbaPending(gba);
                 self.pushSample(gba.dac_left, gba.dac_right);
             }
         }

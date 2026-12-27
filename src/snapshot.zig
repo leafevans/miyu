@@ -88,10 +88,23 @@ pub fn encodeInto(core: *const Core, out: []u8) ![]u8 {
 }
 
 /// Encodes using an explicit wire version (tests exercise reading legacy v1).
+/// Materializes a deferred GBA DAC grid sample before reading guest state, so
+/// the snapshot wire carries the same voice/DAC values as the eager reference.
+fn flushDeferred(core: *const Core) void {
+    switch (core.*) {
+        .gb => {},
+        .gba => |*m| {
+            const machine = @constCast(m);
+            machine.bus.audio.psg.flushGbaPending(&machine.bus.audio.dac);
+        },
+    }
+}
+
 /// One pass: a growable list sized by the struct upper bound lets every field
 /// append directly, then `toOwnedSlice` trims it. This beats two traversals
 /// (Sizer + slice Writer) for the hot `Core.saveState` path on GB.
 fn encodeVersion(allocator: std.mem.Allocator, core: *const Core, format_version: u16) ![]u8 {
+    flushDeferred(core);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     // One allocation up front: the wire layout is bounded by the serialized
@@ -157,6 +170,7 @@ fn encodeFlashTail(core: *const Core, writer: anytype) !void {
 }
 
 fn encodeIntoVersion(core: *const Core, out: []u8, format_version: u16) ![]u8 {
+    flushDeferred(core);
     std.debug.assert(out.len >= header + @sizeOf(Digest));
     const body_end = out.len - @sizeOf(Digest);
     out[0..4].* = "MIYU".*;
@@ -738,6 +752,23 @@ fn fields(io: anytype, ptr: anytype) !void {
                     }
                 } else if (!writing) {
                     ptr.release();
+                }
+                return;
+            }
+            if (T == Audio.Gba) {
+                // Deferred DAC grid scheduling state is host-local: the encoder
+                // flushes it before writing (see flushDeferred), and it always
+                // restarts cleared on restore. Wire layout is unchanged.
+                if (!writing) {
+                    ptr.pending = false;
+                    ptr.pending_time = 0;
+                    ptr.pending_left = 0;
+                    ptr.pending_right = 0;
+                }
+                inline for (s.field_names) |name| {
+                    if (comptime (std.mem.eql(u8, name, "pending") or std.mem.eql(u8, name, "pending_time") or
+                        std.mem.eql(u8, name, "pending_left") or std.mem.eql(u8, name, "pending_right"))) continue;
+                    try fields(io, &@field(ptr.*, name));
                 }
                 return;
             }

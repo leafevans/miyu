@@ -1989,12 +1989,13 @@ pub inline fn nextEventWide(self: *const Self, limit: u16) u16 {
         @branchHint(.unlikely);
         if (mc.settle != 0) left = @min(left, mc.settle);
     }
-    if (self.timers_enabled != 0) {
+    const timers = self.timers_enabled;
+    if (timers != 0) {
         // Fast path: a single timer 0 running at prescaler 1 without cascade is
         // the steady audio FIFO clock; its countdown is the raw counter.
-        if (self.timers_enabled == 1 and self.io[0x102] & 0x87 == 0x80) {
+        if (timers == 1 and self.io[0x102] & 0x87 == 0x80) {
             left = @min(left, 0x10000 - @as(u32, half(&self.io, 0x100)));
-        } else if (self.timers_enabled == 9 and self.io[0x102] & 0x87 == 0x80 and self.io[0x10e] & 0x87 == 0x83) {
+        } else if (timers == 9 and self.io[0x102] & 0x87 == 0x80 and self.io[0x10e] & 0x87 == 0x83) {
             // Timer 0 (audio FIFO) at prescaler 1 beside timer 3 at prescaler
             // 1024 (frame clock): both countdowns are phase formulas.
             left = @min(left, 0x10000 - @as(u32, half(&self.io, 0x100)));
@@ -2419,22 +2420,23 @@ inline fn tickTimers(self: *Self, cycles: u16) void {
     // not overflow, the only other running channel can be a prescaled timer
     // (e.g. timer 3's frame clock at 1024) whose tick count stays zero for most
     // spans; handle both without the generic per-channel loop.
-    if (enabled_now & 1 != 0 and self.io[0x102] & 0x87 == 0x80) {
+    if (enabled_now == 1 and self.io[0x102] & 0x87 == 0x80) {
+        // Steady audio FIFO clock alone: one timer 0 at prescaler 1.
         const value = @as(u32, half(&self.io, 0x100)) + cycles;
         if (value < 0x10000) {
-            if (enabled_now == 1) {
-                std.mem.writeInt(u16, self.io[0x100..][0..2], @truncate(value), .little);
-                return;
-            }
-            if (enabled_now == 9 and self.io[0x10e] & 0x84 == 0x80) {
-                const shift = shifts[self.io[0x10e] & 3];
-                if (shift != 0) {
-                    const off: u32 = self.timer_offset[3];
-                    const mask = (@as(u32, 1) << shift) - 1;
-                    if ((((start + 1024 - off) & mask) + cycles) <= mask) {
-                        std.mem.writeInt(u16, self.io[0x100..][0..2], @truncate(value), .little);
-                        return;
-                    }
+            std.mem.writeInt(u16, self.io[0x100..][0..2], @truncate(value), .little);
+            return;
+        }
+    } else if (enabled_now & 1 != 0 and self.io[0x102] & 0x87 == 0x80) {
+        const value = @as(u32, half(&self.io, 0x100)) + cycles;
+        if (value < 0x10000 and enabled_now == 9 and self.io[0x10e] & 0x84 == 0x80) {
+            const shift = shifts[self.io[0x10e] & 3];
+            if (shift != 0) {
+                const off: u32 = self.timer_offset[3];
+                const mask = (@as(u32, 1) << shift) - 1;
+                if ((((start + 1024 - off) & mask) + cycles) <= mask) {
+                    std.mem.writeInt(u16, self.io[0x100..][0..2], @truncate(value), .little);
+                    return;
                 }
             }
         }
@@ -2572,29 +2574,29 @@ pub fn tick(self: *Self, cycles: u16) void {
 inline fn advance(self: *Self, cycles: u16) void {
     // A parked VCOUNT poll wakes at its natural phase, a few cycles after the
     // scanline boundary (see Idle.park); complete that delayed wake here.
-    if (self.idle.poll_pending != 0) {
+    // Most spans have no parked VCOUNT poll, cartridge device or serial
+    // deadline; test them together and keep the wake bookkeeping cold.
+    if ((self.idle.poll_pending | self.sio.remaining) != 0 or self.multicart != null or self.reader != null) {
         @branchHint(.unlikely);
-        self.idle.poll_pending -|= cycles;
-        if (self.idle.poll_pending == 0) {
-            self.halted = false;
-            self.idle.wake();
+        if (self.idle.poll_pending != 0) {
+            self.idle.poll_pending -|= cycles;
+            if (self.idle.poll_pending == 0) {
+                self.halted = false;
+                self.idle.wake();
+            }
         }
+        if (self.multicart) |*mc| mc.tick(cycles);
+        if (self.reader) |*reader| {
+            if (reader.tick(cycles)) self.raiseIrq(0x2000);
+        }
+        if (self.sio.remaining != 0 and self.sio.tick(cycles)) self.raiseIrq(0x80);
     }
-    if (self.multicart) |*mc| {
+    self.audio.tickAdvance(cycles);
+    if (self.rtc.enabled or self.save.settle_cycles != 0) {
         @branchHint(.unlikely);
-        mc.tick(cycles);
+        if (self.rtc.enabled) self.rtc.tickActive(cycles);
+        if (self.save.settle_cycles != 0) self.save.tick(cycles);
     }
-    if (self.reader) |*reader| {
-        @branchHint(.unlikely);
-        if (reader.tick(cycles)) self.raiseIrq(0x2000);
-    }
-    if (self.sio.remaining != 0 and self.sio.tick(cycles)) {
-        @branchHint(.unlikely);
-        self.raiseIrq(0x80);
-    }
-    self.audio.tick(cycles);
-    if (self.rtc.enabled) self.rtc.tickActive(cycles);
-    if (self.save.settle_cycles != 0) self.save.tick(cycles);
     self.tickTimers(cycles);
     const prev = self.dot;
     self.dot += cycles;
