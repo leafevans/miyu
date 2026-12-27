@@ -1628,8 +1628,6 @@ pub fn runThumb(bus: anytype, cpu: anytype, cyc: *u64, batch: *Timing.Batch, dl:
         var io_seq = false;
         var rom_seq = false;
         var rom_direct = false;
-        var mem_region: u32 = 0;
-        var mem_fast = false;
         switch (grp) {
             9 => {
                 mem = true;
@@ -1731,8 +1729,6 @@ pub fn runThumb(bus: anytype, cpu: anytype, cyc: *u64, batch: *Timing.Batch, dl:
         if (mem) {
             const region = addr >> 24;
             const fast_region = region == 2 or region == 3 or (region >= 5 and region <= 7);
-            mem_region = region;
-            mem_fast = fast_region;
             const rom_read = load and region >= 8 and region <= 12;
             // IO and ROM reads settle pending bus cycles in View.access.
             io_seq = load and region == 4;
@@ -1813,8 +1809,8 @@ pub fn runThumb(bus: anytype, cpu: anytype, cyc: *u64, batch: *Timing.Batch, dl:
                 }
             },
             9...19 => {
-                const region = mem_region;
-                const fast_region = mem_fast;
+                const region = addr >> 24;
+                const fast_region = region == 2 or region == 3 or (region >= 5 and region <= 7);
                 var dcycles: u16 = 0;
                 if (region == 4) {
                     dcycles = 1;
