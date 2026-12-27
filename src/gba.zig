@@ -25,6 +25,7 @@ const Idle = @import("gba/idle.zig").Idle;
 const GameBoyPlayer = @import("gba/gameboyplayer.zig");
 const registers = @import("gba/register_map.zig");
 const bcache = @import("gba/block_cache.zig");
+const jit = @import("gba/jit.zig");
 const ArmOps = @import("cpu/arm7tdmi.zig");
 const fastcore = @import("gba/fast.zig");
 const TraceDigest = @import("trace.zig").Digest;
@@ -48,9 +49,9 @@ host_keys: u16 = 0,
 gbp_detection: bool = false,
 firmware: ?[]const u8 = null,
 bios_prefetch: u32 = 0xe129f000, // Last BIOS fetch after boot.
-/// VBA bug compatibility (on for unknown Pokémon Gen III hacks): LZ77 streams
-/// may overrun output length, and GPIO data writes latch raw pin bits ignoring
-/// the direction register.
+/// Legacy bug compatibility (on for unknown Pokémon Gen III hacks): LZ77
+/// streams may overrun output length, and GPIO data writes latch raw pin bits
+/// ignoring the direction register.
 vba_bug_compat: bool = false,
 timing: Timing = .{},
 /// Scanline state: BG2/BG3 affine refs, layer-enable pipeline, ref latches.
@@ -199,7 +200,7 @@ pub noinline fn initInto(self: *Self, rom: []const u8) !void {
         if (o.hardware.rumble) self.gpio.rumble = true;
     }
     if (pokemon_hack) {
-        // Gen III Pokémon hacks use 128 KiB Flash + RTC and need VBA quirks.
+        // Gen III Pokémon hacks use 128 KiB Flash + RTC and need legacy quirks.
         self.save.kind = .flash128;
         self.rtc.enabled = true;
         self.vba_bug_compat = true;
@@ -606,6 +607,7 @@ fn blockCacheFor(self: *Self) ?*bcache.Cache {
 /// Releases the transient block cache (host/Core teardown or reset).
 pub fn freeBlockCache(self: *Self) void {
     if (self.block_cache) |cache| {
+        jit.releasePool(cache);
         std.heap.page_allocator.destroy(cache);
         self.block_cache = null;
     }
@@ -2184,9 +2186,12 @@ fn writeByte(self: *Self, addr: u32, v: u8) void {
                             if (self.timer_reloaded & mask != 0) self.io[i] = v;
                         },
                         2 => {
-                            self.io[i] = v & @as(u8, if (ch == 0) 0xc3 else 0xc7);
+                            // Timer 0 has no cascade input: bit 2 is ignored and
+                            // masked out before the control value drives timing.
+                            const control = v & @as(u8, if (ch == 0) 0xc3 else 0xc7);
+                            self.io[i] = control;
                             self.timer_reloaded &= ~mask;
-                            if (v & 0x80 == 0) {
+                            if (control & 0x80 == 0) {
                                 const bit = @as(u16, 8) << @as(u4, @intCast(ch));
                                 if (self.irq_gather & bit != 0 and self.timer_irq_phase[ch] == @as(u16, @truncate(self.timerPhase()))) self.irq_gather &= ~bit;
                                 self.timers_enabled &= ~mask;
@@ -2194,13 +2199,13 @@ fn writeByte(self: *Self, addr: u32, v: u8) void {
                             } else if (old & 0x80 == 0) {
                                 self.timers_enabled |= mask;
                                 @memcpy(self.io[i - 2 .. i], self.timer_reload[offset..][0..2]);
-                                const shift = shifts[v & 3];
+                                const shift = shifts[control & 3];
                                 const phase_mask: u32 = (@as(u32, 1) << shift) - 1;
                                 // Enabling a non-cascade timer from stopped adds
                                 // one clock before the first prescaler tick,
                                 // except for the documented 0xFFFF-at-boundary
                                 // pulse case.
-                                self.timer_offset[ch] = if (v & 4 == 0 and !(half(&self.timer_reload, 2 * ch) == 0xffff and self.timerPhase() & phase_mask == 0)) 1 else 0;
+                                self.timer_offset[ch] = if (control & 4 == 0 and !(half(&self.timer_reload, 2 * ch) == 0xffff and self.timerPhase() & phase_mask == 0)) 1 else 0;
                             }
                         },
                         else => {},
@@ -2509,7 +2514,7 @@ inline fn tickTimers(self: *Self, cycles: u16) void {
                 if (requests & 2 != 0) self.dma.requestFifo(self, 0x040000a4);
             }
             if (control & 0x40 != 0) {
-                self.timer_irq_phase[ch] = @truncate(end);
+                self.timer_irq_phase[ch] = @truncate(end & 1023);
                 self.raiseIrq(@as(u16, 8) << @as(u4, @intCast(ch)));
             }
         }

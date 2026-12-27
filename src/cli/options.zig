@@ -2,6 +2,7 @@
 //! CLI option parsing/validation for the headless runner. Strings borrow the
 //! caller's argument slice; parsing has no side effects.
 const std = @import("std");
+const builtin = @import("builtin");
 const miyu = @import("miyu");
 
 pub const Options = struct {
@@ -175,7 +176,7 @@ pub const Options = struct {
     fn validate(opts: *const Options) !void {
         if (opts.debug and opts.log_level != null) return error.ConflictingLogLevels;
         const gba_only = opts.card != null or opts.card_out != null or opts.card_scale != null or opts.card_margin != null or
-            opts.imported != null or opts.exported != null or opts.tilt != null or opts.gyro != null or opts.solar != null or opts.rtc_time != null;
+            opts.imported != null or opts.exported != null or opts.tilt != null or opts.gyro != null or opts.solar != null or opts.rtc_time != null or opts.kind != null;
         if (gba_only and opts.model != .gba) return error.ExpectedGba;
         if (opts.palette != null and opts.model == .gba) return error.ExpectedGameBoy;
         if (opts.gdb_port != null and opts.model != .gba) return error.GdbRequiresGba;
@@ -191,7 +192,7 @@ pub const Options = struct {
             return error.WebmOptionsRequireWebm;
         if (opts.input) |text| try validateInput(text);
         const outputs = [_]?[]const u8{ opts.output, opts.state_out, opts.save_path, opts.exported, opts.wav_path, opts.avi_path, opts.mp4_path, opts.webm_path, opts.card_out };
-        const sources = [_]?[]const u8{ opts.rom_path, opts.bios_path, opts.patch_path, opts.imported, opts.card, opts.script_path, opts.cheats_path, opts.symbols_path, opts.config_path };
+        const sources = [_]?[]const u8{ opts.rom_path, opts.bios_path, opts.patch_path, opts.imported, opts.card, opts.script_path, opts.cheats_path, opts.symbols_path, opts.config_path, opts.state_in };
         for (outputs, 0..) |maybe, n| {
             const dest = maybe orelse continue;
             for (sources) |source_path| {
@@ -202,13 +203,61 @@ pub const Options = struct {
             }
         }
     }
+
+    /// Validates output destinations against explicit inputs, sidecars discovered
+    /// after parsing, and other outputs. Paths are lexically resolved against
+    /// `base_dir` and case-folded on Windows so spelling aliases cannot overwrite
+    /// a source or an earlier output.
+    pub fn validatePaths(opts: *const Options, allocator: std.mem.Allocator, base_dir: []const u8, extra_sources: []const ?[]const u8) !void {
+        const outputs = [_]?[]const u8{ opts.output, opts.state_out, opts.save_path, opts.exported, opts.wav_path, opts.avi_path, opts.mp4_path, opts.webm_path, opts.card_out };
+        const sources = [_]?[]const u8{ opts.rom_path, opts.bios_path, opts.patch_path, opts.imported, opts.card, opts.script_path, opts.cheats_path, opts.symbols_path, opts.config_path, opts.state_in };
+        var normalized_sources: std.ArrayList([]u8) = .empty;
+        defer {
+            for (normalized_sources.items) |path| allocator.free(path);
+            normalized_sources.deinit(allocator);
+        }
+        for (sources) |maybe| try appendNormalizedPath(allocator, &normalized_sources, base_dir, maybe);
+        for (extra_sources) |maybe| try appendNormalizedPath(allocator, &normalized_sources, base_dir, maybe);
+        var normalized_outputs: std.ArrayList([]u8) = .empty;
+        defer {
+            for (normalized_outputs.items) |path| allocator.free(path);
+            normalized_outputs.deinit(allocator);
+        }
+        for (outputs) |maybe| {
+            const dest = maybe orelse continue;
+            const normalized = try normalizePath(allocator, base_dir, dest);
+            errdefer allocator.free(normalized);
+            for (normalized_sources.items) |source| {
+                if (std.mem.eql(u8, normalized, source)) return error.ConflictingPaths;
+            }
+            for (normalized_outputs.items) |previous| {
+                if (std.mem.eql(u8, normalized, previous)) return error.ConflictingPaths;
+            }
+            try normalized_outputs.append(allocator, normalized);
+        }
+    }
 };
+
+fn normalizePath(allocator: std.mem.Allocator, base_dir: []const u8, path: []const u8) ![]u8 {
+    const resolved = try std.fs.path.resolve(allocator, &.{ base_dir, path });
+    if (builtin.os.tag == .windows) {
+        for (resolved) |*c| c.* = std.ascii.toLower(c.*);
+    }
+    return resolved;
+}
+
+fn appendNormalizedPath(allocator: std.mem.Allocator, list: *std.ArrayList([]u8), base_dir: []const u8, maybe: ?[]const u8) !void {
+    const path = maybe orelse return;
+    const normalized = try normalizePath(allocator, base_dir, path);
+    errdefer allocator.free(normalized);
+    try list.append(allocator, normalized);
+}
 
 /// Validates a `--input FRAME:KEYS,...` schedule: every event needs a decimal
 /// frame index, a `:` and a hexadecimal key mask, and frames must be
 /// non-decreasing. Checked before the run starts so a malformed schedule can
-/// never fail midway after warmup frames or media outputs exist, and so events
-/// past the requested frame count are still rejected instead of ignored.
+/// never fail midway after warmup frames or media outputs exist. Events past
+/// the requested frame count are ignored by the runner.
 fn validateInput(text: []const u8) !void {
     var events = std.mem.tokenizeScalar(u8, text, ',');
     var next: u32 = 0;
@@ -459,4 +508,27 @@ test "parse --webm and reject conflicts or out-of-range WebM tuning" {
     try std.testing.expectError(error.ConflictingMediaOutputs, Options.parse(&with_avi));
     const collision = [_][]const u8{ "miyu", "--webm", "out.ppm", "gba", "rom.gba", "1", "out.ppm" };
     try std.testing.expectError(error.ConflictingPaths, Options.parse(&collision));
+}
+
+test "parse rejects state input and GBA save-kind collisions on other models" {
+    const state_conflict = [_][]const u8{ "miyu", "--state-in", "same.state", "gba", "rom.gba", "1", "same.state" };
+    try std.testing.expectError(error.ConflictingPaths, Options.parse(&state_conflict));
+    for ([_][]const u8{ "auto", "gb", "gbc", "gbc_auto", "sgb", "sgb2" }) |model| {
+        const args = [_][]const u8{ "miyu", "--save-kind", "sram", model, "rom.gb" };
+        try std.testing.expectError(error.ExpectedGba, Options.parse(&args));
+    }
+}
+
+test "validatePaths resolves aliases and discovered sidecar sources" {
+    const allocator = std.testing.allocator;
+    const rom_alias: Options = .{ .model = .gba, .rom_path = "dir/../rom.gba", .output = "./rom.gba" };
+    try std.testing.expectError(error.ConflictingPaths, rom_alias.validatePaths(allocator, ".", &.{}));
+    const sidecar_alias: Options = .{ .model = .gba, .rom_path = "rom.gba", .output = "out/save.sav" };
+    try std.testing.expectError(error.ConflictingPaths, sidecar_alias.validatePaths(allocator, ".", &.{"out/../out/save.sav"}));
+    const distinct: Options = .{ .model = .gba, .rom_path = "rom.gba", .output = "out/out.ppm" };
+    try distinct.validatePaths(allocator, ".", &.{"rom.sav"});
+    if (builtin.os.tag == .windows) {
+        const cased: Options = .{ .model = .gba, .rom_path = "C:\\work\\rom.gba", .output = "c:/work/ROM.GBA" };
+        try std.testing.expectError(error.ConflictingPaths, cased.validatePaths(allocator, "C:\\work", &.{}));
+    }
 }

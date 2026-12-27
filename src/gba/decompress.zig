@@ -79,7 +79,7 @@ pub fn decode(bus: anytype, id: u8, regs: *[4]u32, cycles: *u32) void {
                     // Back-reference can't reach before this call's output.
                     if (distance > len - remaining) return;
                     const block = (hi >> 4) + 3;
-                    // VBA/BIOS bug allows back-reference to exceed declared output length.
+                    // The legacy BIOS bug allows a back-reference to exceed the declared output length.
                     // The bound is respected only in vbaBugCompat mode (Pokémon hacks);
                     // otherwise the whole block is copied, overrunning destination like hardware.
                     const count = if (vbaBugCompat(bus)) @min(remaining, block) else block;

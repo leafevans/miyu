@@ -2,8 +2,9 @@
 //! Host x86-64 JIT for IWRAM ARM blocks: data processing, MUL/MLA and long
 //! multiplies, single and halfword RAM transfers, MRS/MSR and B/BL. Unsupported
 //! or non-RAM forms bail before changing state so the interpreter remains the
-//! reference implementation; this path is enabled only in ReleaseFast on
-//! Windows x86-64, so Debug/ReleaseSafe keep the interpreter trace.
+//! reference implementation. Generated code lives in the transient block
+//! cache's arena; this path is enabled only in ReleaseFast on Windows x86-64,
+//! so Debug/ReleaseSafe keep the interpreter trace.
 const std = @import("std");
 const builtin = @import("builtin");
 const bcache = @import("block_cache.zig");
@@ -15,23 +16,45 @@ pub const active = true;
 
 const win = if (supported) struct {
     extern "kernel32" fn VirtualAlloc(lpAddress: ?*anyopaque, dwSize: usize, flAllocationType: u32, flProtect: u32) callconv(.winapi) ?*anyopaque;
+    extern "kernel32" fn VirtualFree(lpAddress: ?*anyopaque, dwSize: usize, dwFreeType: u32) callconv(.winapi) i32;
 } else struct {};
 
 const pool_size = 16 * 1024 * 1024;
-threadlocal var pool_base: ?[*]u8 = null;
-threadlocal var pool_used: usize = 0;
 
-fn allocCode(len: usize) ?[*]u8 {
+fn allocCode(cache: *bcache.Cache, len: usize) ?[*]u8 {
     if (comptime !supported) return null;
-    if (pool_base == null) {
-        const p = win.VirtualAlloc(null, pool_size, 0x3000, 0x40) orelse return null;
-        pool_base = @ptrCast(@alignCast(p));
+    if (cache.jit_disabled or len > pool_size) return null;
+    if (cache.jit_pool == null) {
+        const p = win.VirtualAlloc(null, pool_size, 0x3000, 0x40) orelse {
+            cache.jit_disabled = true;
+            return null;
+        };
+        cache.jit_pool = @ptrCast(@alignCast(p));
+        cache.jit_pool_used = 0;
     }
-    const aligned = (pool_used + 15) & ~@as(usize, 15);
-    if (aligned + len > pool_size) return null;
-    const out = pool_base.? + aligned;
-    pool_used = aligned + len;
+    var aligned = (cache.jit_pool_used + 15) & ~@as(usize, 15);
+    if (aligned + len > pool_size) {
+        // Reclaim the arena and drop stale entries instead of disabling the
+        // JIT for the rest of the cache's lifetime.
+        cache.reclaimJitArena();
+        aligned = 0;
+    }
+    const out = cache.jit_pool.? + aligned;
+    cache.jit_pool_used = aligned + len;
     return out;
+}
+
+/// Releases the executable arena and drops cached code references.
+pub fn releasePool(cache: *bcache.Cache) void {
+    cache.reclaimJitArena();
+    if (comptime supported) {
+        if (cache.jit_pool) |p| {
+            _ = win.VirtualFree(@ptrCast(p), 0, 0x8000);
+            cache.jit_pool = null;
+        }
+    }
+    cache.jit_pool_used = 0;
+    cache.jit_disabled = false;
 }
 
 const max_ops = 48;
@@ -43,12 +66,15 @@ pub const Env = struct {
     iwram: [*]u8,
     ewram: [*]u8,
     cache: *const bcache.Cache,
+    rom: ?[*]const u8 = null,
+    rom_len: u32 = 0,
     cycles: u32,
     pc: u32,
     ewram_wait: u32,
     stop: u32,
     branched: u32,
     branch_pc: u32,
+    remaining: u32 = 0xffffffff,
 };
 
 comptime {
@@ -58,12 +84,15 @@ comptime {
 const env_iwram: i32 = @intCast(@offsetOf(Env, "iwram"));
 const env_ewram: i32 = @intCast(@offsetOf(Env, "ewram"));
 const env_cache: i32 = @intCast(@offsetOf(Env, "cache"));
+const env_rom: i32 = @intCast(@offsetOf(Env, "rom"));
+const env_rom_len: i32 = @intCast(@offsetOf(Env, "rom_len"));
 const env_cycles: i32 = @intCast(@offsetOf(Env, "cycles"));
 const env_pc: i32 = @intCast(@offsetOf(Env, "pc"));
 const env_ewram_wait: i32 = @intCast(@offsetOf(Env, "ewram_wait"));
 const env_stop: i32 = @intCast(@offsetOf(Env, "stop"));
 const env_branched: i32 = @intCast(@offsetOf(Env, "branched"));
 const env_branch_pc: i32 = @intCast(@offsetOf(Env, "branch_pc"));
+const env_remaining: i32 = @intCast(@offsetOf(Env, "remaining"));
 
 // Persistent host registers: rdi = Cpu, rbx = Env, r13d = CPSR, r14d = cycles.
 // The prologue saves all callee-saved registers so helpers may be called.
@@ -75,13 +104,23 @@ const cyc_reg: u8 = 14;
 const Emit = struct {
     buf: [max_code]u8 = undefined,
     n: usize = 0,
+    overflow: bool = false,
 
     fn u8b(self: *Emit, v: u8) void {
+        if (self.n >= self.buf.len) {
+            self.overflow = true;
+            return;
+        }
         self.buf[self.n] = v;
         self.n += 1;
     }
 
     fn u32b(self: *Emit, v: u32) void {
+        if (self.n + 4 > self.buf.len) {
+            self.overflow = true;
+            self.n = self.buf.len;
+            return;
+        }
         std.mem.writeInt(u32, self.buf[self.n..][0..4], v, .little);
         self.n += 4;
     }
@@ -316,6 +355,7 @@ const Emit = struct {
     }
 
     fn patch(self: *Emit, pos: usize) void {
+        if (self.overflow or pos + 4 > self.n) return;
         const rel: u32 = @intCast(self.n - (pos + 4));
         std.mem.writeInt(u32, self.buf[pos..][0..4], rel, .little);
     }
@@ -329,6 +369,29 @@ comptime {
 
 inline fn roff(reg: u8) i32 {
     return r_off + @as(i32, reg) * 4;
+}
+
+/// Saves every callee-saved host register and binds the pinned register
+/// convention shared by generated blocks.
+fn emitPrologue(e: *Emit) void {
+    inline for ([_]u8{ 3, 5, 7, 6, 12, 13, 14, 15 }) |r| e.pushReg(r);
+    e.subRsp(40);
+    e.movRR64(cpu_reg, 1);
+    e.movRR64(env_reg, 2);
+    e.movRR32(cyc_reg, 0);
+    e.aluRR(0x31, cyc_reg, cyc_reg);
+    e.movRM32(psr_reg, cpu_reg, cpsr_off);
+    e.movMIR32(env_reg, env_stop, 0);
+    e.movMIR32(env_reg, env_branched, 0);
+}
+
+/// Stores guest flags/cycles, restores the host stack and returns.
+fn emitEpilogue(e: *Emit) void {
+    e.movMR32(cpu_reg, cpsr_off, psr_reg);
+    e.movMR32(env_reg, env_cycles, cyc_reg);
+    e.addRsp(40);
+    inline for ([_]u8{ 15, 14, 13, 12, 6, 7, 5, 3 }) |r| e.popReg(r);
+    e.u8b(0xc3);
 }
 
 const CondSkip = struct {
@@ -807,7 +870,44 @@ fn memWidth4(info: MemInfo) bool {
     return info.code == 0 or info.code == 4;
 }
 
-fn maxCycles(ins: Instr, ewram_wait: u8) u32 {
+/// Game Pak timing and cartridge windows baked into direct ROM-load blocks.
+/// Packed into a JIT cache key; zero (bit 31 clear) means ROM loads stay on
+/// the interpreter fallback.
+const RomTiming = struct {
+    enabled: bool = false,
+    first: [3]u8 = @splat(0),
+    seq: [3]u8 = @splat(0),
+    gpio: bool = false,
+    agb: bool = false,
+};
+
+pub inline fn romConfig(first_wait: [3]u8, seq_wait: [3]u8, gpio: bool, agb: bool) u32 {
+    return 0x80000000 |
+        @as(u32, first_wait[0] & 0xf) |
+        (@as(u32, first_wait[1] & 0xf) << 4) |
+        (@as(u32, first_wait[2] & 0xf) << 8) |
+        (@as(u32, seq_wait[0] & 0xf) << 12) |
+        (@as(u32, seq_wait[1] & 0xf) << 16) |
+        (@as(u32, seq_wait[2] & 0xf) << 20) |
+        (@as(u32, @intFromBool(gpio)) << 24) |
+        (@as(u32, @intFromBool(agb)) << 25);
+}
+
+fn decodeRomConfig(cfg: u32) RomTiming {
+    return .{
+        .enabled = cfg & 0x80000000 != 0,
+        .first = .{ @truncate(cfg & 0xf), @truncate((cfg >> 4) & 0xf), @truncate((cfg >> 8) & 0xf) },
+        .seq = .{ @truncate((cfg >> 12) & 0xf), @truncate((cfg >> 16) & 0xf), @truncate((cfg >> 20) & 0xf) },
+        .gpio = cfg & (1 << 24) != 0,
+        .agb = cfg & (1 << 25) != 0,
+    };
+}
+
+/// Static cycle bound for instructions that are not budget-checked at run time.
+/// Memory transfers only contribute their base cost here: the generated block
+/// checks the actual region-dependent cost against `Env.remaining` before
+/// committing the access, so the entry bound stays tight near a deadline.
+fn maxCycles(ins: Instr) u32 {
     switch (ins.kind) {
         .dp => return 1,
         .mrs, .msr => return 1,
@@ -817,11 +917,7 @@ fn maxCycles(ins: Instr, ewram_wait: u8) u32 {
             if (m.long) return 6 + @as(u32, @intFromBool(m.accumulate));
             return 5 + @as(u32, @intFromBool(m.accumulate));
         },
-        .mem => {
-            const base: u32 = if (ins.mem.load) 3 else 2;
-            const extra: u32 = if (memWidth4(ins.mem)) 2 * @as(u32, ewram_wait) + 1 else @as(u32, ewram_wait);
-            return base + extra;
-        },
+        .mem => return if (ins.mem.load) 3 else 2,
     }
 }
 
@@ -993,7 +1089,134 @@ fn emitSignExtend(e: *Emit, reg: u8, bits: u8) void {
     e.shiftImm(7, reg, 32 - bits);
 }
 
-fn emitMemInstr(e: *Emit, raw: u32, info: MemInfo, pc: u32, jumps: *[max_ops * 2]usize, nj: *usize) void {
+/// Bails before a memory transfer when its actual cost plus the static bound of
+/// the remaining instructions would cross the caller's cycle budget.
+fn emitBudgetCheck(e: *Emit, suffix: u32, pc: u32, jumps: *[max_ops * 2]usize, nj: *usize) void {
+    e.movRR32(0, cyc_reg);
+    e.aluRR(0x01, 0, 10);
+    if (suffix != 0) e.aluRI(0, 0, suffix);
+    e.movRM32(2, env_reg, env_remaining);
+    e.aluRR(0x39, 0, 2);
+    const fits = e.jccPlaceholder(6); // jbe: the rest of the block fits
+    emitBail(e, pc, jumps, nj);
+    e.patch(fits);
+}
+/// Emits the Game Pak ROM load path. Entry state: r12d = access address, r8/r9
+/// and r10 free. On exit ebp (r5) holds the loaded value and r10d the access
+/// cycles; out-of-range accesses bail before touching the destination register.
+fn emitRomLoad(e: *Emit, info: MemInfo, pc: u32, rom: RomTiming, suffix: u32, jumps: *[max_ops * 2]usize, nj: *usize) void {
+    // Aligned access address -> r8d, masked ROM offset -> r9d.
+    e.movRR32(8, 12);
+    const align_mask: u32 = switch (info.code) {
+        4 => 0xfffffffc,
+        5 => 0xfffffffe,
+        else => 0xffffffff,
+    };
+    if (align_mask != 0xffffffff) e.aluRI(4, 8, align_mask);
+    e.movRR32(9, 8);
+    e.aluRI(4, 9, 0x01ffffff);
+    // Bounds: off + width <= rom_len. The signed halfword form conservatively
+    // reserves two bytes; its odd-address tail read then stays on the bus path.
+    const width: u32 = switch (info.code) {
+        4 => 4,
+        5, 7 => 2,
+        else => 1,
+    };
+    e.movRR32(0, 9);
+    e.aluRI(0, 0, width);
+    e.movRM32(2, env_reg, env_rom_len);
+    e.aluRR(0x39, 0, 2);
+    var ok = e.jccPlaceholder(6); // jbe: off + width <= rom_len
+    emitBail(e, pc, jumps, nj);
+    e.patch(ok);
+    if (rom.gpio) {
+        // The cartridge GPIO window at 0x080000c4..0x080000c8 runs on the bus.
+        e.movRR32(0, 8);
+        e.aluRI(5, 0, 0x080000c4);
+        e.aluRI(7, 0, 4);
+        ok = e.jccPlaceholder(7); // ja: outside the window
+        emitBail(e, pc, jumps, nj);
+        e.patch(ok);
+    }
+    if (rom.agb) {
+        // AgbPrint overlays the ROM tail by address low 24 bits; mirrored
+        // addresses in the 0x0A/0x0C windows still read ordinary ROM.
+        e.movRR32(0, 8);
+        e.aluRI(4, 0, 0x00ffffff);
+        e.aluRI(7, 0, 0x00fd0000);
+        ok = e.jccPlaceholder(2); // jb: below the AgbPrint window
+        emitBail(e, pc, jumps, nj);
+        e.patch(ok);
+    }
+    // Cycle cost: first access + sequential wait for word loads + two clocks.
+    const word = memWidth4(info);
+    const costs = [3]u32{
+        @as(u32, rom.first[0]) + 2 + (if (word) @as(u32, rom.seq[0]) else 0),
+        @as(u32, rom.first[1]) + 2 + (if (word) @as(u32, rom.seq[1]) else 0),
+        @as(u32, rom.first[2]) + 2 + (if (word) @as(u32, rom.seq[2]) else 0),
+    };
+    if (costs[0] == costs[1] and costs[1] == costs[2]) {
+        e.movRI32(10, costs[0]);
+    } else {
+        // Bank = (Region - 8) >> 1; select the compile-time wait constants.
+        e.movRR32(0, 12);
+        e.shiftImm(5, 0, 24);
+        e.aluRI(5, 0, 8);
+        e.shiftImm(5, 0, 1);
+        e.testRI(0, 1);
+        const even_bank = e.jccPlaceholder(4); // jz: bank 0 or 2
+        e.movRI32(10, costs[1]);
+        const done = e.jmpPlaceholder();
+        e.patch(even_bank);
+        e.testRI(0, 2);
+        const bank2 = e.jccPlaceholder(5); // jne: bank 2
+        e.movRI32(10, costs[0]);
+        const done0 = e.jmpPlaceholder();
+        e.patch(bank2);
+        e.movRI32(10, costs[2]);
+        e.patch(done);
+        e.patch(done0);
+    }
+    emitBudgetCheck(e, suffix, pc, jumps, nj);
+    // Pointer: env.rom + off.
+    e.movRM64(15, env_reg, env_rom);
+    e.addRR64(15, 9);
+    // Load per access width into ebp (5), with ARM's unaligned rotation.
+    switch (info.code) {
+        3, 6 => {
+            e.movzxRM8(5, 15);
+            if (info.code == 3) emitSignExtend(e, 5, 8);
+        },
+        4 => {
+            e.movRM32(5, 15, 0);
+            e.movRR32(1, 12);
+            e.aluRI(4, 1, 3);
+            e.shiftImm(4, 1, 3);
+            e.shiftCL(1, 5);
+        },
+        5 => {
+            e.movzxRM16(5, 15);
+            e.movRR32(1, 12);
+            e.aluRI(4, 1, 1);
+            e.shiftImm(4, 1, 3);
+            e.shiftCL(1, 5);
+        },
+        7 => {
+            e.testRI(12, 1);
+            const even = e.jccPlaceholder(4);
+            e.movzxRM8(5, 15);
+            emitSignExtend(e, 5, 8);
+            const done2 = e.jmpPlaceholder();
+            e.patch(even);
+            e.movzxRM16(5, 15);
+            emitSignExtend(e, 5, 16);
+            e.patch(done2);
+        },
+        else => unreachable,
+    }
+    e.movMR32(cpu_reg, roff(info.rd), 5);
+}
+fn emitMemInstr(e: *Emit, raw: u32, info: MemInfo, pc: u32, rom: RomTiming, allow_rom: bool, suffix: u32, jumps: *[max_ops * 2]usize, nj: *usize) void {
     const cond: u4 = @truncate(raw >> 28);
     if (cond == 15) {
         e.aluRI(0, cyc_reg, 1);
@@ -1025,14 +1248,33 @@ fn emitMemInstr(e: *Emit, raw: u32, info: MemInfo, pc: u32, jumps: *[max_ops * 2
     e.movRR32(6, 8);
     e.aluRR(if (info.up) 0x01 else 0x29, 6, 9);
     e.movRR32(12, if (info.pre) 6 else 8);
-    // region check: only IWRAM (3) and EWRAM (2) stay in the JIT
+    // Region dispatch: IWRAM (3) and EWRAM (2) stay in the JIT; loads may also
+    // read the Game Pak ROM view directly while every other region bails.
     e.movRR32(0, 12);
     e.shiftImm(5, 0, 24);
-    e.aluRI(5, 0, 2);
-    e.aluRI(7, 0, 1);
-    var ok = e.jccPlaceholder(6); // jbe ok
-    emitBail(e, pc, jumps, nj);
-    e.patch(ok);
+    var rom_jump: usize = 0;
+    var has_rom = false;
+    var ok: usize = undefined;
+    if (info.load and allow_rom and rom.enabled) {
+        e.aluRI(5, 0, 2);
+        e.aluRI(7, 0, 1);
+        const ram = e.jccPlaceholder(6); // jbe ram: region 2..3
+        e.aluRI(5, 0, 6);
+        e.aluRI(7, 0, 4);
+        const is_rom = e.jccPlaceholder(6); // jbe rom: region 8..12
+        emitBail(e, pc, jumps, nj);
+        e.patch(is_rom);
+        emitRomLoad(e, info, pc, rom, suffix, jumps, nj);
+        rom_jump = e.jmpPlaceholder();
+        e.patch(ram);
+        has_rom = true;
+    } else {
+        e.aluRI(5, 0, 2);
+        e.aluRI(7, 0, 1);
+        ok = e.jccPlaceholder(6); // jbe ok
+        emitBail(e, pc, jumps, nj);
+        e.patch(ok);
+    }
     if (!info.load) {
         const sw: u32 = switch (info.code) {
             0 => 4,
@@ -1075,6 +1317,7 @@ fn emitMemInstr(e: *Emit, raw: u32, info: MemInfo, pc: u32, jumps: *[max_ops * 2
         e.aluRI(0, 10, if (info.load) 3 else 2);
     }
     e.patch(got_ptr);
+    emitBudgetCheck(e, suffix, pc, jumps, nj);
     if (info.load) {
         switch (info.code) {
             3, 6 => {
@@ -1118,6 +1361,7 @@ fn emitMemInstr(e: *Emit, raw: u32, info: MemInfo, pc: u32, jumps: *[max_ops * 2
             else => unreachable,
         }
     }
+    if (has_rom) e.patch(rom_jump);
     e.aluRR(0x01, cyc_reg, 10);
     if (info.wb) e.movMR32(cpu_reg, roff(info.rn), 6);
     if (cond != 14) {
@@ -1248,23 +1492,23 @@ threadlocal var scratch: Scratch = undefined;
 /// Returns a compiled block for `pc`, compiling and caching it on a miss. The
 /// caller guarantees `pc` is in IWRAM in the canonical steady state (prefetch
 /// enabled, no credit, empty fetch queue) and has checked the cycle budget.
-pub inline fn getBlock(cache: *bcache.Cache, iwram: []const u8, pc: u32, ewram_wait: u8) ?*const bcache.JitEntry {
+pub inline fn getBlock(cache: *bcache.Cache, iwram: []const u8, pc: u32, ewram_wait: u8, rom_cfg: u32) ?*const bcache.JitEntry {
     if (comptime !supported) return null;
     const idx = entryIdx(pc);
     const e = &cache.jit_entries[idx];
-    if (e.pc == pc and e.ewram_wait == ewram_wait and fresh(cache, e)) {
+    if (e.pc == pc and e.ewram_wait == ewram_wait and e.rom_cfg == rom_cfg and fresh(cache, e)) {
         return if (e.len != 0) e else null;
     }
-    return compileBlock(cache, iwram, pc, ewram_wait);
+    return compileBlock(cache, iwram, pc, ewram_wait, rom_cfg);
 }
 
-noinline fn compileBlock(cache: *bcache.Cache, iwram: []const u8, pc: u32, ewram_wait: u8) ?*const bcache.JitEntry {
+noinline fn compileBlock(cache: *bcache.Cache, iwram: []const u8, pc: u32, ewram_wait: u8, rom_cfg: u32) ?*const bcache.JitEntry {
+    const rom = decodeRomConfig(rom_cfg);
     const e = &cache.jit_entries[entryIdx(pc)];
     const instrs = &scratch.instrs;
     const raws = &scratch.raws;
     const l0 = bcache.Cache.lineIndex(pc) orelse return null;
     var n: usize = 0;
-    var max_cyc: u32 = 0;
     while (n < max_ops) : (n += 1) {
         const p = pc +% @as(u32, @intCast(n * 4));
         if ((p >> 24) != 3) break;
@@ -1273,10 +1517,21 @@ noinline fn compileBlock(cache: *bcache.Cache, iwram: []const u8, pc: u32, ewram
         const ins = decodeInstr(raw, p) orelse break;
         raws[n] = raw;
         instrs[n] = ins;
-        max_cyc += maxCycles(ins, ewram_wait);
         if (ins.kind == .branch and @as(u4, @truncate(raw >> 28)) == 14) {
             n += 1;
             break;
+        }
+    }
+    // Static bound of every instruction after i, used by the runtime budget
+    // checks that sit in front of each memory transfer.
+    var suffix: [max_ops]u32 = undefined;
+    var max_cyc: u32 = 0;
+    {
+        var i: usize = n;
+        while (i > 0) {
+            i -= 1;
+            suffix[i] = max_cyc;
+            max_cyc += maxCycles(instrs[i]);
         }
     }
     if (n == 0) {
@@ -1285,7 +1540,7 @@ noinline fn compileBlock(cache: *bcache.Cache, iwram: []const u8, pc: u32, ewram
         cache.markCodeLine(l0);
         var gen: [bcache.jit_max_lines]u32 = @splat(0);
         gen[0] = cache.line_gen[l0];
-        e.* = .{ .pc = pc, .len = 0, .ewram_wait = ewram_wait, .gen = gen, .code = null };
+        e.* = .{ .pc = pc, .len = 0, .ewram_wait = ewram_wait, .rom_cfg = rom_cfg, .gen = gen, .code = null };
         return null;
     }
     const last_pc = pc +% @as(u32, @intCast(n)) * 4 -% 1;
@@ -1293,23 +1548,8 @@ noinline fn compileBlock(cache: *bcache.Cache, iwram: []const u8, pc: u32, ewram
     if (l1 < l0 or l1 - l0 >= bcache.jit_max_lines) return null;
     const em = &scratch.em;
     em.n = 0;
-    // Prologue: save callee-saved registers and reserve shadow space.
-    em.pushReg(3);
-    em.pushReg(5);
-    em.pushReg(7);
-    em.pushReg(6);
-    em.pushReg(12);
-    em.pushReg(13);
-    em.pushReg(14);
-    em.pushReg(15);
-    em.subRsp(40);
-    em.movRR64(cpu_reg, 1);
-    em.movRR64(env_reg, 2);
-    em.movRR32(cyc_reg, 0);
-    em.aluRR(0x31, cyc_reg, cyc_reg);
-    em.movRM32(psr_reg, cpu_reg, cpsr_off);
-    em.movMIR32(env_reg, env_stop, 0);
-    em.movMIR32(env_reg, env_branched, 0);
+    em.overflow = false;
+    emitPrologue(em);
     const jumps = &scratch.jumps;
     var nj: usize = 0;
     for (raws[0..n], instrs[0..n], 0..) |raw, ins, i| {
@@ -1320,30 +1560,17 @@ noinline fn compileBlock(cache: *bcache.Cache, iwram: []const u8, pc: u32, ewram
                 em.aluRI(0, cyc_reg, 1);
             },
             .mul => emitMulInstr(em, raw, ins.mul, pc_i),
-            .mem => emitMemInstr(em, raw, ins.mem, pc_i, jumps, &nj),
+            .mem => emitMemInstr(em, raw, ins.mem, pc_i, rom, i + 1 < n, suffix[i], jumps, &nj),
             .mrs => emitMrs(em, raw, ins.rd),
             .msr => emitMsr(em, raw, ins.msr, pc_i, jumps, &nj),
             .branch => emitBranch(em, raw, ins.branch, pc_i, jumps, &nj),
         }
     }
     em.movMIR32(env_reg, env_pc, pc +% @as(u32, @intCast(n)) * 4);
-    const epilogue = em.n;
     for (jumps[0..nj]) |pos| em.patch(pos);
-    em.movMR32(cpu_reg, cpsr_off, psr_reg);
-    em.movMR32(env_reg, env_cycles, cyc_reg);
-    em.addRsp(40);
-    em.popReg(15);
-    em.popReg(14);
-    em.popReg(13);
-    em.popReg(12);
-    em.popReg(6);
-    em.popReg(7);
-    em.popReg(5);
-    em.popReg(3);
-    em.u8b(0xc3);
-    _ = epilogue;
-    if (em.n > max_code) return null;
-    const code = allocCode(em.n) orelse return null;
+    emitEpilogue(em);
+    if (em.overflow) return null;
+    const code = allocCode(cache, em.n) orelse return null;
     @memcpy(code[0..em.n], em.buf[0..em.n]);
     var gen: [bcache.jit_max_lines]u32 = @splat(0);
     var li = l0;
@@ -1355,6 +1582,7 @@ noinline fn compileBlock(cache: *bcache.Cache, iwram: []const u8, pc: u32, ewram
         .pc = pc,
         .len = @intCast(n),
         .ewram_wait = ewram_wait,
+        .rom_cfg = rom_cfg,
         .max_cycles = @intCast(@min(max_cyc, 0xffff)),
         .gen = gen,
         .code = @ptrCast(code),
@@ -1371,8 +1599,11 @@ test "jit encodes and runs a small ARM DP block" {
     if (comptime !supported) return;
     const a = std.testing.allocator;
     const cache = try a.create(bcache.Cache);
-    defer a.destroy(cache);
     cache.* = .{};
+    defer {
+        releasePool(cache);
+        a.destroy(cache);
+    }
     const cpu = try a.create(Cpu);
     defer a.destroy(cpu);
     cpu.* = .{};
@@ -1390,7 +1621,7 @@ test "jit encodes and runs a small ARM DP block" {
     std.mem.writeInt(u32, iwram[4..][0..4], 0xe2903001, .little);
     // MOVS r4, r3
     std.mem.writeInt(u32, iwram[8..][0..4], 0xe1b04003, .little);
-    const e = getBlock(cache, iwram[0..], 0x03000000, 2) orelse return error.TestUnexpectedResult;
+    const e = getBlock(cache, iwram[0..], 0x03000000, 2, 0) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u8, 3), e.len);
     var env = Env{ .iwram = iwram[0..].ptr, .ewram = ewram[0..].ptr, .cache = cache, .cycles = 0, .pc = 0x03000000, .ewram_wait = 2, .stop = 0, .branched = 0, .branch_pc = 0 };
     run(e, cpu, &env);
@@ -1399,6 +1630,46 @@ test "jit encodes and runs a small ARM DP block" {
     try std.testing.expectEqual(@as(u32, 13), cpu.r[4]);
     try std.testing.expectEqual(@as(u32, 3), env.cycles);
     try std.testing.expectEqual(@as(u32, 0x0300000c), env.pc);
+}
+
+test "jit rom load path values and cycles" {
+    if (comptime !supported) return;
+    const a = std.testing.allocator;
+    const cache = try a.create(bcache.Cache);
+    cache.* = .{};
+    defer {
+        releasePool(cache);
+        a.destroy(cache);
+    }
+    const cpu = try a.create(Cpu);
+    defer a.destroy(cpu);
+    cpu.* = .{};
+    var iwram: [0x8000]u8 = undefined;
+    var ewram: [0x40000]u8 = undefined;
+    @memset(&iwram, 0);
+    @memset(&ewram, 0);
+    var rom: [0x1000]u8 = undefined;
+    for (&rom, 0..) |*b, i| b.* = @truncate(i * 7 + 3);
+    // LDR r0, [r1]; ADD r2, r2, #1; then an undecodable word ends the block.
+    std.mem.writeInt(u32, iwram[0..][0..4], 0xe5910000, .little);
+    std.mem.writeInt(u32, iwram[4..][0..4], 0xe2822001, .little);
+    std.mem.writeInt(u32, iwram[8..][0..4], 0xef000000, .little);
+    const cfg = romConfig(.{ 4, 5, 9 }, .{ 2, 2, 9 }, false, false);
+    const e = getBlock(cache, iwram[0..], 0x03000000, 2, cfg) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u8, 2), e.len);
+    // ROM word load at bank 1: first 5 + seq 2 + 2 = 9, ADD 1 -> 10 cycles.
+    cpu.r[1] = 0x0a000014;
+    cpu.r[2] = 7;
+    var env = Env{ .iwram = iwram[0..].ptr, .ewram = ewram[0..].ptr, .cache = cache, .rom = rom[0..].ptr, .rom_len = rom.len, .cycles = 0, .pc = 0x03000000, .ewram_wait = 2, .stop = 0, .branched = 0, .branch_pc = 0 };
+    run(e, cpu, &env);
+    try std.testing.expectEqual(std.mem.readInt(u32, rom[0x14..][0..4], .little), cpu.r[0]);
+    try std.testing.expectEqual(@as(u32, 8), cpu.r[2]);
+    try std.testing.expectEqual(@as(u32, 10), env.cycles);
+    // An IWRAM load stays on the RAM path.
+    cpu.r[1] = 0x03001000;
+    var env2 = Env{ .iwram = iwram[0..].ptr, .ewram = ewram[0..].ptr, .cache = cache, .rom = rom[0..].ptr, .rom_len = rom.len, .cycles = 0, .pc = 0x03000000, .ewram_wait = 2, .stop = 0, .branched = 0, .branch_pc = 0 };
+    run(e, cpu, &env2);
+    try std.testing.expectEqual(@as(u32, 4), env2.cycles);
 }
 
 fn refMul(cpu: *Cpu, info: MulInfo, pc: u32) u32 {
@@ -1524,8 +1795,11 @@ test "jit matches reference for random ARM DP instructions" {
     if (comptime !supported) return;
     const a = std.testing.allocator;
     const cache = try a.create(bcache.Cache);
-    defer a.destroy(cache);
     cache.* = .{};
+    defer {
+        releasePool(cache);
+        a.destroy(cache);
+    }
     const cpu_jit = try a.create(Cpu);
     defer a.destroy(cpu_jit);
     const cpu_ref = try a.create(Cpu);
@@ -1560,7 +1834,7 @@ test "jit matches reference for random ARM DP instructions" {
         if (!isDp(raw)) continue;
         std.mem.writeInt(u32, iwram[0..][0..4], raw, .little);
         cache.jit_entries[entryIdx(0x03000000)] = .{};
-        const e = getBlock(cache, iwram[0..], 0x03000000, 2) orelse {
+        const e = getBlock(cache, iwram[0..], 0x03000000, 2, 0) orelse {
             std.debug.panic("jit rejected {x}", .{raw});
         };
         try std.testing.expectEqual(@as(u8, 1), e.len);
@@ -1595,8 +1869,11 @@ test "jit msr control matches reference writeStatus" {
     if (comptime !supported) return;
     const a = std.testing.allocator;
     const cache = try a.create(bcache.Cache);
-    defer a.destroy(cache);
     cache.* = .{};
+    defer {
+        releasePool(cache);
+        a.destroy(cache);
+    }
     const cpu_jit = try a.create(Cpu);
     defer a.destroy(cpu_jit);
     const cpu_ref = try a.create(Cpu);
@@ -1607,7 +1884,7 @@ test "jit msr control matches reference writeStatus" {
     const raw: u32 = 0xe121f000; // msr cpsr_c, r0
     std.mem.writeInt(u32, iwram[0..][0..4], raw, .little);
     std.mem.writeInt(u32, iwram[4..][0..4], 0xef000000, .little);
-    const e = getBlock(cache, iwram[0..], 0x03000000, 2) orelse return error.TestUnexpectedResult;
+    const e = getBlock(cache, iwram[0..], 0x03000000, 2, 0) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u8, 1), e.len);
     const starts = [_]u32{ 0x1f, 0x10, 0x13, 0x92 };
     const operands = [_]u32{ 0x1f, 0x9f, 0x12, 0x13, 0xd3, 0x10 };
@@ -1638,8 +1915,11 @@ test "jit condition codes match the reference truth table" {
     if (comptime !supported) return;
     const a = std.testing.allocator;
     const cache = try a.create(bcache.Cache);
-    defer a.destroy(cache);
     cache.* = .{};
+    defer {
+        releasePool(cache);
+        a.destroy(cache);
+    }
     const cpu = try a.create(Cpu);
     defer a.destroy(cpu);
     var iwram: [0x8000]u8 = undefined;
@@ -1651,7 +1931,7 @@ test "jit condition codes match the reference truth table" {
         const raw: u32 = (@as(u32, @intCast(cond)) << 28) | 0x03a00055; // movcc r0, #0x55
         std.mem.writeInt(u32, iwram[0..][0..4], raw, .little);
         cache.jit_entries[entryIdx(0x03000000)] = .{};
-        const e = getBlock(cache, iwram[0..], 0x03000000, 2) orelse return error.TestUnexpectedResult;
+        const e = getBlock(cache, iwram[0..], 0x03000000, 2, 0) orelse return error.TestUnexpectedResult;
         for (0..16) |flags| {
             cpu.* = .{};
             cpu.cpsr = (@as(u32, @intCast(flags)) << 28) | 0x1f;
@@ -1668,8 +1948,11 @@ test "jit branches follow taken and fallthrough timing" {
     if (comptime !supported) return;
     const a = std.testing.allocator;
     const cache = try a.create(bcache.Cache);
-    defer a.destroy(cache);
     cache.* = .{};
+    defer {
+        releasePool(cache);
+        a.destroy(cache);
+    }
     const cpu = try a.create(Cpu);
     defer a.destroy(cpu);
     var iwram: [0x8000]u8 = undefined;
@@ -1679,7 +1962,7 @@ test "jit branches follow taken and fallthrough timing" {
     std.mem.writeInt(u32, iwram[0..][0..4], 0x0a000006, .little);
     std.mem.writeInt(u32, iwram[4..][0..4], 0xe0810002, .little);
     std.mem.writeInt(u32, iwram[8..][0..4], 0xef000000, .little);
-    const e = getBlock(cache, iwram[0..], 0x03000000, 2) orelse return error.TestUnexpectedResult;
+    const e = getBlock(cache, iwram[0..], 0x03000000, 2, 0) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u8, 2), e.len);
     var env = Env{ .iwram = iwram[0..].ptr, .ewram = ewram[0..].ptr, .cache = cache, .cycles = 0, .pc = 0x03000000, .ewram_wait = 2, .stop = 0, .branched = 0, .branch_pc = 0 };
     cpu.* = .{};
@@ -1705,7 +1988,7 @@ test "jit branches follow taken and fallthrough timing" {
     // bl +0x38 at 0x03000000 -> target 0x03000040, lr = 0x03000004
     cache.jit_entries[entryIdx(0x03000000)] = .{};
     std.mem.writeInt(u32, iwram[0..][0..4], 0xeb00000e, .little);
-    const eb = getBlock(cache, iwram[0..], 0x03000000, 2) orelse return error.TestUnexpectedResult;
+    const eb = getBlock(cache, iwram[0..], 0x03000000, 2, 0) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u8, 1), eb.len);
     cpu.* = .{};
     env = .{ .iwram = iwram[0..].ptr, .ewram = ewram[0..].ptr, .cache = cache, .cycles = 0, .pc = 0x03000000, .ewram_wait = 2, .stop = 0, .branched = 0, .branch_pc = 0 };
@@ -1719,8 +2002,11 @@ test "jit matches reference for random ARM multiplies" {
     if (comptime !supported) return;
     const a = std.testing.allocator;
     const cache = try a.create(bcache.Cache);
-    defer a.destroy(cache);
     cache.* = .{};
+    defer {
+        releasePool(cache);
+        a.destroy(cache);
+    }
     const cpu_jit = try a.create(Cpu);
     defer a.destroy(cpu_jit);
     const cpu_ref = try a.create(Cpu);
@@ -1753,7 +2039,7 @@ test "jit matches reference for random ARM multiplies" {
         try std.testing.expectEqual(Kind.mul, ins.kind);
         std.mem.writeInt(u32, iwram[0..][0..4], raw, .little);
         cache.jit_entries[entryIdx(0x03000000)] = .{};
-        const e = getBlock(cache, iwram[0..], 0x03000000, 2) orelse return error.TestUnexpectedResult;
+        const e = getBlock(cache, iwram[0..], 0x03000000, 2, 0) orelse return error.TestUnexpectedResult;
         try std.testing.expectEqual(@as(u8, 1), e.len);
         var seed: u32 = 0x9e3779b9 ^ @as(u32, @intCast(iter));
         cpu_jit.* = .{};
@@ -1786,8 +2072,11 @@ test "jit matches reference for random ARM memory transfers" {
     if (comptime !supported) return;
     const a = std.testing.allocator;
     const cache = try a.create(bcache.Cache);
-    defer a.destroy(cache);
     cache.* = .{};
+    defer {
+        releasePool(cache);
+        a.destroy(cache);
+    }
     const cpu_jit = try a.create(Cpu);
     defer a.destroy(cpu_jit);
     const cpu_ref = try a.create(Cpu);
@@ -1843,7 +2132,7 @@ test "jit matches reference for random ARM memory transfers" {
         iwram_ref = iwram;
         ewram_ref = ewram;
         cache.jit_entries[entryIdx(0x03000000)] = .{};
-        const e = getBlock(cache, iwram[0..], 0x03000000, 2) orelse return error.TestUnexpectedResult;
+        const e = getBlock(cache, iwram[0..], 0x03000000, 2, 0) orelse return error.TestUnexpectedResult;
         try std.testing.expectEqual(@as(u8, 1), e.len);
         var seed: u32 = 0x13579bdf ^ @as(u32, @intCast(iter));
         cpu_jit.* = .{};

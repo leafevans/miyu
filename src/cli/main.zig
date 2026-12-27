@@ -112,6 +112,10 @@ pub fn main(init: std.process.Init) !void {
             cli_log.debug(.config, "auto config: {s}", .{candidate});
         } else |_| {}
     }
+    // Sidecars are discovered after `Options.parse`; recheck every effective
+    // input (explicit or auto) against outputs with normalized path comparison.
+    const cwd_path = try cwd.realPathFileAlloc(init.io, ".", arena);
+    try opts.validatePaths(arena, cwd_path, &.{ patch_path, cheats_path, state_in, symbols_path, config_path });
     // Parse the override INI once before construction: a GB section can pick
     // the model and `mbc` override; applyGba/applyGb run right after init,
     // before save/RTC load and `--save-kind`. Global [miyu] log_level/frameskip
@@ -246,6 +250,7 @@ pub fn main(init: std.process.Init) !void {
             if (!reader.queueStrip(strip)) return error.CardQueueFull;
         } else {
             const slot: u4 = @truncate(@as(u8, reader.head) +% reader.queued);
+            if (reader.queued == reader.cards.len) return error.CardQueueFull;
             if (!reader.queueCard(card_data)) return error.InvalidCard;
             strip = reader.cards[@intCast(slot)];
         }
@@ -324,6 +329,7 @@ pub fn main(init: std.process.Init) !void {
         for (0..frameskip) |_| _ = try core.runFrame();
     }
     const origin = if (model == .gba) core.gba.cycles / 280896 * 280896 else 0;
+    var frame_apply: cheat_cli.FrameApply = .{ .origin = origin };
     var next: u32 = 0;
     if (input) |events_text| {
         var events = std.mem.tokenizeScalar(u8, events_text, ',');
@@ -340,14 +346,15 @@ pub fn main(init: std.process.Init) !void {
                 // those frames just like the non-replay path.
                 const event_frame_start = origin + @as(u64, at - 1) * 280896;
                 while (core.gba.cycles < event_frame_start) {
-                    try stepFrame(core, &cheats, &avi_recorder, &wav_recorder, &movie_recorder, &script);
+                    frame_apply.run(core, &cheats);
+                    try stepFrame(core, &cheats, &avi_recorder, &wav_recorder, &movie_recorder, &script, false);
                 }
-                if (cheats.hook_pc == null) cheats.apply(core);
+                frame_apply.run(core, &cheats);
                 const cycle = event_frame_start + 160 * 1232;
                 while (core.gba.cycles < cycle) _ = try core.step();
                 try captureAudio(core, &wav_recorder, &movie_recorder);
             } else for (next..at) |_| {
-                try stepFrame(core, &cheats, &avi_recorder, &wav_recorder, &movie_recorder, &script);
+                try stepFrame(core, &cheats, &avi_recorder, &wav_recorder, &movie_recorder, &script, true);
             }
             core.setKeys(try std.fmt.parseInt(u16, event[sep + 1 ..], 16));
             next = at;
@@ -355,10 +362,11 @@ pub fn main(init: std.process.Init) !void {
     }
     if (replay and model == .gba) {
         while (core.gba.cycles < origin + @as(u64, count) * 280896) {
-            try stepFrame(core, &cheats, &avi_recorder, &wav_recorder, &movie_recorder, &script);
+            frame_apply.run(core, &cheats);
+            try stepFrame(core, &cheats, &avi_recorder, &wav_recorder, &movie_recorder, &script, false);
         }
     } else for (next..count) |_| {
-        try stepFrame(core, &cheats, &avi_recorder, &wav_recorder, &movie_recorder, &script);
+        try stepFrame(core, &cheats, &avi_recorder, &wav_recorder, &movie_recorder, &script, true);
     }
     if (wav_recorder) |*recorder| {
         try captureAudio(core, &wav_recorder, &movie_recorder);
@@ -415,8 +423,8 @@ fn isGba(core: *const miyu.Core) bool {
     return !isGb(core);
 }
 
-fn stepFrame(core: *miyu.Core, cheats: *const miyu.Cheats, video: *?miyu.AviRecorder, audio: *?miyu.WavRecorder, movie: *?miyu.MovieRecorder, script: *?miyu.Script) !void {
-    if (cheats.hook_pc == null) cheats.apply(core);
+fn stepFrame(core: *miyu.Core, cheats: *const miyu.Cheats, video: *?miyu.AviRecorder, audio: *?miyu.WavRecorder, movie: *?miyu.MovieRecorder, script: *?miyu.Script, apply_cheats: bool) !void {
+    if (apply_cheats and cheats.hook_pc == null) cheats.apply(core);
     _ = try core.runFrame();
     try captureFrame(core, video, audio, movie, script);
 }

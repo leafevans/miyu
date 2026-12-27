@@ -299,7 +299,19 @@ pub const Batch = struct {
 /// target equals the fallthrough instruction. Conditional forms are left to
 /// the fallthrough comparison because a not-taken branch keeps the pipeline.
 fn isBranch(value: u32, thumb: bool) bool {
-    if (thumb) return (value & 0xf800) == 0xe000 or (value & 0xff87) == 0x4700;
+    if (thumb) {
+        const op = value & 0xffff;
+        if ((op & 0xf000) == 0xe000) return true; // B or BLX suffix
+        if ((op & 0xf800) == 0xf800) return true; // BL suffix
+        if ((op & 0xff87) == 0x4700) return true; // BX/BLX register
+        if ((op & 0xff00) == 0xbd00) return true; // POP with PC
+        if ((op & 0xfc00) == 0x4400) {
+            const kind = (op >> 8) & 3;
+            const dest = (op & 7) | ((op >> 4) & 8);
+            return dest == 15 and (kind == 0 or kind == 2); // ADD/MOV to PC
+        }
+        return false;
+    }
     return ((value >> 25) & 7) == 5 and (value >> 28) == 0xe or
         (value & 0x0ffffff0) == 0x012fff10 and (value >> 28) == 0xe;
 }
@@ -650,6 +662,7 @@ pub fn View(comptime Bus: type) type {
                 0xb8, 0xc4, 0xd0, 0xdc, 0x136, 0x142, 0x15a, 0x206, 0x20a, 0x302 => 0,
                 0xba, 0xc6, 0xd2 => self.bus.read16(address) & 0xf7e0,
                 0xde => self.bus.read16(address) & 0xffe0,
+                0xfff780 => self.bus.read16(address),
                 else => @truncate(self.openBus() >> @as(u5, if (address & 2 == 0) 0 else 16)),
             };
         }
@@ -1030,6 +1043,12 @@ test "unconditional branch encodings invalidate the pipeline at fallthrough" {
     const eq = std.testing.expectEqual;
     try eq(true, isBranch(0xe7ff, true)); // Thumb b
     try eq(true, isBranch(0x4778, true)); // Thumb bx r15
+    try eq(true, isBranch(0xf800, true)); // Thumb BL suffix
+    try eq(true, isBranch(0xe800, true)); // Thumb BLX suffix
+    try eq(true, isBranch(0xbd00, true)); // Thumb pop {pc}
+    try eq(true, isBranch(0x4687, true)); // Thumb mov pc, r0
+    try eq(true, isBranch(0x4487, true)); // Thumb add pc, r0
+    try eq(false, isBranch(0x4587, true)); // Thumb cmp does not write pc
     try eq(false, isBranch(0x1c00, true)); // Thumb mov r0,r0
     try eq(false, isBranch(0xd120, true)); // Thumb bne
     try eq(true, isBranch(0xea000001, false)); // ARM b

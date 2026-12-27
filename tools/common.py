@@ -16,6 +16,21 @@ def executable(name: str) -> Path:
     return BIN / (name + (".exe" if os.name == "nt" else ""))
 
 
+def encoder_command(value: str | os.PathLike[str] | None) -> str | None:
+    """Resolve an encoder path or PATH name for the CLI and test subprocesses."""
+    candidate = (
+        os.fspath(value)
+        if value
+        else os.environ.get("MIYU_ENCODER") or shutil.which("ffmpeg")
+    )
+    if not candidate:
+        return None
+    path = Path(candidate)
+    if path.is_file():
+        return str(path.resolve())
+    return shutil.which(candidate) or candidate
+
+
 @contextmanager
 def workspace_tempdir(prefix: str = "tmp-"):
     """Yield a fresh directory under the workspace cache and remove it afterwards.

@@ -8,7 +8,7 @@ Build cores in ReleaseFast mode before benchmarking.
 Use --a alone for a single core, or --a and --b for paired comparisons:
 
 python tools/perf_compare.py --rom game.gba
-python tools/benchmark_libretro.py --a miyu.dll --b other.dll --rom game.gba
+python tools/perf_compare.py --a miyu.dll --b other.dll --rom game.gba
 python tools/perf_compare.py --a miyu.dll --b other.dll --rom game.gba --verify
 """
 

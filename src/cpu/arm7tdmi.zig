@@ -584,9 +584,9 @@ inline fn arm(s: *Cpu, bus: anytype, o: u32, pc: u32) !u8 {
         },
         else => {
             if (group == 7 and pre) return s.swi(bus, @truncate(o >> 16));
-            // MRC/MCR to CP14 (the debug comms channel). GBAHawk models MRC as
-            // a load of the value currently on the bus (the prefetch word at
-            // instruction address + 8) and MCR as a write-only no-op.
+            // MRC/MCR to CP14 (the debug comms channel). MRC returns the value
+            // currently on the bus (the prefetch word at instruction address + 8)
+            // and MCR is a write-only no-op.
             if (group == 7 and !pre and o & 0x10 != 0 and (o >> 8 & 15) == 14) {
                 if (bit(o, 20)) {
                     const value: u32 = if (@hasDecl(@TypeOf(bus.*), "openBusValue")) bus.openBusValue() else 0;
@@ -1013,25 +1013,31 @@ const TestBus = struct {
     pub fn openBusValue(b: *TestBus) u32 {
         return b.prefetch_value;
     }
+
     fn read8(b: *TestBus, a: u32) u8 {
         return b.data[a & 255];
     }
+
     fn read16(b: *TestBus, addr: u32) u16 {
         const a = addr & 0xfffffffe;
         return @as(u16, b.read8(a)) | (@as(u16, b.read8(a +% 1)) << 8);
     }
+
     fn read32(b: *TestBus, addr: u32) u32 {
         const a = addr & 0xfffffffc;
         return @as(u32, b.read16(a)) | (@as(u32, b.read16(a +% 2)) << 16);
     }
+
     fn write8(b: *TestBus, a: u32, v: u8) void {
         b.data[a & 255] = v;
     }
+
     fn write16(b: *TestBus, addr: u32, v: u16) void {
         const a = addr & 0xfffffffe;
         b.write8(a, @truncate(v));
         b.write8(a +% 1, @truncate(v >> 8));
     }
+
     fn write32(b: *TestBus, addr: u32, v: u32) void {
         const a = addr & 0xfffffffc;
         b.write16(a, @truncate(v));

@@ -136,7 +136,6 @@ const State = struct {
     pixel_format: RetroPixelFormat = .xrgb8888,
     width: u32 = 0,
     height: u32 = 0,
-    serialize_size: usize = 0,
     save_len: usize = 0,
     rtc_len: usize = 0,
     has_rtc: bool = false,
@@ -351,7 +350,6 @@ fn unloadGame() void {
     g.save_ready = false;
     g.save_ptr = null;
     g.save_direct = false;
-    g.serialize_size = 0;
     g.width = 0;
     g.height = 0;
     g.rumble_active = false;
@@ -466,7 +464,6 @@ export fn retro_reset() callconv(.c) void {
     }
     refreshBuffers(core);
     updateGeometry(core, true);
-    g.serialize_size = 0;
 }
 
 export fn retro_run() callconv(.c) void {
@@ -491,7 +488,6 @@ export fn retro_serialize_size() callconv(.c) usize {
     const core = g.core orelse return 0;
     var needed: usize = 0;
     if (api.miyu_save_state(core, null, 0, &needed) != MIYU_ERROR_BUFFER_TOO_SMALL) return 0;
-    g.serialize_size = needed;
     return needed;
 }
 
@@ -506,11 +502,9 @@ export fn retro_serialize(data: ?*anyopaque, size: usize) callconv(.c) bool {
     const out: [*]u8 = @ptrCast(ptr);
     const status = api.miyu_save_state(core, out, size, &written);
     if (status == MIYU_ERROR_BUFFER_TOO_SMALL) {
-        g.serialize_size = written;
         return false;
     }
     if (status != MIYU_OK) return false;
-    g.serialize_size = written;
     return true;
 }
 
@@ -525,7 +519,6 @@ export fn retro_unserialize(data: ?*const anyopaque, size: usize) callconv(.c) b
     }
     refreshBuffers(core);
     updateGeometry(core, true);
-    g.serialize_size = 0;
     return true;
 }
 
@@ -631,7 +624,6 @@ export fn retro_load_game(game: ?*const RetroGameInfo) callconv(.c) bool {
     g.height = api.miyu_frame_height(core);
     g.loaded = true;
     refreshBuffers(core);
-    g.serialize_size = 0;
     g.rumble_active = false;
     return true;
 }

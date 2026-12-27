@@ -30,6 +30,8 @@
 //! `handle(allocator, payload, *ArrayList(u8))`, `poll(allocator, *ArrayList(u8), budget)`
 //! and `interrupt(allocator, *ArrayList(u8))`.
 const std = @import("std");
+const rsp = @import("rsp_frame.zig");
+const scanFrame = rsp.scanFrame;
 
 /// RSP transport: a loopback TCP listener with one client at a time, a
 /// background reader thread and a framed reply buffer. Calls are non-blocking
@@ -352,43 +354,6 @@ pub const Server = struct {
         }
     }
 };
-
-fn digit(c: u8) ?u8 {
-    return switch (c) {
-        '0'...'9' => c - '0',
-        'a'...'f' => c - 'a' + 10,
-        'A'...'F' => c - 'A' + 10,
-        else => null,
-    };
-}
-
-const Frame = struct { payload: []const u8, consumed: usize, valid: bool };
-
-/// Streaming RSP frame scanner used by the server. Escaped bytes (`}` followed
-/// by any byte) cannot terminate a frame; the checksum covers them verbatim.
-/// Returns null when more bytes are needed.
-fn scanFrame(bytes: []const u8) ?Frame {
-    if (bytes.len < 4 or bytes[0] != '$') return null;
-    var i: usize = 1;
-    while (i < bytes.len) : (i += 1) {
-        const b = bytes[i];
-        if (b == '}') {
-            if (i + 1 >= bytes.len) return null;
-            i += 1;
-            continue;
-        }
-        if (b == '#') break;
-    }
-    if (i >= bytes.len) return null;
-    if (i + 2 >= bytes.len) return null;
-    // Both checksum bytes are present: a non-hex checksum marks a complete
-    // bad frame instead of looking like an incomplete one forever.
-    const hi = digit(bytes[i + 1]) orelse return .{ .payload = bytes[1..i], .consumed = i + 3, .valid = false };
-    const lo = digit(bytes[i + 2]) orelse return .{ .payload = bytes[1..i], .consumed = i + 3, .valid = false };
-    var sum: u8 = 0;
-    for (bytes[1..i]) |byte| sum +%= byte;
-    return .{ .payload = bytes[1..i], .consumed = i + 3, .valid = sum == ((hi << 4) | lo) };
-}
 
 fn testEncode(payload: []const u8, out: []u8) []const u8 {
     out[0] = '$';

@@ -567,6 +567,22 @@ test "Lua memory withholds sram for EEPROM and empty saves and keeps SRAM naming
     }
 }
 
+test "Lua unmapped domain metadata returns nil" {
+    var rom: [0x200]u8 = @splat(0);
+    var core = try Core.init(.gba, &rom);
+    core.gba.bus.save.kind = .sram;
+    var script = try Script.init(&core);
+    defer script.deinit();
+    try expectLua(&script, "saved = emu.memory.sram\nassert(saved ~= nil)\n", "capture_domain");
+    core.gba.bus.save.kind = .eeprom512;
+    try expectLua(
+        &script,
+        "assert(saved:base() == nil and saved:bound() == nil)\n" ++
+            "assert(saved:size() == nil and saved:name() == nil)\n",
+        "unmapped_domain",
+    );
+}
+
 test "Lua emu:reset dispatches reset callbacks after a successful reset" {
     var rom: [0x200]u8 = @splat(0);
     var core = try Core.init(.gba, &rom);

@@ -24,7 +24,7 @@ Note: RetroArch stores our RTC memory buffer as a `.rtc` file (the full MIYU sav
 
 `retro_api_version` (returns 1), `retro_init`, `retro_deinit`, `retro_get_system_info`, `retro_get_system_av_info`, `retro_set_environment`, `retro_set_video_refresh`, `retro_set_audio_sample`, `retro_set_audio_sample_batch`, `retro_set_input_poll`, `retro_set_input_state`, `retro_set_controller_port_device`, `retro_reset`, `retro_run`, `retro_serialize_size`, `retro_serialize`, `retro_unserialize`, `retro_cheat_reset`, `retro_cheat_set`, `retro_load_game`, `retro_load_game_special`, `retro_unload_game`, `retro_get_region`, `retro_get_memory_data`, `retro_get_memory_size`.
 
-`retro_get_system_info` reports `Miyu`, the package version, `gb|gbc|gba`, `need_fullpath = false` and `block_extract = false`. `retro_load_game` copies `game.data` synchronously; `game.path` is optional and is used only to resolve GBA when `miyu_model=auto` (a `.gba` suffix, or the GBA header Nintendo logo when no path is supplied). Without those hints, auto follows the GB header rules (GB/GBC/SGB).
+`retro_get_system_info` reports `Miyu`, the package version, `gb|gbc|gba`, `need_fullpath = false` and `block_extract = false`. `retro_load_game` copies `game.data` synchronously. With `miyu_model=auto`, a `.gba` suffix on the optional `game.path` or the GBA header Nintendo logo selects GBA regardless of whether a path is supplied; without those hints, auto follows the GB header rules (GB/GBC/SGB).
 
 ## Core options
 

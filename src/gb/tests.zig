@@ -636,7 +636,7 @@ test "HBlank HDMA blocks do not copy while the CPU is halted" {
     var cpu: Cpu = .{ .pc = 0x100 };
     cpu.halted = true;
     // Advance across at least one HBlank with the CPU halted: PPU/timer keep
-    // running, but HDMA must stay frozen (Pan Docs VDMA HALT quirk).
+    // running, but HDMA must stay frozen while the CPU is halted.
     for (0..600) |_| _ = try bus.step(&cpu);
     try expect(bus.dma.steps == 2 and bus.dma.left == 0 and !bus.dma.on);
     try expect(bus.video.vram[0][0x800] == 0 and bus.video.vram[0][0x810] == 0);

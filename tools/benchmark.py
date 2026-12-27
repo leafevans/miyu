@@ -34,6 +34,8 @@ def load_library(path: str):
     lib.miyu_run_frame.restype = C.c_int
     lib.miyu_drain_audio.argtypes = [C.c_void_p, C.POINTER(C.c_int16), C.c_size_t]
     lib.miyu_drain_audio.restype = C.c_size_t
+    lib.miyu_set_save_kind.argtypes = [C.c_void_p, C.c_int]
+    lib.miyu_set_save_kind.restype = C.c_int
     return lib
 
 
@@ -42,9 +44,13 @@ def measure(lib, rom_buf, rom_len: int, audio_buf, args) -> float:
     if not core:
         raise RuntimeError("miyu_create returned null")
     try:
-        rc = lib.miyu_load_rom(core, rom_buf, rom_len, args.model, args.save_kind)
+        rc = lib.miyu_load_rom(core, rom_buf, rom_len, args.model, 0)
         if rc != 0:
             raise RuntimeError(f"miyu_load_rom failed (rc={rc})")
+        if args.save_kind != 0:
+            rc = lib.miyu_set_save_kind(core, args.save_kind)
+            if rc != 0:
+                raise RuntimeError(f"miyu_set_save_kind failed (rc={rc})")
         for _ in range(args.warmup):
             lib.miyu_run_frame(core)
             lib.miyu_drain_audio(core, audio_buf, 4096)
@@ -92,7 +98,7 @@ def main() -> int:
         "--save-kind",
         type=int,
         default=0,
-        help="Miyu save-kind hint passed to miyu_load_rom (default 0)",
+        help="Miyu save-kind id forced after load via miyu_set_save_kind (default 0 = automatic)",
     )
     args = parser.parse_args()
     if args.frames < 1 or args.warmup < 0 or args.repeats < 1:

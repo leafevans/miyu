@@ -628,6 +628,7 @@ pub const Core = union(enum) {
         const printer_enabled = m.bus.printer.enabled;
         const serial_peer = m.bus.serial.peer;
         const rtc_host = m.bus.rtc.host_clock;
+        const huc3_ir_input = m.bus.clock_mapper.ir_input;
         const mbc7_tilt_x = m.bus.mbc7.tilt_x;
         const mbc7_tilt_y = m.bus.mbc7.tilt_y;
         const mbc7_has_tilt = m.bus.mbc7.has_tilt;
@@ -652,6 +653,7 @@ pub const Core = union(enum) {
         m.bus.mbc7.has_tilt = mbc7_has_tilt;
         m.bus.video.sgb_border = sgb_border;
         m.bus.video.dmg_palette = dmg_palette;
+        m.bus.clock_mapper.ir_input = huc3_ir_input;
         if (firmware) |image| {
             m.bus.boot = image;
             m.bus.firmware = image;

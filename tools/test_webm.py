@@ -3,11 +3,10 @@
 
 import argparse
 import os
-import shutil
 import subprocess
 from pathlib import Path
 
-from common import MIYU, workspace_tempdir
+from common import MIYU, encoder_command, workspace_tempdir
 from test_mp4 import gba_red_rom
 
 
@@ -16,11 +15,10 @@ def main():
     parser.add_argument("--miyu", type=Path, default=MIYU)
     parser.add_argument("--encoder", type=Path, default=None)
     args = parser.parse_args()
-    encoder = args.encoder or os.environ.get("MIYU_ENCODER") or shutil.which("ffmpeg")
+    encoder = encoder_command(args.encoder)
     if not encoder:
         print("SKIP: set MIYU_ENCODER or put an ffmpeg-compatible encoder on PATH")
         return
-    encoder = str(Path(encoder).resolve())
     miyu = str(args.miyu.resolve())
 
     with workspace_tempdir("webm-") as root:

@@ -585,9 +585,10 @@ fn runArmSpaceImpl(comptime space: ArmSpace, comptime allow_jit: bool, bus: anyt
     const jit_cache = if (comptime jit_enabled) bus.block_cache else null;
     const hook_armed = if (comptime jit_enabled) hook.isArmed() else false;
     const jit_ready = if (comptime jit_enabled) jit_cache != null and !hook_armed and prefetch else false;
+    const rom_cfg = if (comptime jit_enabled) jit.romConfig(first_wait, seq_wait, gpio, agb) else 0;
     var jit_env: jit.Env = undefined;
     if (comptime jit_enabled) {
-        if (jit_cache) |cache| jit_env = .{ .iwram = bus.iwram[0..].ptr, .ewram = bus.ewram[0..].ptr, .cache = cache, .cycles = 0, .pc = pc_in, .ewram_wait = ewram_wait, .stop = 0, .branched = 0, .branch_pc = 0 };
+        if (jit_cache) |cache| jit_env = .{ .iwram = bus.iwram[0..].ptr, .ewram = bus.ewram[0..].ptr, .cache = cache, .rom = rom.ptr, .rom_len = rom_len, .cycles = 0, .pc = pc_in, .ewram_wait = ewram_wait, .stop = 0, .branched = 0, .branch_pc = 0 };
     }
 
     arm_loop: while (true) {
@@ -596,12 +597,19 @@ fn runArmSpaceImpl(comptime space: ArmSpace, comptime allow_jit: bool, bus: anyt
             break;
         }
         if (comptime jit_enabled) {
-            if (jit_ready and queue_n == 0 and steady and credit == 0 and (pc >> 24) == 3 and pc != jit_skip_pc) {
+            // An IWRAM instruction fetch costs nothing whether or not the prefetch
+            // stream is steady: an unsteady fetch just clears the credit and marks
+            // the stream steady. Generated blocks therefore start from the state
+            // the interpreter would reach after that first fetch.
+            if (jit_ready and queue_n == 0 and (steady or credit == 0) and (pc >> 24) == 3 and pc != jit_skip_pc) {
                 const cache = jit_cache.?;
-                if (jit.getBlock(cache, bus.iwram[0..], pc, ewram_wait)) |jb| {
+                if (jit.getBlock(cache, bus.iwram[0..], pc, ewram_wait, rom_cfg)) |jb| {
                     if (@as(u32, pending) + @as(u32, jb.max_cycles) <= guard) {
+                        jit_env.remaining = guard - @as(u32, pending);
                         jit.run(jb, cpu, &jit_env);
                         if (jit_env.cycles != 0) {
+                            steady = true;
+                            credit = 0;
                             const adv = jit_env.cycles;
                             pending += adv;
                             cycles += adv;
@@ -765,7 +773,7 @@ fn runArmSpaceImpl(comptime space: ArmSpace, comptime allow_jit: bool, bus: anyt
                     const ra = addr & ~@as(u32, width - 1);
                     const off = ra & 0x01ffffff;
                     if ((gpio and ra >= 0x080000c4 and ra <= 0x080000c8) or
-                        (agb and off >= AgbPrint.base) or off + width > rom_len) break :xfer_fast;
+                        (agb and (ra & 0x00ffffff) >= AgbPrint.base) or off + width > rom_len) break :xfer_fast;
                     rom_load = true;
                 }
                 const wb_eff = (wb or !pre) and !(is_load and rd == rn);
@@ -1795,7 +1803,7 @@ pub fn runThumb(bus: anytype, cpu: anytype, cyc: *u64, batch: *Timing.Batch, dl:
                 const ra = addr & ~@as(u32, width - 1);
                 const off = ra & 0x01ffffff;
                 if (!(gpio and ra >= 0x080000c4 and ra <= 0x080000c8) and
-                    !(agb and off >= AgbPrint.base) and off + width <= rom_len)
+                    !(agb and (ra & 0x00ffffff) >= AgbPrint.base) and off + width <= rom_len)
                 {
                     rom_direct = true;
                 }

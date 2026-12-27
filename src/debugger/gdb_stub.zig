@@ -4,6 +4,8 @@
 //! `gdb_tcp.zig` provides the TCP transport and packet pump (`Server`).
 const std = @import("std");
 const Debugger = @import("debugger.zig");
+const rsp = @import("rsp_frame.zig");
+const digit = rsp.digit;
 
 /// TCP transport and packet pump, re-exported here so `miyu.Gdb.Server` works
 /// without a separate root export. `gdb_tcp.zig` is generic over the stub.
@@ -30,15 +32,6 @@ const gba_memory_map = "<memory-map version=\"1.0\">" ++
 /// Largest `m` read / `M` or `X` write handled in one request. `PacketSize` is
 /// 0x2000 so GDB segments larger transfers well below this cap.
 const max_transfer = 8192;
-
-fn digit(c: u8) ?u8 {
-    return switch (c) {
-        '0'...'9' => c - '0',
-        'a'...'f' => c - 'a' + 10,
-        'A'...'F' => c - 'A' + 10,
-        else => null,
-    };
-}
 
 fn parseHex(bytes: []const u8, pos: *usize) ?u32 {
     const start = pos.*;
@@ -101,37 +94,11 @@ fn appendHex32(out: *std.ArrayList(u8), allocator: std.mem.Allocator, value: u32
 /// of input bytes it consumed.
 pub const Decoded = struct { payload: []const u8, consumed: usize };
 
-/// Frame scan result, including checksum validity. `consumed` is the number of
-/// bytes making up the frame, valid or not, so a transport can discard a bad
-/// frame and continue with the next one. `payload` is raw (escaped) bytes.
-pub const Scanned = struct { payload: []const u8, consumed: usize, valid: bool };
+/// Frame scan result, including checksum validity; see `rsp_frame.Frame`.
+pub const Scanned = rsp.Frame;
 
-/// Locates one `$payload#xx` frame. Escaped bytes (`}` + byte, as used by
-/// binary `X` writes) are skipped when looking for the terminating `#`, but
-/// the checksum covers the bytes exactly as transmitted (including `}`).
-pub fn scanFrame(bytes: []const u8) ?Scanned {
-    if (bytes.len < 4 or bytes[0] != '$') return null;
-    var i: usize = 1;
-    while (i < bytes.len) : (i += 1) {
-        const b = bytes[i];
-        if (b == '}') {
-            if (i + 1 >= bytes.len) return null;
-            i += 1;
-            continue;
-        }
-        if (b == '#') break;
-    }
-    if (i >= bytes.len) return null;
-    if (i + 2 >= bytes.len) return null;
-    // Both checksum bytes are present. A non-hex checksum is a complete bad
-    // frame (consumed so a transport can discard/NAK it), not an incomplete
-    // frame that would stall the stream waiting for more bytes.
-    const hi = digit(bytes[i + 1]) orelse return .{ .payload = bytes[1..i], .consumed = i + 3, .valid = false };
-    const lo = digit(bytes[i + 2]) orelse return .{ .payload = bytes[1..i], .consumed = i + 3, .valid = false };
-    var sum: u8 = 0;
-    for (bytes[1..i]) |byte| sum +%= byte;
-    return .{ .payload = bytes[1..i], .consumed = i + 3, .valid = sum == ((hi << 4) | lo) };
-}
+/// Locates one `$payload#xx` frame; see `rsp_frame.scanFrame`.
+pub const scanFrame = rsp.scanFrame;
 
 /// Decodes one valid `$payload#xx` frame; null if incomplete, malformed or the
 /// checksum is wrong. `payload` is raw (binary escapes are left to `X`).

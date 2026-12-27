@@ -45,9 +45,11 @@ pub const HardwareModel = enum {
             else => false,
         };
     }
+
     pub fn hasSgb(self: HardwareModel) bool {
         return self == .sgb or self == .sgb2 or self == .scgb;
     }
+
     pub fn snapshotTag(self: HardwareModel) u8 {
         return switch (self) {
             .dmg => 0,
@@ -1119,8 +1121,8 @@ pub fn step(self: *Self, cpu: *Cpu) !u8 {
     var bus: Timed = .{ .irq_bus = self, .pc = &cpu.pc };
     const cycles = try cpu.step(&bus);
     // A halted wait step (CPU returns 4 without touching the bus) must still
-    // advance the PPU but must not run HBlank HDMA blocks: Pan Docs says HDMA
-    // cannot transfer while the CPU is halted and resumes when it wakes.
+    // advance the PPU but must not run HBlank HDMA blocks: HDMA cannot transfer
+    // while the CPU is halted and resumes when it wakes.
     if (cycles > bus.elapsed) {
         const rem = cycles - bus.elapsed;
         if (!self.tickSimple(rem, cpu.halted)) self.tickCycles(rem, cpu.halted);

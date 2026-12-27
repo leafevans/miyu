@@ -92,8 +92,8 @@ pub const Banks = struct {
     pub fn selectMbc6(self: *Banks, addr: u16, value: u8, enabled: *bool) void {
         const half = (addr >> 12) & 1;
         switch (addr) {
-            // As on MBC1 (Pan Docs: "mostly the same"), RAM enable is a pure
-            // low-nibble decode: 0xA enables and every other value disables.
+            // As on MBC1, RAM enable is a pure low-nibble decode: 0xA enables
+            // and every other value disables.
             0...0x3ff => enabled.* = value & 0x0f == 0x0a,
             0x400...0x7ff => self.ram[0] = value & 7,
             0x800...0xbff => self.ram[1] = value & 7,

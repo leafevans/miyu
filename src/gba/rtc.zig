@@ -549,15 +549,15 @@ pub fn save(self: *Self, out: []u8, now: i64) void {
 
 /// Restores a `trailer_size`-byte trailer and fast-forwards the clock from the
 /// saved timestamp to `now`. Ignores backward timestamps. The control register
-/// is honored unless it is 0x01 filler (older FlashGBX), which keeps the
+/// is honored unless it is 0x01 filler from older save editors, which keeps the
 /// current status. Sub-second fraction resets to zero. Returns
 /// `error.InvalidRtc` for a bad length or out-of-range field, leaving the clock
 /// untouched.
 pub fn load(self: *Self, data: []const u8, now: i64) !void {
     if (data.len != trailer_size) return error.InvalidRtc;
     const control = data[7];
-    // Older FlashGBX sets the control byte to 0x01 instead of the control flag;
-    // since bit 0 is invalid on hardware, it is treated as filler.
+    // Older save editors set the control byte to 0x01 instead of the control
+    // flag; since bit 0 is invalid on hardware, it is treated as filler.
     const status: u8 = if (control != 1) control else self.status;
     var c: [7]u8 = undefined;
     for (data[0..7], 0..) |raw, i| {

@@ -78,6 +78,7 @@ pub const Block = struct {
     raw: [max_ops]u32 = @splat(0),
 };
 
+/// Number of direct-mapped compiled ARM blocks.
 pub const jit_entry_count = 4096;
 
 /// Longest compiled ARM block in 64-byte source lines (48 instructions are 192
@@ -92,6 +93,9 @@ pub const JitEntry = struct {
     pc: u32 = 0xffffffff,
     len: u8 = 0,
     ewram_wait: u8 = 0,
+    /// Packed Game Pak wait states and cartridge window flags baked into the
+    /// block; a mismatch recompiles (and 0 disables direct ROM accesses).
+    rom_cfg: u32 = 0,
     max_cycles: u16 = 0,
 };
 
@@ -111,6 +115,10 @@ pub const Cache = struct {
     /// Compiled ARM blocks live last so the interpreter/Thumb block cache's hot
     /// fields stay close to the front of the allocation.
     jit_entries: [jit_entry_count]JitEntry = @splat(.{}),
+    /// Per-cache executable code arena (host-transient; freed with the cache).
+    jit_pool: ?[*]u8 = null,
+    jit_pool_used: usize = 0,
+    jit_disabled: bool = false,
 
     /// Drops every cached ROM block. Called when the cartridge read view
     /// changes in a way `linear()` reflects only at access time (AGB Print
@@ -122,6 +130,14 @@ pub const Cache = struct {
         for (&self.entries) |*b| {
             if (!b.ram) b.pc = 0xffffffff;
         }
+    }
+
+    /// Drops every compiled ARM block and rewinds the code arena without
+    /// freeing it. Callers compile before entering generated code, so no JIT
+    /// frame is active when the arena is reclaimed.
+    pub fn reclaimJitArena(self: *Cache) void {
+        for (&self.jit_entries) |*e| e.* = .{};
+        self.jit_pool_used = 0;
     }
 
     pub inline fn lineIndex(addr: u32) ?usize {

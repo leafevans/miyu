@@ -141,21 +141,33 @@ fn domainInfo(vm: *lua.lua_State) ?domains.Info {
 /// `domain:base()`: first address visible through the domain.
 fn base(vm_opt: ?*lua.lua_State) callconv(.c) c_int {
     const vm = vm_opt.?;
-    lua.lua_pushinteger(vm, (domainInfo(vm) orelse return 1).base);
+    const info = domainInfo(vm) orelse {
+        lua.lua_pushnil(vm);
+        return 1;
+    };
+    lua.lua_pushinteger(vm, info.base);
     return 1;
 }
 
 /// `domain:bound()`: first address past the mapped window.
 fn bound(vm_opt: ?*lua.lua_State) callconv(.c) c_int {
     const vm = vm_opt.?;
-    lua.lua_pushinteger(vm, (domainInfo(vm) orelse return 1).bound);
+    const info = domainInfo(vm) orelse {
+        lua.lua_pushnil(vm);
+        return 1;
+    };
+    lua.lua_pushinteger(vm, info.bound);
     return 1;
 }
 
 /// `domain:size()`: total addressable bytes, possibly spanning ROM banks.
 fn size(vm_opt: ?*lua.lua_State) callconv(.c) c_int {
     const vm = vm_opt.?;
-    lua.lua_pushinteger(vm, (domainInfo(vm) orelse return 1).size);
+    const info = domainInfo(vm) orelse {
+        lua.lua_pushnil(vm);
+        return 1;
+    };
+    lua.lua_pushinteger(vm, info.size);
     return 1;
 }
 

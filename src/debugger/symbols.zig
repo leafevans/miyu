@@ -16,7 +16,7 @@
 //! `error.NoSymbols`. Accepted forms (hex case-insensitive; addresses 1-8 hex
 //! digits, must fit u32):
 //!
-//!   * `XXXXXXXX name`      address first, whitespace separated (no$gba, armips)
+//!   * `XXXXXXXX name`      address first, whitespace separated
 //!   * `XXXXXXXX: name`     address first, colon separated
 //!   * `name = 0xXXXXXXXX`  name/value, `0x` prefix optional
 //!   * `name: 0xXXXXXXXX`   name/value, `0x` prefix optional
@@ -26,7 +26,7 @@
 //!                          `0x4000 | (offset & 0x3fff)`.
 //!
 //! Names are single tokens without whitespace. In address-first lines a name
-//! may contain `:` (armips data labels like `80000010 .dbl:0010`). `.sym`
+//! may contain `:` (assembler-style data labels like `80000010 .dbl:0010`). `.sym`
 //! entries have `size = 0`, so `find` matches them only at their exact address.
 //! Duplicate names/addresses are kept in file order. A `name: value` line whose
 //! bare-hex name is all hex digits is read as address-first `XXXXXXXX: name`;
@@ -311,7 +311,7 @@ fn parseSymLine(line: []const u8) ?Entry {
         const address = parseHexValue(value) orelse return null;
         return .{ .address = address, .size = 0, .name = name };
     }
-    // `XXXXXXXX name` (no$gba/armips), including data labels whose name
+    // `XXXXXXXX name` (address-first maps), including data labels whose name
     // contains a colon, e.g. `80000010 .dbl:0010`.
     {
         var tokens = std.mem.tokenizeAny(u8, line, " \t");
@@ -670,7 +670,7 @@ test "ELF32 truncation and malformed headers are rejected" {
 }
 
 const sym_text =
-    \\; no$gba/armips-style symbol map
+    \\; address-first assembler-style symbol map
     \\# hash comments are ignored too
     \\
     \\00000000: zero

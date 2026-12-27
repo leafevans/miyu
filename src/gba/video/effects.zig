@@ -138,9 +138,9 @@ pub fn disabled(io: []const u8) bool {
 pub fn mix(io: []const u8, top: Layer, below: ?Layer, enabled: bool) u16 {
     const color = top.color & cache.color_mask;
     const first = enabled and io[bldcnt] & (@as(u8, 1) << top.id) != 0;
-    // GBATEK: semi-transparent OBJs are always a 1st target regardless of
-    // BLDCNT bit 4, so brightness modes still apply unless a 2nd-target pixel
-    // below wins with semi-transparency (handled by the alpha branch above).
+    // A semi-transparent OBJ is always a 1st target regardless of BLDCNT bit 4,
+    // so brightness modes still apply unless a 2nd-target pixel below wins with
+    // semi-transparency (handled by the alpha branch above).
     const implicit_first = enabled and top.id == obj_id and top.semi;
     const mode = blendMode(io);
     // A semi-transparent OBJ forces alpha even when the window disables effects.

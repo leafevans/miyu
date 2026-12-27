@@ -135,8 +135,10 @@ void miyu_destroy(miyu_core *core);
 
 /*
  * Copies rom_len bytes of ROM and builds the machine. `model` selects
- * hardware/revision (AUTO follows the cartridge header); `mapper` optionally
- * forces a GB unlicensed board (ignored for GBA, which reports INVALID_MAPPER).
+ * hardware/revision. AUTO recognizes only the Game Boy family from the cartridge
+ * header and never selects GBA; pass MIYU_MODEL_GBA for GBA content. `mapper`
+ * optionally forces a GB unlicensed board (ignored for GBA, which reports
+ * INVALID_MAPPER).
  * On failure the previous machine is left untouched and last_error is set.
  */
 miyu_status miyu_load_rom(

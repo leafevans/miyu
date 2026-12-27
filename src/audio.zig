@@ -569,7 +569,7 @@ fn tickEnvelopeCgb(self: *Self, i: usize) void {
     if (env & 8 != 0) voice.volume +%= 1 else voice.volume -%= 1;
     if (i == 3) {
         if (self.noise_count != 0) {
-            const was_positive = voice.sample != 0;
+            const was_positive = voice.high;
             const old_signed: i32 = if (was_positive) @as(i32, old_volume) else -@as(i32, old_volume);
             const new_signed: i32 = if (was_positive) @as(i32, voice.volume) else -@as(i32, voice.volume);
             self.noise_sum -= old_signed;
@@ -1448,7 +1448,9 @@ fn tickEnvelopeLegacy(self: *Self) void {
         const direction = env & 8 != 0;
         const next_step = env & 7;
         const old_volume = voice.volume;
-        const was_positive = voice.sample != 0;
+        // Zero volume makes `sample` zero regardless of the LFSR level, so use
+        // the level itself to keep the square/noise sign across envelope ticks.
+        const was_positive = voice.high;
         var volume: i32 = voice.volume;
         if (direction) volume += 1 else volume -= 1;
         if (volume >= 15) {
@@ -1470,8 +1472,7 @@ fn tickEnvelopeLegacy(self: *Self) void {
                 self.noise_sum -= old_signed;
                 self.noise_sum += new_signed;
             }
-            voice.sample = if (was_positive) voice.volume else 0;
-            voice.high = voice.sample != 0;
+            voice.sample = if (voice.high) voice.volume else 0;
         } else {
             self.updateSquareVolume(i);
         }
@@ -2464,6 +2465,27 @@ test "noise envelope clock adjusts the accumulated sample sum" {
     try expectEqual(@as(i32, 19), apu.noise_sum);
 }
 
+test "noise envelope rising from zero preserves the LFSR level and sign" {
+    var apu: Self = .{ .frame = 6 };
+    apu.regs[17] = 0x09; // volume 0, increasing envelope, period 1
+    apu.regs[18] = 0x00;
+    apu.regs[19] = 0x80;
+    apu.voices[3].active = true;
+    apu.voices[3].dead = 0;
+    apu.voices[3].envelope = 1;
+    apu.voices[3].volume = 0;
+    apu.voices[3].high = true;
+    apu.voices[3].sample = 0;
+    apu.noise_sum = 0;
+    apu.noise_count = 10;
+    apu.frameEdge();
+    try expectEqual(@as(u8, 1), apu.voices[3].volume);
+    try expect(apu.voices[3].high);
+    try expectEqual(@as(u8, 1), apu.voices[3].sample);
+    try expectEqual(@as(i32, 1), apu.noise_sum);
+    try expectEqual(@as(u32, 10), apu.noise_count);
+}
+
 test "CGB high-pass uses the same sample-rate charge as DMG" {
     var dmg: Self = .{};
     var cgb: Self = .{ .cgb = true };
@@ -2511,7 +2533,7 @@ test "CGB noise NR43 write re-phases the next shift to the new counter bit" {
     // lands exactly on the write. Switching to shift 3 must not keep the old
     // 32-half-dot shift schedule: the next rising edge of counter bit 3 is at
     // half-dot 976, so the LFSR stays high through half-dot 1096 and steps low
-    // on the bit-3 rise at 1104 (matches SameBoy CGB-E and SameSuite expectations).
+    // on the bit-3 rise at 1104.
     apu.now = 936;
     apu.write(0xff22, 0x38);
     try expect(apu.voices[3].active);

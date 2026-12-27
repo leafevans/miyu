@@ -61,6 +61,7 @@ pub fn tableKey(id: Domain) [*:0]const u8 {
         .hram => "hram",
     };
 }
+
 fn gbDomainInfo(m: anytype, id: Domain) ?Info {
     return switch (id) {
         .mem => .{ .name = "All", .base = 0, .bound = 0x10000, .size = 0x10000 },

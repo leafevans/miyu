@@ -57,6 +57,23 @@ pub const CheatHook = struct {
     }
 };
 
+/// Tracks per-frame runtime cheat application for GBA replay, where the runner
+/// can stop inside a frame at VBlank and resume it later. `run` applies the set
+/// at most once for each 280,896-cycle frame index relative to `origin`.
+pub const FrameApply = struct {
+    origin: u64,
+    applied_frame: ?u64 = null,
+
+    /// Applies `cheats` when the current GBA frame has not been applied yet.
+    pub fn run(self: *FrameApply, core: *miyu.Core, cheats: *const miyu.Cheats) void {
+        if (cheats.hook_pc != null or core.* != .gba) return;
+        const frame = (core.gba.cycles -| self.origin) / 280896;
+        if (self.applied_frame != null and self.applied_frame.? == frame) return;
+        cheats.apply(core);
+        self.applied_frame = frame;
+    }
+};
+
 fn putWord(rom: []u8, offset: usize, word: u32) void {
     std.mem.writeInt(u32, rom[offset..][0..4], word, .little);
 }
@@ -162,4 +179,23 @@ test "prepared GBA ROM patch changes executed code" {
     patched_core.* = try miyu.Core.init(.gba, prepared.rom);
     _ = try patched_core.runFrame();
     try std.testing.expectEqual(@as(u32, 0x42), patched_core.gba.bus.read32(0x02000000));
+}
+
+test "FrameApply applies runtime cheats once per GBA frame" {
+    const a = std.testing.allocator;
+    var cheats: miyu.Cheats = .{};
+    cheats.operations[0] = .{ .kind = .add, .address = 0x02000000, .value = 1, .width = 2 };
+    cheats.count = 1;
+    var rom: [0x200]u8 = @splat(0);
+    putWord(&rom, 0x00, 0xeafffffe); // b .
+    const core = try a.create(miyu.Core);
+    defer a.destroy(core);
+    core.* = try miyu.Core.init(.gba, &rom);
+    var apply: FrameApply = .{ .origin = 0 };
+    apply.run(core, &cheats);
+    apply.run(core, &cheats); // Resuming the same frame must not add again.
+    try std.testing.expectEqual(@as(u16, 1), core.gba.bus.read16(0x02000000));
+    core.gba.cycles = 280896;
+    apply.run(core, &cheats);
+    try std.testing.expectEqual(@as(u16, 2), core.gba.bus.read16(0x02000000));
 }

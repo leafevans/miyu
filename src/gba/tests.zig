@@ -9,6 +9,7 @@ const std = @import("std");
 const expect = std.testing.expectEqual;
 const init = @import("../gba.zig").init;
 const Cpu = @import("../cpu/arm7tdmi.zig");
+const Timing = @import("timing.zig");
 const save = @import("save.zig");
 const VFame = @import("cartridge/vfame.zig").VFame;
 const Video = @import("video.zig");
@@ -421,7 +422,7 @@ test "timer prescaler phase, deferred reload and restart" {
     const base = 0x04000100;
     b.tick(63);
     b.write32(base, 0x0085fffe);
-    b.tick(1);
+    b.tick(2);
     try std.testing.expectEqual(0xffff, b.read16(base));
     b.write16(base, 42);
     b.tick(63);
@@ -511,6 +512,20 @@ test "timer cascade preserves multiple overflows and latches IF" {
     try expect(0, b.read16(0x04000202));
     b.commitIrqGather();
     try std.testing.expectEqual(8, b.read16(0x04000202));
+}
+
+test "timer IRQ suppression compares the reduced prescaler phase" {
+    var b = try init(&.{ 0, 0, 0, 0 });
+    const base = 0x04000100;
+    b.write32(base, 0x00c3ffff); // timer 0, prescaler 1024, IRQ on
+    b.tick(1024);
+    try std.testing.expect(b.irq_gather & 8 != 0);
+    // The overflow lands at phase 0; disabling TM0CNT_H on that phase
+    // suppresses the gathered IRQ just like any other matching phase.
+    b.write8(base + 2, 0);
+    try std.testing.expect(b.irq_gather & 8 == 0);
+    b.commitIrqGather();
+    try expect(0, b.read16(0x04000202));
 }
 
 test "bitmap scanlines, page selection and mode 5 clipping" {
@@ -1071,6 +1086,8 @@ test "debug console latches, buffers text and calls the host sink" {
     b.write16(0x04fff780, 0xc0de);
     try std.testing.expect(b.debug_enabled);
     try std.testing.expectEqual(@as(u16, 0x1dea), b.read16(0x04fff780));
+    var view: Timing.View(@TypeOf(b)) = .{ .bus = &b };
+    try expect(0x1dea, view.ioHalf(0x04fff780));
     try std.testing.expectEqual(@as(u8, 0xea), b.read8(0x04fff780));
     try std.testing.expectEqual(@as(u8, 0x1d), b.read8(0x04fff781));
     b.debug_sink = Capture.sink;

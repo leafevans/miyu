@@ -1283,3 +1283,15 @@ test "GBA reset frees transients allocated during execution" {
     try expect(core.gba.bus.block_cache == null);
     try expect(core.gba.bus.agb_print.buffer == null);
 }
+
+test "GB reset preserves the host HuC3 IR input line" {
+    const a = std.testing.allocator;
+    var rom: [0x8000]u8 = @splat(0);
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    core.* = undefined;
+    try core.initIntoWithMbc(.gb, &rom, null, .huc3);
+    core.setHuc3IrInput(true);
+    try core.reset(a, 0);
+    try expect(core.gb.bus.clock_mapper.ir_input);
+}

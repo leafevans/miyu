@@ -382,25 +382,6 @@ def configure(lib):
         "retro_set_audio_sample_batch",
         "retro_set_input_poll",
         "retro_set_input_state",
-        "retro_set_controller_port_device",
-        "retro_init",
-        "retro_deinit",
-        "retro_reset",
-        "retro_run",
-        "retro_unload_game",
-        "retro_cheat_reset",
-        "retro_cheat_set",
-        "retro_get_system_info",
-        "retro_get_system_av_info",
-    ):
-        pass
-    for name in (
-        "retro_set_environment",
-        "retro_set_video_refresh",
-        "retro_set_audio_sample",
-        "retro_set_audio_sample_batch",
-        "retro_set_input_poll",
-        "retro_set_input_state",
     ):
         getattr(lib, name).argtypes = [ctypes.c_void_p]
         getattr(lib, name).restype = None
