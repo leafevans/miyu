@@ -354,45 +354,54 @@ fn compose(bus: anytype, y: usize, io: []const u8, mode: u8, active: u8, row: *[
 /// letting the packed sprite words of this line win where their priority allows.
 /// `count` layers are already sorted highest priority first.
 fn mergeRows(comptime with_sprites: bool, comptime count: usize, rasters: *const [4]*const [240]u16, layers: *const [4]BgLayer, sprites: *const [240]u32, row: *[240]u16, backdrop: u16) void {
+    const Lanes = @Vector(16, u16);
+    const tag: Lanes = @splat(cache.opaque_tag);
+    const mask: Lanes = @splat(cache.color_mask);
+    const zero: Lanes = @splat(0);
+    const bg: Lanes = @splat(backdrop);
+    var x: usize = 0;
     if (!with_sprites) {
-        for (row, 0..) |*pixel, x| {
-            var value: u16 = 0;
-            inline for (0..count) |i| {
-                if (value & cache.opaque_tag == 0) value = rasters[i][x];
+        // Highest priority last so an opaque pixel overwrites lower layers.
+        while (x < 240) : (x += 16) {
+            var out = bg;
+            inline for (0..count) |j| {
+                const i = count - 1 - j;
+                const value: Lanes = rasters[i][x..][0..16].*;
+                const solid = (value & tag) != zero;
+                out = @select(u16, solid, value & mask, out);
             }
-            pixel.* = if (value & cache.opaque_tag != 0) value & cache.color_mask else backdrop;
+            row[x..][0..16].* = out;
         }
         return;
     }
-    for (row, 0..) |*pixel, x| {
-        const sprite = sprites[x];
-        if (sprite == 0) {
-            var value: u16 = 0;
-            inline for (0..count) |i| {
-                if (value & cache.opaque_tag == 0) value = rasters[i][x];
-            }
-            pixel.* = if (value & cache.opaque_tag != 0) value & cache.color_mask else backdrop;
-            continue;
+    // Sixteen pixels at a time: the low half of each packed sprite word is
+    // already the tagged pixel word, and the high half holds its priority.
+    const Packed = @Vector(8, u32);
+    const Half = @Vector(8, u16);
+    const shift16: @Vector(8, u5) = @splat(16);
+    const three: Packed = @splat(3);
+    const concat = [16]i32{ 0, 1, 2, 3, 4, 5, 6, 7, -1, -2, -3, -4, -5, -6, -7, -8 };
+    while (x < 240) : (x += 16) {
+        const lo: Packed = sprites[x..][0..8].*;
+        const hi: Packed = sprites[x + 8 ..][0..8].*;
+        const color_lo: Half = @truncate(lo);
+        const color_hi: Half = @truncate(hi);
+        const prio_lo: Half = @truncate((lo >> shift16) & three);
+        const prio_hi: Half = @truncate((hi >> shift16) & three);
+        const sprite: Lanes = @shuffle(u16, color_lo, color_hi, concat);
+        const priority: Lanes = @shuffle(u16, prio_lo, prio_hi, concat);
+        const present = (sprite & tag) != zero;
+        var out: Lanes = @select(u16, present, sprite & mask, bg);
+        inline for (0..count) |j| {
+            const i = count - 1 - j;
+            const value: Lanes = rasters[i][x..][0..16].*;
+            const solid = (value & tag) != zero;
+            const above = priority > @as(Lanes, @splat(@as(u16, layers[i].priority)));
+            // A layer shows through where the sprite is absent or sits above it.
+            const win = solid & (!present | above);
+            out = @select(u16, win, value & mask, out);
         }
-        // Sprites win before the first layer whose priority is not above theirs,
-        // and after every layer when all the layers above them are transparent.
-        const priority = object.priorityOf(sprite);
-        var out: u16 = object.colorOf(sprite);
-        var done = false;
-        inline for (0..count) |i| {
-            if (!done) {
-                if (priority <= layers[i].priority) {
-                    done = true;
-                } else {
-                    const value = rasters[i][x];
-                    if (value & cache.opaque_tag != 0) {
-                        out = value & cache.color_mask;
-                        done = true;
-                    }
-                }
-            }
-        }
-        pixel.* = out;
+        row[x..][0..16].* = out;
     }
 }
 
