@@ -324,7 +324,13 @@ pub const Core = union(enum) {
     inline fn flushAudioPending(self: *Core) void {
         switch (self.*) {
             .gb => {},
-            .gba => |*m| m.bus.audio.psg.flushGbaPending(&m.bus.audio.dac),
+            .gba => |*m| {
+                m.bus.audio.syncDebt();
+                m.bus.audio.psg.flushGbaPending(&m.bus.audio.dac);
+                // The prescaler phase is derived from the PSG clock; keep the
+                // serialized field in sync for host-visible state.
+                m.bus.timer_phase = m.bus.timerPhase();
+            },
         }
     }
 

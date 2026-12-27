@@ -2000,7 +2000,7 @@ pub inline fn nextEventWide(self: *const Self, limit: u16) u16 {
             // 1024 (frame clock): both countdowns are phase formulas.
             left = @min(left, 0x10000 - @as(u32, half(&self.io, 0x100)));
             const ticks = 0x10000 - @as(u32, half(&self.io, 0x10c));
-            const phase = (@as(u32, self.timer_phase) + 1024 - self.timer_offset[3]) & 1023;
+            const phase = (@as(u32, self.timerPhase()) + 1024 - self.timer_offset[3]) & 1023;
             left = @min(left, (ticks << 10) - phase);
         } else {
             // One pass covers every running timer: prescaler-1 channels
@@ -2020,7 +2020,7 @@ pub inline fn nextEventWide(self: *const Self, limit: u16) u16 {
                 if (shift == 0) {
                     left = @min(left, ticks);
                 } else {
-                    const phase = (@as(u32, self.timer_phase) + 1024 - self.timer_offset[ch]) & ((@as(u32, 1) << shift) - 1);
+                    const phase = (@as(u32, self.timerPhase()) + 1024 - self.timer_offset[ch]) & ((@as(u32, 1) << shift) - 1);
                     left = @min(left, (ticks << shift) - phase);
                 }
             }
@@ -2178,7 +2178,7 @@ fn writeByte(self: *Self, addr: u32, v: u8) void {
                             self.timer_reloaded &= ~mask;
                             if (v & 0x80 == 0) {
                                 const bit = @as(u16, 8) << @as(u4, @intCast(ch));
-                                if (self.irq_gather & bit != 0 and self.timer_irq_phase[ch] == @as(u16, @truncate(self.timer_phase))) self.irq_gather &= ~bit;
+                                if (self.irq_gather & bit != 0 and self.timer_irq_phase[ch] == @as(u16, @truncate(self.timerPhase()))) self.irq_gather &= ~bit;
                                 self.timers_enabled &= ~mask;
                                 self.timer_offset[ch] = 0;
                             } else if (old & 0x80 == 0) {
@@ -2190,7 +2190,7 @@ fn writeByte(self: *Self, addr: u32, v: u8) void {
                                 // one clock before the first prescaler tick,
                                 // except for the documented 0xFFFF-at-boundary
                                 // pulse case.
-                                self.timer_offset[ch] = if (v & 4 == 0 and !(half(&self.timer_reload, 2 * ch) == 0xffff and self.timer_phase & phase_mask == 0)) 1 else 0;
+                                self.timer_offset[ch] = if (v & 4 == 0 and !(half(&self.timer_reload, 2 * ch) == 0xffff and self.timerPhase() & phase_mask == 0)) 1 else 0;
                             }
                         },
                         else => {},
@@ -2408,18 +2408,23 @@ fn compareLine(self: *Self) void {
     } else self.io[registers.dispstat] &= ~@as(u8, 4);
 }
 
+/// Free-running prescaler clock (CPU cycles mod 1024). It advances by every
+/// ticked cycle; the PSG half-dot clock already tracks that total exactly, so
+/// derive this instead of maintaining a second counter on the hot path. The
+/// serialized timer_phase field is synchronized at snapshot/API boundaries.
+pub inline fn timerPhase(self: *const Self) u10 {
+    return @truncate((@as(u32, self.audio.psg.now) *% 2) +% self.audio.phase +% self.audio.debt);
+}
+
 inline fn tickTimers(self: *Self, cycles: u16) void {
-    // The prescalers share a free-running clock, even while disabled.
-    const start: u32 = self.timer_phase;
-    const end = start + @as(u32, cycles);
-    self.timer_phase = @truncate(end);
     const enabled_now = self.timers_enabled;
     if (enabled_now == 0) return;
     self.timer_reloaded = 0;
     // Steady audio clock: timer 0 at prescaler 1 without cascade. While it does
     // not overflow, the only other running channel can be a prescaled timer
     // (e.g. timer 3's frame clock at 1024) whose tick count stays zero for most
-    // spans; handle both without the generic per-channel loop.
+    // spans; handle both without the generic per-channel loop. The prescaler
+    // clock is only needed by the prescaled and overflow paths.
     if (enabled_now == 1 and self.io[0x102] & 0x87 == 0x80) {
         // Steady audio FIFO clock alone: one timer 0 at prescaler 1.
         const value = @as(u32, half(&self.io, 0x100)) + cycles;
@@ -2432,6 +2437,7 @@ inline fn tickTimers(self: *Self, cycles: u16) void {
         if (value < 0x10000 and enabled_now == 9 and self.io[0x10e] & 0x84 == 0x80) {
             const shift = shifts[self.io[0x10e] & 3];
             if (shift != 0) {
+                const start: u32 = (@as(u32, self.timerPhase()) -% @as(u32, cycles)) & 1023;
                 const off: u32 = self.timer_offset[3];
                 const mask = (@as(u32, 1) << shift) - 1;
                 if ((((start + 1024 - off) & mask) + cycles) <= mask) {
@@ -2442,6 +2448,9 @@ inline fn tickTimers(self: *Self, cycles: u16) void {
         }
     }
 
+    // The prescalers share a free-running clock, even while disabled.
+    const start: u32 = (@as(u32, self.timerPhase()) -% @as(u32, cycles)) & 1023;
+    const end = start + @as(u32, cycles);
     var overflows: u32 = 0;
     var last_channel: usize = 255;
     var enabled = self.timers_enabled;
@@ -2591,7 +2600,7 @@ inline fn advance(self: *Self, cycles: u16) void {
         }
         if (self.sio.remaining != 0 and self.sio.tick(cycles)) self.raiseIrq(0x80);
     }
-    self.audio.tickAdvance(cycles);
+    self.audio.debt +%= cycles;
     if (self.rtc.enabled or self.save.settle_cycles != 0) {
         @branchHint(.unlikely);
         if (self.rtc.enabled) self.rtc.tickActive(cycles);

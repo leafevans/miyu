@@ -5,6 +5,7 @@
 const std = @import("std");
 const Core = @import("core.zig").Core;
 const Audio = @import("audio.zig");
+const GbaAudio = @import("gba/audio.zig");
 const GB = @import("gb.zig");
 const GBA = @import("gba.zig");
 const GBVideo = @import("gb/video.zig");
@@ -95,7 +96,9 @@ fn flushDeferred(core: *const Core) void {
         .gb => {},
         .gba => |*m| {
             const machine = @constCast(m);
+            machine.bus.audio.syncDebt();
             machine.bus.audio.psg.flushGbaPending(&machine.bus.audio.dac);
+            machine.bus.timer_phase = machine.bus.timerPhase();
         },
     }
 }
@@ -752,6 +755,17 @@ fn fields(io: anytype, ptr: anytype) !void {
                     }
                 } else if (!writing) {
                     ptr.release();
+                }
+                return;
+            }
+            if (T == GbaAudio) {
+                // Deferred audio-cycle debt is host-local scheduling state: the
+                // encoder syncs it before writing, and it restarts cleared on
+                // restore. Wire layout is unchanged.
+                if (!writing) ptr.debt = 0;
+                inline for (s.field_names) |name| {
+                    if (comptime std.mem.eql(u8, name, "debt")) continue;
+                    try fields(io, &@field(ptr.*, name));
                 }
                 return;
             }

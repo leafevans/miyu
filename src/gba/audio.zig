@@ -72,6 +72,11 @@ routing: u8 = 0,
 dac: Psg.Gba = .{},
 /// CPU cycles carried below one 4-cycle PSG dot.
 phase: u2 = 0,
+/// CPU cycles not yet advanced through the PSG/DAC clock. The bus adds every
+/// ticked span here and syncs before timer FIFO consumption, register access,
+/// snapshots and API boundaries, so the audio clock is exact without per-tick
+/// bookkeeping. Host-local scheduling state; never serialized.
+debt: u32 = 0,
 
 // Maps a GBA sound-register offset to its GB PSG address; registers with no PSG
 // counterpart (SOUNDBIAS, wave RAM, FIFOs) map to zero.
@@ -93,8 +98,9 @@ fn address(offset: u16) u16 {
 /// Value a game reads from sound register `offset` (IO 0x0060..0x00A7). Reserved
 /// bits are masked as the GBA exposes them; write-only regs (FIFOs) read zero.
 pub fn read(self: *Self, offset: u16) u8 {
-    // A deferred DAC grid sample must be materialized before any audio register
-    // read settles or observes voice/wave state at the current time.
+    // Bring the audio clock up to date, then materialize a deferred DAC grid
+    // sample before any register read observes voice/wave state.
+    self.syncDebt();
     self.psg.flushGbaPending(&self.dac);
     const mask: u8 = switch (offset) {
         0x60 => 0x7f,
@@ -125,7 +131,6 @@ pub fn read(self: *Self, offset: u16) u8 {
 /// Pushes one 32-bit word into FIFO `channel` (0 = A, 1 = B), advancing the
 /// write index even when the ring is full.
 pub fn writeFifoWord(self: *Self, channel: usize, word: u32) void {
-    self.psg.flushGbaPending(&self.dac);
     const c = &self.fifo[channel];
     c.io_word = word;
     c.pushWord(word);
@@ -133,7 +138,6 @@ pub fn writeFifoWord(self: *Self, channel: usize, word: u32) void {
 
 /// Halfword FIFO write: the other half comes from the last written FIFO word.
 pub fn writeFifoHalf(self: *Self, channel: usize, high: bool, value: u16) void {
-    self.psg.flushGbaPending(&self.dac);
     const c = &self.fifo[channel];
     const word = if (high)
         (c.io_word & 0xffff) | (@as(u32, value) << 16)
@@ -151,9 +155,14 @@ fn writeFifoByte(self: *Self, channel: usize, lane: u2, value: u8) void {
 }
 
 pub fn write(self: *Self, offset: u16, v: u8) void {
-    // Materialize any deferred DAC grid sample with the old FIFO/PSG state
-    // before this write settles voices or mutates mixer inputs.
-    self.psg.flushGbaPending(&self.dac);
+    // Materialize any deferred DAC grid sample with the old PSG/mixer state
+    // before this write settles voices or mutates mixer inputs. FIFO byte
+    // writes only queue words: their sample changes on the next overflow, so
+    // they need no flush.
+    if (offset < 0xa0) {
+        self.syncDebt();
+        self.psg.flushGbaPending(&self.dac);
+    }
     switch (offset) {
         0x82 => {
             self.volume = v & 0x0f;
@@ -231,14 +240,36 @@ pub fn write(self: *Self, offset: u16, v: u8) void {
     }
 }
 
+/// Whether consuming `count` bytes for `timer` would change a routed FIFO's
+/// currently played sample (and therefore the mixed Direct Sound value).
+inline fn consumeChangesSample(self: *const Self, timer: usize, count: u32) bool {
+    if (count != 1) return true;
+    const timing = self.routing ^ @as(u8, if (timer == 0) 0x44 else 0);
+    inline for (0..2) |i| {
+        const route_bit: u8 = if (i == 0) 0x04 else 0x40;
+        if (timing & route_bit != 0) {
+            const c = &self.fifo[i];
+            const next: i8 = if (c.remaining == 0)
+                (if (c.write == c.read) 0 else @bitCast(@as(u8, @truncate(c.data[c.read]))))
+            else
+                @bitCast(@as(u8, @truncate(c.internal)));
+            if (next != c.sample) return true;
+        }
+    }
+    return false;
+}
+
 /// Applies `count` timer 0/1 overflows: each FIFO routed to that timer consumes
 /// one byte per overflow, and the returned mask (bit 0 A, bit 1 B) marks FIFOs
 /// requesting a DMA refill — fired when fewer than four unread words remain.
 pub inline fn overflow(self: *Self, timer: usize, count: u32) u2 {
     if (!self.enabled or timer > 1 or count == 0) return 0;
-    // FIFO samples change here; a deferred grid still holds the old FIFO PCM,
-    // so materialize it before consuming.
-    self.psg.flushGbaPending(&self.dac);
+    // Audio ticks for a span run before that span's timer overflow in the
+    // eager model; when consuming the byte changes a routed FIFO's played
+    // sample, bring the deferred clock up to the overflow boundary first. If
+    // the sample value is unchanged the audio state is unaffected and the sync
+    // can wait for the next change.
+    if (self.consumeChangesSample(timer, count)) self.syncDebt();
     // Spans usually end at the first timer overflow; handle the single-byte
     // case inline without the per-channel counter loop.
     if (count != 1) return self.overflowMany(timer, count);
@@ -327,8 +358,8 @@ pub inline fn tickAdvance(self: *Self, cycles: u16) void {
     {
         pcm = self.mix();
     }
-    // `advanceGbaIfIdle` already rejected the fast path for this span, so the
-    // boundary loop can run without repeating that check.
+    // The fast paths above rejected this span, so the boundary loop can run
+    // without repeating the host-sample/frame-edge checks.
     self.psg.tickGbaActive(units, pcm[0], pcm[1], &self.dac);
 }
 
@@ -347,16 +378,33 @@ noinline fn deferGrid(self: *Self, units: u32, next_phase: u64, interval: u32) v
     self.psg.frame_cycles += units;
 }
 
+/// Advances the deferred audio clock to the current CPU time. Called before
+/// timer FIFO consumption, audio register access, snapshots and API
+/// boundaries; kept out of line so the per-tick bus path only accumulates.
+pub noinline fn syncDebt(self: *Self) void {
+    var d = self.debt;
+    if (d == 0) return;
+    self.debt = 0;
+    // tickAdvance takes u16 cycles; keep cycles + phase inside u16.
+    while (d != 0) {
+        const n: u16 = @intCast(@min(d, 0xfffc));
+        self.tickAdvance(n);
+        d -= n;
+    }
+}
+
 /// Advances the audio clock by `cycles` CPU cycles and materializes any
 /// deferred DAC grid sample before returning. Direct callers (tests) observe
 /// the same materialized state as the eager per-grid reference.
 pub inline fn tick(self: *Self, cycles: u16) void {
-    self.tickAdvance(cycles);
+    self.debt += cycles;
+    self.syncDebt();
     self.psg.flushGbaPending(&self.dac);
 }
 
 /// Copies queued stereo frames into `out` (oldest first); returns count.
 pub fn drain(self: *Self, out: [][2]i16) usize {
+    self.syncDebt();
     self.psg.flushGbaPending(&self.dac);
     return self.psg.drain(out);
 }

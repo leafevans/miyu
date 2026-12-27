@@ -790,8 +790,11 @@ inline fn runNoiseGba(self: *Self, now: u32) void {
         // One 128-half-dot DAC grid advances this voice by exactly 8 shifts.
         const state = if (steps == 8)
             (self.lfsr >> 8) | noise8_long[self.lfsr & 0x3ff]
-        else
-            advanceNoiseGba(self.lfsr, steps, false);
+        else if (steps == 16) blk: {
+            // Two DAC grids between materializations: two table steps, no loop.
+            const s1 = (self.lfsr >> 8) | noise8_long[self.lfsr & 0x3ff];
+            break :blk (s1 >> 8) | noise8_long[s1 & 0x3ff];
+        } else advanceNoiseGba(self.lfsr, steps, false);
         self.lfsr = state;
         voice.high = state & 0x4000 == 0;
         voice.sample = if (voice.high) voice.volume else 0;
@@ -860,15 +863,23 @@ inline fn settleMixGba(self: *Self, left: i32, right: i32, gba: *Gba) [2]i16 {
 inline fn runSquareGbaDeferred(self: *Self, comptime i: usize, now: u32, interval: u32) void {
     const voice = &self.voices[i];
     const diff: i32 = @bitCast(now -% voice.last_update);
+    var target = now;
     if (diff > 0x40000000 and !(voice.active and voice.dead != 2)) {
         const t0 = voice.last_update +% 0x40000000;
         const delta: u32 = now -% t0;
         const shift: u5 = @intCast(@ctz(interval));
         const k: u32 = (delta - 1) >> shift;
-        self.runSquareGba(i, now -% k * interval);
+        target = now -% k * interval;
+    } else if (!((voice.active and voice.dead != 2) or diff > 0x40000000)) {
         return;
     }
-    self.runSquareGba(i, now);
+    const elapsed: i32 = @bitCast(target -% voice.last_update);
+    const period: i32 = 8 * (2048 - @as(i32, self.frequency(i)));
+    if (elapsed < period) return;
+    const steps: u32 = @intCast(@divTrunc(elapsed, period));
+    voice.index = @truncate(@as(u32, voice.index) + steps);
+    voice.last_update +%= steps * @as(u32, @intCast(period));
+    self.updateSquareSample(i);
 }
 
 /// Materializes a deferred GBA DAC grid sample, if any: settles the voices at
