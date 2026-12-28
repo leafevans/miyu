@@ -486,8 +486,9 @@ test "internal serial clock completes during HALT and raises IF bit seven" {
     b.halted = true;
     try std.testing.expectEqual(68, try core.step());
     try expect(b.read16(0x04000202) == 0x80 and b.read8(0x0400012a) == 0xff);
-    // SIO IRQ wake pays 7 propagation clocks plus a 3-clock pipeline tail.
-    try std.testing.expectEqual(10, try core.step());
+    // SIO IRQ wake pays 7 propagation clocks plus the 22-clock HLE frame
+    // (19 serial-frame clocks and the 3-clock pipeline tail).
+    try std.testing.expectEqual(29, try core.step());
     _ = try core.step();
     try expect(!b.halted);
 }

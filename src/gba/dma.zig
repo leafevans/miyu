@@ -84,6 +84,14 @@ pub fn completionTail(src: u32, dst: u32) u8 {
     return if (src < 0x08000000 or dst < 0x08000000) 2 else 0;
 }
 
+/// Whether the final-beat completion tail extends the stalled CPU timeline.
+/// Completion-IRQ, repeating and fixed-endpoint transfers keep the bus through
+/// the tail; immediate incrementing one-shot transfers resume the CPU inside it.
+inline fn stallsThroughTail(control: u16) bool {
+    return control & 0x4200 != 0 or
+        ((control & 0x180) == 0x100 and (control & 0x60) == 0x40);
+}
+
 fn base(ch: u2) u32 {
     return 0x04000000 + registers.dma0 + registers.dma_stride * @as(u32, ch);
 }
@@ -297,7 +305,7 @@ inline fn finishFastBeat(self: *Dma, bus: anytype, ch: u2, control: u16, dst_mod
     self.ready &= ~bit(ch);
     self.owner = null;
     if (control & 0x4000 != 0) self.completion_irq = @as(u16, 0x100) << ch;
-    const cycles: u8 = middle + completionTail(src, dst);
+    const cycles: u8 = middle + if (stallsThroughTail(control)) completionTail(src, dst) else 0;
     const video_last_line = ch == 3 and (control >> 12) & 3 == @backingInt(Trigger.special) and bus.io[registers.vcount] == registers.capture_last_line;
     if (control & 0x3000 == 0 or control & 0x200 == 0 or video_last_line) {
         bus.io[(base(ch) & 0x3ff) + 11] &= 0x7f;
@@ -423,10 +431,8 @@ pub fn background(self: *Dma, bus: anytype, cycles: u8) void {
         }
         const ch: u2 = @intCast(@ctz(candidates));
         const sequential = self.owner == ch;
-        // The final beat also pays the completion tail. Reserve it before
-        // spending so a beat never overruns the CPU's budget.
         var cost: u16 = self.beatCost(bus, ch, sequential);
-        if (self.channels[ch].left == 1) {
+        if (self.channels[ch].left == 1 and stallsThroughTail(self.channels[ch].control)) {
             const c = &self.channels[ch];
             const width: u32 = if (c.control & 0x400 != 0) 4 else 2;
             cost += completionTail(c.src & ~(width - 1), c.dst & ~(width - 1));
@@ -609,9 +615,10 @@ fn beat(self: *Dma, bus: anytype, ch: u2, sequential: bool, exclusive: bool) u8 
     self.owner = null;
     if (control & 0x4000 != 0) self.completion_irq = @as(u16, 0x100) << ch;
     // The reference adds a two-cycle completion tail when either side is below
-    // ROM (EWRAM/IWRAM/IO/palette/VRAM/OAM). It delays the completion IRQ,
-    // repeat reload/trigger visibility and the return to the CPU.
-    cycles +|= completionTail(src, dst);
+    // ROM (EWRAM/IWRAM/IO/palette/VRAM/OAM). It delays completion-IRQ/fixed
+    // transfers' CPU return, repeat reload and IRQ visibility; immediate
+    // incrementing transfers resume the CPU inside the tail.
+    if (stallsThroughTail(control)) cycles +|= completionTail(src, dst);
     // A repeat video-capture transfer ends after its final beat on VCOUNT 161;
     // later lines have no display-start trigger. Don't clear other repeat modes.
     const video_last_line = ch == 3 and (control >> 12) & 3 == @backingInt(Trigger.special) and bus.io[registers.vcount] == registers.capture_last_line;

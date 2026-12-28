@@ -12,8 +12,15 @@ const GameBoyPlayer = @import("gameboyplayer.zig").GameBoyPlayer;
 const uart_baud = [4]u32{ 9600, 38400, 57600, 115200 };
 // Multi-mode transfer cycles for one connected device, indexed by baud.
 const multi_cycles = [4]u16{ 63427, 16241, 10998, 5755 };
-// Multi-mode transfer cycles with no connected device, indexed by baud.
-const multi_dummy_cycles = [4]u16{ 31976, 8378, 5750, 3140 };
+// Multi-mode transfer cycles with no connected device, indexed by baud. An
+// unconnected master transfer also spends the start-bit loader outside its
+// bit cells, like a normal internal-clock transfer.
+const multi_dummy_cycles = [4]u16{
+    31976 + normal_start_clocks,
+    8378 + normal_start_clocks,
+    5750 + normal_start_clocks,
+    3140 + normal_start_clocks,
+};
 /// Upper bound for an active transfer countdown: the slowest connected-device
 /// multi transfer (9600 baud via a Battle Chip Gate). A no-device dummy transfer
 /// is shorter, so snapshot validation must admit the gate countdown too.
@@ -538,7 +545,7 @@ test "unconnected multi transfers finish with zero words after the dummy delay" 
     sio.write(0x129, 0x60); // multi mode, SIO IRQ enabled
     try std.testing.expect(sio.read(0x128) & 0x0c == 0x0c);
     sio.write(0x128, 0x80); // baud 0, master start
-    try std.testing.expectEqual(@as(u16, 31976), sio.remaining);
+    try std.testing.expectEqual(@as(u16, 31980), sio.remaining);
     try std.testing.expectEqual(@as(u8, 0xff), sio.read(0x120));
     var fired = false;
     while (sio.remaining != 0) fired = sio.tick(255);
@@ -547,7 +554,7 @@ test "unconnected multi transfers finish with zero words after the dummy delay" 
     for (0x120..0x128) |offset| try std.testing.expectEqual(@as(u8, 0), sio.read(@intCast(offset)));
     // Baud index 1 selects the shorter no-device delay.
     sio.write(0x128, 0x81);
-    try std.testing.expectEqual(@as(u16, 8378), sio.remaining);
+    try std.testing.expectEqual(@as(u16, 8382), sio.remaining);
 }
 
 test "UART timed FIFO transmit and receive interrupts" {
@@ -688,7 +695,7 @@ test "Game Boy Player replies in normal32 mode and handles late rumble commands"
 
 test "9600-baud Battle Chip Gate countdown round-trips through a snapshot" {
     // A connected gate runs the slowest multi transfer (63427 cycles), above
-    // the no-device dummy bound of 31976. Snapshot validation used to reject
+    // the no-device dummy bound of 31980. Snapshot validation used to reject
     // that reachable in-flight state as InvalidState.
     const Core = @import("../core.zig").Core;
     const alloc = std.testing.allocator;

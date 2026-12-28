@@ -548,14 +548,28 @@ inline fn needsService(self: *const Self, cpu: anytype) bool {
         self.irq_delay != 7 or self.irq_inflight or self.halted or self.irqPending();
 }
 
-/// True when the CPU keeps running from an already-fetched Thumb ROM
-/// instruction while DMA uses the bus (the only non-stalling DMA case).
+/// True for an IWRAM instruction that is a block transfer (ARM LDM/STM or
+/// Thumb LDMIA/STMIA/PUSH/POP) and must yield a pending CPU-started DMA to the
+/// bus so its accesses observe the DMA's memory updates.
+inline fn iwramBlockTransfer(self: *const Self, cpu: anytype) bool {
+    if (cpu.cpsr & 0x20 != 0) {
+        const op = std.mem.readInt(u16, self.iwram[(cpu.r[15] & 0x7fff)..][0..2], .little);
+        return op & 0xf000 == 0xc000 or op & 0xf600 == 0xb400 or op & 0xf600 == 0xbc00;
+    }
+    const op = std.mem.readInt(u32, self.iwram[(cpu.r[15] & 0x7fff)..][0..4], .little);
+    return op & 0x0e000000 == 0x08000000;
+}
+
+/// True when the CPU may keep running while a CPU-started DMA advances in
+/// wall-clock time: IWRAM code (except block transfers) or an already-fetched
+/// Thumb ROM instruction with prefetch credit.
 inline fn dmaOverlapEligible(self: *const Self, cpu: anytype) bool {
     const region = cpu.r[15] >> 24;
     const thumb_prefetch = cpu.cpsr & 0x20 != 0 and self.timing.prefetch_enabled and
         self.timing.prefetch_credit != 0 and self.timing.seq_wait[0] == 2 and region >= 8 and region <= 13;
+    const iwram_overlap = region == 3 and self.dma.cpu_started and !self.iwramBlockTransfer(cpu);
     return !self.halted and !self.stopped and self.pending == null and self.irq_delay == 7 and
-        !self.irqPending() and thumb_prefetch;
+        !self.irqPending() and (iwram_overlap or thumb_prefetch);
 }
 
 /// Called before a RAM byte/store lands: bumps the line's generation if it ever
@@ -1834,11 +1848,11 @@ pub fn servicePending(self: *Self, cpu: anytype) !?u8 {
         self.stopped = false;
     }
     if (self.dma.ready != 0) {
-        // A DMA master stalls the CPU (IWRAM code included) until its final
-        // beat and completion tail finish; startup delay, beats and tail all
-        // count as wait cycles. The sole exception: Thumb code with prefetch
-        // credit, where an already-buffered instruction may retire while DMA
-        // owns the cartridge bus. Without credit, the CPU waits.
+        // A DMA master stalls the CPU until its final beat and any completion
+        // tail finish; startup delay, beats and tail all count as wait cycles.
+        // CPU-started DMA overlaps IWRAM code (except block transfers, which
+        // yield above) and Thumb code with prefetch credit, where an already-
+        // buffered instruction may retire while DMA owns the cartridge bus.
         if (self.dmaOverlapEligible(cpu)) {
             self.dma.overlap = true;
             return null;
@@ -1886,6 +1900,12 @@ pub fn servicePending(self: *Self, cpu: anytype) !?u8 {
             // A halted wake keeps the plain propagation countdown; the hold
             // and abandoned-fetch entry bits only apply to a running CPU.
             self.irq_delay &= irq_count_mask;
+        } else if (cpu.cpsr & 0x80 != 0) {
+            // The CPU still masks interrupts (e.g. a handler restoring IME
+            // before returning): the hold/abandoned-fetch entry only applies
+            // to unmasked code, so keep the plain propagation countdown.
+            self.irq_delay = 7;
+            return null;
         } else if (flags == 0 and !self.irq_inflight) {
             self.irq_delay = 7;
             return if (self.halted) self.nextEvent(255) else null;
@@ -1907,11 +1927,12 @@ pub fn servicePending(self: *Self, cpu: anytype) !?u8 {
     // HALT keep the full propagation delay.
     if (delay != 0 and self.halted) {
         // The BIOS does IntrWait bookkeeping after the handler; HLE resumes
-        // directly, so keep the wake aligned with the hardware path. A HALT
-        // woken by SIO pays only IRQ propagation + the pipeline tail; the
-        // serial start/stop clocks already cover the rest.
+        // directly, so keep the wake aligned with the hardware path. With real
+        // firmware a HALT woken by SIO pays only IRQ propagation + the pipeline
+        // tail (the serial clocks cover the rest); HLE skips the BIOS SWI/IRQ
+        // frame, so it pays 19 frame clocks plus the 3-clock tail.
         return delay + (if (self.wait_mask != null) hle_intr_wait_wake else 0) +
-            (if (self.wait_mask == null and flags & 0x80 != 0) hle_halt_sio_wake else 0);
+            (if (self.wait_mask == null and flags & 0x80 != 0) (if (self.firmware == null) hle_halt_sio_wake else hle_halt_sio_wake_bios) else 0);
     }
     const timer_irq = flags & 0x78 != 0;
     // A latched request whose masks/flags were cleared may vector as soon as
@@ -1965,10 +1986,11 @@ inline fn irqPending(self: *const Self) bool {
 const shifts = [_]u5{ 0, 6, 8, 10 };
 /// IntrWait return-path clocks that the HLE wake has to account for.
 const hle_intr_wait_wake: u8 = 43;
-/// Extra SIO IRQ clocks past propagation when a HALT wakes: the SIO line only
-/// overlaps the pipeline tail, so the BIOS frame is mostly covered by the
-/// serial transfer's own start/stop overhead.
-const hle_halt_sio_wake: u8 = 3;
+/// Extra SIO IRQ clocks past propagation when a HALT wakes. HLE skips the BIOS
+/// SWI/IRQ frame: 19 frame clocks plus the 3-clock pipeline tail. Real firmware
+/// only needs the 3-clock tail; the serial clocks cover the rest.
+const hle_halt_sio_wake: u8 = 22;
+const hle_halt_sio_wake_bios: u8 = 3;
 
 inline fn nextEvent(self: *const Self, limit: u8) u8 {
     return @intCast(self.nextEventWide(limit));

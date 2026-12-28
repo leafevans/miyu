@@ -412,7 +412,9 @@ test "memory, keys and immediate DMA3" {
     b.write32(0x040000dc, 0x84000001);
     try expect(@as(u8, 3), b.dma.step(&b));
     b.tick(3);
-    try expect(@as(u8, 10), b.dma.step(&b));
+    // 32-bit EWRAM read (6) + VRAM write (2); an immediate incrementing
+    // transfer resumes the CPU without the completion tail.
+    try expect(@as(u8, 8), b.dma.step(&b));
     try expect(@as(u32, 0x12345678), b.read32(0x06018000));
     try expect(@as(u8, 4), b.read8(0x040000df));
 }
@@ -1719,6 +1721,55 @@ test "long tick spans advance SIO and multicart countdowns" {
     mc.tick(300);
     try expect(@as(u16, 0), mc.multicart.?.settle);
     try expect(@as(u8, 0x22), mc.read8(0x08001000));
+}
+
+test "immediate incrementing DMA resumes the CPU without the completion tail" {
+    var b = try init(&.{ 0, 0, 0, 0 });
+    var cpu: Cpu = .{};
+    b.write32(0x040000d4, 0x03000000);
+    b.write32(0x040000d8, 0x02000000);
+    b.write32(0x040000dc, 0x80000001); // count 1, 16-bit, immediate, incrementing
+    try std.testing.expect(b.dma.ready != 0);
+    try expect(@as(u8, 3), (try b.servicePending(&cpu)).?);
+    b.tick(3);
+    // 16-bit IWRAM read (1) + EWRAM write (ewram_wait + 1 = 3), no tail.
+    try expect(@as(u8, 4), (try b.servicePending(&cpu)).?);
+    try expect(@as(u8, 0), b.dma.ready);
+}
+
+test "fixed-endpoint DMA keeps the two-clock completion tail" {
+    var b = try init(&.{ 0, 0, 0, 0 });
+    var cpu: Cpu = .{};
+    b.write32(0x040000d4, 0x03000000);
+    b.write32(0x040000d8, 0x03000100);
+    b.write32(0x040000dc, 0x85400001); // count 1, 32-bit, fixed source and destination
+    try std.testing.expect(b.dma.ready != 0);
+    try expect(@as(u8, 3), (try b.servicePending(&cpu)).?);
+    b.tick(3);
+    // IWRAM read (1) + IWRAM write (1) + completion tail (2).
+    try expect(@as(u8, 4), (try b.servicePending(&cpu)).?);
+    try expect(@as(u8, 0), b.dma.ready);
+}
+
+test "CPU-started DMA overlaps IWRAM instructions but yields to block transfers" {
+    var b = try init(&.{ 0, 0, 0, 0 });
+    var cpu: Cpu = .{ .cpsr = 0x1f };
+    cpu.r[15] = 0x03000000;
+    b.write32(0x03000000, 0xe1a00000); // mov r0, r0
+    b.write32(0x040000d4, 0x02000000);
+    b.write32(0x040000d8, 0x03000100);
+    b.write16(0x040000dc, 4);
+    b.dma.cpu_write = true;
+    b.write16(0x040000de, 0x8400); // enable | 32-bit | immediate
+    b.dma.cpu_write = false;
+    try std.testing.expect(b.dma.ready != 0 and b.dma.cpu_started);
+    try std.testing.expect((try b.servicePending(&cpu)) == null);
+    try std.testing.expect(b.dma.overlap);
+    // An LDM at the same PC yields the bus to the pending DMA first.
+    b.write32(0x03000000, 0xe8930003);
+    b.dma.overlap = false;
+    try std.testing.expect((try b.servicePending(&cpu)) != null);
+    try std.testing.expect(!b.dma.overlap);
 }
 
 test "Thumb cached executor refills branches that land on the fallthrough" {
