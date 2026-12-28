@@ -660,6 +660,48 @@ pub fn sample(bus: anytype, mode: u8, bg: usize, x: usize, y: usize) ?u16 {
     return if (mode < 3) affinePixel(bus, control, u, v) else bitmapPixel(bus, mode, u, v);
 }
 
+/// Renders one affine tile layer scanline into `out`, tagging opaque pixels
+/// with 0x8000 like the text rows. This mirrors `sample`/`affinePixel` for a
+/// whole line: the reference is the latched `bus.affine.origin`, the
+/// horizontal mosaic group repeats the first sample of the group, and the
+/// tile index wraps or hides exactly as the per-pixel path does. Returns
+/// false for layers that are not affine tile backgrounds.
+pub fn affineRow(bus: anytype, mode: u8, bg: usize, out: *[240]u16) bool {
+    if (!((mode == 1 and bg == 2) or (mode == 2 and (bg == 2 or bg == 3)))) return false;
+    const io = &bus.io;
+    const vram = &bus.vram;
+    const control: usize = half(io, bg_control + bg * 2);
+    const r = affine_base + (bg - 2) * 16;
+    const size: usize = @as(usize, 128) << @as(u2, @truncate(control >> 14));
+    const wrap = control & 0x2000 != 0;
+    const screen = ((control >> 8) & 31) * 2048;
+    const base = ((control >> 2) & 3) * 0x4000;
+    const stride = size / 8;
+    const origin = bus.affine.origin[bg - 2];
+    const pa = signed(io, r);
+    const pb = signed(io, r + 4);
+    const step: usize = if (control & 0x40 != 0) (io[mosaic] & 15) + 1 else 1;
+    var x: usize = 0;
+    while (x < 240) : (x += 1) {
+        const sx = if (step == 1) x else x - x % step;
+        const col: i32 = @intCast(sx);
+        const fx = origin[0] + col * pa;
+        const fy = origin[1] + col * pb;
+        const u: usize = @as(u32, @bitCast(fx)) >> 8;
+        const v: usize = @as(u32, @bitCast(fy)) >> 8;
+        if (!wrap and (u >= size or v >= size)) {
+            out[x] = 0;
+            continue;
+        }
+        const uu = u & (size - 1);
+        const vv = v & (size - 1);
+        const tile: usize = vram[screen + (vv / 8) * stride + uu / 8];
+        const index: usize = vram[base + tile * 64 + (vv & 7) * 8 + (uu & 7)];
+        out[x] = if (index == 0) 0 else cache.opaque_tag | cache.color(bus, index);
+    }
+    return true;
+}
+
 const Bus = struct {
     affine: Affine = .{},
     io: [0x400]u8 = @splat(0),
@@ -917,4 +959,51 @@ test "textRow matches per-pixel text sampling" {
     try std.testing.expect(!textRow(&b, 4, 2, 0, &row));
     b.io[10] = 0x40;
     try std.testing.expect(!textRow(&b, 0, 1, 0, &row));
+}
+
+test "affineRow matches per-pixel affine sampling across configurations" {
+    const Check = struct {
+        fn run(b: *Bus, mode: u8, bg: usize) !void {
+            var row: [240]u16 = undefined;
+            try std.testing.expect(affineRow(b, mode, bg, &row));
+            for (0..240) |x| {
+                const expected = sample(b, mode, bg, x, 0);
+                const actual: ?u16 = if (row[x] & 0x8000 != 0) row[x] & 0x7fff else null;
+                try std.testing.expectEqual(expected, actual);
+            }
+        }
+    };
+    var b: Bus = .{};
+    for (&b.vram, 0..) |*v, i| v.* = @truncate((i * 37 + 11) >> 1);
+    for (0..512) |i| std.mem.writeInt(u16, b.palette[i * 2 ..][0..2], @truncate(i * 7919 +% 0x1234), .little);
+    // Mode 1 BG2: 256x256 map, screen block 5, char block 1, no wrap.
+    b.io[bg_control + 4] = 0x04;
+    b.io[bg_control + 5] = 0x45;
+    b.io[affine_base] = 0xc0;
+    b.io[affine_base + 1] = 0x00;
+    b.io[affine_base + 4] = 0x40;
+    b.io[affine_base + 5] = 0x01;
+    b.affine.origin[0] = .{ 0x0012345, 0x0008765 };
+    try Check.run(&b, 1, 2);
+    // Wrapping 128x128 map with horizontal mosaic and a negative step.
+    b.io[bg_control + 4] = 0x44;
+    b.io[bg_control + 5] = 0x2a;
+    b.io[mosaic] = 0x02;
+    b.io[affine_base] = 0x80;
+    b.io[affine_base + 1] = 0xff;
+    b.io[affine_base + 4] = 0x00;
+    b.io[affine_base + 5] = 0x02;
+    b.affine.origin[0] = .{ -0x0012000, 0x0003fff };
+    try Check.run(&b, 1, 2);
+    // Mode 2 BG3 uses its own affine registers and reference.
+    b.io[bg_control + 6] = 0x0c;
+    b.io[bg_control + 7] = 0x06;
+    b.io[affine_base + 16] = 0x55;
+    b.io[affine_base + 17] = 0x01;
+    b.io[affine_base + 20] = 0x20;
+    b.io[affine_base + 21] = 0x00;
+    b.affine.origin[1] = .{ 0x0005a00, -0x0000100 };
+    try Check.run(&b, 2, 3);
+    try std.testing.expect(!affineRow(&b, 2, 0, undefined));
+    try std.testing.expect(!affineRow(&b, 3, 2, undefined));
 }

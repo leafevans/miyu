@@ -2014,6 +2014,13 @@ pub inline fn nextEventWide(self: *const Self, limit: u16) u16 {
             const ticks = 0x10000 - @as(u32, half(&self.io, 0x10c));
             const phase = (@as(u32, self.timerPhase()) + 1024 - self.timer_offset[3]) & 1023;
             left = @min(left, (ticks << 10) - phase);
+        } else if (timers == 3 and self.io[0x102] & 0x87 == 0x80 and self.io[0x106] & 0x87 == 0x80) {
+            // Two prescaler-1 clocks (both audio FIFO timers): each counts one
+            // tick per CPU cycle, so both countdowns bound the next edge.
+            left = @min(left, 0x10000 - @as(u32, half(&self.io, 0x100)));
+            left = @min(left, 0x10000 - @as(u32, half(&self.io, 0x104)));
+        } else if (timers == 2 and self.io[0x106] & 0x87 == 0x80) {
+            left = @min(left, 0x10000 - @as(u32, half(&self.io, 0x104)));
         } else {
             // One pass covers every running timer: prescaler-1 channels
             // contribute their raw countdown, prescaled channels their scaled
@@ -2447,9 +2454,9 @@ inline fn tickTimers(self: *Self, cycles: u16) void {
             std.mem.writeInt(u16, self.io[0x100..][0..2], @truncate(value), .little);
             return;
         }
-    } else if (enabled_now & 1 != 0 and self.io[0x102] & 0x87 == 0x80) {
+    } else if (enabled_now == 9 and self.io[0x102] & 0x87 == 0x80 and self.io[0x10e] & 0x84 == 0x80) {
         const value = @as(u32, half(&self.io, 0x100)) + cycles;
-        if (value < 0x10000 and enabled_now == 9 and self.io[0x10e] & 0x84 == 0x80) {
+        if (value < 0x10000) {
             const shift = shifts[self.io[0x10e] & 3];
             if (shift != 0) {
                 const start: u32 = (@as(u32, self.timerPhase()) -% @as(u32, cycles)) & 1023;
@@ -2460,6 +2467,22 @@ inline fn tickTimers(self: *Self, cycles: u16) void {
                     return;
                 }
             }
+        }
+    } else if (enabled_now == 3 and self.io[0x102] & 0x87 == 0x80 and self.io[0x106] & 0x87 == 0x80) {
+        // Two prescaler-1 clocks (both audio FIFO timers), neither overflowing:
+        // both tick once per CPU cycle and need no reload, IRQ or FIFO service.
+        const value0 = @as(u32, half(&self.io, 0x100)) + cycles;
+        const value1 = @as(u32, half(&self.io, 0x104)) + cycles;
+        if (value0 < 0x10000 and value1 < 0x10000) {
+            std.mem.writeInt(u16, self.io[0x100..][0..2], @truncate(value0), .little);
+            std.mem.writeInt(u16, self.io[0x104..][0..2], @truncate(value1), .little);
+            return;
+        }
+    } else if (enabled_now == 2 and self.io[0x106] & 0x87 == 0x80) {
+        const value = @as(u32, half(&self.io, 0x104)) + cycles;
+        if (value < 0x10000) {
+            std.mem.writeInt(u16, self.io[0x104..][0..2], @truncate(value), .little);
+            return;
         }
     }
 

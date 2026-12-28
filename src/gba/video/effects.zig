@@ -92,6 +92,49 @@ pub fn mask(io: []const u8, x: usize, y: usize, obj_window: bool) u8 {
     return io[window_outside] & all_bits;
 }
 
+/// Resolves the 6-bit layer mask for a whole scanline, hoisting the window
+/// vertical bounds and inside/outside masks out of the per-pixel loop.
+pub fn maskRow(io: []const u8, y: usize, obj_window: bool, window: *const [240]bool, out: *[240]u8) void {
+    const windows = io[1] >> 5;
+    if (windows == 0) {
+        @memset(out, all_bits);
+        return;
+    }
+    const outside = io[window_outside] & all_bits;
+    const obj_on = windows & 4 != 0 and obj_window;
+    const obj_mask = io[window_obj] & all_bits;
+    var on = [2]bool{ false, false };
+    var start = [2]u8{ 0, 0 };
+    var end = [2]u8{ 0, 0 };
+    var inside = [2]u8{ 0, 0 };
+    inline for (0..2) |n| {
+        if (windows & (1 << n) != 0 and contains(io, window_v[n], y)) {
+            on[n] = true;
+            start[n] = io[window_h[n] + 1];
+            end[n] = io[window_h[n]];
+            inside[n] = io[window_inside[n]] & all_bits;
+        }
+    }
+    var x: usize = 0;
+    while (x < 240) : (x += 1) {
+        var m = outside;
+        // Window 0 takes precedence over window 1, then the OBJ window.
+        if (on[0] and containsRange(start[0], end[0], x)) {
+            m = inside[0];
+        } else if (on[1] and containsRange(start[1], end[1], x)) {
+            m = inside[1];
+        } else if (obj_on and window[x]) {
+            m = obj_mask;
+        }
+        out[x] = m;
+    }
+}
+
+inline fn containsRange(start: u8, end: u8, x: usize) bool {
+    if (start > end) return x >= start or x < end;
+    return x >= start and x < end;
+}
+
 // EVA, EVB and EVY are 5-bit registers, but values above 16 act as 16.
 fn coefficient(value: u8) u16 {
     return @min(value & 31, 16);
@@ -276,4 +319,33 @@ test "color effects are off only without a mode or second target" {
     io[0x50] = 0x40;
     try std.testing.expect(!disabled(&io));
     try expectEqual(1, blendMode(&io));
+}
+test "maskRow matches per-pixel window masks" {
+    var io: [0x56]u8 = @splat(0);
+    var window: [240]bool = @splat(false);
+    var out: [240]u8 = undefined;
+    maskRow(&io, 10, false, &window, &out);
+    for (0..240) |x| try expectEqual(mask(&io, x, 10, false), out[x]);
+    io[0x01] = 0xa0; // WIN0, WIN1 and OBJ window enabled
+    io[0x40] = 100; // WIN0 end
+    io[0x41] = 20; // WIN0 start
+    io[0x44] = 50; // WIN0 vertical end
+    io[0x45] = 5; // WIN0 vertical start
+    io[0x48] = 0x13;
+    io[0x42] = 60; // WIN1 end (wraps)
+    io[0x43] = 180; // WIN1 start
+    io[0x46] = 10; // WIN1 vertical end (wraps)
+    io[0x47] = 30; // WIN1 vertical start
+    io[0x49] = 0x07;
+    io[0x4a] = 0x1d;
+    io[0x4b] = 0x0f;
+    for (0..240) |x| window[x] = x % 5 == 0;
+    for ([_]usize{ 0, 4, 10, 30, 40, 60, 125, 180, 239 }) |y| {
+        for ([_]bool{ false, true }) |obj| {
+            maskRow(&io, y, obj, &window, &out);
+            for (0..240) |x| {
+                try expectEqual(mask(&io, x, y, obj and window[x]), out[x]);
+            }
+        }
+    }
 }

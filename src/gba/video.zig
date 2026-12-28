@@ -228,6 +228,17 @@ fn compose(bus: anytype, y: usize, io: []const u8, mode: u8, active: u8, row: *[
             const vscroll = ioHalf(io, bg_vscroll + id * 4);
             const pixels_all: *[256]u16 = &rows.pixels[y][id];
             const slot = &rows.keys[y][id];
+            // Mode 1's BG2 is affine, not text: rasterize it into a tagged row
+            // so composition reads the row instead of sampling every pixel.
+            if (mode == 1 and id == 2) {
+                const pixels: *[240]u16 = @ptrCast(pixels_all);
+                if (background.affineRow(bus, mode, id, pixels)) {
+                    row_ptrs[id] = pixels;
+                } else {
+                    slot.valid = false;
+                }
+                continue;
+            }
             const circular_ok = (control & 0xc040) == 0 and (mode == 0 or id < 2);
             if (circular_ok) {
                 const ckey = cache.TextKey{
@@ -288,8 +299,9 @@ fn compose(bus: anytype, y: usize, io: []const u8, mode: u8, active: u8, row: *[
 
     var masks: [240]u8 = undefined;
     if (uniform_mask == null) {
-        // The windows vary across the line, so resolve the mask per pixel.
-        for (0..240) |x| masks[x] = effects.mask(io, x, y, obj_window and window[x]);
+        // The windows vary across the line: resolve the whole row with the
+        // window bounds and masks hoisted out of the per-pixel loop.
+        effects.maskRow(io, y, obj_window, &window, &masks);
     }
     // With no color effect and no second target, the first opaque layer wins.
     if (no_effects) {
