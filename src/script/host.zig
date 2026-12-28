@@ -19,6 +19,8 @@ const state_api = @import("api/state.zig");
 const storage_api = @import("api/storage.zig");
 const system_api = @import("api/system.zig");
 
+/// Owns a Lua state over a borrowed `Core`; `deinit` flushes storage and closes
+/// the VM. The core must outlive the script.
 pub const Script = struct {
     state: *lua.lua_State,
     core: *Core,
@@ -229,13 +231,16 @@ pub const Script = struct {
     }
 
     /// Compiles and runs a Lua chunk; top-level errors give `error.LuaError` with
-    /// details in `lastError()`. `name` is used by callers for diagnostics; the
-    /// chunk is loaded with a default Lua chunk name.
+    /// details in `lastError()`. `name` is the chunk name used in Lua error
+    /// messages (truncated to 255 bytes); pass the source path or a test label.
     pub fn load(self: *Script, source: []const u8, name: []const u8) !void {
         self.clearError();
         const top = lua.lua_gettop(self.state);
-        _ = name;
-        const status = lua.luaL_loadbufferx(self.state, source.ptr, source.len, null, null);
+        var name_buffer: [256]u8 = undefined;
+        const name_len = @min(name.len, name_buffer.len - 1);
+        @memcpy(name_buffer[0..name_len], name[0..name_len]);
+        name_buffer[name_len] = 0;
+        const status = lua.luaL_loadbufferx(self.state, source.ptr, source.len, @ptrCast(&name_buffer), null);
         if (status != lua.LUA_OK) return self.fail(top);
         if (lua.lua_pcallk(self.state, 0, 0, 0, 0, null) != lua.LUA_OK) return self.fail(top);
         lua.lua_settop(self.state, top);

@@ -1,5 +1,5 @@
 # Ruff configuration for host-side Python tools and tests.
-target-version = "py310"
+target-version = "py311"
 line-length = 88
 indent-width = 4
 extend-exclude = [".cache", ".zig-cache", "zig-out", "vendor", "build"]

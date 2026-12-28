@@ -349,6 +349,10 @@ local function decode_json(text)
 end
 
 -- Buckets --------------------------------------------------------------------
+-- Method names on a bucket (`get`, `set`, `flush`, `reload`, ...) take
+-- precedence over stored keys with the same name, so those names are reserved
+-- for methods and cannot be read back through property syntax; use
+-- `bucket:get(name)` / `bucket:set(name, value)` for them.
 
 local function new_bucket(name)
     local data = {}
@@ -368,8 +372,11 @@ local function new_bucket(name)
     end
 
     local function reload()
-        local text = __miyu_storage_read(name)
+        local text, read_error = __miyu_storage_read(name)
         if text == nil then
+            if read_error ~= nil then
+                error("storage: failed to read bucket '" .. name .. "': " .. tostring(read_error), 0)
+            end
             data = {}
             return true
         end

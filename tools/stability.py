@@ -3,10 +3,10 @@
 
 import argparse
 import subprocess
-import tempfile
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+from common import ROOT, workspace_tempdir
+
 ROMS = {
     "gb": "gb/acid/dmg-acid2/test.gb",
     "gbc": "gb/acid/cgb-acid2/test.gbc",
@@ -38,11 +38,11 @@ def main():
         cwd=ROOT,
         text=True,
     ).strip()
-    with tempfile.TemporaryDirectory() as folder:
+    with workspace_tempdir("stability-") as folder:
         for model, name in ROMS.items():
             rom = args.cinema / name
-            baseline = Path(folder) / "continuous.state"
-            restored = Path(folder) / "split.state"
+            baseline = folder / "continuous.state"
+            restored = folder / "split.state"
 
             full = play(runner, model, rom, 0, 3600, baseline)
             split = play(runner, model, rom, 0, 1800, restored) + play(

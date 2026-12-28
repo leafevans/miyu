@@ -3,32 +3,10 @@
 
 import argparse
 import os
-import struct
 import subprocess
 from pathlib import Path
 
-from common import MIYU, encoder_command, workspace_tempdir
-
-
-def gba_red_rom():
-    # Clear forced blank and set palette[0] to red, then loop.
-    code = [
-        0xE3A00301,
-        0xE3A03000,
-        0xE1C030B0,
-        0xE3A01405,
-        0xE3A0201F,
-        0xE1C120B0,
-        0xEAFFFFFE,
-    ]
-    body = b"".join(struct.pack("<I", word) for word in code)
-    return body + bytes(0x200 - len(body))
-
-
-def gb_loop_rom():
-    rom = bytearray(0x8000)
-    rom[0x100:0x102] = b"\x18\xfe"  # JR $
-    return bytes(rom)
+from common import MIYU, encoder_command, gb_loop_rom, gba_red_rom, workspace_tempdir
 
 
 def main():

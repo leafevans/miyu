@@ -20,7 +20,9 @@ pub const Prepared = struct {
 /// Apply `cheats` static ROM patches to a copy of `rom` when the set and the
 /// effective `model` name the same platform and ≥1 ROM patch exists. GBA and
 /// GB sets both use this path. A platform mismatch or runtime-only set leaves
-/// `rom` untouched, uncopied.
+/// `rom` untouched, uncopied. `model` must be the already-resolved machine
+/// model (never `.auto`): an explicit `.auto` is classified as the GB family,
+/// matching the historical CLI path where the caller resolved it first.
 pub fn prepareRom(allocator: std.mem.Allocator, rom: []const u8, cheats: *const miyu.Cheats, model: miyu.Model) !Prepared {
     const target_is_gb = model != .gba;
     if (cheats.gb != target_is_gb) return .{ .rom = rom, .patched = false };

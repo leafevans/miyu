@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Pure instruction decoding and formatting for the debugger. Decoding reads
-//! only through the CPU byte map (`memory.peek`; no save/GPIO clocking), so
-//! `disassemble` has no side effects. Unsupported or unallocated encodings
-//! become `.db`/`.hword`/`.word` data directives so no instruction is invented.
+//! only through the CPU byte map using byte reads (`memory.peek`): no EEPROM or
+//! RTC GPIO clocking and no extra state advancement. GBA IO/save byte reads keep
+//! their normal read side effects, so treat disassembly of those addresses as
+//! observational rather than completely side-effect free. Unsupported or
+//! unallocated encodings become `.db`/`.hword`/`.word` data directives so no
+//! instruction is invented.
 
 const std = @import("std");
 const Core = @import("../core.zig").Core;
@@ -543,9 +546,20 @@ fn decodeArm(ins: *Instruction, op: u32) void {
                 const rm = op & 15;
                 const shift_type = (op >> 5) & 3;
                 const shift_names = [_][]const u8{ "lsl", "lsr", "asr", "ror" };
+                if (op & 0x10 != 0) {
+                    // Register-specified shift: Rs lives in bits 11..8 and
+                    // bit 7 must be clear.
+                    if (op & 0x80 != 0) return ins.print(".word 0x{x:0>8}", .{op});
+                    break :blk std.fmt.bufPrint(&off_buf, "{s}r{d}, {s} r{d}", .{ if (up) "" else "-", rm, shift_names[shift_type], (op >> 8) & 15 }) catch unreachable;
+                }
                 const amount = (op >> 7) & 31;
                 if (amount == 0) {
-                    break :blk std.fmt.bufPrint(&off_buf, "{s}r{d}", .{ if (up) "" else "-", rm }) catch unreachable;
+                    if (shift_type == 0) {
+                        break :blk std.fmt.bufPrint(&off_buf, "{s}r{d}", .{ if (up) "" else "-", rm }) catch unreachable;
+                    } else if (shift_type == 3) {
+                        break :blk std.fmt.bufPrint(&off_buf, "{s}r{d}, rrx", .{ if (up) "" else "-", rm }) catch unreachable;
+                    }
+                    break :blk std.fmt.bufPrint(&off_buf, "{s}r{d}, {s} #32", .{ if (up) "" else "-", rm, shift_names[shift_type] }) catch unreachable;
                 }
                 break :blk std.fmt.bufPrint(&off_buf, "{s}r{d}, {s} #{d}", .{ if (up) "" else "-", rm, shift_names[shift_type], amount }) catch unreachable;
             };
@@ -952,6 +966,11 @@ test "ARM disassembly covers data processing, transfers, blocks and branches" {
         .{ .word = 0xfa000000, .text = "blx 0x080000d0" },
         .{ .word = 0xe8b0ffff, .text = "ldmia r0!, {r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, sp, lr, pc}" },
         .{ .word = 0xe1b00000, .text = "movs r0, r0" },
+        .{ .word = 0xe7910022, .text = "ldr r0, [r1, r2, lsr #32]" },
+        .{ .word = 0xe7910042, .text = "ldr r0, [r1, r2, asr #32]" },
+        .{ .word = 0xe7910062, .text = "ldr r0, [r1, r2, rrx]" },
+        .{ .word = 0xe7910312, .text = "ldr r0, [r1, r2, lsl r3]" },
+        .{ .word = 0xe7910392, .text = ".word 0xe7910392" },
     };
     for (cases, 0..) |c, i| {
         std.mem.writeInt(u32, rom[i * 4 ..][0..4], c.word, .little);

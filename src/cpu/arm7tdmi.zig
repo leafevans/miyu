@@ -697,36 +697,8 @@ inline fn arm(s: *Cpu, bus: anytype, o: u32, pc: u32) !u8 {
         try s.status(o, if (group == 1) literal else b);
         return 1;
     }
-    // Most compiled ARM code uses S=0 data processing: skip the restore/flag
-    // bookkeeping and apply the result directly.
-    if (!set) {
-        if (k >= 8 and k <= 11) return s.undef();
-        const reg = group == 0 and bit(o, 4);
-        const amount = if (reg) (if (rs == 15) pc else glitchReg(s, rs)) & 255 else imm;
-        const lhs = if (reg and n == 15) a +% 4 else a;
-        const x = if (group == 1) literal else s.shift(if (reg and m == 15) b +% 4 else b, kind, amount, reg, false);
-        const carry = @as(u32, @intFromBool(s.cpsr & C != 0));
-        const result = switch (k) {
-            0, 8 => lhs & x,
-            1, 9 => lhs ^ x,
-            2, 10 => lhs -% x,
-            3 => x -% lhs,
-            4, 11 => lhs +% x,
-            5 => lhs +% x +% carry,
-            6 => lhs +% ~x +% carry,
-            7 => x +% ~lhs +% carry,
-            12 => lhs | x,
-            13 => x,
-            14 => lhs & ~x,
-            15 => ~x,
-        };
-        if (d == 15) {
-            s.r[15] = result & (if (s.cpsr & T != 0) @as(u32, 0xfffffffe) else 0xfffffffc);
-            return if (reg) 4 else 3;
-        }
-        s.r[d] = result;
-        return if (reg) 2 else 1;
-    }
+    // S=0 data processing returned from the hot lanes above; only S=1 reaches
+    // here. TST/TEQ/CMP/CMN with S=0 are unpredictable encodings.
     const test_only = k >= 8 and k <= 11;
     if (test_only and !set) return s.undef();
     // Any data-processing op with S=1 and Rd=PC restores CPSR from SPSR in a

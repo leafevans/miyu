@@ -66,9 +66,10 @@ fn isValidBucketName(name: []const u8) bool {
     return true;
 }
 
-/// Reads `<script dir>/miyu-storage/<bucket>.json`; returns nil when the bucket
-/// name is invalid, no script directory is configured, or the file is missing
-/// or unreadable.
+/// Reads `<script dir>/miyu-storage/<bucket>.json`. Returns nil (one value) when
+/// the bucket name is invalid, no script directory is configured, or the file
+/// is missing; an I/O error or a file over the size cap returns `nil, errname`
+/// so the Lua shim can raise instead of treating it as an empty bucket.
 fn readBucket(vm_opt: ?*lua.lua_State) callconv(.c) c_int {
     const vm = vm_opt.?;
     const name = ctx.stringArg(vm, 1) orelse {
@@ -88,17 +89,41 @@ fn readBucket(vm_opt: ?*lua.lua_State) callconv(.c) c_int {
         lua.lua_pushnil(vm);
         return 1;
     };
-    const data = std.Io.Dir.cwd().readFileAlloc(
-        storageIo(),
-        path,
-        std.heap.c_allocator,
-        .limited(max_bucket_bytes),
-    ) catch {
-        lua.lua_pushnil(vm);
-        return 1;
+    const cwd = std.Io.Dir.cwd();
+    const io = storageIo();
+    const stat = cwd.statFile(io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => {
+            lua.lua_pushnil(vm);
+            return 1;
+        },
+        else => return pushReadError(vm, @errorName(err)),
     };
-    defer std.heap.c_allocator.free(data);
-    return ctx.pushString(vm, data);
+    if (stat.kind != .file) return pushReadError(vm, "not a regular file");
+    if (stat.size > max_bucket_bytes) return pushReadError(vm, "file too large");
+    // The bytes are read into Lua-managed userdata, so a Lua allocation error
+    // while pushing the result string cannot leak a host buffer.
+    const top = lua.lua_gettop(vm);
+    const size: usize = @intCast(stat.size);
+    const pointer = lua.lua_newuserdatauv(vm, size, 0) orelse return 0;
+    const buffer: []u8 = @as([*]u8, @ptrCast(pointer))[0..size];
+    const file = cwd.openFile(io, path, .{}) catch |err| {
+        lua.lua_settop(vm, top);
+        return pushReadError(vm, @errorName(err));
+    };
+    defer file.close(io);
+    const read = file.readPositionalAll(io, buffer, 0) catch |err| {
+        lua.lua_settop(vm, top);
+        return pushReadError(vm, @errorName(err));
+    };
+    _ = ctx.pushString(vm, buffer[0..read]);
+    return 1;
+}
+
+/// Pushes `nil, message` for a failed bucket read and returns two results.
+fn pushReadError(vm: *lua.lua_State, message: []const u8) c_int {
+    lua.lua_pushnil(vm);
+    _ = lua.lua_pushlstring(vm, message.ptr, message.len);
+    return 2;
 }
 
 /// Writes `<script dir>/miyu-storage/<bucket>.json`. Returns true on success,

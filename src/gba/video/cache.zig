@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Per-scanline render cache for the GBA. A line is reusable while DISPCNT,
-//! STEREOCNT, the BG and effect registers and the affine origins are unchanged,
-//! and while no VRAM page it read and no palette byte it used was written.
+//! STEREOCNT, the BG and effect registers and the affine origins are unchanged.
+//! Only direct bitmap lines track the 1 KiB VRAM pages they read; every other
+//! line is invalidated by any VRAM write, and any palette write invalidates
+//! every cached line. OAM writes invalidate only the lines whose entry spans
+//! are covered (affine matrix words update every affine sprite sampling that
+//! matrix), and palette/VRAM generations expire the rasterized row caches.
 const std = @import("std");
 const Self = @This();
 
@@ -136,9 +140,9 @@ swap_start: bool = false,
 swap_events: [8]SwapEvent = undefined,
 swap_count: u8 = 0,
 
-// Per-pixel capture cursor for simple bitmap/affine lines.
-/// Hardware fetches pixel x at dot 32 + step*x (step 4 in modes 3-4, 2 in
-/// mode 2); capturing at that cycle samples VRAM and the layer enables as they
+/// Per-pixel capture cursor for simple bitmap/affine lines.
+/// Hardware fetches pixel x at dot 32 + 2*x in mode 2 and 35 + 4*x in modes
+/// 3-4; capturing at that cycle samples VRAM and the layer enables as they
 /// stand then, which a whole-line HBlank render cannot recover. `capture_line`
 /// is the visible line being sampled (0xff when none), `captured_line` the last
 /// line whose 240 pixels were all sampled.
@@ -186,7 +190,8 @@ pub fn swapEvent(self: *Self, dot: u16, on: bool) void {
     self.swap_count += 1;
 }
 
-/// Green-swap bit sampled at `dot` (the pixel fetch cycle).
+/// Green-swap bit sampled at `dot` (the output sampling dot; video.zig samples
+/// it at 47 + 4*x for visible pixel x).
 pub fn swapAt(self: *const Self, dot: u16) bool {
     var on = self.swap_start;
     for (self.swap_events[0..self.swap_count]) |event| {
@@ -272,7 +277,9 @@ pub fn store(self: *Self, dest: *u8, value: u8) void {
 }
 
 /// Writes one OAM byte and invalidates the lines its entry can cover, before
-/// or after the write, while also expiring the lazy per-line OAM summary.
+/// or after the write. Non-matrix bytes also expire the lazy per-line OAM
+/// summary; affine matrix parameter bytes leave the entry spans unchanged and
+/// only invalidate the lines of the affine sprites sampling that matrix.
 pub fn oamWrite(self: *Self, dest: *u8, value: u8) void {
     if (dest.* == value) return;
     const base = self.oam_base orelse {

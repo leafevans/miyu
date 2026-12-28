@@ -13,7 +13,7 @@ import struct
 import threading
 from pathlib import Path
 
-from common import ROOT
+from common import find_zig_out, gba_red_rom
 
 
 def find_library(explicit):
@@ -22,18 +22,16 @@ def find_library(explicit):
         if not path.exists():
             raise SystemExit(f"libretro core not found: {path}")
         return path
-    names = (
-        "miyu_libretro.dll",
-        "libmiyu_libretro.so",
-        "libmiyu_libretro.dylib",
-        "miyu_libretro.so",
-        "miyu_libretro.dylib",
+    return find_zig_out(
+        (
+            "miyu_libretro.dll",
+            "libmiyu_libretro.so",
+            "libmiyu_libretro.dylib",
+            "miyu_libretro.so",
+            "miyu_libretro.dylib",
+        ),
+        "libretro core",
     )
-    for name in names:
-        hits = sorted((ROOT / "zig-out").rglob(name))
-        if hits:
-            return hits[0].resolve()
-    raise SystemExit("libretro core not found under zig-out; run `zig build` first")
 
 
 class RetroGameInfo(ctypes.Structure):
@@ -117,20 +115,6 @@ def make_gb_battery_rom():
     rom[0x147] = 0x03  # MBC1 + RAM + battery
     rom[0x149] = 0x02  # 8 KiB RAM
     return bytes(rom)
-
-
-def make_gba_red_rom():
-    code = [
-        0xE3A00301,
-        0xE3A03000,
-        0xE1C030B0,
-        0xE3A01405,
-        0xE3A0201F,
-        0xE1C120B0,
-        0xEAFFFFFE,
-    ]
-    body = b"".join(struct.pack("<I", word) for word in code)
-    return body + bytes(0x200 - len(body))
 
 
 def make_gba_logo_rom():
@@ -642,7 +626,7 @@ def main():
     lib.retro_unload_game()
 
     # ---- GBA: red ROM conversion in both pixel formats ----
-    red_rom = make_gba_red_rom()
+    red_rom = gba_red_rom()
     front.reset_video_audio()
     assert front.load(red_rom, {}, path="red.gba")  # auto model via path extension
     check_av(av_info(lib), 240, 160)

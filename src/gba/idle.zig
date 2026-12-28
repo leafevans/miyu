@@ -652,6 +652,7 @@ test "idle wake restore keeps local override and restores detected loops" {
     try std.testing.expect(auto.waiting and auto.pollsVcount());
     try std.testing.expectEqual(@as(u32, 0), auto.failed_count);
 }
+
 test "long polling iterations stay unparked" {
     var idle: Idle = .{};
     var regs: [16]u32 = @splat(0);

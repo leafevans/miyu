@@ -90,6 +90,10 @@ const BgLayer = struct {
 pub fn draw(bus: anytype, y: usize) void {
     // OAM writes need the bus array base to map a written byte to its entry.
     bus.video_cache.oam_base = bus.oam[0..].ptr;
+    // The palette mirror must be current before any path reaches `compose`:
+    // captured and green-swapped lines skip `reuse()`, which is otherwise the
+    // only place that refreshes it after a cache reset (fresh bus, state load).
+    bus.video_cache.refreshPalette(&bus.palette);
     const row: *[240]u16 = bus.pixels[y * 240 ..][0..240];
     const io = &bus.io;
     const mode = io[dispcnt] & 7;
@@ -136,8 +140,8 @@ pub fn draw(bus: anytype, y: usize) void {
 }
 
 /// Applies the green channel swap per output pixel: hardware samples
-/// STEREOCNT at the pixel fetch cycle (dot 32 + 4x), so a mid-line write only
-/// affects the pixels fetched after it. Each swapped pixel takes the green
+/// STEREOCNT when a pixel reaches the output stage (dot 47 + 4x), so a
+/// mid-line write only affects the pixels output after it. Each swapped pixel takes the green
 /// channel of its pair neighbour from the originally composed row.
 fn timedGreenSwap(video_cache: anytype, row: *[240]u16) void {
     const original = row.*;
@@ -232,10 +236,11 @@ fn compose(bus: anytype, y: usize, io: []const u8, mode: u8, active: u8, row: *[
             // so composition reads the row instead of sampling every pixel.
             if (mode == 1 and id == 2) {
                 const pixels: *[240]u16 = @ptrCast(pixels_all);
+                // The affine row reuses the slot's text-row buffer, so any
+                // stored text key for it is stale: drop it on both outcomes.
+                slot.valid = false;
                 if (background.affineRow(bus, mode, id, pixels)) {
                     row_ptrs[id] = pixels;
-                } else {
-                    slot.valid = false;
                 }
                 continue;
             }
@@ -649,4 +654,75 @@ test "cached lines track palette, tiles, sprites, scroll and state restoration" 
     try std.testing.expect(b.video_cache.palette_dirty);
     draw(b, 0);
     try std.testing.expectEqual(31, b.pixels[0]);
+}
+
+test "mode switch back to text re-rasterizes the BG2 row after an affine frame" {
+    const std = @import("std");
+    const Gba = @import("../gba.zig");
+    const alloc = std.testing.allocator;
+    const Configure = struct {
+        fn apply(b: *Gba) !void {
+            b.* = try .init(&.{ 0, 0, 0, 0 });
+            b.write16(0x04000000, 0x0400); // mode 0, BG2 on
+            b.write16(0x0400000c, 0x0100); // BG2CNT: screen base 1, 32x32 4bpp
+            b.write16(0x06000800, 3); // map entry 0 -> tile 3
+            b.write16(0x06000060, 0x0021); // tile 3 row 0: indices 1, 2
+            b.write16(0x05000002, 0x001f); // red
+            b.write16(0x05000004, 0x7c00); // blue
+        }
+    };
+    const a = try alloc.create(Gba);
+    defer alloc.destroy(a);
+    try Configure.apply(a);
+    draw(a, 0);
+    try std.testing.expectEqual(@as(u16, 0x001f), a.pixels[0]);
+    // Mode 1 reinterprets the same BG2CNT map as affine bytes; tile 3's 8bpp
+    // tile data is empty, so the row becomes backdrop.
+    a.write16(0x04000000, 0x0401);
+    draw(a, 0);
+    try std.testing.expectEqual(@as(u16, 0), a.pixels[0]);
+    // Back to the exact mode 0 text state without touching VRAM or palette.
+    a.write16(0x04000000, 0x0400);
+    draw(a, 0);
+    const b = try alloc.create(Gba);
+    defer alloc.destroy(b);
+    try Configure.apply(b);
+    draw(b, 0);
+    try std.testing.expectEqualSlices(u16, b.pixels[0..240], a.pixels[0..240]);
+    try std.testing.expectEqual(@as(u16, 0x001f), a.pixels[0]);
+}
+
+test "green-swapped line refreshes the palette mirror after a state load" {
+    const std = @import("std");
+    const Core = @import("../core.zig").Core;
+    const alloc = std.testing.allocator;
+    const core = try alloc.create(Core);
+    defer alloc.destroy(core);
+    core.* = try .init(.gba, &.{ 0, 0, 0, 0 });
+    const b = &core.gba.bus;
+    b.write16(0x04000000, 0x0100); // mode 0, BG0 on
+    b.write16(0x04000008, 0x0000); // BG0CNT: 32x32 4bpp, screen base 0
+    b.write16(0x06000000, 1); // map entry 0 -> tile 1
+    for (0..8) |row| b.write16(0x06000020 + @as(u32, @intCast(row * 4)), 0x0021);
+    b.write16(0x05000002, 0x03e0); // green
+    b.write16(0x05000004, 0x001f); // red
+    b.write16(0x04000002, 1); // STEREOCNT green swap on
+    // Save during HBlank after line 0 drew, so the next HBlank composes line 1
+    // on the timed-swap path without any chance to reuse line 0 first.
+    for (0..4) |_| b.tick(252);
+    const saved = try core.saveState(alloc);
+    defer alloc.free(saved);
+    try core.loadState(alloc, saved);
+    // A restored state resets the video cache bookkeeping; simulate the stale
+    // mirror that `palette_dirty` then has to rebuild from palette memory.
+    b.video_cache.colors = @splat(0);
+    b.video_cache.text4 = @splat(0);
+    b.video_cache.text8 = @splat(0);
+    b.video_cache.palette_dirty = true;
+    b.tick(224); // line boundary: latches swap on for line 1
+    b.tick(1008); // line 1 HBlank composes and swaps
+    // Green (0x03e0) and red (0x001f) swap green channels per pair: pixel 0
+    // loses its green, pixel 1 becomes 0x001f | 0x03e0.
+    try std.testing.expectEqual(@as(u16, 0), b.pixels[240]);
+    try std.testing.expectEqual(@as(u16, 0x03ff), b.pixels[241]);
 }

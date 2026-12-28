@@ -10,7 +10,6 @@
 //! line starts and `advance` drains pixels as the machine dot reaches each
 //! fetch cycle.
 const std = @import("std");
-const builtin = @import("builtin");
 const background = @import("background.zig");
 const cache = @import("cache.zig");
 
@@ -55,7 +54,8 @@ fn captureStep(bus: anytype) ?u8 {
 }
 
 /// Advances the pixel currently being captured up to the machine's dot. A
-/// pixel is sampled once its fetch dot (32 + step*x) has been reached, using
+/// pixel is sampled once its fetch dot (32 + 2*x in mode 2, 35 + 4*x in modes
+/// 3-4) has been reached, using
 /// the VRAM, layer enables and affine reference valid at that moment. The line
 /// is abandoned if the scene stops being a simple mode 2-4 screen; the normal
 /// HBlank compose then draws it instead.
@@ -92,22 +92,6 @@ noinline fn advanceCapture(bus: anytype, y: u8) void {
     if (video_cache.capture_next == 240) {
         video_cache.capture_line = 0xff;
         video_cache.captured_line = y;
-    }
-}
-
-// Copies BGR555 pixels from byte-addressed VRAM (spans may start at an odd
-// byte) and clears the palette bit, 16 bytes per vector iteration.
-inline fn copyBitmapRow(dst: []u16, bytes: []const u8) void {
-    const Lanes = @Vector(8, u16);
-    var i: usize = 0;
-    if (builtin.cpu.arch.endian() == .little) {
-        while (i + 8 <= dst.len) : (i += 8) {
-            const pixels: Lanes = @bitCast(bytes[2 * i ..][0..16].*);
-            dst[i..][0..8].* = pixels & @as(Lanes, @splat(cache.color_mask));
-        }
-    }
-    while (i < dst.len) : (i += 1) {
-        dst[i] = std.mem.readInt(u16, bytes[2 * i ..][0..2], .little) & cache.color_mask;
     }
 }
 
@@ -153,7 +137,7 @@ noinline fn captureSpan(bus: anytype, y: usize, start: usize, count: usize, row:
             const in_end = @min(end, 240 - @as(usize, first_col));
             if (in_end > start) {
                 const first = base + (@as(usize, first_col) + start) * 2;
-                copyBitmapRow(row[start..in_end], bus.vram[first..]);
+                background.copyPixels(row[start..in_end], bus.vram[first..]);
             }
             if (in_end < end) @memset(row[in_end..end], backdrop);
             return;
@@ -202,12 +186,12 @@ fn sampleMode2(bus: anytype, x: usize, y: usize, backdrop: u16) u16 {
     if (active & 4 != 0) {
         if (background.sample(bus, 2, 2, x, y)) |color| {
             best = color;
-            best_priority = io[8] & 3;
+            best_priority = io[bg2_control] & 3;
         }
     }
     if (active & 8 != 0) {
         if (background.sample(bus, 2, 3, x, y)) |color| {
-            const priority = io[10] & 3;
+            const priority = io[bg3_control] & 3;
             if (best == null or priority < best_priority) {
                 best = color;
                 best_priority = priority;
@@ -225,4 +209,36 @@ test "captureStep declines while the affine enable pipeline is busy" {
     try std.testing.expect(captureStep(&fake) == null);
     fake.affine.enabled[2] = background.Affine.drawn_level;
     try std.testing.expectEqual(@as(?u8, 2), captureStep(&fake));
+}
+
+test "mode 2 capture picks the layer by BG2CNT/BG3CNT priority" {
+    const Gba = @import("../../gba.zig");
+    const b = try std.testing.allocator.create(Gba);
+    defer std.testing.allocator.destroy(b);
+    b.* = try .init(&.{ 0, 0, 0, 0 });
+    // Mode 2 with BG2 and BG3 on; BG0CNT/BG1CNT name the opposite priorities so
+    // reading them instead of BG2CNT/BG3CNT would let BG2 win the tie.
+    b.write16(0x04000000, 0x0c02);
+    b.write16(0x04000008, 0x0000); // BG0CNT priority 0
+    b.write16(0x0400000a, 0x0000); // BG1CNT priority 0
+    b.write16(0x0400000c, 0x0403); // BG2CNT: screen base 4, priority 3
+    b.write16(0x0400000e, 0x0500); // BG3CNT: screen base 5, priority 0
+    // Both affine maps select a tile whose pixel 0 is palette index 1 / 2.
+    b.write16(0x06002000, 1);
+    b.write16(0x06002800, 2);
+    b.write16(0x06000040, 0x0001); // tile 1, row 0, index 1
+    b.write16(0x06000080, 0x0002); // tile 2, row 0, index 2
+    b.write16(0x05000002, 0x001f); // red
+    b.write16(0x05000004, 0x7c00); // blue
+    // Identity matrices and zero references for BG2 and BG3.
+    b.write16(0x04000020, 0x0100);
+    b.write16(0x04000026, 0x0100);
+    b.write16(0x04000030, 0x0100);
+    b.write16(0x04000036, 0x0100);
+    begin(b, 0);
+    b.dot = 800;
+    advance(b);
+    // BG3 has the higher priority, so its opaque pixel wins.
+    try std.testing.expectEqual(@as(u16, 0x7c00), b.pixels[0]);
+    try std.testing.expectEqual(@as(u16, 0), b.pixels[1]);
 }

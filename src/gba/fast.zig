@@ -1,12 +1,18 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Steady-state ARM fast path. Handles sequential ROM code with
-//! local fetch-credit and cycle accounting; any peripheral, unaligned edge or
-//! unsupported form returns to the exact interpreter before changing state.
+//! Steady-state GBA CPU fast paths. `runArm` and `runThumb` execute sequential
+//! ROM, EWRAM and IWRAM code with local fetch-credit and cycle accounting; any
+//! peripheral, unaligned edge or unsupported form returns to the exact
+//! interpreter before changing state. ARM blocks in IWRAM are dispatched to the
+//! x86-64 JIT (jit.zig) when it is compiled in; Thumb straight-line code also
+//! runs through the block cache beside this file.
 const std = @import("std");
 const Timing = @import("timing.zig");
 const AgbPrint = @import("cartridge/agbprint.zig");
 const ArmOps = @import("../cpu/arm7tdmi.zig");
 const Idle = @import("idle.zig").Idle;
+/// Outcome of one ARM or Thumb fast-lane call. `fallthrough` lets the straight
+/// loop continue at the updated PC, `stop` and `io` return to the scheduler,
+/// and `budget` reports that the pending-cycle guard was reached.
 pub const Result = enum { fallthrough, stop, io, budget };
 const hook = @import("../debugger/hook.zig");
 const trace = @import("../trace.zig");
@@ -29,8 +35,10 @@ inline fn ror(x: u32, n: u5) u32 {
     return (x >> n) | (x << (0 -% n));
 }
 
-/// RTC/GPIO registers alias into the ROM mirror at 0x080000C4..0x080000C8;
-/// code fetches there must go through the bus rather than the ROM slice.
+/// RTC/GPIO registers alias into the ROM mirror at 0x080000C4..0x080000C9;
+/// code fetches there must go through the bus rather than the ROM slice. This
+/// conservative code guard covers the wider 0x080000C0..0x080000CB header
+/// region; direct data accesses check the exact 0x080000C4..0x080000C9 window.
 inline fn gpioCode(addr: u32) bool {
     const offset = addr & 0x01ffffff;
     return offset >= 0xc0 and offset < 0xcc;
@@ -141,7 +149,8 @@ inline fn applyFetch(comptime width: comptime_int, comptime ram: bool, seq_wait:
 
 /// ARM fetch timing: steady sequential ROM code without prefetch credit takes
 /// exactly the 32-bit sequential wait twice; IWRAM fetches never wait (only
-/// the prefetch credit drains); everything else uses applyFetch.
+/// the prefetch credit drains). EWRAM fetches and non-steady or credit-bearing
+/// fetches use applyFetch with a 32-bit width.
 inline fn armFetch(comptime space: ArmSpace, seq_wait: [3]u8, first_wait: [3]u8, ewram_wait: u8, ahead: u32, credit: *u16, steady: *bool, cached: u32) ?u32 {
     if (comptime space == .iwram) {
         // IWRAM has no wait states: the fetch itself adds nothing, and the
@@ -508,6 +517,8 @@ inline fn armDataProcessing(
     return .done;
 }
 
+/// Runs steady-state ARM code starting at `pc_in` (ROM, EWRAM or IWRAM) until
+/// a branch, peripheral access, budget limit or unsupported form ends the run.
 pub fn runArm(bus: anytype, cpu: anytype, cyc: *u64, batch: *Timing.Batch, dl: u16, pc_in: u32) Result {
     return switch (pc_in >> 24) {
         2 => runArmSpaceImpl(.ewram, false, bus, cpu, cyc, batch, dl, pc_in),
@@ -769,7 +780,7 @@ fn runArmSpaceImpl(comptime space: ArmSpace, comptime allow_jit: bool, bus: anyt
                     if (!is_load or region < 8 or region > 12 or credit != 0) break :xfer_fast;
                     const ra = addr & ~@as(u32, width - 1);
                     const off = ra & 0x01ffffff;
-                    if ((gpio and ra >= 0x080000c4 and ra <= 0x080000c8) or
+                    if ((gpio and ra >= 0x080000c4 and ra <= 0x080000c9) or
                         (agb and (ra & 0x00ffffff) >= AgbPrint.base) or off + width > rom_len) break :xfer_fast;
                     rom_load = true;
                 }
@@ -1029,7 +1040,6 @@ fn runArmSpaceImpl(comptime space: ArmSpace, comptime allow_jit: bool, bus: anyt
                         eligible = false;
                     } else {
                         eligible = true;
-                        // writeback flag stored in bit0 of a local through recomputation below
                     }
                 }
             }
@@ -1085,7 +1095,6 @@ fn runArmSpaceImpl(comptime space: ArmSpace, comptime allow_jit: bool, bus: anyt
                 const k: u4 = @truncate(raw >> 21);
                 if (k < 8 or k >= 12) {
                     const reg_form = group == 0 and bit(raw, 4);
-                    const logic = k < 2 or (k >= 8 and k <= 9) or k >= 12;
                     const dp_rn: usize = (raw >> 16) & 15;
                     const lhs = if (dp_rn == 15) pc +% 8 +% @as(u32, if (reg_form) 4 else 0) else cpu.r[dp_rn];
                     var x: u32 = undefined;
@@ -1104,7 +1113,6 @@ fn runArmSpaceImpl(comptime space: ArmSpace, comptime allow_jit: bool, bus: anyt
                     if (comptime trace.supported) if (bus.trace) |t| t.instruction(pc, cycles, cpu.cpsr);
                     const carry = cpu.cpsr & C != 0;
                     const carry_value: u32 = @intFromBool(carry);
-                    _ = logic;
                     const result: u32 = switch (k) {
                         0, 8 => lhs & x,
                         1, 9 => lhs ^ x,
@@ -1199,7 +1207,9 @@ fn runArmSpaceImpl(comptime space: ArmSpace, comptime allow_jit: bool, bus: anyt
             }
             break;
         }
-        // Recompute writeback decision (single/halfword forms differ only in bit20/bit21 semantics).
+        // The eligible block scoped its own `wb_eff`; recompute it here for the
+        // shared access/writeback tail (loads and halfword forms share the same
+        // writeback rule: write back unless a load overwrites its own base).
         const load = code >= 3;
         const pre = bit(raw, 24);
         const wb = bit(raw, 21);
@@ -1275,7 +1285,9 @@ fn runArmSpaceImpl(comptime space: ArmSpace, comptime allow_jit: bool, bus: anyt
                 else => unreachable,
             }
         } else {
-            const value: u32 = if (rd == 15) cpu.r[15] +% 8 else cpu.r[rd];
+            // Eligible stores never name r15 as the source (checked above), and
+            // the fast loop keeps r15 in `pc` rather than cpu.r[15].
+            const value: u32 = cpu.r[rd];
             switch (code) {
                 0 => {
                     fastStoreIo(bus, io_seq, addr, 4, value);
@@ -1603,10 +1615,11 @@ pub fn runThumb(bus: anytype, cpu: anytype, cyc: *u64, batch: *Timing.Batch, dl:
                                 0 => {
                                     const t = (pc +% 4 +% bval) & 0xfffffffe;
                                     base = 3;
-                                    if (t != next) {
-                                        control = true;
-                                        target = t;
-                                    }
+                                    // A PC-writing ALU op always refills; only a
+                                    // fallthrough target may reuse the stream.
+                                    control = true;
+                                    target = t;
+                                    reuse_ok = t != next;
                                 },
                                 1 => {
                                     base = 1;
@@ -1615,10 +1628,9 @@ pub fn runThumb(bus: anytype, cpu: anytype, cyc: *u64, batch: *Timing.Batch, dl:
                                 2 => {
                                     const t = bval & 0xfffffffe;
                                     base = 3;
-                                    if (t != next) {
-                                        control = true;
-                                        target = t;
-                                    }
+                                    control = true;
+                                    target = t;
+                                    reuse_ok = t != next;
                                 },
                                 else => unreachable,
                             }
@@ -1650,10 +1662,9 @@ pub fn runThumb(bus: anytype, cpu: anytype, cyc: *u64, batch: *Timing.Batch, dl:
                     const t = (cpu.r[14] +% (@as(u32, raw & 0x7ff) * 2)) & 0xfffffffe;
                     cpu.r[14] = pc +% 3;
                     base = 3;
-                    if (t != next) {
-                        control = true;
-                        target = t;
-                    }
+                    control = true;
+                    target = t;
+                    reuse_ok = t != next;
                 },
                 else => unreachable,
             }
@@ -1791,10 +1802,6 @@ pub fn runThumb(bus: anytype, cpu: anytype, cyc: *u64, batch: *Timing.Batch, dl:
                 blk_a = base;
                 blk_wb = true;
             },
-            26, 27 => if ((raw >> 8) & 15 >= 14) {
-                invalid = true;
-            },
-            8, 20, 21, 28, 30, 31 => {},
             else => invalid = true,
         }
         if (invalid) {
@@ -1828,7 +1835,7 @@ pub fn runThumb(bus: anytype, cpu: anytype, cyc: *u64, batch: *Timing.Batch, dl:
             if (rom_read) {
                 const ra = addr & ~@as(u32, width - 1);
                 const off = ra & 0x01ffffff;
-                if (!(gpio and ra >= 0x080000c4 and ra <= 0x080000c8) and
+                if (!(gpio and ra >= 0x080000c4 and ra <= 0x080000c9) and
                     !(agb and (ra & 0x00ffffff) >= AgbPrint.base) and off + width <= rom_len)
                 {
                     rom_direct = true;
@@ -1841,62 +1848,11 @@ pub fn runThumb(bus: anytype, cpu: anytype, cyc: *u64, batch: *Timing.Batch, dl:
         var control = false;
         var target: u32 = next;
         var reuse_ok = true;
-        var refill_width: u32 = 2;
+        const refill_width: u32 = 2;
         var dc: u32 = 0;
         var data_extra: u32 = 0;
         var io_at: u32 = 0;
         switch (grp) {
-            8 => {
-                const src: u32 = (raw >> 3) & 15;
-                const kind: u2 = @truncate((raw >> 8) & 3);
-                if (kind == 3) {
-                    if (raw & 7 != 0) {
-                        break;
-                    }
-                    const v: u32 = if (src == 15) pc +% 4 else cpu.r[src];
-                    base = 3;
-                    control = true;
-                    if (v & 1 == 0) {
-                        ArmOps.flag(cpu, 0x20, false);
-                        target = v & 0xfffffffc;
-                        refill_width = 4;
-                        stop = true;
-                    } else {
-                        target = v & 0xfffffffe;
-                        reuse_ok = target != next;
-                    }
-                } else {
-                    const dest: u32 = (raw & 7) | ((raw >> 4) & 8);
-                    const bval: u32 = if (src == 15) pc +% 4 else cpu.r[src];
-                    if (dest == 15) {
-                        switch (kind) {
-                            0 => {
-                                const t = (pc +% 4 +% bval) & 0xfffffffe;
-                                base = 3;
-                                if (t != next) {
-                                    control = true;
-                                    target = t;
-                                }
-                            },
-                            1 => {
-                                base = 1;
-                                _ = ArmOps.add(cpu, pc +% 4, ~bval, true, true);
-                            },
-                            2 => {
-                                const t = bval & 0xfffffffe;
-                                base = 3;
-                                if (t != next) {
-                                    control = true;
-                                    target = t;
-                                }
-                            },
-                            else => unreachable,
-                        }
-                    } else {
-                        ArmOps.thumbHiOp(cpu, dest, src, kind, pc +% 4);
-                    }
-                }
-            },
             9...19 => {
                 const region = addr >> 24;
                 const fast_region = region == 2 or region == 3 or (region >= 5 and region <= 7);
@@ -2000,8 +1956,6 @@ pub fn runThumb(bus: anytype, cpu: anytype, cyc: *u64, batch: *Timing.Batch, dl:
                 }
                 base = if (load) 3 else 2;
             },
-            20 => cpu.r[(raw >> 8) & 7] = ((pc +% 4) & 0xfffffffc) +% (@as(u32, raw & 255) * 4),
-            21 => cpu.r[(raw >> 8) & 7] = cpu.r[13] +% (@as(u32, raw & 255) * 4),
             22, 23 => {
                 if ((raw & 0xff00) == 0xb000) {
                     const imm = @as(u32, raw & 127) * 4;
@@ -2036,10 +1990,11 @@ pub fn runThumb(bus: anytype, cpu: anytype, cyc: *u64, batch: *Timing.Batch, dl:
                         cpu.r[15] &= 0xfffffffe;
                         base = blk_count + 4;
                         const t = cpu.r[15];
-                        if (t != next) {
-                            control = true;
-                            target = t;
-                        }
+                        // POP {pc} always refills; only a fallthrough target
+                        // may reuse the prefetched stream.
+                        control = true;
+                        target = t;
+                        reuse_ok = t != next;
                     } else {
                         base = blk_count + @as(u32, if (blk_load) 2 else 1);
                     }
@@ -2075,38 +2030,11 @@ pub fn runThumb(bus: anytype, cpu: anytype, cyc: *u64, batch: *Timing.Batch, dl:
                     cpu.r[15] &= 0xfffffffe;
                     base = blk_count + 4;
                     const t = cpu.r[15];
-                    if (t != next) {
-                        control = true;
-                        target = t;
-                    }
-                } else {
-                    base = blk_count + @as(u32, if (blk_load) 2 else 1);
-                }
-            },
-            26, 27 => {
-                if (ArmOps.cond(cpu, @intCast((raw >> 8) & 15))) {
-                    base = 3;
-                    const t = pc +% 4 +% (sx(8, raw) *% 2);
-                    if (t != next) {
-                        control = true;
-                        target = t;
-                    }
-                }
-            },
-            28 => {
-                base = 3;
-                control = true;
-                target = pc +% 4 +% (sx(11, raw) *% 2);
-                reuse_ok = target != next;
-            },
-            30 => cpu.r[14] = pc +% 4 +% (sx(11, raw) *% 4096),
-            31 => {
-                const t = (cpu.r[14] +% (@as(u32, raw & 0x7ff) * 2)) & 0xfffffffe;
-                cpu.r[14] = pc +% 3;
-                base = 3;
-                if (t != next) {
                     control = true;
                     target = t;
+                    reuse_ok = t != next;
+                } else {
+                    base = blk_count + @as(u32, if (blk_load) 2 else 1);
                 }
             },
             else => unreachable,

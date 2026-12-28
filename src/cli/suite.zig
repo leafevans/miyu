@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Hardware test suite runner: classify Blargg, Mooneye and mGBA suite results.
+//! Hardware test suite runner: classify serial-text and scored-menu
+//! compatibility suite results.
 //!
 //! Run `zig build suite -- <blargg|mooneye|mgba> ROM [frames] [gb|gbc|gbc_auto|gba]`.
 //! The command prints one JSON object with status, reason, frame count and, for
-//! the mGBA suite, the scored group totals.
+//! the scored-menu suite, the scored group totals. The three suite identifiers
+//! are the allowed compatibility-runner names; classification itself stays
+//! behaviour-based.
 const std = @import("std");
 const miyu = @import("miyu");
 const persistence = @import("persistence.zig");
@@ -59,7 +62,7 @@ fn runGameBoy(m: *miyu.GameBoy, suite: Suite, limit: u32, result: *Result) !void
             const byte = m.bus.serial.outgoing;
             const completed = transferring and m.bus.serial.remaining == 0 and m.bus.io[1] == 0xff;
             if (suite == .mooneye) {
-                // Early Mooneye failures send six $42 bytes without setting BC/DE/HL.
+                // Early serial-check failures send six $42 bytes without BC/DE/HL.
                 if (completed) {
                     failure_bytes = if (byte == 0x42) failure_bytes + 1 else 0;
                     if (failure_bytes == 6) return result.finish(.fail, "Mooneye serial failure");
@@ -71,7 +74,8 @@ fn runGameBoy(m: *miyu.GameBoy, suite: Suite, limit: u32, result: *Result) !void
                     return result.finish(if (pass) .pass else .fail, "Mooneye LD B,B + registers");
                 continue;
             }
-            // Blargg writes $80 before the signature. Never accept zero-filled RAM.
+            // The SRAM status test writes $80 before the signature. Never accept
+            // zero-filled RAM.
             const ram = m.bus.sram[0..4];
             if (m.bus.ram_size >= 4 and std.mem.eql(u8, ram[1..], "\xde\xb0\x61")) {
                 if (ram[0] == 0x80) running = true;

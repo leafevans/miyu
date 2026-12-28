@@ -4,14 +4,17 @@
 //! caller-owned slice.
 const std = @import("std");
 
+/// Default sample rate written into WAV headers (48,000 Hz).
 pub const default_sample_rate: u32 = 48000;
 
+/// PCM recorder owning its interleaved stereo `i16` sample buffer.
 pub const WavRecorder = struct {
     allocator: std.mem.Allocator,
     /// Rate written into the WAV fmt/data headers. Defaults to 48,000 Hz.
     rate: u32 = default_sample_rate,
     samples: std.ArrayList(i16) = .empty,
 
+    /// Creates an empty 48 kHz recorder; the allocator must outlive it.
     pub fn init(allocator: std.mem.Allocator) WavRecorder {
         return .{ .allocator = allocator };
     }
@@ -21,11 +24,13 @@ pub const WavRecorder = struct {
         return .{ .allocator = allocator, .rate = rate };
     }
 
+    /// Releases the sample buffer and invalidates the recorder.
     pub fn deinit(self: *WavRecorder) void {
         self.samples.deinit(self.allocator);
         self.* = undefined;
     }
 
+    /// Drops all buffered samples while keeping the allocation.
     pub fn clear(self: *WavRecorder) void {
         self.samples.clearRetainingCapacity();
     }
@@ -39,6 +44,7 @@ pub const WavRecorder = struct {
         }
     }
 
+    /// Number of complete stereo frames currently buffered.
     pub fn frameCount(self: *const WavRecorder) usize {
         return self.samples.items.len / 2;
     }

@@ -4,8 +4,7 @@
 //! The tests exercise the public `Config` facade end to end.
 const std = @import("std");
 const testing = std.testing;
-const config_module = @import("../config.zig");
-const Config = config_module.Config;
+const Config = @import("../config.zig").Config;
 const Core = @import("../../core.zig").Core;
 const Model = @import("../../core.zig").Model;
 const GbMbc = @import("../../core.zig").GbMbc;
@@ -13,9 +12,6 @@ const gbMbcFromValue = @import("../../core.zig").gbMbcFromValue;
 const Hardware = @import("../../gba/overrides.zig").Hardware;
 const default_dmg_colors = @import("../../gb/video.zig").default_dmg_colors;
 const LogLevel = @import("../log.zig").Level;
-const applyGba = config_module.applyGba;
-const gbModelOverride = config_module.gbModelOverride;
-const gbMbcOverride = config_module.gbMbcOverride;
 
 fn expectHardware(expected: Hardware, actual: Hardware) !void {
     try testing.expectEqualDeep(expected, actual);
@@ -387,7 +383,7 @@ test "eReader hardware enables the reader, defaults to flash128 and calibrates" 
     try testing.expect(core.gba.bus.reader == null);
     var default_config = try Config.parse(a, "[override.ZZZZ]\nhardware = 128\n");
     defer default_config.deinit();
-    const result = try applyGba(&default_config, core);
+    const result = try default_config.applyGba(core);
     try testing.expect(result.matched);
     try testing.expect(result.save_kind == null);
     try expectHardware(.{ .ereader = true }, result.hardware_override.?);
@@ -705,7 +701,7 @@ test "gb override model maps supported names case-insensitively and last value w
     defer config.deinit();
     try testing.expectEqual(@as(usize, 1), config.gb_overrides.len);
     try testing.expectEqual(Model.sgb2, config.gb_overrides[0].model.?);
-    try testing.expectEqual(@as(?Model, Model.sgb2), gbModelOverride(&config, &rom));
+    try testing.expectEqual(@as(?Model, Model.sgb2), config.gbModelOverride(&rom));
     text = try std.fmt.bufPrint(&buffer, "{s}\nmodel = SGB\nmodel = auto\n", .{header});
     var auto_config = try Config.parse(a, text);
     defer auto_config.deinit();
@@ -907,7 +903,6 @@ test "gb mbc maps every supported numeric value to GbMbc" {
         try testing.expectEqual(@as(usize, 1), config.gb_overrides.len);
         try testing.expectEqual(@as(?GbMbc, case.mbc), config.gb_overrides[0].mbc);
         try testing.expectEqual(@as(?GbMbc, case.mbc), config.gbMbcOverride(&rom));
-        try testing.expectEqual(@as(?GbMbc, case.mbc), gbMbcOverride(&config, &rom));
         try testing.expect(config.gbModelOverride(&rom) == null);
         const result = try config.applyGb(core);
         try testing.expect(result.matched);

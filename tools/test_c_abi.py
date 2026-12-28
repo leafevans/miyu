@@ -9,7 +9,7 @@ import sys
 import zlib
 from pathlib import Path
 
-from common import ROOT
+from common import find_zig_out
 
 MIYU_OK = 0
 INVALID_ARGUMENT = 1
@@ -76,12 +76,10 @@ def find_library(explicit):
         if not path.exists():
             raise SystemExit(f"shared library not found: {path}")
         return path
-    names = ("miyu.dll", "libmiyu.so", "libmiyu.dylib", "libmiyu.so.1")
-    for name in names:
-        hits = sorted((ROOT / "zig-out").rglob(name))
-        if hits:
-            return hits[0].resolve()
-    raise SystemExit("shared library not found under zig-out; run `zig build` first")
+    return find_zig_out(
+        ("miyu.dll", "libmiyu.so", "libmiyu.dylib", "libmiyu.so.1"),
+        "shared library",
+    )
 
 
 def main():

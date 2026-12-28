@@ -22,6 +22,7 @@ pub const Image = struct {
     height: u32,
     pixels: []u8,
 
+    /// Releases the decoded pixel buffer and invalidates the image.
     pub fn deinit(self: *Image) void {
         self.allocator.free(self.pixels);
         self.* = undefined;

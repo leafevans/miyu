@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Machine lifecycle and the borrowed frame, audio and cartridge interfaces.
 //!
-//! `Core` stores its machine inline and allocates nothing, so it's large and
-//! shouldn't be copied repeatedly. ROM, firmware and battery buffers stay
-//! borrowed; `Frame.pixels` is valid only until the next step.
+//! `Core` stores its machine inline and keeps no persistent heap state of its
+//! own, so it is large and shouldn't be copied repeatedly. Construction takes
+//! no allocator, `reset` takes one for its temporary save image, and GBA
+//! execution caches are allocated lazily. ROM, firmware and battery buffers
+//! stay borrowed; `Frame.pixels` is valid only until the next step.
 const std = @import("std");
 const model_mod = @import("model.zig");
 const Sm83 = @import("cpu/sm83.zig");
@@ -447,7 +449,7 @@ pub const Core = union(enum) {
 
     /// Battery image size: cartridge RAM plus the standard clock trailer when
     /// the cartridge has an RTC. GBA SIIRTC trailers are 16 bytes, GB MBC3
-    /// trailers are 48 bytes, and HuC3/TAMA5 keep their 40/136-byte images.
+    /// trailers are 48 bytes, and TAMA5/HuC3 keep their 40/136-byte images.
     pub fn saveSize(self: *Core) usize {
         return switch (self.*) {
             .gb => |*m| m.bus.ram_size + m.bus.clockSize() + m.bus.flashSize(),
@@ -528,7 +530,8 @@ pub const Core = union(enum) {
     }
 
     /// Applies a battery image: raw battery, optionally + standard clock trailer
-    /// (GBA 16 bytes, GB MBC3 48). HuC3/TAMA5 use exact 136/40-byte images. Any
+    /// (GBA 16 bytes, GB MBC3 48). HuC3/TAMA5 use exact 136/40-byte images
+    /// (HuC3 136, TAMA5 40). Any
     /// other length (incl. retired legacy trailers) is rejected with
     /// `error.InvalidSaveSize`. A 512-byte EEPROM may carry the 7680-byte tail
     /// of an 8 KiB save (type upgrade); legacy 512-byte MBC2 images repack into
@@ -678,6 +681,7 @@ pub const Core = union(enum) {
         const idle_override = m.bus.idle.override_addr;
         const debug_sink = m.bus.debug_sink;
         const debug_sink_ctx = m.bus.debug_sink_ctx;
+        const trace = m.bus.trace;
         // A config-attached or detected e-Reader is host hardware wiring (and
         // holds queued cards/scan state), so it survives the rebuild like GPIO,
         // RTC and the Game Boy Player attachment do.
@@ -693,13 +697,16 @@ pub const Core = union(enum) {
         m.bus.save.ambiguous = save_ambiguous;
         m.bus.gpio = gpio;
         m.bus.rtc = rtc;
-        // Host debug sinks survive reset; console latch/buffer don't.
+        // Host debug/trace sinks survive reset; console latch/buffer don't.
         m.bus.debug_sink = debug_sink;
         m.bus.debug_sink_ctx = debug_sink_ctx;
+        m.bus.trace = trace;
         m.bus.sio.gbp = gbp;
         m.bus.gbp_detection = gbp_detection;
         m.bus.sio.battlechip = gate;
-        if (reader) |_| m.bus.reader = reader;
+        // The e-Reader is host-attached hardware with queued state, so it
+        // survives the rebuild like GPIO, RTC and the Game Boy Player above.
+        m.bus.reader = reader;
         if (firmware) |image| {
             m.bus.firmware = image;
             m.bus.io[0x300] = 0;
@@ -1534,10 +1541,10 @@ test "GB MBC3 RTC save uses one 48-byte trailer; HuC3 and TAMA5 keep fixed sizes
     @memcpy(retired[0..base], image[0..base]);
     try std.testing.expectError(error.InvalidSaveSize, core.loadSave(retired, 101));
 
-    // HuC3/TAMA5 keep their 40/136-byte packed clock images in one save layout.
+    // TAMA5/HuC3 keep their 40/136-byte packed clock images in one save layout.
     for ([_]struct { kind: u8, trailer: usize }{
-        .{ .kind = 0xfd, .trailer = 40 }, // HuC3
-        .{ .kind = 0xfe, .trailer = 136 }, // TAMA5
+        .{ .kind = 0xfd, .trailer = 40 }, // TAMA5
+        .{ .kind = 0xfe, .trailer = 136 }, // HuC3
     }) |entry| {
         rom[0x147] = entry.kind;
         try initTestCore(core, .gbc, &rom);
@@ -1580,7 +1587,7 @@ test "MBC3 RTC host clock API is optional, survives reset and stays host-local" 
     var plain_rom: [0x8000]u8 = @splat(0);
     try initTestCore(core, .gb, &plain_rom);
     try std.testing.expectError(error.RtcUnavailable, core.setRtcHostClock(clock));
-    plain_rom[0x147] = 0xfd; // HuC3 keeps its own packed clock mapper.
+    plain_rom[0x147] = 0xfd; // TAMA5 keeps its own packed clock mapper.
     try initTestCore(core, .gb, &plain_rom);
     try std.testing.expectError(error.RtcUnavailable, core.setRtcHostClock(clock));
 }

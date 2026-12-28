@@ -55,8 +55,27 @@ function __miyu_set_script_dir(dir)
     end
     __miyu_script_dir = dir
     local entries = { dir .. "/?.lua", dir .. "/?/init.lua" }
-    if package.path and package.path ~= "" then
-        entries[#entries + 1] = package.path
+    local previous = package.path or ""
+    if previous ~= "" then
+        -- Keep the existing search path but drop our own previous entries, so
+        -- calling setScriptPath again never grows package.path.
+        local start = 1
+        while true do
+            local semi = string.find(previous, ";", start, true)
+            local part
+            if semi then
+                part = string.sub(previous, start, semi - 1)
+            else
+                part = string.sub(previous, start)
+            end
+            if part ~= entries[1] and part ~= entries[2] then
+                entries[#entries + 1] = part
+            end
+            if not semi then
+                break
+            end
+            start = semi + 1
+        end
     end
     package.path = table.concat(entries, ";")
 end

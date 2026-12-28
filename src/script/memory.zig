@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Raw memory domains for Lua scripts. Offsets are relative to each domain and
-//! wrap on the mapped window. Uncached RAM/save bytes go direct; IO, palette,
-//! VRAM and OAM go through the bus so renderer caches stay coherent.
+//! Raw memory domains for Lua scripts. Offsets are relative to each domain.
+//! Single-window domains wrap on the mapped window; multi-bank and ROM domains
+//! (GB WRAM/VRAM/cart0, GBA save/ROM) are indexed flat across `Info.size` bytes,
+//! while `Info.bound` still describes the CPU-visible window. Uncached RAM/save
+//! bytes go direct; IO, palette, VRAM and OAM go through the bus so renderer
+//! caches stay coherent.
 const Core = @import("../core.zig").Core;
 const Debugger = @import("../debugger/debugger.zig");
 
+/// Raw memory domain identifiers; each domain method stores the backing value
+/// as its Lua integer upvalue.
 pub const Domain = enum(u8) {
     mem,
     bios,
@@ -23,12 +28,14 @@ pub const Domain = enum(u8) {
     hram,
 };
 
+/// Metadata for a memory domain: display name, CPU-visible window and total size.
 pub const Info = struct {
     /// Short display name (for example "EWRAM" or "VRAM").
     name: []const u8,
     /// First address visible through the domain.
     base: u32,
-    /// First address past the mapped window (`base + window size`).
+    /// First address past the CPU-visible window (`base + window size`);
+    /// multi-bank and ROM domains can address beyond it through `size`.
     bound: u32,
     /// Total addressable bytes; may span multiple banks (for example ROM).
     size: u32,

@@ -43,8 +43,11 @@ access_log_enabled: bool = false,
 /// Logical PC of the instruction currently stepped; context for hook records.
 step_pc: u32 = 0,
 
+/// Largest number of installed watchpoints.
 pub const max_watchpoints = 16;
+/// Largest watched byte range per watchpoint.
 pub const max_watch_bytes = 32;
+/// Number of entries in the bounded access log.
 pub const max_access_log = 256;
 /// Maximum stored condition length in bytes; see `condition.max_bytes`.
 pub const max_condition_bytes = condition.max_bytes;
@@ -642,8 +645,10 @@ pub const Isa = disasm.Isa;
 /// lifetime.
 pub const Instruction = disasm.Instruction;
 
-/// Decodes one instruction in the current CPU mode without side effects (byte
-/// reads only); coverage and syntax are documented on `disasm.disassemble`.
+/// Decodes one instruction in the current CPU mode using byte reads only (no
+/// EEPROM/RTC GPIO clocking or extra state advancement; GBA IO/save byte reads
+/// keep their read side effects); coverage and syntax are documented on
+/// `disasm.disassemble`.
 pub fn disassemble(self: *const Self, addr: u32) Instruction {
     return disasm.disassemble(self.core, addr);
 }

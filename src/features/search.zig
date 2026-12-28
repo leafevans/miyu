@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Side-effect-free memory searching. GBA scans read RAM, palette, VRAM, OAM
-//! and cart ROM only (no MMIO/save windows, so no EEPROM/RTC clocking). GB
-//! scans cover the 16-bit CPU address map.
+//! Side-effect-free memory searching. `findInRam` scans the ranges returned by
+//! `ramRanges`: on GBA EWRAM, IWRAM, palette, VRAM and OAM (no MMIO/save/ROM
+//! windows, so no EEPROM/RTC clocking); on GB VRAM, the cartridge RAM window,
+//! WRAM and HRAM+IE only. `read` also accepts GBA cart ROM and GB mapped ranges,
+//! but never reads MMIO/save windows with side effects.
 const std = @import("std");
 const Core = @import("../core.zig").Core;
 

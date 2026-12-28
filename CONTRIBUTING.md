@@ -49,7 +49,7 @@ Read [docs/architecture.md](docs/architecture.md) for the directory map, ownersh
 
 ## Lua style
 
-- The Lua shims in `src/script/` expose host globals (`emu`, `callbacks`, `storage`, `system`, `util`, `console`, `on_frame`, `__miyu_*`); `.luarc.json` declares them for LuaLS. Keep that list in sync rather than silencing `lowercase-global` project-wide.
+- The Lua shims in `src/script/` expose host globals (`C`, `emu`, `callbacks`, `storage`, `system`, `util`, `console`, `on_frame`, `__miyu_*`); `.luarc.json` declares them for LuaLS. Keep that list in sync rather than silencing `lowercase-global` project-wide.
 
 ## Pull requests
 

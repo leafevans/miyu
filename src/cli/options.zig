@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! CLI option parsing/validation for the headless runner. Strings borrow the
-//! caller's argument slice; parsing has no side effects.
+//! caller's argument slice; parsing touches no filesystem or core state and
+//! only prints the usage synopsis to stderr for malformed positional arguments.
 const std = @import("std");
 const builtin = @import("builtin");
 const miyu = @import("miyu");
@@ -49,7 +50,19 @@ pub const Options = struct {
     log_level: ?miyu.LogLevel = null,
     frameskip: ?u32 = null,
 
-    pub const usage = "miyu [--bios FILE] [--patch FILE] [--card FILE] [--card-out FILE.png] [--card-scale 1..16] [--card-margin N] [--mapper TYPE] [--import-save FILE] [--export-save FILE.sps|FILE.gsv] [--input FRAME:KEYS,...] [--save FILE] [--state-in FILE] [--state-out FILE] [--save-kind TYPE] [--rtc-time UNIX] [--tilt X,Y] [--gyro RATE] [--solar LEVEL] [--palette NAME] [--wav FILE] [--avi FILE] [--mp4 FILE] [--mp4-preset NAME] [--mp4-crf 0..51] [--mp4-audio-bitrate KBPS] [--webm FILE] [--webm-crf 0..63] [--webm-cpu-used 0..5] [--webm-audio-bitrate KBPS] [--script FILE] [--cheats FILE] [--symbols FILE] [--gdb PORT] [--config FILE] [--log-level LEVEL] [--debug] [--frameskip N] [--version] auto|gb|gbc|gbc_auto|sgb|sgb2|gba ROM [frames] [output.ppm|output.png]\n";
+    pub const usage =
+        "miyu [--bios FILE] [--patch FILE] [--card FILE] [--card-out FILE.png] " ++
+        "[--card-scale 1..16] [--card-margin N] [--mapper TYPE] [--import-save FILE] " ++
+        "[--export-save FILE.sps|FILE.gsv] [--input FRAME:KEYS,...] [--save FILE] " ++
+        "[--state-in FILE] [--state-out FILE] [--save-kind TYPE] [--rtc-time UNIX] " ++
+        "[--tilt X,Y] [--gyro RATE] [--solar LEVEL] [--palette NAME] [--wav FILE] " ++
+        "[--avi FILE] [--mp4 FILE] [--mp4-preset NAME] [--mp4-crf 0..51] " ++
+        "[--mp4-audio-bitrate KBPS] [--webm FILE] [--webm-crf 0..63] " ++
+        "[--webm-cpu-used 0..5] [--webm-audio-bitrate KBPS] [--script FILE] " ++
+        "[--cheats FILE] [--symbols FILE] [--gdb PORT] [--config FILE] " ++
+        "[--log-level LEVEL] [--debug] [--frameskip N] [--version] " ++
+        "auto|gb|gbc|gbc_auto|sgb|sgb2|gba|mgb|agb|scgb|dmg0|cgb0|cgbe " ++
+        "ROM [frames] [output.ppm|output.png]\n";
 
     /// Parse `args` (including argv[0]) and validate model/path constraints.
     pub fn parse(args: []const []const u8) !Options {
@@ -175,8 +188,18 @@ pub const Options = struct {
 
     fn validate(opts: *const Options) !void {
         if (opts.debug and opts.log_level != null) return error.ConflictingLogLevels;
-        const gba_only = opts.card != null or opts.card_out != null or opts.card_scale != null or opts.card_margin != null or
-            opts.imported != null or opts.exported != null or opts.tilt != null or opts.gyro != null or opts.solar != null or opts.rtc_time != null or opts.kind != null;
+        const gba_only =
+            opts.card != null or
+            opts.card_out != null or
+            opts.card_scale != null or
+            opts.card_margin != null or
+            opts.imported != null or
+            opts.exported != null or
+            opts.tilt != null or
+            opts.gyro != null or
+            opts.solar != null or
+            opts.rtc_time != null or
+            opts.kind != null;
         if (gba_only and opts.model != .gba) return error.ExpectedGba;
         if (opts.palette != null and opts.model == .gba) return error.ExpectedGameBoy;
         if (opts.gdb_port != null and opts.model != .gba) return error.GdbRequiresGba;
@@ -185,14 +208,36 @@ pub const Options = struct {
         if (opts.imported != null and (opts.state_in != null or opts.save_path != null)) return error.ConflictingSaveSources;
         if (opts.state_in != null and opts.save_path != null) return error.ConflictingSaveSources;
         if (opts.mp4_path != null and opts.webm_path != null) return error.ConflictingMediaOutputs;
-        if ((opts.mp4_path != null or opts.webm_path != null) and (opts.wav_path != null or opts.avi_path != null)) return error.ConflictingMediaOutputs;
+        if ((opts.mp4_path != null or opts.webm_path != null) and
+            (opts.wav_path != null or opts.avi_path != null)) return error.ConflictingMediaOutputs;
         if (opts.mp4_path == null and (opts.mp4_preset != null or opts.mp4_crf != null or opts.mp4_audio_bitrate != null))
             return error.Mp4OptionsRequireMp4;
         if (opts.webm_path == null and (opts.webm_crf != null or opts.webm_cpu_used != null or opts.webm_audio_bitrate != null))
             return error.WebmOptionsRequireWebm;
         if (opts.input) |text| try validateInput(text);
-        const outputs = [_]?[]const u8{ opts.output, opts.state_out, opts.save_path, opts.exported, opts.wav_path, opts.avi_path, opts.mp4_path, opts.webm_path, opts.card_out };
-        const sources = [_]?[]const u8{ opts.rom_path, opts.bios_path, opts.patch_path, opts.imported, opts.card, opts.script_path, opts.cheats_path, opts.symbols_path, opts.config_path, opts.state_in };
+        const outputs = [_]?[]const u8{
+            opts.output,
+            opts.state_out,
+            opts.save_path,
+            opts.exported,
+            opts.wav_path,
+            opts.avi_path,
+            opts.mp4_path,
+            opts.webm_path,
+            opts.card_out,
+        };
+        const sources = [_]?[]const u8{
+            opts.rom_path,
+            opts.bios_path,
+            opts.patch_path,
+            opts.imported,
+            opts.card,
+            opts.script_path,
+            opts.cheats_path,
+            opts.symbols_path,
+            opts.config_path,
+            opts.state_in,
+        };
         for (outputs, 0..) |maybe, n| {
             const dest = maybe orelse continue;
             for (sources) |source_path| {
@@ -209,8 +254,29 @@ pub const Options = struct {
     /// `base_dir` and case-folded on Windows so spelling aliases cannot overwrite
     /// a source or an earlier output.
     pub fn validatePaths(opts: *const Options, allocator: std.mem.Allocator, base_dir: []const u8, extra_sources: []const ?[]const u8) !void {
-        const outputs = [_]?[]const u8{ opts.output, opts.state_out, opts.save_path, opts.exported, opts.wav_path, opts.avi_path, opts.mp4_path, opts.webm_path, opts.card_out };
-        const sources = [_]?[]const u8{ opts.rom_path, opts.bios_path, opts.patch_path, opts.imported, opts.card, opts.script_path, opts.cheats_path, opts.symbols_path, opts.config_path, opts.state_in };
+        const outputs = [_]?[]const u8{
+            opts.output,
+            opts.state_out,
+            opts.save_path,
+            opts.exported,
+            opts.wav_path,
+            opts.avi_path,
+            opts.mp4_path,
+            opts.webm_path,
+            opts.card_out,
+        };
+        const sources = [_]?[]const u8{
+            opts.rom_path,
+            opts.bios_path,
+            opts.patch_path,
+            opts.imported,
+            opts.card,
+            opts.script_path,
+            opts.cheats_path,
+            opts.symbols_path,
+            opts.config_path,
+            opts.state_in,
+        };
         var normalized_sources: std.ArrayList([]u8) = .empty;
         defer {
             for (normalized_sources.items) |path| allocator.free(path);
@@ -531,4 +597,51 @@ test "validatePaths resolves aliases and discovered sidecar sources" {
         const cased: Options = .{ .model = .gba, .rom_path = "C:\\work\\rom.gba", .output = "c:/work/ROM.GBA" };
         try std.testing.expectError(error.ConflictingPaths, cased.validatePaths(allocator, "C:\\work", &.{}));
     }
+}
+
+test "validatePaths rejects outputs colliding with an adopted sidecar save" {
+    const allocator = std.testing.allocator;
+    // main promotes an auto-discovered save into opts.save_path before calling
+    // validatePaths; an output alias of that sidecar must be rejected.
+    var output_alias: Options = .{
+        .model = .gb,
+        .rom_path = "dir/rom.gb",
+        .save_path = "dir/rom.sav",
+        .output = "./dir/rom.sav",
+    };
+    try std.testing.expectError(error.ConflictingPaths, output_alias.validatePaths(allocator, ".", &.{}));
+    // --wav/--state-out/--export-save are outputs too (same normalized path).
+    var media_alias: Options = .{
+        .model = .gb,
+        .rom_path = "dir/rom.gb",
+        .save_path = "dir/rom.srm",
+        .wav_path = "dir/../dir/rom.srm",
+    };
+    try std.testing.expectError(error.ConflictingPaths, media_alias.validatePaths(allocator, ".", &.{}));
+    var state_alias: Options = .{
+        .model = .gb,
+        .rom_path = "dir/rom.gb",
+        .save_path = "dir/rom.sav",
+        .state_out = "dir/rom.sav",
+    };
+    try std.testing.expectError(error.ConflictingPaths, state_alias.validatePaths(allocator, ".", &.{}));
+    var export_alias: Options = .{
+        .model = .gb,
+        .rom_path = "dir/rom.gb",
+        .save_path = "dir/rom.sav",
+        .exported = "dir/rom.sav",
+    };
+    try std.testing.expectError(error.ConflictingPaths, export_alias.validatePaths(allocator, ".", &.{}));
+    // A ROM whose own filename is the sidecar candidate (rom.sav) must not be
+    // overwritten by the adopted save either.
+    var rom_as_save: Options = .{ .model = .gb, .rom_path = "rom.sav", .save_path = "rom.sav" };
+    try std.testing.expectError(error.ConflictingPaths, rom_as_save.validatePaths(allocator, ".", &.{}));
+    // Unrelated outputs still pass.
+    var distinct: Options = .{
+        .model = .gb,
+        .rom_path = "dir/rom.gb",
+        .save_path = "dir/rom.sav",
+        .output = "dir/out.ppm",
+    };
+    try distinct.validatePaths(allocator, ".", &.{});
 }

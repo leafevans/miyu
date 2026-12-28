@@ -494,8 +494,18 @@ pub fn hasRomPatches(self: *const Self) bool {
 /// GBA patches write a little-endian halfword at the code's doubled address
 /// when it fits; GB patches write one byte per 16 KiB bank, below 0x4000 bank 0
 /// only, honoring the optional Game Genie compare byte. Does nothing while a
-/// set is incomplete.
+/// set is incomplete. This method has no target-platform information and
+/// applies GB and GBA patches to any image; callers that know the target
+/// platform should use `patchRomFor`.
 pub fn patchRom(self: *const Self, rom: []u8) void {
+    engine.patchRom(self, rom);
+}
+
+/// Applies static patch codes only when this set's platform matches `gb`
+/// (`true` = Game Boy family, `false` = GBA). Use this with a known target
+/// ROM platform so a foreign-platform set leaves the image untouched.
+pub fn patchRomFor(self: *const Self, rom: []u8, gb: bool) void {
+    if (self.gb != gb) return;
     engine.patchRom(self, rom);
 }
 
@@ -746,6 +756,50 @@ test "native PC-hit codes install an exact host hook without adding operations" 
     try std.testing.expectEqual(@as(?u32, 0x08ab0100), set.hook_pc);
     try std.testing.expectEqual(@as(?u32, null), set.hook_end);
     try std.testing.expectEqual(@as(usize, 0), set.count);
+}
+
+test "Cheats.patchRomFor skips a set from the other platform" {
+    var set: Self = .{};
+    try set.load(.game_genie, "aa0-01b");
+    var gba_rom: [0x5000]u8 = @splat(0);
+    set.patchRomFor(&gba_rom, false);
+    try std.testing.expectEqual(@as(u8, 0), gba_rom[0x4001]);
+    var gb_rom: [0x8000]u8 = @splat(0);
+    set.patchRomFor(&gb_rom, true);
+    try std.testing.expectEqual(@as(u8, 0xaa), gb_rom[0x4001]);
+}
+
+test "AR auto-detection uses the full decoded value width" {
+    var line: [64]u8 = undefined;
+    var set: Self = .{};
+    var a: u32 = 0x8a300090;
+    var b: u32 = 0x0000079d;
+    teaEncrypt(&a, &b, crypto.action_replay_key);
+    try set.addAuto(try std.fmt.bufPrint(&line, "{x:0>8} {x:0>8}", .{ a, b }));
+    try std.testing.expectEqual(Format.action_replay, set.auto_format.?);
+    try std.testing.expectEqual(@as(usize, 1), set.count);
+    try std.testing.expect(set.hook_pc == null);
+    try std.testing.expectEqual(OperationKind.eq, set.operations[0].kind);
+    try std.testing.expectEqual(@as(u32, 0x03000090), set.operations[0].address);
+    try std.testing.expectEqual(@as(u32, 0x079d), set.operations[0].value);
+    try std.testing.expectEqual(@as(u8, 2), set.operations[0].width);
+    try std.testing.expectEqual(@as(u32, 3), set.operations[0].repeat);
+    try std.testing.expect(set.operations[0].block_span);
+    const cases = [_]struct { first: u32, second: u32 }{
+        .{ .first = 0x08200000, .second = 0x55 },
+        .{ .first = 0x0a200000, .second = 0x079d },
+        .{ .first = 0x0c200000, .second = 0xdeadbeef },
+    };
+    for (cases) |c| {
+        var x: u32 = c.first;
+        var y: u32 = c.second;
+        teaEncrypt(&x, &y, crypto.action_replay_key);
+        var other: Self = .{};
+        try other.addAuto(try std.fmt.bufPrint(&line, "{x:0>8} {x:0>8}", .{ x, y }));
+        try std.testing.expectEqual(Format.action_replay, other.auto_format.?);
+        try std.testing.expectEqual(@as(usize, 1), other.count);
+        try std.testing.expectEqual(@as(u32, 0x02000000), other.operations[0].address);
+    }
 }
 
 test "encrypted GameShark and Action Replay PC-hit codes reach the hook" {

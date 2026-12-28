@@ -123,9 +123,22 @@ pub const Library = struct {
     }
 
     /// Applies static ROM patches from every enabled set to a caller-owned ROM before `Core.init`.
+    /// This method has no target-platform information and applies every enabled
+    /// set's patches to any ROM; callers targeting a known platform should use
+    /// `patchRomFor` so a foreign-platform set leaves the image untouched.
     pub fn patchRom(self: *const Library, rom: []u8) void {
         for (self.sets) |*set| {
             if (set.enabled) set.cheats.patchRom(rom);
+        }
+    }
+
+    /// Applies static ROM patches from every enabled set whose platform matches
+    /// `gb` (`true` = Game Boy family, `false` = GBA) to a caller-owned ROM.
+    /// Sets from the other platform are skipped, so their patches cannot
+    /// rewrite a foreign ROM image.
+    pub fn patchRomFor(self: *const Library, rom: []u8, gb: bool) void {
+        for (self.sets) |*set| {
+            if (set.enabled and set.cheats.gb == gb) set.cheats.patchRom(rom);
         }
     }
 
@@ -191,9 +204,11 @@ fn detectKind(text: []const u8) Kind {
     return .text;
 }
 
-/// Copies the GB flag, cipher keys, CodeBreaker state and auto-detected format.
+/// Copies the cipher keys, CodeBreaker state and auto-detected format. The
+/// platform flag is deliberately not inherited: a set only becomes GB after
+/// one of its own lines selected a GB format, so a GBA set that follows a GB
+/// set is not misclassified as GB.
 fn copyCipherState(destination: *Cheats, source: *const Cheats) void {
-    destination.gb = source.gb;
     destination.gameshark_key = source.gameshark_key;
     destination.action_replay_key = source.action_replay_key;
     destination.codebreaker_cipher = source.codebreaker_cipher;
@@ -212,12 +227,10 @@ fn addNamedSet(
     var set: Set = .{ .enabled = enabled };
     if (inherited) |source| copyCipherState(&set.cheats, source);
     if (explicit) |format| {
+        // A format directive selects how following lines decode. A master
+        // code in an earlier set may already have reseeded the inherited
+        // device key, so only the format lock changes here.
         set.cheats.auto_format = format;
-        switch (format) {
-            .gameshark, .gameshark_raw => set.cheats.gameshark_key = crypto.gameshark_key,
-            .action_replay, .action_replay_raw => set.cheats.action_replay_key = crypto.action_replay_key,
-            else => {},
-        }
     }
     if (name.len != 0) set.name = try allocator.dupe(u8, name);
     errdefer allocator.free(set.name);
@@ -497,7 +510,12 @@ fn parseEzFlashFile(allocator: std.mem.Allocator, list: *std.ArrayList(Set), tex
                     if (write_address) |address| {
                         if (accumulator > 0xff) return error.InvalidValue;
                         try addEzFlashCode(set, address, @intCast(accumulator));
-                        write_address = address + 1;
+                        // Continuation bytes advance past the first field's
+                        // address; keep every byte inside the mapped window
+                        // instead of wrapping into a RAM mirror.
+                        const next = address + 1;
+                        if (!inEzFlashWindow(next)) return error.InvalidValue;
+                        write_address = next;
                     } else write_address = try mapEzFlashAddress(accumulator);
                     accumulator = 0;
                     digits = 0;
@@ -540,6 +558,13 @@ fn mapEzFlashAddress(address: u32) !u32 {
     if (address < 0x40000) return address + 0x02000000;
     if (address - 0x40000 >= 0x8000) return error.InvalidValue;
     return 0x03000000 + (address - 0x40000);
+}
+
+/// True when `address` is inside the EWRAM or IWRAM windows exposed by the EZ
+/// Flash CHT address mapping.
+fn inEzFlashWindow(address: u32) bool {
+    return (address >= 0x02000000 and address < 0x02040000) or
+        (address >= 0x03000000 and address < 0x03008000);
 }
 
 /// Appends one EZ Flash byte as a VBA `AAAAAAAA:VV` line to `set`.
@@ -960,4 +985,73 @@ test "native PC-hit codes merge across sets and hook-only sets are retained" {
     try covered.toCheats(&only_one);
     try std.testing.expectEqual(@as(?u32, 0x08000100), only_one.hook_pc);
     try std.testing.expectEqual(@as(?u32, 0x08000104), only_one.hook_end);
+}
+
+test "GB and GBA sets keep their own platform in a mixed library" {
+    const a = std.testing.allocator;
+    var lib = try parse(a, "# GB\n015A34C1\n# GBA\n82000000 FFFF\n");
+    defer lib.deinit();
+    try std.testing.expect(lib.sets[0].cheats.gb);
+    try std.testing.expect(!lib.sets[1].cheats.gb);
+    try std.testing.expectEqual(@as(usize, 1), lib.sets[1].cheats.count);
+    var gba = try Core.init(.gba, "test");
+    lib.apply(&gba);
+    try std.testing.expectEqual(@as(u16, 0xffff), gba.gba.bus.read16(0x02000000));
+    var gb = try Core.init(.gb, &@as([0x150]u8, @splat(0)));
+    lib.apply(&gb);
+    try std.testing.expectEqual(@as(u8, 0x5a), gb.gb.bus.read(0xc134));
+    var merged: Cheats = .{};
+    try std.testing.expectError(error.MixedPlatforms, lib.toCheats(&merged));
+}
+
+test "libretro sets keep their own platform after inherited cipher state" {
+    const a = std.testing.allocator;
+    var lib = try parse(a, "cheats = 2\n" ++
+        "cheat0_code = \"015A34C1\"\n" ++
+        "cheat1_code = \"82000000 FFFF\"\n");
+    defer lib.deinit();
+    try std.testing.expect(lib.sets[0].cheats.gb);
+    try std.testing.expect(!lib.sets[1].cheats.gb);
+    try std.testing.expectEqual(@as(usize, 1), lib.sets[1].cheats.count);
+    var gba = try Core.init(.gba, "test");
+    lib.apply(&gba);
+    try std.testing.expectEqual(@as(u16, 0xffff), gba.gba.bus.read16(0x02000000));
+    var gb = try Core.init(.gb, &@as([0x150]u8, @splat(0)));
+    lib.apply(&gb);
+    try std.testing.expectEqual(@as(u8, 0x5a), gb.gb.bus.read(0xc134));
+}
+
+test "format directives keep inherited master-code keys across sets" {
+    const a = std.testing.allocator;
+    var gsa = try parse(a, "!GSAv1 raw\n# Master\ndeadface 00001234\n!GSAv1\n# Codes\n");
+    defer gsa.deinit();
+    try std.testing.expectEqual(crypto.reseedKey(false, 0x1234), gsa.sets[1].cheats.gameshark_key);
+    try std.testing.expectEqual(Format.gameshark, gsa.sets[1].cheats.auto_format.?);
+    var par = try parse(a, "!PARv3 raw\n# Master\ndeadface 0000abcd\n!PARv3\n# Codes\n");
+    defer par.deinit();
+    try std.testing.expectEqual(crypto.reseedKey(true, 0xabcd), par.sets[1].cheats.action_replay_key);
+    try std.testing.expectEqual(Format.action_replay, par.sets[1].cheats.auto_format.?);
+}
+
+test "EZ Flash CHT rejects comma continuations past the RAM windows" {
+    const a = std.testing.allocator;
+    try std.testing.expectError(error.InvalidValue, parse(a, "[Name]\nON=047FFF,01,02;\n"));
+    try std.testing.expectError(error.InvalidValue, parse(a, "[Name]\nON=03FFFF,01,02;\n"));
+    var ok = try parse(a, "[Name]\nON=047FFF,01;\nON=03FFFF,01;\n");
+    defer ok.deinit();
+    try std.testing.expectEqual(@as(usize, 2), ok.sets.len);
+    try std.testing.expectEqual(@as(u32, 0x03007FFF), ok.sets[0].cheats.operations[0].address);
+    try std.testing.expectEqual(@as(u32, 0x0203FFFF), ok.sets[1].cheats.operations[0].address);
+}
+
+test "Library.patchRomFor skips sets from the other platform" {
+    const a = std.testing.allocator;
+    var lib = try parse(a, "# Genie\naa0-01b\n");
+    defer lib.deinit();
+    var gba_rom: [0x5000]u8 = @splat(0);
+    lib.patchRomFor(&gba_rom, false);
+    try std.testing.expectEqual(@as(u8, 0), gba_rom[0x4001]);
+    var gb_rom: [0x8000]u8 = @splat(0);
+    lib.patchRomFor(&gb_rom, true);
+    try std.testing.expectEqual(@as(u8, 0xaa), gb_rom[0x4001]);
 }

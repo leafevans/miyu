@@ -28,7 +28,7 @@ The CLI has **38 options**:
 | --- | --- |
 | `--bios FILE` | Boot local firmware before counting frames. |
 | `--patch FILE` | Apply IPS, UPS or BPS in memory (explicit beats sidecar). |
-| `--card FILE` | Queue an e-Reader card: raw pre-decoded bytes (GBA only, ≤5457 bytes) or a rectified PNG card image (992x40 dots or an integer upscale). |
+| `--card FILE` | Queue an e-Reader card: raw pre-decoded bytes (GBA only; one of the eight fixed card sizes listed in [Verification and formats](docs/verification.md), max 5456 bytes) or a rectified PNG card image (992x40 dots or an integer upscale). |
 | `--card-out FILE` | Render the queued `--card` as a black-on-white PNG (GBA e-Reader only; requires `--card`). |
 | `--card-scale N` | e-Reader PNG export dot upscale, 1–16 (default 1; requires `--card-out`). |
 | `--card-margin N` | e-Reader PNG export white border in pixels, 0–4096 (default 0; requires `--card-out`). |
@@ -67,7 +67,7 @@ The CLI has **38 options**:
 
 GBA-only: `--card`, `--card-out`, `--card-scale`, `--card-margin`, `--import-save`, `--export-save`, `--save-kind`, `--rtc-time`, `--tilt`, `--gyro`, `--solar`, `--gdb`. `--cheats` accepts GBA and GB/GBC/SGB; `--config` applies to both; `--palette` is rejected on GBA. `--state-in`, `--save` and `--import-save` are mutually exclusive save sources; no output path may reuse an input or another output. `--mp4` and `--webm` each carry audio and are mutually exclusive with each other and with `--wav`/`--avi`; the `--mp4-*`/`--webm-*` tuning flags require their container flag. WAV/AVI remain the zero-dependency paths. Snapshots need the same ROM, firmware and model.
 
-Sidecars load when the matching flag is absent: same-stem `.ips`/`.ups`/`.bps`, `.sav`/`.srm`, `.cheats`, `.state`, `.sym`/`.elf` (explicit flags win; first existing per category; missing ignored). There is one RTC save layout; the legacy `--save-format` switch is gone.
+Sidecars load when the matching flag is absent: same-stem `.ips`/`.ups`/`.bps`, `.sav`/`.srm`, `.cheats`, `.state`, `.sym`/`.elf` (explicit flags win; first existing per category; missing ignored). When any explicit save source is given (`--save`, `--import-save` or `--state-in`), the competing `.sav`/`.srm` and `.state` sidecars are not auto-loaded; other categories (`.ips`/`.ups`/`.bps`, `.cheats`, `.sym`/`.elf`) still load by default. Details are in [Verification and formats](docs/verification.md). There is one RTC save layout; the legacy `--save-format` switch is gone.
 
 ## Integrations
 

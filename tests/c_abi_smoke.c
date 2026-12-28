@@ -102,6 +102,11 @@ int main(void) {
     int16_t audio[512 * 2];
     CHECK(miyu_drain_audio(core, audio, 512) <= 512);
     CHECK(miyu_drain_audio(core, audio, 0) == 0);
+    CHECK(miyu_last_error(core)[0] == 0);
+    CHECK(miyu_set_audio_sample_rate(core, 100) == MIYU_ERROR_INVALID_SAMPLE_RATE);
+    CHECK(miyu_last_error(core)[0] != 0);
+    CHECK(miyu_drain_audio(core, audio, 0) == 0);
+    CHECK(miyu_last_error(core)[0] == 0);
     CHECK(miyu_drain_audio(core, NULL, 512) == 0);
     CHECK(miyu_last_error(core)[0] != 0);
 

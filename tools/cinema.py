@@ -4,10 +4,9 @@
 import argparse
 import configparser
 import subprocess
-import tempfile
 from pathlib import Path
 
-from common import MIYU
+from common import MIYU, workspace_tempdir
 from PIL import Image
 
 
@@ -87,8 +86,8 @@ def main():
     passed = 0
     for rom in roms:
         try:
-            with tempfile.TemporaryDirectory() as tmp:
-                passed += compare(rom, args.miyu.resolve(), Path(tmp), args.bgr555)
+            with workspace_tempdir("cinema-") as tmp:
+                passed += compare(rom, args.miyu.resolve(), tmp, args.bgr555)
         except subprocess.CalledProcessError as exc:
             print(f"ERROR {rom}: {exc}: {exc.stderr.decode(errors='replace').strip()}")
         except (

@@ -25,9 +25,11 @@ pub const BattleChip = core.BattleChip;
 pub const GameBoyPlayer = core.GameBoyPlayer;
 /// Named DMG palette presets and a case-insensitive lookup.
 pub const dmgPresets = core.dmgPresets;
+/// Looks up a named DMG palette preset (case-insensitive) or null.
 pub const dmgPaletteByName = core.dmgPaletteByName;
 /// All 48 built-in GB color presets (4 uniform DMG + 44 GBC/SGB).
 pub const GbColorPresets = core.GbColorPresets;
+/// Looks up a built-in GB color preset by name (case-insensitive).
 pub const gbColorPresetByName = core.gbColorPresetByName;
 /// Model at construction: `auto` (header-based GB/GBC/SGB choice), `gb`, `gbc`,
 /// `gbc_auto` (CGB hardware following the cart's CGB flag), `sgb` (DMG + Super
@@ -108,6 +110,9 @@ pub const Config = @import("host/config.zig").Config;
 pub const Devices = @import("cartridge/devices.zig");
 /// Per-title GBA save and cartridge hardware overrides.
 pub const GbaOverrides = @import("gba/overrides.zig");
+/// Whether this build records an instruction trace digest (Debug/ReleaseSafe).
+pub const TraceSupported = @import("trace.zig").supported;
+/// Rolling host-only instruction digest exposed by `zig build measure`.
 pub const TraceDigest = @import("trace.zig").Digest;
 /// Zero-dependency PNG codec for host images (RGBA8 decode, RGB/RGBA encode).
 pub const Png = @import("format/png.zig");

@@ -12,6 +12,8 @@ pub const Forced = union(enum) {
     unlicensed: unl.Kind,
 };
 
+/// One header-CRC rule: `crc` is CRC32 of the 80-byte header at ROM 0x100 and
+/// `mapper` forces the board detection when it matches.
 pub const Entry = struct { crc: u32, mapper: Forced };
 
 /// Sorted by CRC so lookup can stop early.

@@ -22,29 +22,40 @@ pub const MovieRecorder = struct {
     pub const default_sample_rate: u32 = 48000;
     /// MP4 (H.264/AAC) defaults; `mp4_presets` lists supported x264 presets.
     pub const default_mp4_preset = "veryfast";
+    /// Default x264 CRF (0..51).
     pub const default_mp4_crf: u8 = 18;
+    /// Default MP4 audio bitrate in kbps.
     pub const default_mp4_audio_bitrate: u16 = 192;
+    /// x264 preset names accepted by `isMp4Preset` and `encode`.
     pub const mp4_presets = [_][]const u8{
         "ultrafast", "superfast", "veryfast", "faster",   "fast",
         "medium",    "slow",      "slower",   "veryslow", "placebo",
     };
     /// WebM (VP9/Opus) defaults.
     pub const default_webm_crf: u8 = 32;
+    /// Default VP9 `-cpu-used` value (0..5).
     pub const default_webm_cpu_used: u8 = 2;
+    /// Default WebM audio bitrate in kbps.
     pub const default_webm_audio_bitrate: u16 = 128;
     /// Encoder tuning bounds, also enforced by `encode`.
     pub const max_mp4_crf: u8 = 51;
+    /// Maximum accepted WebM CRF.
     pub const max_webm_crf: u8 = 63;
+    /// Maximum accepted VP9 `-cpu-used` value.
     pub const max_webm_cpu_used: u8 = 5;
+    /// Minimum accepted audio bitrate in kbps.
     pub const min_audio_bitrate_kbps: u16 = 8;
+    /// Maximum accepted audio bitrate in kbps.
     pub const max_audio_bitrate_kbps: u16 = 512;
 
+    /// MP4 encoder controls; `preset` must be one of `mp4_presets`.
     pub const Mp4Options = struct {
         preset: []const u8 = default_mp4_preset,
         crf: u8 = default_mp4_crf,
         audio_bitrate_kbps: u16 = default_mp4_audio_bitrate,
     };
 
+    /// WebM encoder controls.
     pub const WebmOptions = struct {
         crf: u8 = default_webm_crf,
         cpu_used: u8 = default_webm_cpu_used,

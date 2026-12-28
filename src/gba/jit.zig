@@ -1,17 +1,22 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Host x86-64 JIT for IWRAM ARM blocks: data processing, MUL/MLA and long
-//! multiplies, single and halfword RAM transfers, MRS/MSR and B/BL. Unsupported
-//! or non-RAM forms bail before changing state so the interpreter remains the
-//! reference implementation. Generated code lives in the transient block
-//! cache's arena; this path is enabled only in ReleaseFast on Windows x86-64,
-//! so Debug/ReleaseSafe keep the interpreter trace.
+//! multiplies, single/halfword RAM transfers, direct Game Pak ROM loads, MRS/MSR
+//! and B/BL. Unsupported or non-RAM forms bail before changing state so the
+//! interpreter remains the reference implementation. Generated code lives in the
+//! transient block cache's arena; fast.zig enables this path only when the
+//! instruction trace is compiled out (ReleaseFast/ReleaseSmall) on Windows
+//! x86-64, so Debug/ReleaseSafe keep the interpreter trace. Every memory access
+//! checks its runtime cost against the caller's cycle budget (`Env.remaining`)
+//! before committing.
 const std = @import("std");
 const builtin = @import("builtin");
 const bcache = @import("block_cache.zig");
 const Cpu = @import("../cpu/arm7tdmi.zig");
 
+/// True when the host can execute the emitted x86-64 code (Windows x86-64).
 pub const supported = builtin.cpu.arch == .x86_64 and builtin.os.tag == .windows;
 
+/// Master switch for entering compiled blocks from the ARM fast lane.
 pub const active = true;
 
 const win = if (supported) struct {
@@ -493,6 +498,7 @@ fn emitCondSkip(e: *Emit, cond: u4) CondSkip {
     }
     return s;
 }
+
 fn ror32(x: u32, n: u5) u32 {
     const k: u5 = n & 31;
     if (k == 0) return x;
@@ -881,6 +887,8 @@ const RomTiming = struct {
     agb: bool = false,
 };
 
+/// Packs Game Pak wait states and the GPIO/AgbPrint window flags into the
+/// direct-ROM-load cache key; bit 31 is set so the key is never zero.
 pub inline fn romConfig(first_wait: [3]u8, seq_wait: [3]u8, gpio: bool, agb: bool) u32 {
     return 0x80000000 |
         @as(u32, first_wait[0] & 0xf) |
@@ -968,7 +976,8 @@ fn emitBail(e: *Emit, pc_i: u32, jumps: *[max_ops * 2]usize, nj: *usize) void {
 }
 
 fn emitMulCycles(e: *Emit, signed_arg: bool, long: bool, accumulate: bool) void {
-    // bits -> eax (multiplier is in ebp)
+    // Count the magnitude bands of the multiplier (in ebp) into r10d, then add
+    // the base cycle plus the long/accumulate extras, mirroring mulCycles.
     e.movRR32(0, 5);
     if (signed_arg) {
         e.movRR32(2, 0);
@@ -1101,6 +1110,7 @@ fn emitBudgetCheck(e: *Emit, suffix: u32, pc: u32, jumps: *[max_ops * 2]usize, n
     emitBail(e, pc, jumps, nj);
     e.patch(fits);
 }
+
 /// Emits the Game Pak ROM load path. Entry state: r12d = access address, r8/r9
 /// and r10 free. On exit ebp (r5) holds the loaded value and r10d the access
 /// cycles; out-of-range accesses bail before touching the destination register.
@@ -1130,10 +1140,11 @@ fn emitRomLoad(e: *Emit, info: MemInfo, pc: u32, rom: RomTiming, suffix: u32, ju
     emitBail(e, pc, jumps, nj);
     e.patch(ok);
     if (rom.gpio) {
-        // The cartridge GPIO window at 0x080000c4..0x080000c8 runs on the bus.
+        // The cartridge GPIO read window at 0x080000c4..0x080000c9 runs on the
+        // bus, so direct loads inside it bail.
         e.movRR32(0, 8);
         e.aluRI(5, 0, 0x080000c4);
-        e.aluRI(7, 0, 4);
+        e.aluRI(7, 0, 5);
         ok = e.jccPlaceholder(7); // ja: outside the window
         emitBail(e, pc, jumps, nj);
         e.patch(ok);
@@ -1216,6 +1227,7 @@ fn emitRomLoad(e: *Emit, info: MemInfo, pc: u32, rom: RomTiming, suffix: u32, ju
     }
     e.movMR32(cpu_reg, roff(info.rd), 5);
 }
+
 fn emitMemInstr(e: *Emit, raw: u32, info: MemInfo, pc: u32, rom: RomTiming, allow_rom: bool, suffix: u32, jumps: *[max_ops * 2]usize, nj: *usize) void {
     const cond: u4 = @truncate(raw >> 28);
     if (cond == 15) {
@@ -1590,6 +1602,8 @@ noinline fn compileBlock(cache: *bcache.Cache, iwram: []const u8, pc: u32, ewram
     return e;
 }
 
+/// Calls one compiled block with the shared `Env`; the block reports cycles,
+/// the next PC, branch and stop state back through `env`.
 pub inline fn run(entry: *const bcache.JitEntry, cpu: *Cpu, env: *Env) void {
     const f: JitFn = @ptrCast(@alignCast(entry.code.?));
     f(cpu, env);
@@ -1911,6 +1925,7 @@ test "jit msr control matches reference writeStatus" {
         }
     }
 }
+
 test "jit condition codes match the reference truth table" {
     if (comptime !supported) return;
     const a = std.testing.allocator;
@@ -1944,6 +1959,7 @@ test "jit condition codes match the reference truth table" {
         }
     }
 }
+
 test "jit branches follow taken and fallthrough timing" {
     if (comptime !supported) return;
     const a = std.testing.allocator;
@@ -1998,6 +2014,7 @@ test "jit branches follow taken and fallthrough timing" {
     try std.testing.expectEqual(@as(u32, 3), env.cycles);
     try std.testing.expectEqual(@as(u32, 1), env.branched);
 }
+
 test "jit matches reference for random ARM multiplies" {
     if (comptime !supported) return;
     const a = std.testing.allocator;
@@ -2174,6 +2191,56 @@ test "jit matches reference for random ARM memory transfers" {
             std.debug.panic("mem ewram mismatch raw={x}", .{raw});
         }
     }
+}
+
+test "jit bails GPIO reads at 0x080000C9 and loads plain ROM above the window" {
+    if (comptime !supported) return;
+    const a = std.testing.allocator;
+    const cache = try a.create(bcache.Cache);
+    cache.* = .{};
+    defer {
+        releasePool(cache);
+        a.destroy(cache);
+    }
+    const cpu = try a.create(Cpu);
+    defer a.destroy(cpu);
+    var iwram: [0x8000]u8 = undefined;
+    var ewram: [0x40000]u8 = undefined;
+    var rom: [0x1000]u8 = undefined;
+    @memset(&iwram, 0);
+    @memset(&ewram, 0);
+    @memset(&rom, 0);
+    rom[0xc8] = 0xa5;
+    rom[0xc9] = 0x5a;
+    rom[0xca] = 0x3c;
+    // ldrb r0, [r1]; add r2, r2, #1; then an undecodable word ends the block.
+    std.mem.writeInt(u32, iwram[0..][0..4], 0xe5d10000, .little);
+    std.mem.writeInt(u32, iwram[4..][0..4], 0xe2822001, .little);
+    std.mem.writeInt(u32, iwram[8..][0..4], 0xef000000, .little);
+    const cfg = romConfig(.{ 4, 5, 9 }, .{ 2, 2, 9 }, true, false);
+    const e = getBlock(cache, iwram[0..], 0x03000000, 2, cfg) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u8, 2), e.len);
+    // The cartridge GPIO read window is 0x080000C4..0x080000C9: both C8 and C9
+    // must bail before touching r0 or charging cycles.
+    for ([_]u32{ 0x080000c8, 0x080000c9 }) |addr| {
+        cpu.* = .{};
+        cpu.r[1] = addr;
+        var env = Env{ .iwram = iwram[0..].ptr, .ewram = ewram[0..].ptr, .cache = cache, .rom = rom[0..].ptr, .rom_len = rom.len, .cycles = 0, .pc = 0x03000000, .ewram_wait = 2, .stop = 0, .branched = 0, .branch_pc = 0 };
+        run(e, cpu, &env);
+        try std.testing.expectEqual(@as(u32, 0), env.cycles);
+        try std.testing.expectEqual(@as(u32, 0x03000000), env.pc);
+        try std.testing.expectEqual(@as(u32, 0), cpu.r[0]);
+    }
+    // 0x080000CA is outside the window and loads straight from ROM: bank 0
+    // byte load costs first wait 4 + 2 clocks, then the ADD costs 1.
+    cpu.* = .{};
+    cpu.r[1] = 0x080000ca;
+    var env = Env{ .iwram = iwram[0..].ptr, .ewram = ewram[0..].ptr, .cache = cache, .rom = rom[0..].ptr, .rom_len = rom.len, .cycles = 0, .pc = 0x03000000, .ewram_wait = 2, .stop = 0, .branched = 0, .branch_pc = 0 };
+    run(e, cpu, &env);
+    try std.testing.expectEqual(@as(u32, 0x3c), cpu.r[0]);
+    try std.testing.expectEqual(@as(u32, 1), cpu.r[2]);
+    try std.testing.expectEqual(@as(u32, 7), env.cycles);
+    try std.testing.expectEqual(@as(u32, 0x03000008), env.pc);
 }
 
 fn refDp(cpu: *Cpu, raw: u32, pc: u32) void {

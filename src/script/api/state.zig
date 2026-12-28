@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Buffered-state and battery callbacks: `saveStateBuffer`, `loadStateBuffer`,
 //! `getSaveData` and `setSaveData`, plus the SAVESTATE-flag preservation logic
-//! for raw battery bytes and RTC state. Snapshot and battery bytes are host-
-//! owned `c_allocator` buffers handed to Lua as strings.
+//! for raw battery bytes and RTC state. Snapshot and battery bytes are staged
+//! in Lua-managed userdata buffers, so an allocation error while pushing the
+//! result string cannot leak host memory.
 const std = @import("std");
 const Core = @import("../../core.zig").Core;
+const Snapshot = @import("../../snapshot.zig");
 const GbaRtc = @import("../../gba/rtc.zig");
 const GbRtc = @import("../../gb/rtc.zig").Rtc;
 const GbClock = @import("../../cartridge/clock_mapper.zig").ClockMapper;
@@ -44,9 +46,13 @@ pub fn register(vm: *lua.lua_State) void {
 /// RTC on save, and unsupported bits are ignored.
 fn saveStateBuffer(vm_opt: ?*lua.lua_State) callconv(.c) c_int {
     const vm = vm_opt.?;
-    const bytes = ctx.coreFrom(vm).saveState(std.heap.c_allocator) catch return 0;
-    defer std.heap.c_allocator.free(bytes);
-    return ctx.pushString(vm, bytes);
+    const core = ctx.coreFrom(vm);
+    const size = Snapshot.encodedLen(core) catch return 0;
+    const pointer = lua.lua_newuserdatauv(vm, size, 0) orelse return 0;
+    const buffer: []u8 = @as([*]u8, @ptrCast(pointer))[0..size];
+    _ = Snapshot.encodeInto(core, buffer) catch return 0;
+    _ = ctx.pushString(vm, buffer);
+    return 1;
 }
 
 /// `emu:loadStateBuffer(snapshot[, flags[, timestamp]])`: loads a snapshot
@@ -84,11 +90,12 @@ fn getSaveData(vm_opt: ?*lua.lua_State) callconv(.c) c_int {
     const vm = vm_opt.?;
     const core = ctx.coreFrom(vm);
     const size = core.saveSize();
-    const bytes = std.heap.c_allocator.alloc(u8, size) catch return 0;
-    defer std.heap.c_allocator.free(bytes);
     const now = ctx.integerArg(vm, ctx.argBase(vm) + 1);
-    core.writeSave(bytes, now) catch return 0;
-    return ctx.pushString(vm, bytes);
+    const pointer = lua.lua_newuserdatauv(vm, size, 0) orelse return 0;
+    const buffer: []u8 = @as([*]u8, @ptrCast(pointer))[0..size];
+    core.writeSave(buffer, now) catch return 0;
+    _ = ctx.pushString(vm, buffer);
+    return 1;
 }
 
 /// `emu:setSaveData(bytes[, timestamp])`: applies battery bytes; the optional

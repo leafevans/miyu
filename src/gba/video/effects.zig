@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 //! GBA window masking and color effects. `mask` resolves the per-pixel window
-//! enable bits and `mix` alpha-blends or brightens and darkens the top two
-//! layers into BGR555. EVA, EVB and EVY are clamped to 16 as on hardware.
+//! enable bits, and `uniformMask`/`maskRow` resolve the same 6-bit layer mask
+//! for a whole scanline with the window bounds and inside/outside masks
+//! hoisted out of the pixel loop. `disabled` recognizes BLDCNT states where
+//! `mix` is the identity. `mix` alpha-blends or brightens and darkens the top
+//! two layers into BGR555. EVA, EVB and EVY are clamped to 16 as on hardware.
 const std = @import("std");
 const cache = @import("cache.zig");
 
@@ -320,6 +323,7 @@ test "color effects are off only without a mode or second target" {
     try std.testing.expect(!disabled(&io));
     try expectEqual(1, blendMode(&io));
 }
+
 test "maskRow matches per-pixel window masks" {
     var io: [0x56]u8 = @splat(0);
     var window: [240]bool = @splat(false);

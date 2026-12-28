@@ -1720,3 +1720,92 @@ test "long tick spans advance SIO and multicart countdowns" {
     try expect(@as(u16, 0), mc.multicart.?.settle);
     try expect(@as(u8, 0x22), mc.read8(0x08001000));
 }
+
+test "Thumb cached executor refills branches that land on the fallthrough" {
+    // The baseline decoder marks BL, high-register ADD/MOV PC and POP {pc} as
+    // branches, so even a target equal to the fallthrough pays a refill. The
+    // cached executor must match its cycles, registers and fetch state.
+    const Case = struct {
+        name: []const u8,
+        code: []const u16,
+        lr_next: bool = false,
+        r0: u32 = 0,
+    };
+    const cases = [_]Case{
+        .{ .name = "BL suffix", .code = &.{ 0xf000, 0xf800 } },
+        .{ .name = "MOV PC,LR", .code = &.{0x46f7}, .lr_next = true },
+        .{ .name = "ADD PC,R0", .code = &.{0x4487}, .r0 = 0xfffffffe },
+        .{ .name = "POP PC", .code = &.{0xbd00} },
+    };
+    for ([_]u32{ 0x08000000, 0x02000000 }) |base| {
+        for ([_]u16{ 0, 0x4014 }) |waitcnt| {
+            for (cases) |c| {
+                const next: u32 = base + 2 * @as(u32, @intCast(c.code.len));
+                var rom: [0x40]u8 = @splat(0);
+                if (base == 0x08000000) {
+                    for (c.code, 0..) |h, i| std.mem.writeInt(u16, rom[i * 2 ..][0..2], h, .little);
+                }
+                var plain = try init(&rom);
+                var cached = try init(&rom);
+                plain.write16(0x04000204, waitcnt);
+                cached.write16(0x04000204, waitcnt);
+                if (base != 0x08000000) {
+                    for (c.code, 0..) |h, i| plain.write16(base + @as(u32, @intCast(i * 2)), h);
+                    for (c.code, 0..) |h, i| cached.write16(base + @as(u32, @intCast(i * 2)), h);
+                }
+                plain.write32(0x03000000, next);
+                cached.write32(0x03000000, next);
+                var ref: Cpu = .{ .cpsr = 0x20 };
+                ref.r[15] = base;
+                ref.r[13] = 0x03000000;
+                ref.r[0] = c.r0;
+                if (c.lr_next) ref.r[14] = next;
+                var ref_cycles: u64 = 0;
+                var ref_steps: usize = 0;
+                while (ref.r[15] != next and ref_steps < 16) : (ref_steps += 1) ref_cycles += @as(u64, try plain.step(&ref));
+                try expect(next, ref.r[15]);
+                var cpu: Cpu = .{ .cpsr = 0x20 };
+                cpu.r[15] = base;
+                cpu.r[13] = 0x03000000;
+                cpu.r[0] = c.r0;
+                if (c.lr_next) cpu.r[14] = next;
+                var cycles: u64 = 0;
+                var guard: usize = 0;
+                while (cpu.r[15] != next and guard < 16) : (guard += 1) try cached.runUntil(&cpu, &cycles, 1);
+                try expect(next, cpu.r[15]);
+                for (0..16) |i| try expect(ref.r[i], cpu.r[i]);
+                try expect(ref_cycles, cycles);
+                try expect(plain.timing.prefetch_credit, cached.timing.prefetch_credit);
+                try expect(plain.timing.next_fetch, cached.timing.next_fetch);
+                try expect(plain.timing.pipeline_active, cached.timing.pipeline_active);
+                try expect(plain.dot, cached.dot);
+            }
+        }
+    }
+}
+
+test "DISPSTAT low-byte writes raise the VCount IRQ when the line already matches" {
+    var b = try init(&.{ 0, 0, 0, 0 });
+    b.io[0x006] = 0x22; // VCOUNT
+    b.write8(0x04000005, 0x22); // LYC matches VCOUNT, IRQ still disabled
+    try expect(@as(u8, 0x04), b.io[0x004]);
+    try expect(@as(u8, 0x00), b.io[0x202]);
+    // Enabling the VCount IRQ while VCOUNT already equals LYC raises IRQ 4.
+    b.write8(0x04000004, 0x20);
+    try expect(@as(u8, 0x24), b.io[0x004]);
+    try expect(@as(u8, 0x04), b.io[0x202]);
+    // Disabling keeps the read-only match flag and raises nothing new.
+    b.io[0x202] = 0;
+    b.write8(0x04000004, 0x00);
+    try expect(@as(u8, 0x04), b.io[0x004]);
+    try expect(@as(u8, 0x00), b.io[0x202]);
+    // A halfword DISPSTAT/LYC write compares once against the new LYC: moving
+    // LYC off the current line must not raise for the old equality.
+    b.io[0x004] = 0x24;
+    b.write16(0x04000004, (@as(u16, 0x30) << 8) | 0x20);
+    try expect(@as(u8, 0x20), b.io[0x004]);
+    try expect(@as(u8, 0x00), b.io[0x202]);
+    b.write16(0x04000004, (@as(u16, 0x22) << 8) | 0x20);
+    try expect(@as(u8, 0x24), b.io[0x004]);
+    try expect(@as(u8, 0x04), b.io[0x202]);
+}

@@ -8,13 +8,19 @@ const N: u8 = 0x40;
 const H: u8 = 0x20;
 const C: u8 = 0x10;
 
+/// Program counter; post-boot entry is 0x0100 and `fetch` increments it per byte.
 pc: u16 = 0x100,
+/// Stack pointer; push decrements before writing, pop reads then adds two.
 sp: u16 = 0xfffe,
+/// Accumulator.
 a: u8 = 1,
 /// Flags: Z, N, H, C in bits 7-4; POP AF discards the low nibble.
 f: u8 = 0xb0,
+/// BC register pair (B high byte, C low byte).
 bc: u16 = 0x13,
+/// DE register pair (D high byte, E low byte).
 de: u16 = 0xd8,
+/// HL register pair (H high byte, L low byte).
 hl: u16 = 0x14d,
 /// Interrupt master enable; EI sets it after one more instruction.
 ime: bool = false,

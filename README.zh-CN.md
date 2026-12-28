@@ -28,7 +28,7 @@ CLI 共 **38 个选项**：
 | --- | --- |
 | `--bios FILE` | 从本地固件启动后再计帧。 |
 | `--patch FILE` | 在内存中应用 IPS、UPS 或 BPS（显式参数优先于 sidecar）。 |
-| `--card FILE` | 排入 e-Reader 卡片：原始预解码字节（仅 GBA，≤5457 字节）或已校正的 PNG 卡图（992x40 点阵或整数倍放大）。 |
+| `--card FILE` | 排入 e-Reader 卡片：原始预解码字节（仅 GBA；见[验证与格式](docs/verification.md)列出的 8 种固定卡片尺寸，最大 5456 字节）或已校正的 PNG 卡图（992x40 点阵或整数倍放大）。 |
 | `--card-out FILE` | 将已排入的 `--card` 渲染为黑点白底 PNG（仅 GBA e-Reader；须配合 `--card`）。 |
 | `--card-scale N` | e-Reader PNG 导出点阵整数倍放大，1–16（默认 1；须配合 `--card-out`）。 |
 | `--card-margin N` | e-Reader PNG 导出白边像素数，0–4096（默认 0；须配合 `--card-out`）。 |
@@ -67,7 +67,7 @@ CLI 共 **38 个选项**：
 
 仅 GBA：`--card`、`--card-out`、`--card-scale`、`--card-margin`、`--import-save`、`--export-save`、`--save-kind`、`--rtc-time`、`--tilt`、`--gyro`、`--solar`、`--gdb`。`--cheats` 接受 GBA 与 GB/GBC/SGB；`--config` 适用于两家族；`--palette` 在 GBA 上被拒绝。`--state-in`、`--save`、`--import-save` 是互斥的存档来源；任何输出路径不得复用输入或另一输出。`--mp4` 与 `--webm` 自带音轨，彼此不能同用，也不能与 `--wav`/`--avi` 同用；`--mp4-*`/`--webm-*` 调参项需要搭配对应容器参数。WAV/AVI 保持零依赖路径。快照需要相同 ROM、固件与型号。
 
-显式参数缺省时自动加载 ROM 同目录 sidecar：同名 `.ips`/`.ups`/`.bps`、`.sav`/`.srm`、`.cheats`、`.state`、`.sym`/`.elf`（显式参数优先；每类取首个；缺失忽略）。RTC 存档只有一种布局；旧 `--save-format` 已移除。
+显式参数缺省时自动加载 ROM 同目录 sidecar：同名 `.ips`/`.ups`/`.bps`、`.sav`/`.srm`、`.cheats`、`.state`、`.sym`/`.elf`（显式参数优先；每类取首个；缺失忽略）。`--save`、`--import-save` 或 `--state-in` 任一显式出现时，竞争的 `.sav`/`.srm` 与 `.state` sidecar 不自动加载；其它类别（`.ips`/`.ups`/`.bps`、`.cheats`、`.sym`/`.elf`）仍按缺省加载。细节见[验证与格式](docs/verification.md)。RTC 存档只有一种布局；旧 `--save-format` 已移除。
 
 ## 集成方式
 

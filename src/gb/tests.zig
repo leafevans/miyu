@@ -1019,6 +1019,80 @@ test "SGB DATA_SND, DATA_TRN, SOU_TRN, JUMP and control commands" {
     try expect(sgb.sound.apu_data[0] == 0x00 and sgb.sound.apu_data[1] == 0xff);
 }
 
+test "SGB control commands do not start a VRAM transfer" {
+    var rom: [0x8000]u8 = @splat(0);
+    const bus = try std.testing.allocator.create(GB);
+    defer std.testing.allocator.destroy(bus);
+    bus.* = try GB.initWithModes(&rom, false, false, true, false, null);
+    const sgb = &bus.video.sgb;
+    var p: [16]u8 = @splat(0);
+    p[0] = (12 << 3) | 1; // ATRC_EN
+    p[1] = 1;
+    sgbSend(bus, &p);
+    try expect(sgb.attraction_disabled);
+    try expect(!sgb.transfer_active and sgb.transfer_frames == 0);
+    p = @splat(0);
+    p[0] = (23 << 3) | 1; // MASK_EN freeze
+    p[1] = 1;
+    sgbSend(bus, &p);
+    try expect(sgb.render_mode == 1);
+    try expect(!sgb.transfer_active and sgb.transfer_frames == 0);
+    p = @splat(0);
+    p[0] = (23 << 3) | 1; // MASK_EN cancel
+    p[1] = 0;
+    sgbSend(bus, &p);
+    try expect(sgb.render_mode == 0);
+    try expect(!sgb.transfer_active and sgb.transfer_frames == 0);
+    p = @splat(0);
+    p[0] = (19 << 3) | 1; // CHR_TRN still captures
+    p[1] = 0;
+    sgbSend(bus, &p);
+    try expect(sgb.transfer_active and sgb.transfer_frames == 0);
+    sgbRunFrames(bus, 5);
+    try expect(!sgb.transfer_active and sgb.transfer_frames == 0);
+}
+
+test "SGB DATA_SND writes the full 0x1800-0x1FFF SNES WRAM window" {
+    var rom: [0x8000]u8 = @splat(0);
+    const bus = try std.testing.allocator.create(GB);
+    defer std.testing.allocator.destroy(bus);
+    bus.* = try GB.initWithModes(&rom, false, false, true, false, null);
+    const sgb = &bus.video.sgb;
+    var p: [16]u8 = @splat(0);
+    p[0] = (15 << 3) | 1; // DATA_SND
+    p[1] = 0xff;
+    p[2] = 0x1f;
+    p[3] = 0x00;
+    p[4] = 1;
+    p[5] = 0xab;
+    sgbSend(bus, &p);
+    try expect(sgb.snes_wram[0x7ff] == 0xab);
+    // A write crossing 0x18FF into 0x1900 uses the full address offset.
+    p = @splat(0);
+    p[0] = (15 << 3) | 1;
+    p[1] = 0xfe;
+    p[2] = 0x18;
+    p[3] = 0x00;
+    p[4] = 4;
+    p[5] = 1;
+    p[6] = 2;
+    p[7] = 3;
+    p[8] = 4;
+    sgbSend(bus, &p);
+    try expect(sgb.snes_wram[0x0fe] == 1 and sgb.snes_wram[0x0ff] == 2);
+    try expect(sgb.snes_wram[0x100] == 3 and sgb.snes_wram[0x101] == 4);
+    // Crossing past 0x1FFF is rejected rather than leaving the window.
+    p = @splat(0);
+    p[0] = (15 << 3) | 1;
+    p[1] = 0xfe;
+    p[2] = 0x1f;
+    p[3] = 0x00;
+    p[4] = 4;
+    p[5] = 9;
+    sgbSend(bus, &p);
+    try expect(sgb.snes_wram[0x7fe] == 0 and sgb.snes_wram[0x7ff] == 0xab);
+}
+
 test "header-CRC overrides repair MBC3 RTC and unlicensed board detection" {
     // Header-CRC overrides: Pokemon Gold/Silver Spaceworld demo and PKJD.
     // The four header bytes were solved so each 80-byte header hashes exactly.
@@ -1040,6 +1114,38 @@ test "header-CRC overrides repair MBC3 RTC and unlicensed board detection" {
     try expect(m161_bus.mapper == .m161);
 }
 
+test "non-power-of-two ROM high window wraps by the full bank span" {
+    const rom = try std.testing.allocator.alloc(u8, 0x6000);
+    defer std.testing.allocator.free(rom);
+    @memset(rom, 0);
+    rom[0x147] = 0x01; // MBC1
+    rom[0x0000] = 0x11;
+    rom[0x2000] = 0x22;
+    rom[0x4000] = 0x33;
+    rom[0x5fff] = 0x44;
+    var b = try init(rom, false);
+    try expect(b.mapper == .mbc1);
+    try expect(b.read(0) == 0x11); // low fixed window unchanged
+    b.write(0x2000, 1);
+    try expect(b.read(0x4000) == 0x33 and b.read(0x6000) == 0xff);
+    b.write(0x2000, 2); // 2*0x4000 wraps to 0 in the 0x8000 span
+    try expect(b.read(0x4000) == 0x11 and b.read(0x6000) == 0x22);
+    b.write(0x2000, 3); // 0xC000 & 0x7FFF = 0x4000; 0x6000 -> index 0x6000
+    try expect(b.read(0x4000) == 0x33 and b.read(0x6000) == 0xff);
+}
+
+test "forced MBC5 without a rumble header keeps four RAM bank bits" {
+    var rom: [0x8000]u8 = @splat(0);
+    rom[0x147] = 0xff; // non-MBC5 header, forced to MBC5 by override
+    var bus = try GB.initWithModesMbc(&rom, false, false, false, false, null, .mbc5);
+    bus.write(0x4000, 11);
+    try expect(!bus.rumble and bus.ram_bank == 11);
+    rom[0x147] = 0x1e; // MBC5 + rumble + RAM + battery
+    var rumble = try GB.initWithModesMbc(&rom, false, false, false, false, null, .mbc5);
+    rumble.write(0x4000, 11);
+    try expect(rumble.rumble and rumble.ram_bank == 3);
+}
+
 test "per-title GB color overrides apply to DMG/CGB-compat and SGB modes" {
     const colors = @import("color_overrides.zig");
     var rom: [0x8000]u8 = @splat(0);
@@ -1055,6 +1161,31 @@ test "per-title GB color overrides apply to DMG/CGB-compat and SGB modes" {
     rom[0x104..0x108].* = .{ 0, 0, 0, 0 };
     const plain = try init(&rom, false);
     try std.testing.expectEqualSlices(u16, &@import("video.zig").default_dmg_colors, &plain.video.dmg_palette);
+}
+
+test "SGB preference colors seed palette 0 until a game palette command arrives" {
+    const colors = @import("color_overrides.zig");
+    var rom: [0x8000]u8 = @splat(0);
+    // Solved header bytes matching sgbOverrides[0] (CRC 0x03E3ED72).
+    rom[0x104..0x108].* = .{ 0x00, 0x41, 0xfe, 0xf3 };
+    const bus = try std.testing.allocator.create(GB);
+    defer std.testing.allocator.destroy(bus);
+    bus.* = try GB.initWithModes(&rom, false, false, true, false, null);
+    try std.testing.expectEqualSlices(u16, colors.sgb[0].colors[0..4], bus.video.sgb.palette[0..4]);
+    sgbFillScreen(bus, 3);
+    bus.video.write(0xff47, 0xe4); // BGP identity: DMG colour == tile index
+    sgbRunFrames(bus, 1);
+    try expect(bus.video.sgb.frame[40 * 256 + 48] == colors.sgb[0].colors[3]);
+    // A later PAL01 replaces palette 0 and is not reset by the init-time seed.
+    var p: [16]u8 = @splat(0);
+    p[0] = 0x01;
+    sgbPutColor(&p, 1, 0x001f);
+    sgbPutColor(&p, 3, 0x0000);
+    sgbPutColor(&p, 5, 0x0000);
+    sgbPutColor(&p, 7, 0x7fff);
+    sgbSend(bus, &p);
+    sgbRunFrames(bus, 1);
+    try expect(bus.video.sgb.frame[40 * 256 + 48] == 0x7fff);
 }
 
 test "HALT batching ignores IE STAT only when the video STAT block enables no source" {
@@ -1269,11 +1400,27 @@ test "CGB KEY0 at or above 0x80 keeps CGB mode and FF50 latches the first write"
     try expect(bus.key0 == 0x80 and bus.read(0xff4c) == 0xff);
     bus.write(0xff50, 0x01);
     try expect(bus.cgb_hw and bus.video.cgb and bus.video.cgb_hw and bus.audio.cgb);
-    try expect(bus.io[0x50] == 1);
+    // FF50 is write-only; the bus stores a fixed written marker so a first
+    // write of 0xFF cannot look unwritten.
+    try expect(bus.io[0x50] == 0);
     // Later FF50 writes are ignored even if KEY0 changes back below 0x80.
     bus.write(0xff4c, 0x04);
     bus.write(0xff50, 0x00);
-    try expect(bus.io[0x50] == 1 and bus.cgb_hw and bus.video.cgb);
+    try expect(bus.io[0x50] == 0 and bus.cgb_hw and bus.video.cgb);
+}
+
+test "FF50 first write of 0xFF still latches and later writes stay ignored" {
+    var rom: [0x8000]u8 = @splat(0);
+    var bus = try init(&rom, true);
+    bus.write(0xff4c, 0x80);
+    bus.write(0xff50, 0xff);
+    try expect(bus.cgb_hw and bus.video.cgb and bus.io[0x50] == 0);
+    // With KEY0 now below 0x80, a second FF50 write must not re-run the CGB
+    // demotion that the latch has already consumed.
+    bus.write(0xff4c, 0x04);
+    bus.write(0xff50, 0x00);
+    bus.write(0xff50, 0xff);
+    try expect(bus.cgb_hw and bus.video.cgb and bus.key0 == 0x04 and bus.io[0x50] == 0);
 }
 
 test "CGB KEY0 below 0x80 drops to DMG on the first FF50 write and converts palettes" {

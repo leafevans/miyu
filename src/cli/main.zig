@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Headless CLI: parse options, prep cartridge images, run a fixed frame count,
-//! then write snapshots, battery data, or a PPM frame.
+//! Headless CLI: parse options, prepare cartridge images, run a fixed frame
+//! count, then write snapshots/battery data, media (WAV/AVI/MP4/WebM), PPM/PNG
+//! frames or exchange/card files, with optional GDB and Lua scripting.
 //!
 //! Paths are borrowed from the arg arena. The core lives on the heap since a
 //! machine embeds several hundred KiB of RAM.
@@ -30,6 +31,7 @@ fn gbxMapper(meta: miyu.Gbx.Meta) ?miyu.Core.GbMbc {
         .huc1 => .huc1,
         .huc3 => .huc3,
         .tama5 => .tama5,
+        .mbc6 => .mbc6,
         .unknown => null,
     };
 }
@@ -37,7 +39,7 @@ fn gbxMapper(meta: miyu.Gbx.Meta) ?miyu.Core.GbMbc {
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const raw = try init.minimal.args.toSlice(arena);
-    const opts = try Options.parse(raw);
+    var opts = try Options.parse(raw);
     if (opts.version) {
         var version_buffer: [64]u8 = undefined;
         const version_text = try std.fmt.bufPrint(&version_buffer, "miyu {s}\n", .{miyu.version});
@@ -114,6 +116,10 @@ pub fn main(init: std.process.Init) !void {
     }
     // Sidecars are discovered after `Options.parse`; recheck every effective
     // input (explicit or auto) against outputs with normalized path comparison.
+    // The adopted save sidecar is an output too: promote it into `opts` so an
+    // explicit output/wav/state-out/export path cannot clobber it (or be
+    // clobbered by it), matching the explicit `--save` validation rules.
+    opts.save_path = save_path;
     const cwd_path = try cwd.realPathFileAlloc(init.io, ".", arena);
     try opts.validatePaths(arena, cwd_path, &.{ patch_path, cheats_path, state_in, symbols_path, config_path });
     // Parse the override INI once before construction: a GB section can pick
@@ -210,10 +216,9 @@ pub fn main(init: std.process.Init) !void {
     }
     if (imported) |path| {
         const raw_save = try miyu.SharkPort.decode(arena, rom, try cwd.readFileAlloc(init.io, path, arena, .limited(1024 * 1024)));
-        const chip = &core.gba.bus.save;
-        if (kind == null and chip.kind == .eeprom512 and raw_save.len == 8192) chip.kind = .eeprom8k;
-        if (chip.bytes().len != raw_save.len) return error.InvalidSaveSize;
-        @memcpy(chip.bytes(), raw_save);
+        // An explicit non-auto `--save-kind` wins; otherwise unmarked carts
+        // adopt the chip matching the raw image length like `--save` images.
+        try persistence.importBattery(core, raw_save, kind != null and kind.? != .auto);
     }
     if (isGba(core) and core.gba.bus.reader != null) miyu.EReader.calibrate(core.gba.bus.save.bytes());
     if (state_in) |path| {
@@ -326,7 +331,16 @@ pub fn main(init: std.process.Init) !void {
     cli_log.debug(.cli, "run: model={s} rom_bytes={d} frames={d} frameskip={d}", .{ @tagName(model), rom.len, count, frameskip });
     if (frameskip > 0) {
         cli_log.debug(.cli, "frameskip: advancing {d} warmup frames before input, capture and script callbacks", .{frameskip});
-        for (0..frameskip) |_| _ = try core.runFrame();
+        var discard_audio: [4096][2]i16 = undefined;
+        for (0..frameskip) |_| {
+            // Warmup frames are still emulated gameplay: apply per-frame runtime
+            // cheats like `stepFrame` does; PC-hook sets already run via the
+            // installed step hook, so both cheat styles match frameskip 0.
+            if (cheats.hook_pc == null) cheats.apply(core);
+            _ = try core.runFrame();
+            // Queued audio from skipped frames must not leak into WAV/MP4/WebM.
+            while (core.drainAudio(&discard_audio) != 0) {}
+        }
     }
     const origin = if (model == .gba) core.gba.cycles / 280896 * 280896 else 0;
     var frame_apply: cheat_cli.FrameApply = .{ .origin = origin };
@@ -449,4 +463,36 @@ fn captureAudio(core: *miyu.Core, wav: *?miyu.WavRecorder, movie: *?miyu.MovieRe
         if (movie.*) |*recorder| try recorder.appendAudio(buffer[0..frames]);
         if (frames < buffer.len) break;
     }
+}
+
+test "GBX mapper metadata maps to the GB override table" {
+    const base: miyu.Gbx.Meta = .{
+        .mapper_id = "MBC6".*,
+        .mapper = .mbc6,
+        .battery = true,
+        .rumble = false,
+        .timer = false,
+        .rom_size = 0x200000,
+        .ram_size = 0x8000,
+        .vars = @splat(0),
+        .footer_size = 64,
+        .major = 1,
+        .minor = 0,
+    };
+    try std.testing.expectEqual(@as(?miyu.Core.GbMbc, .mbc6), gbxMapper(base));
+    var meta = base;
+    meta.mapper = .mbc3;
+    meta.timer = true;
+    try std.testing.expectEqual(@as(?miyu.Core.GbMbc, .mbc3_rtc), gbxMapper(meta));
+    meta.timer = false;
+    try std.testing.expectEqual(@as(?miyu.Core.GbMbc, .mbc3), gbxMapper(meta));
+    meta.mapper = .mbc5;
+    meta.rumble = true;
+    try std.testing.expectEqual(@as(?miyu.Core.GbMbc, .mbc5_rumble), gbxMapper(meta));
+    meta.rumble = false;
+    try std.testing.expectEqual(@as(?miyu.Core.GbMbc, .mbc5), gbxMapper(meta));
+    meta.mapper = .rom;
+    try std.testing.expectEqual(@as(?miyu.Core.GbMbc, .none), gbxMapper(meta));
+    meta.mapper = .unknown;
+    try std.testing.expect(gbxMapper(meta) == null);
 }

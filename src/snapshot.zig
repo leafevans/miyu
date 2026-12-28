@@ -88,7 +88,6 @@ pub fn encodeInto(core: *const Core, out: []u8) ![]u8 {
     return encodeIntoVersion(core, out[0..len], version);
 }
 
-/// Encodes using an explicit wire version (tests exercise reading legacy v1).
 /// Materializes a deferred GBA DAC grid sample before reading guest state, so
 /// the snapshot wire carries the same voice/DAC values as the eager reference.
 fn flushDeferred(core: *const Core) void {
@@ -103,6 +102,7 @@ fn flushDeferred(core: *const Core) void {
     }
 }
 
+/// Encodes using an explicit wire version (tests exercise reading legacy v1).
 /// One pass: a growable list sized by the struct upper bound lets every field
 /// append directly, then `toOwnedSlice` trims it. This beats two traversals
 /// (Sizer + slice Writer) for the hot `Core.saveState` path on GB.
@@ -316,7 +316,7 @@ fn validMulticart(mc: *const GbaMulticart, rom_len: usize) bool {
 /// Restores a snapshot from `encode` (same version/model/ROM/firmware). Decodes
 /// into a scratch machine first, so `core` is untouched on failure. Errors:
 /// `InvalidState`, `UnsupportedStateVersion`, `StateModelMismatch`,
-/// `StateImageMismatch`, `OutOfMemory`.
+/// `StateImageMismatch`, `MissingFlashBuffer`, `OutOfMemory`.
 pub fn decode(allocator: std.mem.Allocator, core: *Core, data: []const u8) !void {
     if (data.len < header + 32 or !std.mem.eql(u8, data[0..4], "MIYU")) return error.InvalidState;
     const data_version = std.mem.readInt(u16, data[4..6], .little);

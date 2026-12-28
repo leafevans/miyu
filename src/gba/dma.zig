@@ -310,15 +310,15 @@ inline fn dmaVramByte(bus: anytype, addr: u32) u8 {
     return bus.vram[off];
 }
 
-/// Halfword write for DMA destinations in palette or VRAM, matching write16:
-/// one fetch-pipe invalidation, palette byte writes through the cache color
-/// mirror, and a single cached VRAM halfword invalidation.
 /// 32-bit write into the Direct Sound FIFO registers (the sound DMA target).
 inline fn dmaWriteFifoWord(bus: anytype, addr: u32, value: u32) void {
     if (!bus.dma.cpu_write) bus.fetch_pipe.valid = false;
     bus.audio.writeFifoWord(if (addr == 0x040000a4) 1 else 0, value);
 }
 
+/// Halfword write for DMA destinations in palette or VRAM, matching write16:
+/// one fetch-pipe invalidation, palette byte writes through the cache color
+/// mirror, and a single cached VRAM halfword invalidation.
 inline fn dmaWriteHalf(bus: anytype, addr: u32, value: u16) void {
     if (!bus.dma.cpu_write) bus.fetch_pipe.valid = false;
     const a = addr & ~@as(u32, 1);

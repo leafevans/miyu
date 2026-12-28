@@ -6,8 +6,7 @@ import os
 import subprocess
 from pathlib import Path
 
-from common import MIYU, encoder_command, workspace_tempdir
-from test_mp4 import gba_red_rom
+from common import MIYU, encoder_command, gba_red_rom, workspace_tempdir
 
 
 def main():

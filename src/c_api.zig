@@ -51,12 +51,20 @@ const STATUS_IMAGE_TOO_SMALL: c_int = 24;
 const STATUS_CARD_QUEUE_FULL: c_int = 25;
 const STATUS_INVALID_LOG_LEVEL: c_int = 26;
 
-const LogCallback = *const fn (context: ?*anyopaque, level: c_int, category: c_int, message: [*:0]const u8) callconv(.c) void;
+const LogCallback = *const fn (
+    context: ?*anyopaque,
+    level: c_int,
+    category: c_int,
+    message: [*:0]const u8,
+) callconv(.c) void;
+
+/// C host wall-clock callback type: returns Unix seconds for a borrowed context.
+const RtcClockFn = *const fn (?*anyopaque) callconv(.c) i64;
 
 /// Forwards a C host-clock callback via Core's `HostClock` context pointer.
 /// Stored in Handle (stable address) so copies of HostClock keep a valid context.
 const RtcBridge = struct {
-    callback: ?*const fn (?*anyopaque) callconv(.c) i64 = null,
+    callback: ?RtcClockFn = null,
     context: ?*anyopaque = null,
 };
 
@@ -336,7 +344,13 @@ pub export fn miyu_destroy(core: ?*Handle) callconv(.c) void {
     allocator.destroy(h);
 }
 
-pub export fn miyu_load_rom(core: ?*Handle, rom_ptr: ?[*]const u8, rom_len: usize, model_raw: c_int, mapper_raw: c_int) callconv(.c) c_int {
+pub export fn miyu_load_rom(
+    core: ?*Handle,
+    rom_ptr: ?[*]const u8,
+    rom_len: usize,
+    model_raw: c_int,
+    mapper_raw: c_int,
+) callconv(.c) c_int {
     const h = core orelse return STATUS_INVALID_ARGUMENT;
     h.clearError();
     const ptr = rom_ptr orelse return h.fail(STATUS_INVALID_ARGUMENT, "ROM pointer is null", .{});
@@ -365,7 +379,15 @@ pub export fn miyu_load_rom(core: ?*Handle, rom_ptr: ?[*]const u8, rom_len: usiz
     return STATUS_OK;
 }
 
-pub export fn miyu_boot_rom(core: ?*Handle, rom_ptr: ?[*]const u8, rom_len: usize, fw_ptr: ?[*]const u8, fw_len: usize, model_raw: c_int, mapper_raw: c_int) callconv(.c) c_int {
+pub export fn miyu_boot_rom(
+    core: ?*Handle,
+    rom_ptr: ?[*]const u8,
+    rom_len: usize,
+    fw_ptr: ?[*]const u8,
+    fw_len: usize,
+    model_raw: c_int,
+    mapper_raw: c_int,
+) callconv(.c) c_int {
     const h = core orelse return STATUS_INVALID_ARGUMENT;
     h.clearError();
     const rp = rom_ptr orelse return h.fail(STATUS_INVALID_ARGUMENT, "ROM pointer is null", .{});
@@ -492,6 +514,7 @@ pub export fn miyu_set_audio_sample_rate(core: ?*Handle, rate: u32) callconv(.c)
 
 pub export fn miyu_drain_audio(core: ?*Handle, out: ?[*]i16, frames: usize) callconv(.c) usize {
     const h = core orelse return 0;
+    h.clearError();
     if (frames == 0) return 0;
     const c = h.requireCore() orelse return 0;
     const ptr = out orelse {
@@ -664,7 +687,11 @@ pub export fn miyu_set_rtc_utc_offset_minutes(core: ?*Handle, minutes: i32) call
     return STATUS_OK;
 }
 
-pub export fn miyu_set_rtc_host_clock(core: ?*Handle, clock: ?*const fn (?*anyopaque) callconv(.c) i64, context: ?*anyopaque) callconv(.c) c_int {
+pub export fn miyu_set_rtc_host_clock(
+    core: ?*Handle,
+    clock: ?RtcClockFn,
+    context: ?*anyopaque,
+) callconv(.c) c_int {
     const h = core orelse return STATUS_INVALID_ARGUMENT;
     h.clearError();
     const c = h.requireCore() orelse return h.fail(STATUS_NOT_LOADED, "no ROM loaded", .{});
@@ -701,7 +728,12 @@ const EReaderScanOptionsC = extern struct {
     ink_percent: u32 = 0,
 };
 
-pub export fn miyu_queue_ereader_png(core: ?*Handle, png: ?[*]const u8, png_len: usize, options: ?*const EReaderScanOptionsC) callconv(.c) c_int {
+pub export fn miyu_queue_ereader_png(
+    core: ?*Handle,
+    png: ?[*]const u8,
+    png_len: usize,
+    options: ?*const EReaderScanOptionsC,
+) callconv(.c) c_int {
     const h = core orelse return STATUS_INVALID_ARGUMENT;
     h.clearError();
     const c = h.requireCore() orelse return h.fail(STATUS_NOT_LOADED, "no ROM loaded", .{});
@@ -944,6 +976,13 @@ test "C ABI lifecycle, frames, input and audio" {
     const drained = miyu_drain_audio(h, @ptrCast(&audio), audio.len);
     try testing.expect(drained <= audio.len);
     try testing.expectEqual(@as(usize, 0), miyu_drain_audio(h, @ptrCast(&audio), 0));
+    // A zero-frame drain still clears a previous error; a NULL buffer reports one.
+    try testing.expectEqual(@as(c_int, STATUS_INVALID_SAMPLE_RATE), miyu_set_audio_sample_rate(h, 100));
+    try testing.expect(miyu_last_error(h)[0] != 0);
+    try testing.expectEqual(@as(usize, 0), miyu_drain_audio(h, @ptrCast(&audio), 0));
+    try testing.expectEqual(@as(usize, 0), std.mem.len(miyu_last_error(h)));
+    try testing.expectEqual(@as(usize, 0), miyu_drain_audio(h, null, 1));
+    try testing.expect(miyu_last_error(h)[0] != 0);
     try testing.expectEqual(@as(c_int, STATUS_OK), miyu_reset(h, 0));
     try testing.expectEqual(@as(c_int, STATUS_OK), miyu_run_frame(h));
     // C only promises int16_t alignment. A 2-byte-aligned output buffer must

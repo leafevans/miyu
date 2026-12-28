@@ -21,28 +21,35 @@ pub const color_mask: u32 = 0x7fff;
 const priority_shift = 16;
 const semi_shift = 18;
 
+/// Packs a winning object pixel into the per-column word: present bit,
+/// BGR555 color, 2-bit priority and the semi-transparency flag.
 pub inline fn pack(pixel: Pixel) u32 {
     return present_bit | @as(u32, pixel.color & 0x7fff) |
         (@as(u32, pixel.priority) << priority_shift) |
         (@as(u32, @intFromBool(pixel.semi)) << semi_shift);
 }
 
+/// Priority (0 highest to 3 lowest) of a packed object pixel word.
 pub inline fn priorityOf(word: u32) u2 {
     return @truncate(word >> priority_shift);
 }
 
+/// BGR555 color of a packed object pixel word (callers check presence).
 pub inline fn colorOf(word: u32) u16 {
     return @truncate(word & color_mask);
 }
 
+/// True when a packed object pixel is a mode-1 semi-transparent object.
 pub inline fn semiOf(word: u32) bool {
     return word & (@as(u32, 1) << semi_shift) != 0;
 }
 
+/// Unpacks a present object pixel word, or null for a transparent column.
 pub inline fn unpack(word: u32) ?Pixel {
     if (word & present_bit == 0) return null;
     return .{ .color = colorOf(word), .priority = priorityOf(word), .semi = semiOf(word) };
 }
+
 // Sprite dimensions in pixels by shape (square, horizontal, vertical) and size.
 const sprite_sizes = [3][4][2]i32{
     .{ .{ 8, 8 }, .{ 16, 16 }, .{ 32, 32 }, .{ 64, 64 } },

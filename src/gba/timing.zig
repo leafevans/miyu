@@ -10,7 +10,7 @@ next_fetch: ?u32 = null,
 pipeline_active: bool = false,
 /// Game Pak prefetch credit in cycles, bounded to eight halfword fetches.
 prefetch_credit: u8 = 0,
-/// Cycles above 255 that the next `pollInterrupt` call must still charge.
+/// Cycles above 255 that the next `servicePending` call must still charge.
 timing_debt: u32 = 0,
 /// First-access wait per Game Pak bank WS0, WS1 and WS2, in CPU cycles.
 first_wait: [3]u8 = @splat(5),

@@ -8,28 +8,13 @@ import subprocess
 import zlib
 from pathlib import Path
 
-from common import MIYU, workspace_tempdir
-
-
-def gba_red_rom():
-    # Clear forced blank and set palette[0] to red, then loop.
-    code = [
-        0xE3A00301,
-        0xE3A03000,
-        0xE1C030B0,
-        0xE3A01405,
-        0xE3A0201F,
-        0xE1C120B0,
-        0xEAFFFFFE,
-    ]
-    body = b"".join(struct.pack("<I", word) for word in code)
-    return body + bytes(0x200 - len(body))
-
-
-def gb_loop_rom():
-    rom = bytearray(0x8000)
-    rom[0x100:0x102] = b"\x18\xfe"  # JR $
-    return bytes(rom)
+from common import (
+    MIYU,
+    gb_loop_rom,
+    gba_red_rom,
+    parse_ppm,
+    workspace_tempdir,
+)
 
 
 def ereader_rom():
@@ -40,7 +25,10 @@ def ereader_rom():
 
 
 def decode_png(data):
-    """Decode a non-interlaced 8-bit RGB/RGBA PNG; checks CRC, zlib and filters."""
+    """Decode an 8-bit non-interlaced grayscale/RGB/palette/alpha PNG.
+
+    Checks chunk CRCs, the zlib stream and every scanline filter.
+    """
     assert data[:8] == b"\x89PNG\r\n\x1a\n", "not a PNG"
     pos = 8
     idat = bytearray()
@@ -122,14 +110,6 @@ def decode_png(data):
     for i in range(0, len(pixels), 2):
         rgb += bytes((pixels[i], pixels[i], pixels[i]))
     return width, height, "rgb", bytes(rgb)
-
-
-def parse_ppm(data):
-    assert data.startswith(b"P6\n")
-    header, rest = data.split(b"\n255\n", 1)
-    width, height = map(int, header[3:].split())
-    assert len(rest) == width * height * 3
-    return width, height, rest
 
 
 def lua_path(path):

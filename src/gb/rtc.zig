@@ -14,7 +14,8 @@ const std = @import("std");
 /// Bytes of the MBC3 battery trailer: five u32 LE live registers, five u32 LE
 /// latched registers and a u64 LE Unix timestamp.
 pub const trailer_size: usize = 48;
-/// Trailer size written by `save` and expected by `Core.saveSize`.
+/// Alias of `trailer_size` kept for callers/tests that name the save trailer;
+/// `Core.saveSize` reaches the same value through `gb.clockSize()`.
 pub const save_size: usize = trailer_size;
 
 /// Optional host wall-clock source. `now` returns Unix seconds; `context` is
@@ -201,7 +202,9 @@ pub const Rtc = struct {
     }
 
     // Advances the live registers by `elapsed` seconds, carrying the 9-bit day
-    // counter and setting the 512-day overflow flag; bit 6 (halt) is preserved.
+    // counter and setting the 512-day overflow flag. Callers only enter while
+    // the halt flag (reg 4 bit 6) is clear; the rewrite keeps the overflow flag
+    // (bit 7) and rebuilds the day-high carry bit, leaving halt untouched at 0.
     fn advanceBy(self: *Rtc, elapsed: u64) void {
         const days = @as(u64, self.regs[3]) | (@as(u64, self.regs[4] & 1) << 8);
         const total = elapsed + ((days * 24 + self.regs[2]) * 60 + self.regs[1]) * 60 + self.regs[0];

@@ -334,10 +334,7 @@ def main() -> int:
             if key not in libs:
                 continue
 
-            value, digest = run_once(libs[key], rom, options, args, False)
-            if digest is not None:
-                raise RuntimeError("unexpected digest in timing mode")
-
+            value, _ = run_once(libs[key], rom, options, args, False)
             values[key].append(value)
             print(
                 f"{i + 1:02d} {key} {value:.4f} ms CPU/frame",

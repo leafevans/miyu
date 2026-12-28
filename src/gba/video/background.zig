@@ -577,9 +577,10 @@ fn bitmapPixel(bus: anytype, mode: u8, x: usize, y: usize) ?u16 {
     return half(&bus.vram, page + p * 2) & cache.color_mask;
 }
 
-// VRAM is byte-addressed, so bitmap rows may start at an odd byte; the vector
-// path loads 16 bytes at a time and masks off the BGR555 palette bit.
-fn copyPixels(dst: []u16, bytes: []const u8) void {
+/// Copies BGR555 pixels from byte-addressed VRAM into `dst`, clearing the
+/// palette bit in the unused top bit. Spans may start at an odd byte; the
+/// vector path loads 16 bytes at a time on little-endian hosts.
+pub fn copyPixels(dst: []u16, bytes: []const u8) void {
     const Lanes = @Vector(8, u16);
     var i: usize = 0;
     if (builtin.cpu.arch.endian() == .little) {

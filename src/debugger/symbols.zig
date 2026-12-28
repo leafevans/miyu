@@ -42,8 +42,9 @@ const elf_magic = "\x7fELF";
 
 const Format = enum { elf32, elf64 };
 
-/// Sorted symbol table plus the owned backing buffers created by `load`,
-/// `loadSym` or `loadAny`; use `deinit` to release them.
+/// Symbol entries in file order plus the owned backing buffers created by
+/// `load`, `loadSym` or `loadAny`; `find` is a linear scan. Use `deinit` to
+/// release everything.
 pub const Symbols = struct {
     bytes: []u8,
     entries: []Entry,
@@ -184,7 +185,8 @@ pub const Symbols = struct {
         self.* = undefined;
     }
 
-    /// First symbol whose range contains `address`; size-zero symbols match exactly.
+    /// First symbol in file order whose range contains `address`; size-zero
+    /// symbols match exactly.
     pub fn find(self: *const Symbols, address: u32) ?Entry {
         for (self.entries) |entry| {
             if (entry.size != 0) {

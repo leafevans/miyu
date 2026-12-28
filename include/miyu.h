@@ -195,9 +195,9 @@ uint32_t miyu_audio_sample_rate(const miyu_core *core);
 miyu_status miyu_set_audio_sample_rate(miyu_core *core, uint32_t rate);
 /*
  * Drains up to `frames` stereo frames (2 int16 per frame) into `out` and
- * returns the number written. Returns 0 when unloaded/`frames==0`; a NULL
- * buffer sets last_error and returns 0. Queued audio is discarded when the
- * sample rate changes.
+ * returns the number written. Returns 0 when unloaded/`frames==0`; those
+ * calls clear last_error. A NULL buffer sets last_error and returns 0. Queued
+ * audio is discarded when the sample rate changes.
  */
 size_t miyu_drain_audio(miyu_core *core, int16_t *out, size_t frames);
 

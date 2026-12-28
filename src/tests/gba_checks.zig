@@ -6,6 +6,7 @@ const Core = @import("../root.zig").Core;
 const testing = std.testing;
 const eq = testing.expectEqual;
 const ram = 0x03000000;
+const trace_mod = @import("../trace.zig");
 
 test "GBA probe: BIOS execution latches the fetch stage for protected data reads" {
     const c = try testing.allocator.create(Core);
@@ -232,8 +233,8 @@ test "GBA probe: overlapping DMA reserves the final completion tail" {
 }
 
 test "GBA probe: instruction trace covers ARM and cached Thumb and is inert" {
-    const Trace = @import("../trace.zig").Digest;
-    if (!@import("../trace.zig").supported) return error.SkipZigTest;
+    const Trace = trace_mod.Digest;
+    if (!trace_mod.supported) return error.SkipZigTest;
     for ([_]bool{ false, true }) |thumb| {
         const a = try testing.allocator.create(Core);
         defer testing.allocator.destroy(a);
@@ -262,6 +263,18 @@ test "GBA probe: instruction trace covers ARM and cached Thumb and is inert" {
         try eq(a.gba.cycles, b.gba.cycles);
         try testing.expectEqualSlices(u16, fa.pixels, fb.pixels);
     }
+}
+
+test "GBA probe: reset preserves the host trace sink" {
+    var rom: [4]u8 = @splat(0);
+    const core = try testing.allocator.create(Core);
+    defer testing.allocator.destroy(core);
+    core.* = try .init(.gba, &rom);
+    defer core.deinit();
+    var digest: trace_mod.Digest = .{};
+    core.gba.bus.trace = &digest;
+    try core.reset(testing.allocator, 0);
+    try testing.expect(core.gba.bus.trace == &digest);
 }
 
 test "GBA probe: STOP freezes timers and LCD until a keypad interrupt" {

@@ -108,16 +108,11 @@ pub fn build(b: *std.Build) void {
     b.getInstallStep().dependOn(&header_install.step);
 
     // libretro frontend adapter over the C ABI (core shared library).
-    const libretro_c_api = b.createModule(.{
-        .root_source_file = b.path("src/c_api.zig"),
-        .target = target,
-        .optimize = c_api_optimize,
-    });
     const libretro_module = b.createModule(.{
         .root_source_file = b.path("src/frontend/libretro.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "miyu_c_api", .module = libretro_c_api }},
+        .imports = &.{.{ .name = "miyu_c_api", .module = c_api_module }},
     });
     libretro_module.link_libc = true;
     const libretro_shared = b.addLibrary(.{
@@ -157,7 +152,7 @@ pub fn build(b: *std.Build) void {
     b.step("c-abi-smoke", "Build and run the C ABI smoke consumer").dependOn(&c_smoke_run.step);
     test_step.dependOn(&c_smoke_run.step);
     // CLI modules are tested with the same package import the executables use.
-    for ([_][]const u8{ "src/cli/suite.zig", "src/cli/options.zig", "src/cli/cheats.zig", "src/cli/sidecar.zig" }) |source| {
+    for ([_][]const u8{ "src/cli/suite.zig", "src/cli/options.zig", "src/cli/cheats.zig", "src/cli/sidecar.zig", "src/cli/persistence.zig", "src/cli/main.zig" }) |source| {
         const tests = b.addTest(.{
             .root_module = b.createModule(.{
                 .root_source_file = b.path(source),

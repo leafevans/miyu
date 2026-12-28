@@ -3,7 +3,7 @@
 //! Not serialized; the GBA hot loops compile the call away outside Debug/
 //! ReleaseSafe builds.
 pub const supported = switch (@import("builtin").mode) {
-    .Debug, .ReleaseSafe => true,
+    .debug, .safe => true,
     else => false,
 };
 

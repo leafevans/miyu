@@ -304,6 +304,10 @@ fn refreshBuffers(core: *api.Handle) void {
 /// Applies frontend writes to SAVE_RAM/RTC buffers before a state-changing call.
 /// RTC memory is the full MIYU save image (battery + trailer); SAVE_RAM is raw
 /// battery. When both changed, the RTC image wins for the battery bytes.
+/// GBA carts expose the live battery pointer directly, so their SAVE_RAM writes
+/// are already in core memory; GB carts use a shadow buffer and commit it with
+/// `miyu_write_battery`. After an RTC image load only the non-direct path needs
+/// to re-read the battery shadow; the GBA direct pointer is already live.
 fn syncBeforeRun(core: *api.Handle) void {
     if (g.has_rtc and g.rtc_len > 0 and !std.mem.eql(u8, g.rtc_buf[0..g.rtc_len], g.rtc_shadow[0..g.rtc_len])) {
         if (api.miyu_load_save(core, g.rtc_buf[0..].ptr, g.rtc_len, nowSeconds()) == MIYU_OK) {
@@ -332,6 +336,10 @@ fn updateGeometry(core: *api.Handle, notify: bool) void {
 
 fn unloadGame() void {
     if (g.core) |core| {
+        // No sync is needed here: pending memory-view edits only live in this
+        // frontend's buffers, and destroying the core discards them anyway. A
+        // frontend must persist what it needs from retro_get_memory_data before
+        // unloading; writes are applied to the core before run/reset/serialize.
         if (g.rumble_active) {
             if (g.rumble) |iface| {
                 if (iface.set_rumble_state) |set| {

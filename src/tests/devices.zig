@@ -3,6 +3,7 @@
 //! solar sensor input lanes.
 const std = @import("std");
 const Core = @import("../core.zig").Core;
+const CameraImage = @import("../cartridge/camera.zig").Image;
 
 test "MBC7 register enables and tilt latch" {
     const a = std.testing.allocator;
@@ -74,7 +75,7 @@ test "reset keeps host-provided GB camera image, printer and MBC7 readings" {
     var rom: [32768]u8 = @splat(0);
     rom[0x147] = 0x22;
     core.* = try .init(.gbc, &rom);
-    const image: @import("../cartridge/camera.zig").Image = @splat(@splat(0));
+    const image: CameraImage = @splat(@splat(0));
     core.gb.bus.camera.image = image;
     core.gb.bus.printer.enabled = true;
     core.setTilt(0x8271, 0x8123);
@@ -111,7 +112,7 @@ test "Core camera image API captures luminance and rejects GBA" {
     var rom: [32768]u8 = @splat(0);
     rom[0x147] = 0xfc;
     try core.initInto(.gb, &rom, null);
-    var image: @import("../cartridge/camera.zig").Image = @splat(@splat(255));
+    var image: CameraImage = @splat(@splat(255));
     image[0][0] = 0;
     image[0][1] = 80;
     image[0][2] = 160;

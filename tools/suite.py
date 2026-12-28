@@ -12,7 +12,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+from common import ROOT
+
 STATES = ("pass", "fail", "timeout", "unsupported")
 BLARGG = {
     "cpu_instrs",

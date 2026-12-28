@@ -113,11 +113,14 @@ fn readRange(vm_opt: ?*lua.lua_State) callconv(.c) c_int {
         return ctx.pushString(vm, "");
     }
     const length: usize = @intCast(length_value);
-    const buffer = std.heap.c_allocator.alloc(u8, length) catch return 0;
-    defer std.heap.c_allocator.free(buffer);
+    // Stage bytes in Lua-managed userdata: pushing the result string can raise
+    // a Lua memory error via longjmp, which would skip a Zig defer/free.
+    const pointer = lua.lua_newuserdatauv(vm, length, 0) orelse return 0;
+    const buffer: []u8 = @as([*]u8, @ptrCast(pointer))[0..length];
     var debugger = Debugger.init(ctx.coreFrom(vm));
     for (buffer, 0..) |*byte, i| byte.* = debugger.peek(address +% @as(u32, @intCast(i)));
-    return ctx.pushString(vm, buffer);
+    _ = ctx.pushString(vm, buffer);
+    return 1;
 }
 
 /// `emu.readRegister(name)`: reads a named CPU register, or nil when the name

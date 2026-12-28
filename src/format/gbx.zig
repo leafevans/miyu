@@ -5,10 +5,15 @@
 //! The ROM body itself is unchanged.
 const std = @import("std");
 
+/// GBX parse errors: not a GBX footer, or a footer with invalid size/version/prefix.
 pub const Error = error{ NotGbx, InvalidGbx };
 
-pub const Mapper = enum { unknown, rom, mbc1, mbc2, mbc3, mbc5, mbc7, mbc1m, mmm01, camera, huc1, huc3, tama5 };
+/// GBX mapper identifiers: the four-character footer id, plus the standard
+/// ROM-only and MBC families miyu can model.
+pub const Mapper = enum { unknown, rom, mbc1, mbc2, mbc3, mbc5, mbc7, mbc1m, mmm01, camera, huc1, huc3, tama5, mbc6 };
 
+/// Parsed 64-byte GBX footer: mapper identity, cartridge flags, sizes, mapper
+/// variables and format version.
 pub const Meta = struct {
     /// Raw 4-byte mapper id exactly as stored (NUL/space padded).
     mapper_id: [4]u8,
@@ -42,6 +47,7 @@ fn mapperFor(id: []const u8) Mapper {
         .{ .key = "MB1M", .mapper = .mbc1m },  .{ .key = "MMM1", .mapper = .mmm01 },
         .{ .key = "CAMR", .mapper = .camera }, .{ .key = "HUC1", .mapper = .huc1 },
         .{ .key = "HUC3", .mapper = .huc3 },   .{ .key = "TAM5", .mapper = .tama5 },
+        .{ .key = "MBC6", .mapper = .mbc6 },
     };
     for (table) |entry| if (std.mem.eql(u8, id, entry.key)) return entry.mapper;
     return .unknown;
@@ -126,4 +132,15 @@ test "GBX minimal footer parses MBC1 with big-endian version fields" {
     @memcpy(data[60..64], "GBX!");
     const meta = try parse(&data);
     try std.testing.expectEqual(Mapper.mbc1, meta.mapper);
+}
+
+test "GBX MBC6 mapper id parses" {
+    var data: [64]u8 = @splat(0);
+    @memcpy(data[0..4], "MBC6");
+    std.mem.writeInt(u32, data[48..52], 64, .big);
+    std.mem.writeInt(u32, data[52..56], 1, .big);
+    std.mem.writeInt(u32, data[56..60], 0, .big);
+    @memcpy(data[60..64], "GBX!");
+    const meta = try parse(&data);
+    try std.testing.expectEqual(Mapper.mbc6, meta.mapper);
 }

@@ -1407,6 +1407,42 @@ test "Lua storage corrupt bucket reloads fail again instead of caching an empty 
     try testing.expect(std.mem.indexOf(u8, healthy, "\"value\":7") != null);
 }
 
+test "Lua storage unreadable bucket reports an error and is not overwritten" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(dir);
+    // A directory at the bucket path cannot be read as a file; it used to be
+    // treated as a missing bucket and replaced by an auto-flush.
+    try tmp.dir.createDirPath(io, "miyu-storage/broken.json");
+    var rom: [0x200]u8 = @splat(0);
+    var core = try Core.init(.gba, &rom);
+    {
+        var script = try Script.initWithScriptPath(&core, dir);
+        defer script.deinit();
+        try expectLua(
+            &script,
+            "local ok, err = pcall(function() return storage:getBucket('broken') end)\n" ++
+                "assert(not ok and tostring(err):find('failed to read', 1, true))\n" ++
+                "assert(not pcall(function() return storage:getBucket('broken') end))\n" ++
+                "local good = assert(storage:getBucket('healthy'))\n" ++
+                "good.value = 7\n",
+            "storage_unreadable",
+        );
+    }
+    const broken_path = try std.fs.path.join(allocator, &.{ dir, "miyu-storage", "broken.json" });
+    defer allocator.free(broken_path);
+    const stat = try std.Io.Dir.cwd().statFile(io, broken_path, .{});
+    try testing.expect(stat.kind == .directory);
+    const healthy_path = try std.fs.path.join(allocator, &.{ dir, "miyu-storage", "healthy.json" });
+    defer allocator.free(healthy_path);
+    const healthy = try std.Io.Dir.cwd().readFileAlloc(io, healthy_path, allocator, .limited(1024 * 1024));
+    defer allocator.free(healthy);
+    try testing.expect(std.mem.indexOf(u8, healthy, "\"value\":7") != null);
+}
+
 test "Lua storage works in memory without a script directory and writes no files" {
     const io = std.testing.io;
     const cwd = std.Io.Dir.cwd();
@@ -1444,4 +1480,23 @@ test "Lua storage works in memory without a script directory and writes no files
             "memory_storage_fresh",
         );
     }
+}
+
+test "Lua setScriptPath does not duplicate package.path entries" {
+    var rom: [0x200]u8 = @splat(0);
+    var core = try Core.init(.gba, &rom);
+    var script = try Script.init(&core);
+    defer script.deinit();
+    try script.setScriptPath("scripts");
+    try script.setScriptPath("scripts");
+    try expectLua(
+        &script,
+        "local entry = 'scripts/?.lua'\n" ++
+            "local count = 0\n" ++
+            "for part in string.gmatch(package.path, '[^;]+') do\n" ++
+            "    if part == entry then count = count + 1 end\n" ++
+            "end\n" ++
+            "assert(count == 1, 'duplicate package.path entry: ' .. package.path)\n",
+        "script_path_dedupe",
+    );
 }

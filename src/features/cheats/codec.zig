@@ -191,7 +191,14 @@ pub fn actionReplayScore(first: u32, second: u32) i32 {
         return score;
     }
     const size_code: u5 = @intCast((first & 0x06000000) >> 22);
-    const value_mask: u32 = if (size_code == 0) 0 else (@as(u32, 1) << size_code) - 1;
+    // size_code is the decoded value width in bits (8/16/24/32); the 24-bit
+    // (8-byte) width is invalid and handled below. score against the full
+    // width so valid 1/2/4-byte values are not penalized for their high bytes.
+    const value_mask: u32 = switch (size_code) {
+        0 => 0xff,
+        8 => 0xffff,
+        else => 0xffffffff,
+    };
     if (first & 0x38000000 != 0) {
         score += 0x20;
         if (size_code >= 24) return 0;
@@ -214,4 +221,22 @@ pub fn actionReplayScore(first: u32, second: u32) i32 {
         }
     }
     return score;
+}
+
+test "Action Replay scoring masks values to the decoded width" {
+    const testing = std.testing;
+    // Condition (ne) + write, 8/16/32-bit values; the high bits of the operand
+    // are only penalized when they do not fit the decoded width.
+    try testing.expectEqual(@as(i32, 0x20), actionReplayScore(0x08200000, 0x55));
+    try testing.expectEqual(@as(i32, 0x10), actionReplayScore(0x08200000, 0x155));
+    try testing.expectEqual(@as(i32, 0x20), actionReplayScore(0x0a200000, 0x079d));
+    try testing.expectEqual(@as(i32, 0x10), actionReplayScore(0x0a200000, 0x1079d));
+    try testing.expectEqual(@as(i32, 0x20), actionReplayScore(0x0c200000, 0xdeadbeef));
+    try testing.expectEqual(@as(i32, 0x20), actionReplayScore(0x8a300090, 0x079d));
+    // Add action with no condition: the same mask gates the value score.
+    try testing.expectEqual(@as(i32, 0x40), actionReplayScore(0x80200000, 0x12));
+    try testing.expectEqual(@as(i32, 0x30), actionReplayScore(0x80200000, 0x112));
+    try testing.expectEqual(@as(i32, 0x40), actionReplayScore(0x84200000, 0xdeadbeef));
+    // The invalid 8-byte width still scores zero for conditional codes.
+    try testing.expectEqual(@as(i32, 0), actionReplayScore(0x0e200000, 0x1));
 }

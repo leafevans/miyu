@@ -784,27 +784,11 @@ const CachedResult = enum { fallback, stop, deadline, io };
 inline fn cachedFetch(self: *Self, pc: u32, width: u32) u32 {
     const timing = &self.timing;
     const ahead = pc +% (2 * width);
-    // Prefetch-disabled steady fetch: the credit path is unreachable.
-    if (width == 2 and !timing.prefetch_enabled and timing.pipeline_active and
-        timing.next_fetch == ahead and (ahead & 0x1ffff) != 0)
-    {
-        const region = ahead >> 24;
-        if (region == 3) {
-            timing.next_fetch = ahead +% 2;
-            return 0;
-        }
-        if (region == 2) {
-            timing.next_fetch = ahead +% 2;
-            return timing.ewram_wait;
-        }
-        if (region >= 8 and region <= 13) {
-            timing.next_fetch = ahead +% 2;
-            return @as(u32, timing.seq_wait[(region - 8) >> 1]) - 1;
-        }
-    }
     // Steady sequential Thumb fetch: the pipeline already tracks `ahead` inside
     // a 128 KiB page of a wait-stated region. This mirrors the generic path
-    // below for the dominant game-code banks without the flush/seq_ok checks.
+    // below for the dominant game-code banks without the flush/seq_ok checks;
+    // a zero credit also covers prefetch-disabled fetches (WAITCNT clears the
+    // credit whenever it disables prefetch).
     if (width == 2 and timing.pipeline_active and timing.next_fetch == ahead and (ahead & 0x1ffff) != 0) {
         const region = ahead >> 24;
         if (region == 2 or region == 3 or (region >= 8 and region <= 13)) {
@@ -1184,11 +1168,11 @@ fn runCachedStraight(self: *Self, cpu: anytype, view: *Timing.View(Self), batch:
                     const t = (cpu.r[14] +% op.imm) & 0xfffffffe;
                     cpu.r[14] = opc +% 3;
                     base = 3;
-                    if (t != next) {
-                        control = true;
-                        target = t;
-                        reuse_ok = true;
-                    }
+                    // The baseline decoder treats BL as a branch even when the
+                    // target is the fallthrough, so it still pays the refill.
+                    control = true;
+                    target = t;
+                    reuse_ok = t != next;
                 },
                 .sp_adjust => cpu.r[13] = if (op.a != 0) cpu.r[13] -% op.imm else cpu.r[13] +% op.imm,
                 .block => {
@@ -1196,10 +1180,15 @@ fn runCachedStraight(self: *Self, cpu: anytype, view: *Timing.View(Self), batch:
                     const list: u16 = if (op.imm == 0) 0x8000 else @truncate(op.imm);
                     if (op.b != 0 and list & 0x8000 != 0) {
                         const t = cpu.r[15] & 0xfffffffe;
-                        if (t != next) {
+                        // POP with the R bit loading PC (0xbdxx) is a branch in
+                        // the baseline decoder even at the fallthrough, so it
+                        // always refills; the empty-list POP (0xbc00) is not a
+                        // branch and refills only when PC moves elsewhere.
+                        const pop_pc = op.a == 13 and op.imm & 0x8000 != 0;
+                        if (pop_pc or t != next) {
                             control = true;
                             target = t;
-                            reuse_ok = true;
+                            reuse_ok = !pop_pc or t != next;
                         }
                     }
                 },
@@ -1216,11 +1205,11 @@ fn runCachedStraight(self: *Self, cpu: anytype, view: *Timing.View(Self), batch:
                         0 => {
                             const t = (opc +% 4 +% bval) & 0xfffffffe;
                             base = 3;
-                            if (t != next) {
-                                control = true;
-                                target = t;
-                                reuse_ok = true;
-                            }
+                            // High-register ADD/MOV PC is a branch in the
+                            // baseline decoder; it refills even at fallthrough.
+                            control = true;
+                            target = t;
+                            reuse_ok = t != next;
                         },
                         1 => {
                             base = 1;
@@ -1229,11 +1218,9 @@ fn runCachedStraight(self: *Self, cpu: anytype, view: *Timing.View(Self), batch:
                         else => {
                             const t = bval & 0xfffffffe;
                             base = 3;
-                            if (t != next) {
-                                control = true;
-                                target = t;
-                                reuse_ok = true;
-                            }
+                            control = true;
+                            target = t;
+                            reuse_ok = t != next;
                         },
                     }
                 },
@@ -1987,6 +1974,10 @@ inline fn nextEvent(self: *const Self, limit: u8) u8 {
     return @intCast(self.nextEventWide(limit));
 }
 
+/// Cycles until the next peripheral edge, clamped to `limit` (0..65535): the
+/// scanline HBlank/line edge, a pending idle VCOUNT poll or serial deadline,
+/// the multicart settle timer, or the nearest running timer's next tick/overflow.
+/// Never returns past `limit`; a zero `limit` returns zero.
 pub inline fn nextEventWide(self: *const Self, limit: u16) u16 {
     const edge: u16 = if (self.dot < registers.hblank_start) registers.hblank_start else registers.cycles_per_line;
     var left: u32 = @min(@as(u32, limit), edge - self.dot);
@@ -2159,10 +2150,15 @@ fn writeByte(self: *Self, addr: u32, v: u8) void {
                 // upper byte is zero.
                 0x54 => self.io[i] = @min(v & 0x1f, 0x10),
                 0x55 => self.io[i] = 0,
-                4 => self.io[i] = (old & 7) | (v & 0x38),
+                4 => {
+                    const was_active = old & 0x24 == 0x24;
+                    self.io[i] = (old & 7) | (v & 0x38);
+                    self.compareLine(was_active);
+                },
                 5 => {
                     self.io[i] = v;
-                    self.compareLine();
+                    const dispstat = self.io[registers.dispstat];
+                    self.compareLine(dispstat & 0x24 == 0x24);
                 },
                 6, 7, 0x130, 0x131 => {},
                 0x28...0x2f, 0x38...0x3f => {
@@ -2289,10 +2285,20 @@ pub fn write8(self: *Self, addr: u32, v: u8) void {
     }
 }
 
-/// Writes one halfword at `addr`. IO registers see two separate byte stores,
-/// so this does not behave like half of a 32-bit write.
+/// Writes one halfword at `addr`. Most IO registers see two separate byte
+/// stores, so this does not behave like half of a 32-bit write; paired
+/// registers (KEYCNT, DISPSTAT/LYC, EXWAITCNT) apply both bytes together.
 pub inline fn write16(self: *Self, addr: u32, v: u16) void {
     if (!self.dma.cpu_write) self.fetch_pipe.valid = false;
+    if ((addr & ~@as(u32, 1)) == 0x04000004) {
+        // DISPSTAT and LYC are one comparator input pair: latch both bytes
+        // before comparing so a halfword store evaluates only the new LYC.
+        const old = self.io[registers.dispstat];
+        self.io[registers.dispstat] = (old & 7) | (@as(u8, @truncate(v)) & 0x38);
+        self.io[registers.dispstat + 1] = @truncate(v >> 8);
+        self.compareLine(old & 0x24 == 0x24);
+        return;
+    }
     if ((addr & ~@as(u32, 1)) == 0x04000132) {
         // KEYCNT is one halfword register: update both bytes before evaluating
         // the IRQ condition, so a byte/halfword store re-arms and fires once.
@@ -2423,11 +2429,16 @@ pub inline fn commitIrqGather(self: *Self) void {
     self.irq_gather = 0;
 }
 
-fn compareLine(self: *Self) void {
+/// Re-evaluates VCOUNT == LYC after a line, LYC or DISPSTAT change. `irq_was_active`
+/// is whether the old (match && enable) line state requested the IRQ, so the
+/// VCount interrupt fires only on the output's rising edge, including when the
+/// enable bit is set while the line already matches.
+fn compareLine(self: *Self, irq_was_active: bool) void {
+    const dispstat = &self.io[registers.dispstat];
     if (self.io[registers.vcount] == self.io[registers.dispstat + 1]) {
-        if (self.io[registers.dispstat] & 0x24 == 0x20) self.raiseIrq(4);
-        self.io[registers.dispstat] |= 4;
-    } else self.io[registers.dispstat] &= ~@as(u8, 4);
+        dispstat.* |= 4;
+        if (dispstat.* & 0x20 != 0 and !irq_was_active) self.raiseIrq(4);
+    } else dispstat.* &= ~@as(u8, 4);
 }
 
 /// Free-running prescaler clock (CPU cycles mod 1024). It advances by every
@@ -2574,6 +2585,10 @@ inline fn finishTick(self: *Self) void {
     }
 }
 
+/// Advances timers, audio, LCD, RTC, serial/cartridge devices and interrupt
+/// propagation by `cycles` CPU cycles, splitting the span at every peripheral
+/// edge. While stopped only the RTC, multicart and save settle clocks move. A
+/// DMA completion IRQ raised by the final beat becomes visible after the span.
 pub fn tick(self: *Self, cycles: u16) void {
     if (self.stopped) {
         @branchHint(.unlikely);
@@ -2681,7 +2696,7 @@ inline fn advance(self: *Self, cycles: u16) void {
         }
     }
     self.io[registers.dispstat] &= 0xfd;
-    self.compareLine();
+    self.compareLine(self.io[registers.dispstat] & 0x24 == 0x24);
     if (self.io[registers.vcount] == 0) {
         self.keypad.check(&self.io);
         const gbp_mod = GameBoyPlayer;
@@ -2716,6 +2731,7 @@ inline fn advance(self: *Self, cycles: u16) void {
 test {
     _ = @import("gba/tests.zig");
 }
+
 test "idle VCOUNT parking keeps the natural poll phase and timer sample" {
     const Cpu = @import("cpu/arm7tdmi.zig");
     // Thumb program: wait for VCOUNT == 0x10, start timer 0, wait for the next
@@ -2808,10 +2824,10 @@ test "IWRAM LDM/STM observe a pending CPU-started DMA" {
     }
 }
 
-// A baseline store into cached EWRAM code sets smc_bypass and smc_fresh. Once
-// the two-instruction bypass window has been retired, the stale smc_fresh flag
-// must not make the cached executor rebuild the pipe again: only a store inside
-// the current cached op (seen through smc_bypass) may end the block.
+// A baseline store into cached EWRAM code sets smc_bypass. Once the two-
+// instruction bypass window has been retired the flag returns to zero and the
+// cached executor reuses the rebuilt block: only a store inside the current
+// cached op (seen through smc_bypass) may end the block.
 test "Thumb SMC baseline bypass expiry reuses the rebuilt block cache" {
     const Cpu = @import("cpu/arm7tdmi.zig");
     // 0x00 ldr r0,[pc,#36] -> 0x2009; 0x02 ldr r1,[pc,#36] -> 0x02000010
@@ -2847,7 +2863,6 @@ test "Thumb SMC baseline bypass expiry reuses the rebuilt block cache" {
     // The store-in-block path must have run, yet after the two bypass
     // instructions the flag is back to zero and cache execution resumed.
     try std.testing.expectEqual(@as(u8, 0), cache.smc_bypass);
-    try std.testing.expect(cache.smc_fresh);
     // One more cached op must not re-enter the bypass window from stale state.
     try cached.runUntil(&cpu, &cycles, 1);
     try std.testing.expectEqual(@as(u8, 0), cache.smc_bypass);

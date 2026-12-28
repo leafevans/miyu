@@ -17,7 +17,7 @@
 //!     while (true) {
 //!         const r = try server.pump(&stub, 200_000);
 //!         if (r == .disconnected) break; // client gone; resume normal run
-//!         if (r == .paused) std.Io.sleep(init.io, .fromMilliseconds(1), .awake) catch {};
+//!         if (r == .paused or r == .idle) std.Io.sleep(init.io, .fromMilliseconds(1), .awake) catch {};
 //!     }
 //! `pump` returns `.idle` when no client was accepted, so it is also safe to
 //! call from a normal run loop. Before the first client connects `accept()`

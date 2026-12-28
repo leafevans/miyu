@@ -34,21 +34,6 @@ const gb = @import("config/gb.zig");
 const ini = @import("config/ini.zig");
 const LogLevel = @import("log.zig").Level;
 
-/// Selected GBA cartridge hardware, using the same bit meanings as
-/// `gba/overrides.zig`: `rtc`, `rumble`, `solar` (light sensor), `gyro`,
-/// `tilt`, `ereader`, `gb_player` and `gb_player_detection`.
-pub const Hardware = gba.Hardware;
-/// One merged `[override.XXXX]` record; see `config/gba.zig`.
-pub const GbaOverride = gba.GbaOverride;
-/// One merged `[gb.override.XXXXXXXX]` record; see `config/gb.zig`.
-pub const GbOverride = gb.GbOverride;
-/// Result of applying a GBA override; also reachable as `Config.GbaApplyResult`.
-pub const GbaApplyResult = gba.GbaApplyResult;
-/// Result of applying a GB override; also reachable as `Config.GbApplyResult`.
-pub const GbApplyResult = gb.GbApplyResult;
-/// Alias for `GbaApplyResult`, the result type of `applyGba`.
-pub const ApplyResult = GbaApplyResult;
-
 /// Parsed override table. Obtain with `Config.parse` and release with `deinit`.
 pub const Config = struct {
     allocator: std.mem.Allocator,
@@ -61,19 +46,19 @@ pub const Config = struct {
     /// Global `[miyu]`/top-level warmup frame count, or null when the INI does not set one.
     frameskip: ?u32 = null,
 
-    /// Result of `applyGba`, the GBA override selected for the cartridge.
+    /// Result of `applyGba`: the GBA override selected for the cartridge.
     pub const ApplyResult = gba.GbaApplyResult;
-    /// Result of `applyGba` under the explicit name matching `GbApplyResult`.
+    /// Result of `applyGba`, the GBA override selected for the cartridge.
     pub const GbaApplyResult = gba.GbaApplyResult;
     /// Result of `applyGb`, the GB override selected for the cartridge.
     pub const GbApplyResult = gb.GbApplyResult;
-    /// Alias so callers can spell save type as `Config.SaveKind`.
+    /// Save type selected by the `savetype` key.
     pub const SaveKind = Core.SaveKind;
-    /// Alias so callers can spell the hardware mask as `Config.Hardware`.
+    /// GBA cartridge hardware mask selected by the `hardware` key.
     pub const Hardware = gba.Hardware;
-    /// Alias so callers can spell GBA override records as `Config.GbaOverride`.
+    /// One merged `[override.XXXX]` record stored in `gba_overrides`.
     pub const GbaOverride = gba.GbaOverride;
-    /// Alias so callers can spell GB override records as `Config.GbOverride`.
+    /// One merged `[gb.override.XXXXXXXX]` record stored in `gb_overrides`.
     pub const GbOverride = gb.GbOverride;
 
     /// Parses `text` into an owned override table. `text` is borrowed only for the
@@ -174,32 +159,6 @@ pub const Config = struct {
         return gb.apply(self.gb_overrides, core);
     }
 };
-
-/// Free-function form of `Config.applyGba`: applies the override matching the
-/// cartridge's game code to a GBA core. Per-key behaviour and error cases are
-/// documented in `config/gba.zig`.
-pub fn applyGba(config: *const Config, core: *Core) !GbaApplyResult {
-    return config.applyGba(core);
-}
-
-/// Free-function form of `Config.gbModelOverride`; see `config/gb.zig` for the
-/// key and matching rules.
-pub fn gbModelOverride(config: *const Config, rom: []const u8) ?Model {
-    return config.gbModelOverride(rom);
-}
-
-/// Free-function form of `Config.gbMbcOverride`; see `config/gb.zig` for the
-/// key and matching rules.
-pub fn gbMbcOverride(config: *const Config, rom: []const u8) ?GbMbc {
-    return config.gbMbcOverride(rom);
-}
-
-/// Free-function form of `Config.applyGb`: applies the override matching the
-/// cartridge's header CRC to a Game Boy core. Per-key behaviour is documented
-/// in `config/gb.zig`.
-pub fn applyGb(config: *const Config, core: *Core) !GbApplyResult {
-    return config.applyGb(core);
-}
 
 test {
     _ = @import("config/tests.zig");

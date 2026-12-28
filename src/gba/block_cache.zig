@@ -110,8 +110,6 @@ pub const Cache = struct {
     /// baseline path must still retire after an SMC store. Zero re-enables cache
     /// lookup.
     smc_bypass: u8 = 0,
-    /// Set by a write that hit a cached-code line during the current instruction.
-    smc_fresh: bool = false,
     /// Compiled ARM blocks live last so the interpreter/Thumb block cache's hot
     /// fields stay close to the front of the allocation.
     jit_entries: [jit_entry_count]JitEntry = @splat(.{}),
@@ -175,7 +173,6 @@ pub const Cache = struct {
         }
         if (hit) {
             self.smc_bypass = 2;
-            self.smc_fresh = true;
         }
         return hit;
     }
@@ -188,8 +185,8 @@ pub inline fn isBranch(tag: Tag) bool {
     };
 }
 
-/// Decodes one Thumb halfword into a cached op; null leaves the instruction to
-/// the baseline decoder (push/pop, LDM/STM, BX, SWI, undefined encodings).
+/// Decodes one Thumb halfword into a cached op; null leaves SWI (0xdfxx),
+/// undefined encodings, and the BLX register form to the baseline decoder.
 pub fn decodeThumb(pc: u32, o: u16) ?Op {
     const group = o >> 11;
     const d = o & 7;

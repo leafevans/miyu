@@ -4,6 +4,7 @@
 const std = @import("std");
 const Frame = @import("../core.zig").Frame;
 
+/// Frame rate written into AVI headers (60 fps).
 pub const default_rate: u32 = 60;
 
 /// Expands a 5-bit BGR555 channel to 8 bits by repeating its high bits.
@@ -12,6 +13,7 @@ fn expand5(pixel: u16) u8 {
     return @intCast((channel << 3) | (channel >> 2));
 }
 
+/// Uncompressed 24-bit BGR AVI recorder owning its raw frame buffer.
 pub const AviRecorder = struct {
     allocator: std.mem.Allocator,
     width: u16 = 0,
@@ -21,15 +23,18 @@ pub const AviRecorder = struct {
     frame_count: u32 = 0,
     data: std.ArrayList(u8) = .empty,
 
+    /// Creates an empty recorder; the allocator must outlive it.
     pub fn init(allocator: std.mem.Allocator) AviRecorder {
         return .{ .allocator = allocator };
     }
 
+    /// Releases the recorded frame bytes and invalidates the recorder.
     pub fn deinit(self: *AviRecorder) void {
         self.data.deinit(self.allocator);
         self.* = undefined;
     }
 
+    /// Drops all recorded frames and resets the derived frame layout.
     pub fn clear(self: *AviRecorder) void {
         self.data.clearRetainingCapacity();
         self.frame_count = 0;

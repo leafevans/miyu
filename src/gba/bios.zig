@@ -33,10 +33,11 @@ pub fn service(bus: anytype, id: u8, regs: *[4]u32) !u32 {
     var cycles: u32 = 3;
     switch (id) {
         // No-op services: SoundDriver* (0x1a..0x1e), MusicPlayer* (0x20..0x24),
-        // SoundDriverVsync* (0x28..0x2a), MultiBoot, HardReset, CustomHalt,
-        // SoundChannelClear. Real BIOS returns at once and the HLE table treats them
-        // as no-ops, so a plain return matches. SoftReset (0x00) is handled earlier by
-        // `Gba.swiWithCpu`; the 0x00 case here is a defensive no-op.
+        // 0x25..0x27, SoundDriverVsync* (0x28..0x29), MultiBoot, HardReset,
+        // CustomHalt and SoundChannelClear. Real BIOS returns at once and the
+        // HLE table treats them as no-ops, so a plain return matches. SoftReset
+        // (0x00) is handled earlier by `Gba.swiWithCpu`; the 0x00 case here is
+        // a defensive no-op. SoundDriverGetJumpList (0x2a) is implemented below.
         0x00, 0x1a...0x1e, 0x20...0x29 => {},
         0x01 => cycles += reset(bus, regs[0]),
         0x06, 0x07 => cycles += divide(regs, id == 0x07),

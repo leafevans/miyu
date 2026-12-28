@@ -6,12 +6,11 @@ import struct
 import subprocess
 from pathlib import Path
 
-from common import MIYU, workspace_tempdir
+from common import MIYU, parse_ppm, workspace_tempdir
 
 
 def first_pixel(path):
-    data = path.read_bytes()
-    _, pixels = data.split(b"\n255\n", 1)
+    _, _, pixels = parse_ppm(path.read_bytes())
     return tuple(pixels[:3])
 
 

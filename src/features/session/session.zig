@@ -2,6 +2,8 @@
 //! Host-facing session state: one borrowed Core plus rewind history, save slots,
 //! movie input, cheats and presentation speed. The core must outlive the session
 //! and is never owned; speed changes pacing only, never hardware clocks.
+//! Cheat sets with a PC hook (`Cheats.hook_pc != null`) are not applied per
+//! frame: the host owns that set through a `Core.StepHook`, as in the CLI.
 const std = @import("std");
 const Core = @import("../../core.zig").Core;
 const Input = @import("input.zig");
@@ -25,7 +27,8 @@ slots: Slots,
 movie: Input.Movie,
 /// Host bindings, chords and turbo applied to live input.
 input: Input = .{},
-/// Cheat set applied to the core before each frame.
+/// Cheat set applied to the core before each frame when it has no PC hook.
+/// A hooked set is driven by the host's `Core.StepHook` instead; see `step`.
 cheats: Cheats = .{},
 /// While true, `refresh` returns zero without running frames; `step` still runs one.
 paused: bool = false,
@@ -59,7 +62,9 @@ pub fn deinit(self: *Self) void {
 }
 
 /// Advances one emulated frame even when paused, recording or replaying input
-/// and pushing rewind first. Applies cheats and checks the autosave interval.
+/// and pushing rewind first. Applies hook-free cheats (`hook_pc == null`) and
+/// checks the autosave interval; a PC-hooked set must be applied by the host's
+/// step hook (typically `CheatHook`) when `core.pc()` matches its range.
 /// A checkpoint that outgrows the rewind budget drops the retained history
 /// instead of wedging the session at the current frame.
 pub fn step(self: *Self, keys: u16) !void {
@@ -73,7 +78,10 @@ pub fn step(self: *Self, keys: u16) !void {
     };
     if (self.mode == .record) try self.movie.record(self.frame, resolved);
     self.core.setKeys(resolved);
-    self.cheats.apply(self.core);
+    // A hooked set is gated by the pre-step PC; the host installs a Core step
+    // hook for it (see the CLI CheatHook), so never apply it unconditionally
+    // here or the hook is bypassed and operations run every frame.
+    if (self.cheats.hook_pc == null) self.cheats.apply(self.core);
     _ = try self.core.runFrame();
     self.frame += 1;
     _ = try self.slots.autosave(self.core, self.frame, self.autosave_interval);
@@ -185,4 +193,43 @@ test "a snapshot larger than the rewind budget does not wedge the session" {
     try std.testing.expectError(error.RewindEmpty, s.back());
     try s.step(0);
     try std.testing.expectEqual(@as(u64, 2), s.frame);
+}
+
+test "hooked cheat sets are left to the host step hook" {
+    const a = std.testing.allocator;
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    core.* = try .init(.gba, &.{ 0xfe, 0xff, 0xff, 0xea }); // b . at 0x08000000
+    var s = try Self.init(a, core, 0);
+    defer s.deinit();
+    try s.cheats.load(.codebreaker, "10000100 0000\n82000000 FFFF");
+    try std.testing.expectEqual(@as(?u32, 0x08000100), s.cheats.hook_pc);
+    // The loop never reaches the hooked PC, so nothing may be applied.
+    try s.step(0);
+    try s.step(0);
+    try std.testing.expectEqual(@as(u16, 0), core.gba.bus.read16(0x02000000));
+}
+
+test "a host step hook applies a hooked set at its PC" {
+    const a = std.testing.allocator;
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    var rom: [0x200]u8 = @splat(0);
+    std.mem.writeInt(u32, rom[0..4], 0xea00003e, .little); // b 0x08000100
+    std.mem.writeInt(u32, rom[0x100..][0..4], 0xeafffffe, .little); // b .
+    core.* = try Core.init(.gba, &rom);
+    var s = try Self.init(a, core, 0);
+    defer s.deinit();
+    try s.cheats.load(.codebreaker, "10000100 0000\n82000000 FFFF");
+    const Hook = struct {
+        cheats: *const Cheats,
+        fn run(ctx: *anyopaque, current: *Core) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.cheats.hook_pc) |pc| if (current.pc() == pc) self.cheats.apply(current);
+        }
+    };
+    var hook: Hook = .{ .cheats = &s.cheats };
+    core.setStepHook(.{ .context = &hook, .callback = Hook.run });
+    try s.step(0);
+    try std.testing.expectEqual(@as(u16, 0xffff), core.gba.bus.read16(0x02000000));
 }

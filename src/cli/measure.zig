@@ -1,19 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Measure one ROM: emit JSON with per-frame timing, audio levels and an RGB555
-//! digest.
+//! Measure one ROM: emit JSON with a frame-time summary, audio levels and an
+//! RGB555 digest.
 //!
 //! Input events use `FRAME:KEYS` pairs with a hexadecimal key mask and must be
 //! strictly increasing. Analysis stays outside the timed section.
 const std = @import("std");
 const miyu = @import("miyu");
 const persistence = @import("persistence.zig");
-const builtin = @import("builtin");
 
-/// The core only records a trace in safe builds; ReleaseFast has no sink.
-const trace_on = switch (builtin.mode) {
-    .Debug, .ReleaseSafe => true,
-    else => false,
-};
+/// The package reports whether this build records an instruction trace; GB
+/// machines have no trace sink, so only GBA runs emit a trace object.
+const trace_on = miyu.TraceSupported;
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
@@ -31,10 +28,10 @@ pub fn main(init: std.process.Init) !void {
     const core = try arena.create(miyu.Core);
     core.* = try .init(model, rom);
     var trace: miyu.TraceDigest = .{};
-    if (trace_on) switch (core.*) {
-        .gba => |*machine| machine.bus.trace = &trace,
-        .gb => {},
-    };
+    const trace_attached = trace_on and core.* == .gba;
+    if (trace_attached) {
+        core.gba.bus.trace = &trace;
+    }
     var pcm: [4096][2]i16 = undefined;
     // Input changes are applied before the indexed frame, including warm-up.
     const Event = struct { frame: u64, keys: u16 };
@@ -94,7 +91,7 @@ pub fn main(init: std.process.Init) !void {
         .rms = @sqrt(power / @as(f64, @floatFromInt(@max(1, 2 * samples)))) / 32768,
         .peak = @as(f64, @floatFromInt(peak)) / 32768,
         .rgb5 = @as([]const u8, &hash),
-        .trace = if (trace_on) trace else null,
+        .trace = if (trace_attached) trace else null,
     }, .{}, out);
     try out.writeByte(10);
     try out.flush();

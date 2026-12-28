@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Lua image userdata: a thin RGBA8 wrapper over the host PNG codec and the
-//! current frame. Scripts get `image.new/from*/` constructors, pixel access,
-//! copy/crop, raw RGB24/RGBA8 access and PNG encode/save; `emu:screenshot()`
-//! snapshots the displayed frame. All image memory is host-owned (c_allocator)
-//! and released by Lua `__gc`.
+//! current frame. Scripts get `image.new`, `image.fromRgba`, `image.fromRgb24`
+//! and `image.fromPng` constructors, pixel access (`getPixel`/`setPixel`/
+//! `fill`), `copy`/`crop`, raw RGBA8/RGB24 access (`toRgba`/`toRgb24`) and PNG
+//! encode/save (`toPng`/`savePng`); `emu:screenshot()` snapshots the displayed
+//! frame. Image pixels are host-owned (c_allocator) and released by Lua `__gc`;
+//! transient buffers handed to Lua as strings are staged in Lua-managed
+//! userdata so a Lua allocation error cannot leak host memory.
 const std = @import("std");
 const png = @import("../format/png.zig");
 const ctx = @import("api/ctx.zig");
@@ -12,12 +15,18 @@ const lua = @import("lua_c");
 const c_alloc = std.heap.c_allocator;
 const metatable_name = "miyu.image";
 const methods_registry = "miyu.image.methods";
+const owned_bytes_metatable = "miyu.owned_bytes";
 
 const ImageData = struct {
     width: u32,
     height: u32,
     pixels: []u8,
 };
+
+/// Lua userdata holder that owns a c_allocator buffer until `__gc` runs. Used
+/// for encoded PNG bytes: a Lua error while pushing the result string must not
+/// leak the host allocation.
+const OwnedBytes = struct { ptr: ?[*]u8 = null, len: usize = 0 };
 
 fn raise(vm: *lua.lua_State, message: []const u8) c_int {
     _ = lua.lua_pushlstring(vm, message.ptr, message.len);
@@ -31,7 +40,10 @@ fn raiseErr(vm: *lua.lua_State, what: []const u8, err: anyerror) c_int {
 }
 
 fn checkImage(vm: *lua.lua_State, index: c_int) *ImageData {
-    const pointer = lua.luaL_checkudata(vm, index, metatable_name) orelse return @ptrFromInt(@alignOf(ImageData));
+    const pointer = lua.luaL_checkudata(vm, index, metatable_name) orelse {
+        _ = raise(vm, "image: expected image userdata");
+        unreachable;
+    };
     return @ptrCast(@alignCast(pointer));
 }
 
@@ -109,6 +121,8 @@ fn luaFromPng(vm_state: ?*lua.lua_State) callconv(.c) c_int {
     return pushImage(vm, decoded.width, decoded.height, decoded.pixels);
 }
 
+/// `emu:screenshot()` callback: snapshots the displayed frame into a new image
+/// userdata.
 pub fn luaScreenshot(vm_state: ?*lua.lua_State) callconv(.c) c_int {
     const vm = vm_state.?;
     const frame = ctx.coreFrom(vm).frame();
@@ -129,6 +143,15 @@ fn luaGc(vm_state: ?*lua.lua_State) callconv(.c) c_int {
     const data: *ImageData = @ptrCast(@alignCast(pointer));
     if (data.pixels.len != 0) c_alloc.free(data.pixels);
     data.pixels = @constCast(&[_]u8{});
+    return 0;
+}
+
+fn ownedBytesGc(vm_state: ?*lua.lua_State) callconv(.c) c_int {
+    const vm = vm_state.?;
+    const pointer = lua.lua_touserdata(vm, 1) orelse return 0;
+    const data: *OwnedBytes = @ptrCast(@alignCast(pointer));
+    if (data.ptr) |bytes| c_alloc.free(bytes[0..data.len]);
+    data.* = .{};
     return 0;
 }
 
@@ -210,8 +233,8 @@ fn luaToRgb24(vm_state: ?*lua.lua_State) callconv(.c) c_int {
     const vm = vm_state.?;
     const data = checkImage(vm, 1);
     const count = data.pixels.len / 4;
-    const rgb = c_alloc.alloc(u8, count * 3) catch return raise(vm, "out of memory");
-    defer c_alloc.free(rgb);
+    const pointer = lua.lua_newuserdatauv(vm, count * 3, 0) orelse return raise(vm, "out of memory");
+    const rgb: []u8 = @as([*]u8, @ptrCast(pointer))[0 .. count * 3];
     for (0..count) |i| {
         rgb[i * 3] = data.pixels[i * 4];
         rgb[i * 3 + 1] = data.pixels[i * 4 + 1];
@@ -224,8 +247,17 @@ fn luaToRgb24(vm_state: ?*lua.lua_State) callconv(.c) c_int {
 fn luaToPng(vm_state: ?*lua.lua_State) callconv(.c) c_int {
     const vm = vm_state.?;
     const data = checkImage(vm, 1);
+    // Create the owning holder before encoding so an allocation error while
+    // creating userdata cannot leak the encoded buffer; the holder's __gc frees
+    // the buffer if pushing the result string raises a Lua memory error.
+    const pointer = lua.lua_newuserdatauv(vm, @sizeOf(OwnedBytes), 0) orelse return raise(vm, "out of memory");
+    const owned: *OwnedBytes = @ptrCast(@alignCast(pointer));
+    owned.* = .{};
+    _ = lua.lua_getfield(vm, lua.LUA_REGISTRYINDEX, owned_bytes_metatable);
+    _ = lua.lua_setmetatable(vm, -2);
     const bytes = png.encode(c_alloc, data.pixels, data.width, data.height, .rgba) catch |err| return raiseErr(vm, "image: PNG encode", err);
-    defer c_alloc.free(bytes);
+    owned.ptr = bytes.ptr;
+    owned.len = bytes.len;
     _ = lua.lua_pushlstring(vm, bytes.ptr, bytes.len);
     return 1;
 }
@@ -296,6 +328,10 @@ pub fn register(vm: *lua.lua_State) void {
     lua.lua_setfield(vm, -2, "__gc");
     lua.lua_pushcclosure(vm, luaIndex, 0);
     lua.lua_setfield(vm, -2, "__index");
+    lua.lua_settop(vm, -2);
+    _ = lua.luaL_newmetatable(vm, owned_bytes_metatable);
+    lua.lua_pushcclosure(vm, ownedBytesGc, 0);
+    lua.lua_setfield(vm, -2, "__gc");
     lua.lua_settop(vm, -2);
     lua.lua_createtable(vm, 0, 10);
     const methods = .{

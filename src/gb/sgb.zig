@@ -14,7 +14,8 @@ enabled: bool = false,
 bit: i16 = -1,
 current_bits: u8 = 0,
 increment: bool = false,
-/// MLT_REQ controller count mask: 0 one player, 1 two players, 3 four players.
+/// MLT_REQ controller count mask: 0 one player, 1 two players, 3 four players;
+/// 2 is undefined in the command docs and stays a raw mask in the current model.
 controllers: u8 = 0,
 /// Selected controller index 0..3; player 1 reads as $xF from JOYP.
 current_controller: u8 = 0,
@@ -489,12 +490,16 @@ fn applyCommand(self: *Sgb) void {
             const hi: u32 = p[2];
             const bank: u32 = p[3];
             const count: u8 = @min(p[4], 11);
-            self.data_snd_addr = lo | (hi << 8) | (bank << 16);
+            const addr: u32 = lo | (hi << 8) | (bank << 16);
+            self.data_snd_addr = addr;
             self.data_snd_len = count;
             self.data_snd_data = @splat(0);
             for (0..count) |i| self.data_snd_data[i] = p[5 + i];
-            if (bank == 0 and hi == 0x18 and @as(usize, lo) + count <= 0x800) {
-                for (0..count) |i| self.snes_wram[@as(usize, lo) + i] = p[5 + i];
+            // SNES bank 0 WRAM window is 0x1800-0x1FFF (0x800 bytes); the high
+            // byte spans 0x18..0x1F, so index by the full address, not `lo`.
+            if (bank == 0 and addr >= 0x1800 and addr < 0x2000 and addr + count <= 0x2000) {
+                const off: usize = @intCast(addr - 0x1800);
+                for (0..count) |i| self.snes_wram[off + i] = p[5 + i];
             }
             self.data_snd_count +%= 1;
         },
@@ -527,18 +532,25 @@ fn applyCommand(self: *Sgb) void {
         25 => self.pal_priority = p[1] & 1 != 0,
         else => {},
     }
-    switch (cmd) {
-        9, 11, 12, 16, 19, 20, 21, 23 => {
-            self.transfer_active = true;
-            self.transfer_frames = 0;
-            self.captured_mask = @splat(0);
-        },
-        else => {},
+    if (isTransferCommand(cmd)) {
+        self.transfer_active = true;
+        self.transfer_frames = 0;
+        self.captured_mask = @splat(0);
     }
     if (self.border_dirty and self.render_mode == 0) {
         self.renderBorder();
         self.border_dirty = false;
     }
+}
+
+// Commands whose VRAM transfer reads the rendered screen for five frames:
+// SOU_TRN, PAL_TRN, DATA_TRN, CHR_TRN, PCT_TRN and ATTR_TRN. Control commands
+// such as ATRC_EN/MASK_EN do not transfer data (MASK_EN only changes display).
+fn isTransferCommand(cmd: u8) bool {
+    return switch (cmd) {
+        9, 11, 16, 19, 20, 21 => true,
+        else => false,
+    };
 }
 
 /// Records one completed visible scanline into the in-flight transfer's capture
@@ -582,7 +594,9 @@ noinline fn captureTransfer(self: *Sgb) void {
             }
         }
     }
-    switch (self.command_header >> 3) {
+    const cmd = self.command_header >> 3;
+    if (!isTransferCommand(cmd)) return;
+    switch (cmd) {
         9 => { // SOU_TRN
             self.sound.transfers +%= 1;
             self.sound.loadData(&captured);

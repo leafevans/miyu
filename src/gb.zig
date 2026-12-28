@@ -4,6 +4,7 @@
 //! T-cycles; video and HDMA in base-clock dots.
 const std = @import("std");
 const hook = @import("debugger/hook.zig");
+const Cpu = @import("cpu/sm83.zig");
 const Self = @This();
 const Mappers = @import("cartridge/mappers.zig");
 const Unlicensed = @import("cartridge/unlicensed.zig");
@@ -39,6 +40,7 @@ pub const HardwareModel = enum {
     agb,
     scgb,
 
+    /// True for hardware models with CGB registers: cgb, cgb0, cgbe, agb, scgb.
     pub fn hasCgb(self: HardwareModel) bool {
         return switch (self) {
             .cgb, .cgb0, .cgbe, .agb, .scgb => true,
@@ -46,10 +48,13 @@ pub const HardwareModel = enum {
         };
     }
 
+    /// True for Super Game Boy models driving the ICD2 JOYP protocol: sgb, sgb2, scgb.
     pub fn hasSgb(self: HardwareModel) bool {
         return self == .sgb or self == .sgb2 or self == .scgb;
     }
 
+    /// Stable one-byte snapshot tag for this model. Tags are persisted in the
+    /// snapshot wire, so existing values must never be reassigned.
     pub fn snapshotTag(self: HardwareModel) u8 {
         return switch (self) {
             .dmg => 0,
@@ -177,6 +182,7 @@ fn mbcForUnlicensedKind(kind: Unlicensed.Kind) GbMbc {
         .sintax => .sintax,
     };
 }
+
 /// Sound state: PSG channels and the 48 kHz sample ring.
 audio: Audio = .{},
 /// Pixel processing unit state, including the owned 160x144 framebuffer.
@@ -446,7 +452,14 @@ pub noinline fn initWithModesIntoMbc(self: *Self, rom: []const u8, cgb_hw: bool,
     if (sgb) self.video.sgb.init();
     if (!cgb_mode) {
         const table = if (sgb) &color_overrides.sgb else &color_overrides.gbc;
-        if (color_overrides.find(table, rom[0x100..0x150])) |colors| self.video.dmg_palette = colors;
+        if (color_overrides.find(table, rom[0x100..0x150])) |colors| {
+            self.video.dmg_palette = colors;
+            if (sgb) {
+                // SGB renders through its own palette RAM; seed BG palette 0 from
+                // the title preference colors before any PAL_* command can replace it.
+                @memcpy(self.video.sgb.palette[0..4], colors[0..4]);
+            }
+        }
     }
     switch (mapper) {
         // Pocket Camera exposes cart RAM sized by the header, with an 8 KiB
@@ -664,7 +677,10 @@ fn select(self: *Self, addr: u16, v: u8) void {
             else => unreachable,
         },
         0x4000...0x5fff => {
-            const motor = self.mapper == .mbc5_rumble or (self.mapper == .mbc5 and self.rom[0x147] >= 0x1c);
+            // Rumble lives on MBC5 board types 0x1c-0x1e; a forced .mbc5 on
+            // another header must not treat bit 3 of the RAM-bank write as motor.
+            const motor = self.mapper == .mbc5_rumble or
+                (self.mapper == .mbc5 and self.rom[0x147] >= 0x1c and self.rom[0x147] <= 0x1e);
             self.rumble = motor and v & 8 != 0;
             self.ram_bank = v & @as(u8, if (self.mapper == .mbc1 or self.mapper == .mbc1m or self.mapper == .huc1) 3 else if (motor) 7 else 15);
         },
@@ -810,6 +826,9 @@ pub fn readAt(self: *Self, addr: u16, pc: ?u16) u8 {
     return self.readMappedAt(addr, pc);
 }
 
+/// Reads the mapped byte at `addr` without OAM-DMA blocking or PC-tagged cart
+/// open-bus latching (the debugger/search path); boot-ROM mapping and the
+/// mapper/PPU maps still apply. Returns 0xFF for unmapped addresses.
 pub fn readMapped(self: *Self, addr: u16) u8 {
     return self.readMappedAt(addr, null);
 }
@@ -856,20 +875,6 @@ fn readMappedAt(self: *Self, addr: u16, pc: ?u16) u8 {
         _ = self.unlicensed.read(self.rom, self.sram[0..self.ram_size], addr);
     return switch (addr) {
         0...0x7fff => blk: {
-            // Fast path: the first 16 KiB map straight onto the image for every
-            // mapper except those that remap the low bank (MBC1 mode 1, M161,
-            // MMM01) or use their own low-window semantics (unlicensed).
-            if (addr < 0x4000 and self.rom.len >= 0x4000) {
-                const low_fixed = switch (self.mapper) {
-                    .mbc1, .mbc1m => !self.ram_mode,
-                    .m161, .mmm01, .unlicensed => false,
-                    else => true,
-                };
-                if (low_fixed) {
-                    @branchHint(.likely);
-                    break :blk self.finishCartRead(self.rom[addr], pc);
-                }
-            }
             var bank: usize = if (addr < 0x4000) 0 else self.rom_bank;
             switch (self.mapper) {
                 .mbc1, .mbc1m => if (self.ram_mode or addr >= 0x4000) {
@@ -883,7 +888,9 @@ fn readMappedAt(self: *Self, addr: u16, pc: ?u16) u8 {
                 .unlicensed => return self.finishCartRead(self.unlicensed.read(self.rom, self.sram[0..self.ram_size], addr), pc),
                 else => {},
             }
-            if (addr >= self.rom.len) break :blk self.finishCartRead(0xff, pc);
+            // A ROM smaller than one 16 KiB bank cannot fill the high window;
+            // keep 4000-7FFF unmapped instead of wrapping bank 1 onto bank 0.
+            if (self.rom.len <= 0x4000 and addr >= 0x4000) break :blk self.finishCartRead(0xff, pc);
             // Invalid banks wrap modulo the next power-of-two ROM span, like the
             // cartridge bank switch; bytes beyond a non-power-of-two image are 0xFF.
             const span: usize = if (self.rom.len <= 0x4000)
@@ -939,11 +946,13 @@ pub fn write(self: *Self, addr: u16, v: u8) void {
     }
     if (addr == 0xff50) {
         // First write unmaps the boot ROM and latches FF50; later writes
-        // ignored. Without a CGB request in KEY0, drops to DMG.
+        // ignored. FF50 is write-only (reads stay 0xFE/0xFF), so a zero stored
+        // in io[0x50] marks the latch as written; it no longer looks unwritten
+        // when the first value is 0xFF. Without a CGB request in KEY0, drops to DMG.
         if (self.io[0x50] == 0xff) {
             self.boot = null;
             if (self.cgb_hw and self.key0 < 0x80) self.disableCgbMode();
-            self.io[0x50] = v;
+            self.io[0x50] = 0;
         }
         return;
     }
@@ -1009,10 +1018,13 @@ pub fn write(self: *Self, addr: u16, v: u8) void {
     }
 }
 
-const Cpu = @import("cpu/sm83.zig");
-
 // IRQ arbitration is internal. Instruction accesses, including stack writes,
 // sample the external bus at the end of their own M-cycle.
+/// Timed bus view handed to the CPU for one instruction. Every access spends
+/// one 4-T-cycle machine cycle on the underlying bus before sampling it and
+/// reports the access to the debugger hook; `elapsed` counts the T-cycles this
+/// instruction has already consumed, and `pc` supplies the live CPU PC for
+/// cart open-bus latching (null for direct/test accesses).
 pub const Timed = struct {
     irq_bus: *Self,
     elapsed: u8 = 0,
@@ -1029,8 +1041,9 @@ pub const Timed = struct {
     pub fn read(t: *Timed, addr: u16) u8 {
         t.idle();
         const value = t.irq_bus.readAt(addr, if (t.pc) |pc| pc.* else null);
-        // Also used for instruction fetches; the debugger filters those by
-        // comparing this address with the CPU's live PC.
+        // Instruction fetches also go through this path on GB (unlike the GBA
+        // timed view); the debugger filters fetches by comparing this address
+        // with the CPU's live PC, so keep reporting every access here.
         hook.note(t.irq_bus, addr, 1, false, value);
         return value;
     }
@@ -1067,6 +1080,8 @@ pub fn stop(self: *Self) void {
     } else self.stopped = self.joypad() & 15 == 15;
 }
 
+/// Returns the CGB double-speed flag from KEY1 bit 7 (0 normal, 1 double);
+/// other models keep the bit clear, so they always report normal speed.
 pub fn speed(self: *const Self) u1 {
     return @intCast(self.io[0x4d] >> 7);
 }
@@ -1110,6 +1125,10 @@ pub fn step(self: *Self, cpu: *Cpu) !u8 {
     }
     if (self.switch_wait != 0) {
         self.switch_wait -= 1;
+        // `stop` already toggled KEY1 bit 7, so `shift` is the new speed and
+        // `shift ^ 1` is the pre-switch speed. Each of the 2050 wait steps
+        // consumes one old-speed M-cycle (4 dots normal, 2 dots double), so
+        // the wait lasts 8200 T-cycles in both directions.
         const dots = @as(u8, 4) >> (shift ^ 1);
         self.tickBase(dots, self.timer.divider, 0, shift, false);
         return dots;
@@ -1395,6 +1414,24 @@ test "double-speed audio frame edge in an odd half-dot is deferred to next dot" 
     try std.testing.expectEqual(@as(u1, 1), gb.half_dot);
     gb.tick(1);
     try std.testing.expect(!gb.audio_edge_pending);
+}
+
+test "zero-dot tickVideo folds pending IRQ without advancing mode 3" {
+    var rom: [0x8000]u8 = @splat(0);
+    var gb = try Self.init(&rom, false);
+    gb.video.lcdc = 0xf3; // LCD on, window/BG/OBJ enabled
+    gb.video.mode = 3;
+    gb.video.line = 0;
+    gb.video.dot = 100;
+    gb.video.x = 10;
+    gb.video.wy_match = true;
+    gb.video.wx = 17; // window trigger at current x
+    gb.video.pending = 2;
+    gb.video.fifo_left = 0;
+    gb.tickVideo(0);
+    try std.testing.expect(gb.video.dot == 100 and gb.video.x == 10 and !gb.video.window);
+    try std.testing.expect(gb.video.fetch_wait == 0 and gb.video.fifo_left == 0);
+    try std.testing.expect(gb.io[15] & 2 != 0 and gb.video.pending == 0);
 }
 
 test {

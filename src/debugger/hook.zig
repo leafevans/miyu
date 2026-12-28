@@ -6,7 +6,9 @@
 //!
 //! The debugger arms one thread-local slot per step. When no debugger steps,
 //! `active` is 0 and `note` costs one not-taken branch per data access.
-//! Instruction fetches, DMA, and host/debugger memory R/W don't call `note`.
+//! GB instruction fetches share the timed bus read path and do call `note`; the
+//! debugger filters them against the live PC. GBA fetches bypass the hooked
+//! data methods. DMA and host/debugger memory R/W don't call `note`.
 const std = @import("std");
 
 /// One CPU data access observed by the hook.

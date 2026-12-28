@@ -10,10 +10,10 @@ import hashlib
 import json
 import math
 import subprocess
-import tempfile
 from pathlib import Path
 
 from common import MIYU as CLI
+from common import parse_ppm, workspace_tempdir
 
 SIZES = {"gb": (160, 144), "gbc": (160, 144), "sgb": (256, 224), "gba": (240, 160)}
 
@@ -33,10 +33,10 @@ def rgb(data, width, height):
     ...
     ValueError: invalid or truncated PPM
     """
-    header = f"P6\n{width} {height}\n255\n".encode()
-    if not data.startswith(header) or len(data) != len(header) + width * height * 3:
+    got_width, got_height, pixels = parse_ppm(data)
+    if (got_width, got_height) != (width, height):
         raise ValueError("invalid or truncated PPM")
-    return data[len(header) :]
+    return pixels
 
 
 def changed(a, b):
@@ -59,8 +59,7 @@ def check(rom, args):
         if not rom.is_file():
             raise ValueError("not a regular file")
         result["rom_sha256"] = digest(rom)
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
+        with workspace_tempdir("compat-") as root:
 
             def run(stage, count, resume=None):
                 result["stage"] = stage

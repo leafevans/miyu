@@ -3,6 +3,7 @@
 //! timers, audio, battery clocks and rendering.
 const std = @import("std");
 const root = @import("../root.zig");
+const unlicensed = @import("../cartridge/unlicensed.zig");
 const Core = root.Core;
 const expect = std.testing.expect;
 
@@ -1219,7 +1220,7 @@ test "GB forced mbc override applies per-mapper RAM sizes, clocks and devices" {
     try core.initIntoWithMbc(.gb, &rom, null, .camera);
     const cam = &core.gb.bus;
     try std.testing.expectEqual(@as(usize, 0x8000), cam.ram_size);
-    var image: @import("../cartridge/camera.zig").Image = @splat(@splat(255));
+    var image: root.CameraImage = @splat(@splat(255));
     image[0][0] = 0;
     image[0][1] = 80;
     image[0][2] = 160;
@@ -1237,13 +1238,12 @@ test "GB forced mbc override applies per-mapper RAM sizes, clocks and devices" {
 
 test "GB forced unlicensed mbc values select matching board families" {
     const a = std.testing.allocator;
-    const unl = @import("../cartridge/unlicensed.zig");
     var rom: [0x8000]u8 = @splat(0);
     rom[0x149] = 0x03;
     const core = try a.create(Core);
     defer a.destroy(core);
     core.* = undefined;
-    const cases = [_]struct { mbc: Core.GbMbc, kind: unl.Kind, ram: usize }{
+    const cases = [_]struct { mbc: Core.GbMbc, kind: unlicensed.Kind, ram: usize }{
         .{ .mbc = .wisdom_tree, .kind = .wisdom_tree, .ram = 0 },
         .{ .mbc = .pkjd, .kind = .pkjd, .ram = 0x8000 },
         .{ .mbc = .nt_old1, .kind = .nt_old1, .ram = 0x8000 },

@@ -3,6 +3,8 @@
 //! presets (12 BGR555 shades: BG, OBJ0, OBJ1 palettes). Palette data only.
 const std = @import("std");
 
+/// One built-in color preset: `name` is matched case-insensitively and `colors`
+/// holds 12 BGR555 shades (BG 0..3, OBJ palette 0, OBJ palette 1).
 pub const Preset = struct { name: []const u8, colors: [12]u16 };
 
 pub const presets = [_]Preset{

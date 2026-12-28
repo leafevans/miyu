@@ -122,10 +122,7 @@ pub const Dma = struct {
             // Complete: HDMA5 reads 0xFF, HDMA1-4 hold final addresses.
             self.on = false;
             self.hblank = false;
-            bus.io[0x51] = @truncate(src +% 1 >> 8);
-            bus.io[0x52] = @truncate(src +% 1);
-            bus.io[0x53] = @truncate((dst +% 1) >> 8);
-            bus.io[0x54] = @truncate(dst +% 1);
+            // HDMA1-4 were already advanced to their final values above.
         } else if (self.hblank) {
             // Armed HBlank: stop at boundary, wait for next mode 0.
             self.on = false;

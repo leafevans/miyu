@@ -7,23 +7,7 @@ import struct
 import subprocess
 from pathlib import Path
 
-from common import MIYU, workspace_tempdir
-
-
-def gba_red_rom():
-    # Clear forced blank and set palette[0] to red, then loop.
-    code = [
-        0xE3A00301,
-        0xE3A03000,
-        0xE1C030B0,
-        0xE3A01405,
-        0xE3A0201F,
-        0xE1C120B0,
-        0xEAFFFFFE,
-    ]
-    body = b"".join(struct.pack("<I", word) for word in code)
-    return body + bytes(0x200 - len(body))
-
+from common import MIYU, gb_loop_rom, gba_red_rom, parse_ppm, workspace_tempdir
 
 _BASE_ENV = None
 
@@ -41,6 +25,13 @@ def run(miyu, args, **kwargs):
         check=False,
         **kwargs,
     )
+
+
+def gb_battery_rom():
+    rom = bytearray(gb_loop_rom())
+    rom[0x147] = 0x03  # MBC1 + RAM + battery
+    rom[0x149] = 0x02  # 8 KiB RAM
+    return bytes(rom)
 
 
 def main():
@@ -147,6 +138,81 @@ def main():
             bad_skip.stderr
         )
         print("CLI --frameskip warmup and validation: OK")
+
+        # Warmup frames must not leak queued audio into WAV output: data bytes
+        # may differ only by frame-rate sample phase, not whole warmup frames.
+        def wav_data_size(path):
+            data = path.read_bytes()
+            assert data[:4] == b"RIFF" and data[8:12] == b"WAVE"
+            at = data.index(b"data")
+            return struct.unpack_from("<I", data, at + 4)[0]
+
+        wav_zero = root / "skip0.wav"
+        wav_three = root / "skip3.wav"
+        zero_result = run(
+            miyu, ["--frameskip", "0", "--wav", str(wav_zero), "gba", rom_arg, "2"]
+        )
+        assert zero_result.returncode == 0, zero_result.stderr
+        three_result = run(
+            miyu, ["--frameskip", "3", "--wav", str(wav_three), "gba", rom_arg, "2"]
+        )
+        assert three_result.returncode == 0, three_result.stderr
+        zero_bytes = wav_data_size(wav_zero)
+        three_bytes = wav_data_size(wav_three)
+        assert zero_bytes > 0 and abs(zero_bytes - three_bytes) <= 16, (
+            zero_bytes,
+            three_bytes,
+        )
+        print("CLI --frameskip WAV excludes warmup audio: OK")
+
+        # Runtime cheats apply during warmup frames too, matching frameskip 0
+        # and the PC-hook set that runs through the installed step hook.
+        hook_rom = root / "hook.gba"
+        hook_code = [
+            0xE3A00301,
+            0xE3A03000,
+            0xE1C030B0,
+            0xE3A01402,
+            0xE5912000,
+            0xE3A03405,
+            0xE1C320B0,
+            0xEAFFFFFE,
+        ]
+        hook_rom.write_bytes(
+            b"".join(struct.pack("<I", word) for word in hook_code)
+            + bytes(0x200 - 4 * len(hook_code))
+        )
+        runtime_cheats = root / "runtime.cheats"
+        runtime_cheats.write_text(
+            "# runtime write only (no PC hook)\n32000000 001F\n", encoding="utf-8"
+        )
+        hook_cheats = root / "hook.cheats"
+        hook_cheats.write_text(
+            "# native PC hook at entry, write palette 0 to 0x001F\n"
+            "10000000 0000\n"
+            "32000000 001F\n",
+            encoding="utf-8",
+        )
+        for skip in (0, 2):
+            for label, cheats in (("runtime", runtime_cheats), ("hook", hook_cheats)):
+                out_ppm = root / f"{label}-skip{skip}.ppm"
+                result = run(
+                    miyu,
+                    [
+                        "--frameskip",
+                        str(skip),
+                        "--cheats",
+                        str(cheats),
+                        "gba",
+                        str(hook_rom),
+                        "1",
+                        str(out_ppm),
+                    ],
+                )
+                assert result.returncode == 0, result.stderr
+                _, _, pixels = parse_ppm(out_ppm.read_bytes())
+                assert tuple(pixels[:3]) == (255, 0, 0), (label, skip, pixels[:3])
+        print("CLI --frameskip applies runtime and hook cheats during warmup: OK")
 
         # Portable directories: MIYU_CONFIG_DIR/miyu.ini and MIYU_HOME/config/miyu.ini.
         cfg_dir = root / "cfg"
@@ -256,6 +322,52 @@ def main():
         bad_save.unlink()
         bad_state.unlink()
         print("CLI sidecars do not override explicit save sources: OK")
+
+        # An auto-discovered save sidecar is an output too: writing any output
+        # to its path must fail and leave the battery image untouched.
+        sidecar_rom = root / "sidecar.gb"
+        sidecar_rom.write_bytes(gb_battery_rom())
+        sidecar_save = root / "sidecar.sav"
+        sidecar_bytes = bytes(i * 13 + 7 & 0xFF for i in range(0x2000))
+        sidecar_save.write_bytes(sidecar_bytes)
+        collisions = [
+            ["gb", str(sidecar_rom), "1", str(sidecar_save)],
+            ["--wav", str(sidecar_save), "gb", str(sidecar_rom), "1"],
+            ["--state-out", str(sidecar_save), "gb", str(sidecar_rom), "1"],
+        ]
+        for command in collisions:
+            conflict = run(miyu, command)
+            assert conflict.returncode != 0 and "ConflictingPaths" in conflict.stderr, (
+                command,
+                conflict.stderr,
+            )
+            assert sidecar_save.read_bytes() == sidecar_bytes, command
+        # --export-save is GBA-only; the same sidecar path is auto-discovered
+        # for a .gba ROM with the same stem, so the conflict fires before load.
+        export_rom = root / "sidecar.gba"
+        export_rom.write_bytes(gba_red_rom())
+        export_conflict = run(
+            miyu, ["--export-save", str(sidecar_save), "gba", str(export_rom), "1"]
+        )
+        assert (
+            export_conflict.returncode != 0
+            and "ConflictingPaths" in export_conflict.stderr
+        ), export_conflict.stderr
+        assert sidecar_save.read_bytes() == sidecar_bytes
+        # A ROM whose own filename is the sidecar candidate is protected too.
+        rom_named_sav = root / "rom-as-save.sav"
+        rom_named_sav.write_bytes(gb_battery_rom())
+        rom_conflict = run(miyu, ["gb", str(rom_named_sav), "1"])
+        assert (
+            rom_conflict.returncode != 0 and "ConflictingPaths" in rom_conflict.stderr
+        ), rom_conflict.stderr
+        assert rom_named_sav.read_bytes() == gb_battery_rom()
+        # A distinct output still succeeds with the save sidecar present.
+        sidecar_out = root / "sidecar-out.ppm"
+        sidecar_ok = run(miyu, ["gb", str(sidecar_rom), "1", str(sidecar_out)])
+        assert sidecar_ok.returncode == 0, sidecar_ok.stderr
+        assert sidecar_out.exists()
+        print("CLI auto-discovered save sidecar path conflicts: OK")
 
         # GBA --input steps to the event's preceding VBlank, but must still
         # record/callback every earlier full frame (AVI frame count regression).

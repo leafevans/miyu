@@ -3,6 +3,8 @@
 //! shades, four OBJ palette 0 shades, then four OBJ palette 1 shades.
 const std = @import("std");
 
+/// One per-title override: `crc` is CRC32 of the 80-byte header at ROM 0x100,
+/// and `colors` holds 12 BGR555 shades (BG 0..3, OBJ palette 0, OBJ palette 1).
 pub const Entry = struct { crc: u32, colors: [12]u16 };
 
 /// Colorization used by DMG games running on CGB hardware in compatibility mode.

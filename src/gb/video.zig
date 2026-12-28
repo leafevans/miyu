@@ -16,6 +16,7 @@ pub const DmgColors = [12]u16;
 pub fn expandDmgPalette(colors: DmgPalette) DmgColors {
     return colors ++ colors ++ colors;
 }
+
 /// Grayscale output unless the host selects another tint.
 pub const default_dmg_palette: DmgPalette = .{ 0x7fff, 0x56b5, 0x294a, 0 };
 pub const default_dmg_colors: DmgColors = expandDmgPalette(default_dmg_palette);
@@ -334,6 +335,13 @@ pub fn tick(s: *Self, cycles: u8) u8 {
 /// line-end transition; a span that reaches a line or window boundary or a
 /// fetch wait falls back to the general `tick` state machine for the rest.
 pub fn tickMode3(s: *Self, cycles: u8) u8 {
+    if (cycles == 0) {
+        // A carried half-dot can make a 1 T-cycle tick advance zero dots;
+        // zero budget must not let transfer() trigger a window/sprite/dot change.
+        const irq = s.pending;
+        s.pending = 0;
+        return irq;
+    }
     const step = s.transferFast(cycles) orelse s.transfer(cycles);
     s.dot += step;
     if (s.x == 160) {
@@ -471,6 +479,9 @@ fn fill(s: *Self) void {
 }
 
 fn transfer(s: *Self, budget: u8) u8 {
+    // Zero budget advances nothing; without this a window trigger or pending
+    // sprite returns 1 and a caller would advance dot/state for free.
+    if (budget == 0) return 0;
     if (s.fetch_wait != 0) {
         const wait = @min(budget, s.fetch_wait);
         s.fetch_wait -= wait;
@@ -972,4 +983,26 @@ test "DMG tint does not override CGB palette RAM" {
     s.pal[0][2] = 0x20;
     s.pal[0][3] = 0;
     try expect(s.color(false, 0, 1) == 0x0020);
+}
+
+test "zero budget transfer and tickMode3 advance no state" {
+    // Window trigger at x: wx - 7 == x; zero budget must not activate it.
+    var s: Self = .{ .lcdc = 0xf3, .wy_match = true, .x = 10, .wx = 17, .mode = 3, .dot = 120, .pending = 2 };
+    try expect(s.transfer(0) == 0);
+    try expect(!s.window and s.window_x == 0 and s.fetch_wait == 0 and s.fifo_left == 0 and s.x == 10 and s.last_tile == null);
+    try expect(s.pending == 2);
+    // tickMode3(0) folds pending IRQs without moving the dot or pixel state.
+    try expect(s.tickMode3(0) == 2);
+    try expect(s.pending == 0 and s.dot == 120 and s.x == 10 and s.mode == 3 and !s.window);
+
+    // Pending sprite at the current x: zero budget must not consume or fetch it.
+    var p: Self = .{ .lcdc = 0x93, .mode = 3, .x = 8, .dot = 120, .count = 1, .next_sprite = 0 };
+    p.sprites[0] = 0;
+    p.oam[0] = 16;
+    p.oam[1] = 16; // sx == x + 8, the same-tile sprite boundary
+    p.oam[2] = 0;
+    p.oam[3] = 0;
+    try expect(p.transfer(0) == 0);
+    try expect(p.next_sprite == 0 and p.fetch_wait == 0 and p.last_tile == null);
+    try expect(p.x == 8 and p.dot == 120 and p.fifo_left == 0);
 }
