@@ -59,6 +59,10 @@ bank: u8 = 0,
 oam: [160]u8 = @splat(0),
 /// CGB palette RAM: 64 bytes BG + 64 bytes OBJ, as BGR555 byte pairs.
 pal: [2][64]u8 = @splat(@splat(0xff)),
+/// Transient: expanded CGB BG palette colours (8 palettes x 4). Kept in sync
+/// with `pal[0]` on palette writes and rebuilt after snapshot restore; excluded
+/// from the snapshot wire so the format is unchanged.
+cgb_bg_lut: [8][4]u16 = @splat(@splat(0x7fff)),
 /// BCPS/OCPS write index, including the auto-increment bit.
 index: [2]u8 = @splat(0),
 lcdc: u8 = 0x91,
@@ -202,7 +206,10 @@ pub fn write(s: *Self, addr: u16, value: u8) void {
         },
         0xff69, 0xff6b => if (s.cgb) {
             const i = s.index[p];
-            if (s.mode != 3) s.pal[p][i & 63] = value;
+            if (s.mode != 3) {
+                s.pal[p][i & 63] = value;
+                if (p == 0) s.refreshCgbBgLut();
+            }
             if (i & 0x80 != 0) s.index[p] = 0x80 | ((i + 1) & 63);
         },
         else => return,
@@ -274,8 +281,9 @@ pub fn tick(s: *Self, cycles: u8) u8 {
             }
             const until = @min(if (s.dot < 4) @as(u16, 4) else 80, s.dot + left);
             var index = if (first) 0 else s.dot / 2;
+            const h = s.height();
             while (index < until / 2 and s.count < 10) : (index += 1)
-                s.scan(@intCast(index * 4));
+                s.scan(@intCast(index * 4), h);
             left -= until - s.dot;
             s.dot = until;
             if (until == 4) s.updateStat();
@@ -366,8 +374,9 @@ pub inline fn tickMode2(s: *Self, cycles: u8) ?u8 {
     const until: u16 = s.dot + @as(u16, cycles);
     if (until >= 80) return null;
     var index = s.dot / 2;
+    const h = s.height();
     while (index < until / 2 and s.count < 10) : (index += 1)
-        s.scan(@intCast(index * 4));
+        s.scan(@intCast(index * 4), h);
     s.dot = until;
     const irq = s.pending;
     s.pending = 0;
@@ -382,8 +391,8 @@ fn height(s: *const Self) u8 {
     return if (s.lcdc & 4 == 0) 8 else 16;
 }
 
-fn scan(s: *Self, i: u8) void {
-    if ((s.line + 16) -% s.oam[i] >= s.height()) return;
+inline fn scan(s: *Self, i: u8, h: u8) void {
+    if ((s.line + 16) -% s.oam[i] >= h) return;
     // Fetch order is left to right, even on CGB — where overlapping
     // nontransparent pixels tie-break on OAM index, not X.
     var j = s.count;
@@ -393,7 +402,7 @@ fn scan(s: *Self, i: u8) void {
     s.count += 1;
 }
 
-fn sample(s: *const Self, tile: usize, attr: u8, x: u8, y: u8) u8 {
+inline fn sample(s: *const Self, tile: usize, attr: u8, x: u8, y: u8) u8 {
     const data = &s.vram[if (s.cgb) (attr >> 3) & 1 else 0];
     const bit: u3 = @truncate(if (attr & 0x20 == 0) ~x else x);
     const off = tile * 16 + (y & 7) * 2;
@@ -402,17 +411,44 @@ fn sample(s: *const Self, tile: usize, attr: u8, x: u8, y: u8) u8 {
 
 fn color(s: *const Self, obj: bool, attr: u8, id: u8) u16 {
     if (s.cgb) {
+        if (!obj) return s.cgb_bg_lut[attr & 7][id & 3];
         const pal = &s.pal[@intFromBool(obj)];
         const i = (attr & 7) * 8 + id * 2;
-        return pal[i] | (@as(u16, pal[i + 1] & 0x7f) << 8);
+        return std.mem.readInt(u16, pal[i..][0..2], .little) & 0x7fff;
     }
     const palette_index: usize = if (obj) 4 + 4 * ((attr >> 4) & 1) else 0;
     const reg = if (obj) s.obp[(attr >> 4) & 1] else s.bgp;
     return s.dmg_palette[palette_index + ((reg >> @intCast(id * 2)) & 3)];
 }
 
+inline fn cgbBgColor(pal: *const [64]u8, base: usize, bg: u8) u16 {
+    return std.mem.readInt(u16, pal[base + @as(usize, bg & 3) * 2 ..][0..2], .little) & 0x7fff;
+}
+
+inline fn dmgBgColor(s: *const Self, bgp: u8, bg: u8) u16 {
+    return s.dmg_palette[(bgp >> @intCast((bg & 3) * 2)) & 3];
+}
+
+inline fn objColor(s: *const Self, flags: u8, id: u8) u16 {
+    if (s.cgb) {
+        const idx = @as(usize, flags & 7) * 8 + @as(usize, id) * 2;
+        return std.mem.readInt(u16, s.pal[1][idx..][0..2], .little) & 0x7fff;
+    }
+    const palette_index: usize = 4 + 4 * ((flags >> 4) & 1);
+    const reg = s.obp[(flags >> 4) & 1];
+    return s.dmg_palette[palette_index + ((reg >> @intCast(id * 2)) & 3)];
+}
+
 fn cgbPaletteColor(pal: *const [64]u8, index: usize) u16 {
     return pal[index * 2] | (@as(u16, pal[index * 2 + 1] & 0x7f) << 8);
+}
+
+/// Rebuilds the transient CGB BG palette table from `pal[0]`; called on BG
+/// palette writes and after snapshot restore.
+pub fn refreshCgbBgLut(s: *Self) void {
+    for (0..8) |p| {
+        for (0..4) |k| s.cgb_bg_lut[p][k] = cgbPaletteColor(&s.pal[0], p * 4 + k);
+    }
 }
 
 /// Switches a CGB-capable PPU to DMG mode when the boot ROM unmaps without a
@@ -450,30 +486,34 @@ const plane = blk: {
     break :blk table;
 };
 
-fn fill(s: *Self) void {
-    const u = if (s.window) s.window_x else s.x +% s.scx;
-    const v = if (s.window) s.window_y else s.line +% s.scy;
-    const flag: u8 = if (s.window) 0x40 else 8;
-    const base: usize = if (s.lcdc & flag == 0) 0x1800 else 0x1c00;
-    const map = base + @as(usize, v / 8) * 32 + u / 8;
+inline fn fill(s: *Self) void {
+    const in_window = s.window;
+    const u: u8 = if (in_window) s.window_x else s.x +% s.scx;
+    const v: u8 = if (in_window) s.window_y else s.line +% s.scy;
+    const lcdc = s.lcdc;
+    const flag: u8 = if (in_window) 0x40 else 8;
+    const map_base: usize = if (lcdc & flag == 0) 0x1800 else 0x1c00;
+    const map = map_base + (@as(usize, v >> 3) << 5) + @as(usize, u >> 3);
     var tile: usize = s.vram[0][map];
-    if (s.lcdc & 0x10 == 0 and tile < 128) tile += 256;
-    const attr = if (s.cgb) s.vram[1][map] else 0;
+    if (lcdc & 0x10 == 0 and tile < 128) tile += 256;
+    const attr: u8 = if (s.cgb) s.vram[1][map] else 0;
     s.fifo_attr = attr;
     s.fifo_left = 8 - (u & 7);
+    const tile_off = tile * 16;
     // Zero attribute is the default for every DMG tile and for untouched CGB
     // map entries: bank 0, no flips, palette 0. Skip the attribute decode and
     // endian branch in that common case.
     if (attr == 0) {
         @branchHint(.likely);
-        const off = tile * 16 + (v & 7) * 2;
-        const row = plane[s.vram[0][off]] | (plane[s.vram[0][off + 1]] << 1);
+        const off = tile_off + (@as(usize, v & 7) << 1);
+        const bytes = &s.vram[0];
+        const row = plane[bytes[off]] | (plane[bytes[off + 1]] << 1);
         std.mem.writeInt(u64, &s.fifo, row, .little);
         return;
     }
     const data = &s.vram[(attr >> 3) & 1];
     const y = if (attr & 0x40 != 0) ~v else v;
-    const off = tile * 16 + (y & 7) * 2;
+    const off = tile_off + (@as(usize, y & 7) << 1);
     const row = plane[data[off]] | (plane[data[off + 1]] << 1);
     std.mem.writeInt(u64, &s.fifo, row, if (attr & 0x20 != 0) .big else .little);
 }
@@ -521,29 +561,35 @@ fn transfer(s: *Self, budget: u8) u8 {
     span = @min(span, s.fifo_left);
     const enabled = s.cgb or s.lcdc & 1 != 0;
     const start = @as(usize, s.line) * 160 + s.x;
-    // Fast lane for the common case: SGB side buffers are inert and no sprite
-    // can win a pixel on this span (none selected, or OBJ disabled). The BG
-    // colour of each FIFO byte then comes from a four-entry palette table, so
-    // skip compose() and its per-pixel sprite/priority/window checks.
-    if (!s.sgb.enabled and (s.count == 0 or s.lcdc & 2 == 0)) {
+    // Fetched sprites have sx <= x+8 and are sorted by X; only the last one's
+    // X > x can still cover pixels at or after x. Sprites not fetched yet were
+    // excluded above by the fetch loop's span clamp.
+    const obj_active = s.lcdc & 2 != 0 and s.next_sprite != 0 and
+        s.oam[s.sprites[s.next_sprite - 1] + 1] > s.x;
+    // Fast lane for the common case: SGB side buffers are inert and no fetched
+    // sprite can win a pixel on this span. Resolve each active palette entry
+    // directly for the short FIFO run instead of building a four-entry table.
+    if (!s.sgb.enabled and !obj_active) {
         if (enabled) {
-            var lut: [4]u16 = undefined;
+            const top: usize = s.fifo_left - 1;
             if (s.cgb) {
-                const base: usize = @as(usize, s.fifo_attr & 7) * 8;
-                for (&lut, 0..) |*c, k| {
-                    c.* = @as(u16, s.pal[0][base + k * 2]) |
-                        (@as(u16, s.pal[0][base + k * 2 + 1] & 0x7f) << 8);
+                const lut = &s.cgb_bg_lut[s.fifo_attr & 7];
+                for (0..span) |i| {
+                    const bg: usize = s.fifo[top - i] & 3;
+                    s.pixels[start + i] = lut[bg];
                 }
             } else {
-                for (&lut, 0..) |*c, k| c.* = s.dmg_palette[(s.bgp >> @intCast(k * 2)) & 3];
+                const bgp = s.bgp;
+                for (0..span) |i| {
+                    const bg: u8 = s.fifo[top - i] & 3;
+                    s.pixels[start + i] = s.dmg_palette[(bgp >> @intCast(bg * 2)) & 3];
+                }
             }
-            const top = s.fifo_left - 1;
-            for (0..span) |i| s.pixels[start + i] = lut[s.fifo[top - i] & 3];
         } else {
             // DMG with BG disabled and no visible sprites: backdrop colour only.
             @memset(s.pixels[start..][0..span], 0x7fff);
         }
-    } else if (s.sgb.enabled and enabled and s.sgb.render_mode == 0 and (s.count == 0 or s.lcdc & 2 == 0)) {
+    } else if (s.sgb.enabled and enabled and s.sgb.render_mode == 0 and !obj_active) {
         // SGB fast lane for the same no-sprite/no-window case: resolve the SGB
         // palette and border directly instead of searching sprites in compose().
         // Work in runs that share one BG/border tile column: the attribute, the
@@ -624,6 +670,51 @@ fn transfer(s: *Self, budget: u8) u8 {
             }
             i += run;
         }
+    } else if (!s.sgb.enabled) {
+        // Sprite-active span outside SGB: walk only fetched sprites that can
+        // still cover the current pixel instead of rescanning every selected
+        // sprite through compose(). `sprites` is X-sorted, so the expired ones
+        // form a moving prefix as x advances through the run.
+        const h = s.height();
+        const cgb = s.cgb;
+        const top: usize = s.fifo_left - 1;
+        const bgp = s.bgp;
+        const bg_lut = &s.cgb_bg_lut[s.fifo_attr & 7];
+        const x0: u8 = s.x;
+        var first: u8 = 0;
+        while (first < s.next_sprite and s.oam[s.sprites[first] + 1] <= x0) first += 1;
+        for (0..span) |i| {
+            const px_x: u8 = x0 + @as(u8, @intCast(i));
+            const bg: u8 = if (enabled) s.fifo[top - i] & 3 else 0;
+            const bg_color: u16 = if (!enabled) 0x7fff else if (cgb)
+                bg_lut[bg]
+            else
+                s.dmg_palette[(bgp >> @intCast(bg * 2)) & 3];
+            var out = bg_color;
+            while (first < s.next_sprite and s.oam[s.sprites[first] + 1] <= px_x) first += 1;
+            var best: u8 = 255;
+            var k: u8 = first;
+            while (k < s.next_sprite) : (k += 1) {
+                const oi = s.sprites[k];
+                if (oi >= best) continue;
+                const dx = (px_x + 8) -% s.oam[oi + 1];
+                if (dx >= 8) continue;
+                const flags = s.oam[oi + 3];
+                var dy = (s.line + 16) -% s.oam[oi];
+                if (dy >= h) continue;
+                if (flags & 0x40 != 0) dy = h - 1 - dy;
+                var tile: u8 = s.oam[oi + 2];
+                if (h == 16) tile = (tile & 0xfe) | (dy >> 3);
+                const id = sample(s, tile, flags, dx, dy);
+                if (id == 0) continue;
+                best = oi;
+                if (bg == 0 or s.lcdc & 1 == 0 or (flags | s.fifo_attr) & 0x80 == 0) {
+                    out = objColor(s, flags, id);
+                } else out = bg_color;
+                if (!cgb) break;
+            }
+            s.pixels[start + i] = out;
+        }
     } else for (0..span) |i| {
         const bg = if (enabled) s.fifo[s.fifo_left - 1 - i] else 0;
         const win_x = s.x + @as(u8, @intCast(i));
@@ -662,8 +753,6 @@ fn transfer(s: *Self, budget: u8) u8 {
 /// the general path (fetch waits, window trigger, sprites, SGB) must run.
 fn transferFast(s: *Self, budget: u8) ?u8 {
     if (s.sgb.enabled or s.fetch_wait != 0) return null;
-    if (s.next_sprite < s.count) return null;
-    if (s.count != 0 and s.lcdc & 2 != 0) return null;
     var limit: u16 = budget;
     const wx = s.wx -| 7;
     if (!s.window and s.windowVisible() and wx >= s.x) {
@@ -671,9 +760,51 @@ fn transferFast(s: *Self, budget: u8) ?u8 {
         limit = @min(limit, @as(u16, wx - s.x));
     }
     if (limit == 0) return null;
+    if (s.next_sprite < s.count) {
+        // A not-yet-fetched OBJ stalls the fetcher once x reaches sx-8; only
+        // spans that end before that point can stay on the BG-only lane. DMG
+        // with OBJ disabled skips every sprite wait.
+        if (s.cgb or s.lcdc & 2 != 0) {
+            const sx = s.oam[s.sprites[s.next_sprite] + 1];
+            if (sx <= s.x + 8) return null;
+            if (@as(u16, sx - (s.x + 8)) < limit) return null;
+        } else return null;
+    }
+    // Fetched sprites have sx <= x+8 and are sorted by X; only the last one's
+    // X > x can still cover pixels at or after x. All others are already past.
+    if (s.lcdc & 2 != 0 and s.next_sprite != 0 and
+        s.oam[s.sprites[s.next_sprite - 1] + 1] > s.x) return null;
     const enabled = s.cgb or s.lcdc & 1 != 0;
     const cgb = s.cgb;
     const line_base = @as(usize, s.line) * 160;
+    // Common per-M-cycle tick: one run fits the FIFO and the line, so no fill,
+    // loop or palette LUT is needed.
+    if (limit <= @as(u16, s.fifo_left) and @as(u16, s.x) + limit <= 160) {
+        const n: usize = @intCast(limit);
+        const start = line_base + s.x;
+        const top: usize = s.fifo_left - 1;
+        if (enabled) {
+            if (cgb) {
+                const lut = &s.cgb_bg_lut[s.fifo_attr & 7];
+                for (0..n) |i| {
+                    const bg: usize = s.fifo[top - i] & 3;
+                    s.pixels[start + i] = lut[bg];
+                }
+            } else {
+                const bgp = s.bgp;
+                for (0..n) |i| {
+                    const bg: u8 = s.fifo[top - i] & 3;
+                    s.pixels[start + i] = s.dmg_palette[(bgp >> @intCast(bg * 2)) & 3];
+                }
+            }
+        } else {
+            @memset(s.pixels[start..][0..n], 0x7fff);
+        }
+        s.fifo_left -= @intCast(limit);
+        s.x += @intCast(limit);
+        if (s.window) s.window_x += @intCast(limit);
+        return @intCast(limit);
+    }
     var remaining: u16 = limit;
     if (enabled and !cgb) {
         if (limit <= 8) {
@@ -714,14 +845,12 @@ fn transferFast(s: *Self, budget: u8) ?u8 {
             if (s.fifo_left == 0) s.fill();
             const n: u16 = @min(remaining, @min(@as(u16, s.fifo_left), @as(u16, 160 - s.x)));
             const start = line_base + s.x;
-            const top = s.fifo_left - 1;
-            var lut: [4]u16 = undefined;
-            const base: usize = @as(usize, s.fifo_attr & 7) * 8;
-            for (&lut, 0..) |*c, k| {
-                c.* = @as(u16, s.pal[0][base + k * 2]) |
-                    (@as(u16, s.pal[0][base + k * 2 + 1] & 0x7f) << 8);
+            const top: usize = s.fifo_left - 1;
+            const lut = &s.cgb_bg_lut[s.fifo_attr & 7];
+            for (0..n) |i| {
+                const bg: usize = s.fifo[top - i] & 3;
+                s.pixels[start + i] = lut[bg];
             }
-            for (0..n) |i| s.pixels[start + i] = lut[s.fifo[top - i] & 3];
             s.fifo_left -= @intCast(n);
             s.x += @intCast(n);
             if (s.window) s.window_x += @intCast(n);
@@ -982,6 +1111,7 @@ test "DMG tint does not override CGB palette RAM" {
     var s: Self = .{ .cgb = true, .cgb_hw = true, .dmg_palette = expandDmgPalette(.{ 1, 2, 3, 4 }) };
     s.pal[0][2] = 0x20;
     s.pal[0][3] = 0;
+    s.refreshCgbBgLut();
     try expect(s.color(false, 0, 1) == 0x0020);
 }
 
@@ -1005,4 +1135,63 @@ test "zero budget transfer and tickMode3 advance no state" {
     try expect(p.transfer(0) == 0);
     try expect(p.next_sprite == 0 and p.fetch_wait == 0 and p.last_tile == null);
     try expect(p.x == 8 and p.dot == 120 and p.fifo_left == 0);
+}
+
+test "sprite-active lane keeps DMG leftmost and CGB OAM-index priority" {
+    for ([_]bool{ false, true }) |cgb| {
+        var s: Self = .{ .cgb = cgb, .cgb_hw = cgb, .lcdc = 0x93 }; // BG on, OBJ on, 8x8
+        // OAM0: X=12 -> screen x=4..11, tile 2 colour 1.
+        // OAM1: X=8  -> screen x=0..7,  tile 3 colour 2.
+        s.oam[0..8].* = .{ 16, 12, 2, 0, 16, 8, 3, 0 };
+        for (0..8) |row| {
+            s.vram[0][2 * 16 + row * 2] = 0xff;
+            s.vram[0][2 * 16 + row * 2 + 1] = 0;
+            s.vram[0][3 * 16 + row * 2] = 0;
+            s.vram[0][3 * 16 + row * 2 + 1] = 0xff;
+        }
+        if (cgb) {
+            s.pal[1][2] = 0x1f;
+            s.pal[1][3] = 0x00; // OBJ colour 1 = 0x001f
+            s.pal[1][4] = 0x00;
+            s.pal[1][5] = 0x7c; // OBJ colour 2 = 0x7c00
+        } else {
+            s.obp = .{ 0xe4, 0xe4 }; // identity
+            s.dmg_palette = expandDmgPalette(.{ 0x1111, 0x2222, 0x3333, 0x4444 });
+        }
+        _ = s.tick(80); // mode 2 -> mode 3 at x=0
+        try expect(s.mode == 3 and s.x == 0);
+        while (s.x <= 7) _ = s.tick(1);
+        // x=4..7 is covered by both sprites. DMG picks leftmost X (OAM1,
+        // colour 2); CGB picks the lower OAM index (OAM0, colour 1).
+        const expected: u16 = if (cgb) 0x001f else 0x3333;
+        for (4..8) |x| try expect(s.pixels[x] == expected);
+    }
+}
+
+test "CGB palette writes are ignored in mode 3 and apply on later lines" {
+    var s: Self = .{ .cgb = true, .cgb_hw = true };
+    s.write(0xff40, 0); // LCD off
+    for (0..8) |row| {
+        s.vram[0][row * 2] = 0xff;
+        s.vram[0][row * 2 + 1] = 0;
+    }
+    s.write(0xff68, 0x82); // BCPS: auto increment, palette 0 colour 1
+    s.write(0xff69, 0x1f);
+    s.write(0xff69, 0x00); // 0x001f
+    s.write(0xff40, 0x91); // LCD on, BG on
+    while (s.mode != 3) _ = s.tick(1);
+    while (s.x == 0) _ = s.tick(1);
+    try expect(s.x > 0);
+    const before = s.pal[0][2];
+    s.write(0xff68, 0x82);
+    s.write(0xff69, 0x00); // locked out during mode 3
+    try expect(s.pal[0][2] == before);
+    // Once the line reaches HBlank, the palette write takes effect so the next
+    // line's pixels resolve against the new value.
+    while (s.mode == 3) _ = s.tick(1);
+    s.write(0xff68, 0x82);
+    s.write(0xff69, 0x00);
+    s.write(0xff69, 0x7c); // colour 1 = 0x7c00
+    while (s.line != 1 or s.mode != 3 or s.x == 0) _ = s.tick(1);
+    try expect(s.pixels[160] == 0x7c00);
 }

@@ -217,11 +217,13 @@ const char *miyu_last_error(const miyu_core *core);
 miyu_status miyu_set_save_kind(miyu_core *core, miyu_save_kind kind);
 size_t miyu_battery_size(const miyu_core *core);
 /*
- * Live battery bytes when the machine stores them contiguously (GBA), length
- * miyu_battery_size(). The pointer stays valid until the core is destroyed or
- * a different ROM loads; frontend writes take effect immediately. Returns NULL
- * when unloaded, for GB machines (separate SRAM/flash buffers), or when the
- * battery is empty.
+ * Live battery bytes when the raw battery is contiguous, length
+ * miyu_battery_size(): every GBA save kind, and GB cartridges whose battery is
+ * only cartridge SRAM (everything except MBC6 with its separate 1 MiB external
+ * flash). The pointer stays valid until the core is destroyed or a different
+ * ROM loads; frontend writes take effect immediately. Returns NULL when
+ * unloaded, when the battery is empty, or when it spans separate SRAM and flash
+ * buffers (GB MBC6).
  */
 uint8_t *miyu_battery_ptr(miyu_core *core);
 size_t miyu_save_size(const miyu_core *core);

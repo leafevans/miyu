@@ -32,6 +32,20 @@ fn loopRom() [32768]u8 {
     return rom;
 }
 
+// Same tiny loop with TAC enabled at 262144 Hz. TIMA is never read and IE stays
+// clear, so this isolates the timer-on tick path that games commonly keep on.
+fn timerOnRom() [32768]u8 {
+    var rom: [32768]u8 = @splat(0);
+    const code = [_]u8{
+        0x3e, 0x05, // LD A,0x05 (TAC: enable, 262144 Hz)
+        0xe0, 0x07, // LDH (TAC),A
+        0x18, 0xfe, // JR -2
+    };
+    rom[0x100..][0..4].* = .{ 0x00, 0xc3, 0x50, 0x01 }; // NOP; JP 0x0150
+    @memcpy(rom[0x150..][0..code.len], &code);
+    return rom;
+}
+
 // Small ARM encoders keep the workload ROMs readable. Offsets are byte
 // offsets into the 0x04000000 IO page, or an ARM data-processing immediate
 // expressible in the rotated 8-bit encoding.
@@ -321,6 +335,22 @@ pub fn main(init: std.process.Init) !void {
             std.mem.doNotOptimizeAway(core);
         }
         std.debug.print("gb HALT {s}: median {d} ns/frame\n", .{ if (batched) "batched" else "scalar", median(&times) });
+    }
+
+    // Timer-on loop: the timer runs while the CPU spins, exercising the
+    // TAC-enabled bus tick path that games keep active for timing and RNG.
+    for ([_]miyu.Model{ .gb, .gbc }) |model| {
+        const rom = timerOnRom();
+        core.* = try .init(model, &rom);
+        for (0..warmup) |_| _ = try core.runFrame();
+        var times: [rounds]u64 = undefined;
+        for (&times) |*sample| {
+            const start = std.Io.Timestamp.now(init.io, .awake);
+            for (0..frames) |_| _ = try core.runFrame();
+            sample.* = @intCast(@divTrunc(start.durationTo(.now(init.io, .awake)).toNanoseconds(), frames));
+            std.mem.doNotOptimizeAway(core);
+        }
+        std.debug.print("{s} timer-on loop: median {d} ns/frame\n", .{ @tagName(model), median(&times) });
     }
 
     // Snapshot save/load latency and serialized size, for GB and GBA. Values

@@ -521,11 +521,15 @@ pub export fn miyu_drain_audio(core: ?*Handle, out: ?[*]i16, frames: usize) call
         _ = h.setError(STATUS_INVALID_ARGUMENT, "audio buffer is null");
         return 0;
     };
-    // The C contract is only `int16_t *` (2-byte alignment), and callers often
-    // pass a `[][2]i16`-like buffer. Drain through an aligned stack chunk and
-    // copy each stereo frame as two i16 loads/stores instead of casting the
-    // potentially 2-byte-aligned pointer to `[*][2]i16` (which demands 4-byte
-    // alignment and can trap in safe builds).
+    // The C contract only promises an `int16_t *`, while `Core.drainAudio`
+    // writes stereo pairs. A buffer aligned for `[2]i16` can be drained into
+    // directly (the common case); other pointers go through an aligned stack
+    // chunk, copied out as two i16 loads/stores per stereo frame.
+    const frame_align = @alignOf([2]i16);
+    if (@intFromPtr(ptr) % frame_align == 0) {
+        const aligned: [*][2]i16 = @ptrCast(@alignCast(ptr));
+        return c.drainAudio(aligned[0..frames]);
+    }
     var scratch: [256][2]i16 = undefined;
     var total: usize = 0;
     while (total < frames) {
@@ -559,15 +563,22 @@ pub export fn miyu_battery_size(core: ?*const Handle) callconv(.c) usize {
     return c.batterySize();
 }
 
-/// Live battery pointer for machines that keep the battery contiguous (GBA);
-/// valid until the handle is destroyed or reloaded. Length is batterySize().
-/// Returns null when unloaded, for GB machines (separate SRAM/flash buffers),
-/// or when the battery is empty.
+/// Live battery pointer when the raw battery is contiguous: all GBA save kinds
+/// and GB carts whose battery is only cartridge SRAM (everything except MBC6
+/// with its separate 1 MiB external flash). Valid until the handle is destroyed
+/// or reloaded; length is batterySize(). Returns null when unloaded, when the
+/// battery is empty, or when it spans separate SRAM and flash buffers (GB MBC6).
 pub export fn miyu_battery_ptr(core: ?*Handle) callconv(.c) ?[*]u8 {
     const h = core orelse return null;
     const c = h.core orelse return null;
     if (c.batterySize() == 0) return null;
-    return c.batteryPtr();
+    return switch (c.*) {
+        .gba => c.batteryPtr(),
+        // GB cartridge SRAM is an inline contiguous array in the machine; its
+        // raw battery image is exactly sram[0..ram_size] unless MBC6 appends
+        // its separate flash buffer after it.
+        .gb => |*m| if (m.bus.flashSize() == 0) m.bus.sram[0..].ptr else null,
+    };
 }
 
 pub export fn miyu_save_size(core: ?*const Handle) callconv(.c) usize {
@@ -990,6 +1001,11 @@ test "C ABI lifecycle, frames, input and audio" {
     var unaligned: [1027]i16 = undefined;
     const unaligned_ptr: [*]i16 = @ptrCast(&unaligned[1]);
     try testing.expect(miyu_drain_audio(h, unaligned_ptr, 64) <= 64);
+    // An aligned C buffer drains directly into the caller's storage.
+    var aligned_audio: [1027][2]i16 = undefined;
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_run_frame(h));
+    const aligned_drained = miyu_drain_audio(h, @ptrCast(&aligned_audio), aligned_audio.len);
+    try testing.expect(aligned_drained <= aligned_audio.len);
     // A failed reload must leave the previously loaded machine runnable.
     try testing.expectEqual(@as(c_int, STATUS_INVALID_MODEL), miyu_load_rom(h, &rom, rom.len, 99, 0));
     try testing.expectEqual(@as(c_int, STATUS_OK), miyu_run_frame(h));
@@ -1016,6 +1032,12 @@ test "C ABI BIOS boot, save kinds and battery images" {
     try testing.expectEqual(@as(c_int, STATUS_INVALID_BIOS), miyu_boot_rom(h, &battery_rom, battery_rom.len, &bios, 10, 1, 0));
     try testing.expectEqual(@as(c_int, STATUS_OK), miyu_run_frame(h));
     try testing.expectEqual(@as(c_int, STATUS_OK), miyu_load_rom(h, &battery_rom, battery_rom.len, 1, 0));
+    var readback: [8192]u8 = undefined;
+    // GB raw battery is contiguous in cartridge SRAM, so the live pointer works.
+    const gb_direct = miyu_battery_ptr(h) orelse return error.TestUnexpectedResult;
+    gb_direct[0] = 0x3c;
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_read_battery(h, &readback, readback.len));
+    try testing.expectEqual(@as(u8, 0x3c), readback[0]);
 
     try testing.expectEqual(@as(usize, 8192), miyu_battery_size(h));
     try testing.expectEqual(@as(usize, 8192), miyu_save_size(h));
@@ -1024,7 +1046,6 @@ test "C ABI BIOS boot, save kinds and battery images" {
 
     var battery: [8192]u8 = undefined;
     for (&battery, 0..) |*b, i| b.* = @truncate(i * 13 + 7);
-    var readback: [8192]u8 = undefined;
     try testing.expectEqual(@as(c_int, STATUS_INVALID_ARGUMENT), miyu_write_battery(h, null, battery.len));
     try testing.expectEqual(@as(c_int, STATUS_INVALID_ARGUMENT), miyu_read_battery(h, null, readback.len));
     try testing.expectEqual(@as(c_int, STATUS_INVALID_SAVE_SIZE), miyu_write_battery(h, &battery, battery.len - 1));
@@ -1065,7 +1086,11 @@ test "C ABI BIOS boot, save kinds and battery images" {
     var mbc3 = testMbc3Rom();
     try testing.expectEqual(@as(c_int, STATUS_OK), miyu_load_rom(h, &mbc3, mbc3.len, 1, 0));
     try testing.expectEqual(@as(usize, 8192), miyu_battery_size(h));
-    try testing.expectEqual(@as(?[*]u8, null), miyu_battery_ptr(h));
+    const mbc3_direct = miyu_battery_ptr(h) orelse return error.TestUnexpectedResult;
+    mbc3_direct[1] = 0x5a;
+    var mbc3_copy: [8192]u8 = undefined;
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_read_battery(h, &mbc3_copy, mbc3_copy.len));
+    try testing.expectEqual(@as(u8, 0x5a), mbc3_copy[1]);
     try testing.expectEqual(@as(usize, 8240), miyu_save_size(h));
     try testing.expectEqual(@as(c_int, STATUS_RTC_UNAVAILABLE), miyu_set_rtc_time(h, 946684800));
     try testing.expectEqual(@as(c_int, STATUS_RTC_UNAVAILABLE), miyu_set_rtc_utc_offset_minutes(h, 60));
@@ -1160,6 +1185,8 @@ test "C ABI owns the MBC6 flash buffer so battery and save images round trip" {
     const need = 0x108000;
     try testing.expectEqual(@as(usize, need), miyu_battery_size(h));
     try testing.expectEqual(@as(usize, need), miyu_save_size(h));
+    // MBC6 spans SRAM and a separate flash buffer, so there is no live pointer.
+    try testing.expectEqual(@as(?[*]u8, null), miyu_battery_ptr(h));
     const image = try testing.allocator.alloc(u8, need);
     defer testing.allocator.free(image);
     const readback = try testing.allocator.alloc(u8, need);

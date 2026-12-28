@@ -122,6 +122,7 @@ int main(void) {
     /* Phase 2: battery images, snapshots, BIOS boot and RTC controls. */
     CHECK(miyu_battery_size(core) == 8192);
     CHECK(miyu_save_size(core) == 8192);
+    CHECK(miyu_battery_ptr(core) != NULL);
     CHECK(miyu_set_save_kind(core, MIYU_SAVE_SRAM) == MIYU_ERROR_SAVE_OVERRIDE);
     CHECK(miyu_set_save_kind(core, (miyu_save_kind)99) == MIYU_ERROR_INVALID_SAVE_KIND);
     uint8_t battery[8192];

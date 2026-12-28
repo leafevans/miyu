@@ -817,7 +817,7 @@ fn fields(io: anytype, ptr: anytype) !void {
                 if (comptime T == GB and std.mem.eql(u8, name, "flash")) continue;
                 if (comptime T == GB and (std.mem.eql(u8, name, "rom") or std.mem.eql(u8, name, "firmware") or std.mem.eql(u8, name, "sgb_phase"))) continue;
                 // DMG tint is a host presentation option, not guest state.
-                if (comptime T == GBVideo and (std.mem.eql(u8, name, "dmg_palette") or std.mem.eql(u8, name, "sgb_border"))) continue;
+                if (comptime T == GBVideo and (std.mem.eql(u8, name, "dmg_palette") or std.mem.eql(u8, name, "sgb_border") or std.mem.eql(u8, name, "cgb_bg_lut"))) continue;
                 if (comptime T == Audio and (std.mem.eql(u8, name, "samples") or std.mem.eql(u8, name, "sgb_mix"))) continue;
                 if (comptime T == GB and std.mem.eql(u8, name, "boot")) {
                     var mapped = if (writing) ptr.boot != null else false;
@@ -826,6 +826,9 @@ fn fields(io: anytype, ptr: anytype) !void {
                     continue;
                 }
                 try fields(io, &@field(ptr.*, name));
+            }
+            if (comptime T == GBVideo) {
+                if (!writing) ptr.refreshCgbBgLut();
             }
             if (T == Audio) {
                 // Only live ring slots are stored. Keep the original head on restore.

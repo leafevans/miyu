@@ -1353,6 +1353,10 @@ fn sweepAdvance(self: *Self) void {
     if (diff < 4) return;
     const cycles: i32 = @divTrunc(diff, 4);
     self.voices[2].last_update +%= @as(u32, @intCast(cycles)) * 4;
+    // Idle-timer fast path: calc/reload live in voice0.envelope bits 3-7 and
+    // hold in sweep_step bits 3-5, so skip building the sweep view when all
+    // timers are zero (the common case while no sweep is running).
+    if ((self.voices[0].envelope >> 3) == 0 and (self.sweep_step >> 3) == 0) return;
     var s = self.sweepGet();
     if (s.reload == 0 and s.calc == 0 and s.hold == 0) return;
     // Reference model: timers run once per 2 MHz APU tick, with the sweep
@@ -2030,19 +2034,173 @@ pub fn tickSilentGba(self: *Self, cycles: u16) void {
 }
 
 /// Advances the PSG by exact half-dots from the GB bus, which already splits
-/// ticks around DIV falling edges so the frame sequencer stays aligned.
+/// ticks around DIV falling edges so the frame sequencer stays aligned. The GB
+/// bus only splits at host-sample boundaries; the common host rates are
+/// specialized so the boundary ceiling becomes a constant division.
 pub inline fn tickUnitsGb(self: *Self, units: u16) void {
+    if (!self.external_frame) {
+        self.tickUnits(units, 0, 0, null);
+        return;
+    }
     // The GB bus clocks the sequencer itself, so only a sample boundary can
     // split the span. u64 so high sample rates can't overflow units * rate.
-    if (self.external_frame) {
-        const advance: u64 = @as(u64, units) * self.sample_rate;
-        if (@as(u64, self.sample_phase) + advance < clock_units) {
-            self.now +%= @as(u32, units);
-            self.sample_phase += @intCast(advance);
-            return;
+    const advance: u64 = @as(u64, units) * self.sample_rate;
+    if (@as(u64, self.sample_phase) + advance < clock_units) {
+        self.now +%= @as(u32, units);
+        self.sample_phase += @intCast(advance);
+        return;
+    }
+    const rate = self.sample_rate;
+    if (rate == 48000) {
+        self.tickUnitsGbBoundaries(units, 48000);
+    } else if (rate == 44100) {
+        self.tickUnitsGbBoundaries(units, 44100);
+    } else {
+        self.tickUnitsGbBoundaries(units, null);
+    }
+}
+
+/// GB sample-boundary loop: splits `units` at each host-sample boundary and
+/// settles/mixes one frame per boundary, keeping the accumulators local.
+noinline fn tickUnitsGbBoundaries(self: *Self, units: u16, comptime fixed_rate: ?u32) void {
+    const rate: u32 = fixed_rate orelse self.sample_rate;
+    var remaining: u32 = units;
+    var now = self.now;
+    var phase = self.sample_phase;
+    while (remaining != 0) {
+        const to_sample: u32 = if (comptime fixed_rate != null)
+            (clock_units - phase + rate - 1) / rate
+        else if (@as(u64, phase) + @as(u64, remaining) * rate < clock_units)
+            remaining
+        else
+            (clock_units - phase + rate - 1) / rate;
+        const step: u32 = @min(remaining, to_sample);
+        now +%= step;
+        phase += step * rate;
+        remaining -= step;
+        if (phase >= clock_units) {
+            phase -= clock_units;
+            self.now = now;
+            if (self.powered and !self.voicesIdle(now)) self.settleGbSample();
+            const out = self.mixValue(0, 0, null);
+            self.pushSample(out[0], out[1]);
         }
     }
-    self.tickUnits(units, 0, 0, null);
+    self.now = now;
+    self.sample_phase = phase;
+}
+
+/// GB-only sample settle: the same voice order and gates as `run(0x1F, null)`
+/// with the style/gba checks hoisted out of the per-sample path.
+noinline fn settleGbSample(self: *Self) void {
+    if (self.gba_style) {
+        self.run(0x1F, null);
+        return;
+    }
+    const now = self.now;
+    if (self.cgb) {
+        // CGB envelope model: external_frame is set on the GB bus.
+        self.sweepAdvance();
+        self.runSquareGbSample(true, 0, now);
+        self.runSquareGbSample(true, 1, now);
+        self.runWaveGbSample(now, true);
+        self.runNoiseGbSample(now, true);
+    } else {
+        self.runSquareGbSample(false, 0, now);
+        self.runSquareGbSample(false, 1, now);
+        self.runWaveGbSample(now, false);
+        self.runNoiseGbSample(now, false);
+    }
+}
+
+/// Square settle for the GB sampling path (mask 0x1F never names one channel).
+inline fn runSquareGbSample(self: *Self, comptime cgb: bool, i: usize, now: u32) void {
+    const voice = &self.voices[i];
+    if (comptime cgb) {
+        if (!voice.active) return;
+    } else if (!((voice.active and voice.dead != 2) or
+        @as(i32, @bitCast(now -% voice.last_update)) > 0x40000000)) return;
+    const period: i32 = 8 * (2048 - @as(i32, self.frequency(i)));
+    const diff: i32 = @bitCast(now -% voice.last_update);
+    if (diff < period) return;
+    const steps: u32 = @intCast(@divTrunc(diff, period));
+    voice.index = @truncate(@as(u32, voice.index) + steps);
+    voice.last_update +%= steps * @as(u32, @intCast(period));
+    if (comptime cgb) {
+        if (steps != 0) voice.dead |= 2; // did_tick for CGB square
+    }
+    self.updateSquareSample(i);
+}
+
+/// Channel 3 settle for the GB sampling path (no GBA wave-bank swap).
+inline fn runWaveGbSample(self: *Self, now: u32, comptime cgb: bool) void {
+    const voice = &self.voices[2];
+    if (!voice.active) return;
+    const cycles: u32 = 4 * (2048 - @as(u32, self.frequency(2)));
+    const diff: i32 = @bitCast(now -% self.next_update);
+    if (diff >= 0) {
+        const steps: u32 = @as(u32, @intCast(diff)) / cycles + 1;
+        voice.phase = @truncate(@as(u32, voice.phase) + steps);
+        self.updateWaveSample();
+        voice.high = true;
+        self.next_update +%= steps * cycles;
+        self.readable = true;
+    }
+    if (!cgb and self.readable) {
+        // On DMG the CPU sees wave RAM only for two dots after a fetch.
+        const late: i32 = @as(i32, @bitCast(now -% self.next_update)) + @as(i32, @intCast(cycles));
+        if (late >= 4) self.readable = false;
+    }
+}
+
+/// Noise settle for the GB sampling path: CGB uses the free-running shift
+/// counter, DMG steps the LFSR into the per-sample average.
+inline fn runNoiseGbSample(self: *Self, now: u32, comptime cgb: bool) void {
+    const voice = &self.voices[3];
+    if (!voice.active) return;
+    const poly = self.regs[18];
+    if (comptime cgb) {
+        const cycles: u32 = @as(u32, @intCast(if (poly & 7 == 0) 2 else @as(u32, poly & 7) << 2)) << @intCast(((poly >> 4) & 15) + 1) << 2;
+        const diff: i32 = @bitCast(now -% voice.last_update);
+        if (diff < 0) return;
+        const steps: u32 = @as(u32, @intCast(diff)) / cycles + 1;
+        voice.last_update +%= steps * cycles;
+        const shift: u5 = @truncate(poly >> 4);
+        if (shift < 7) voice.envelope +%= @truncate(steps *% (@as(u32, 1) << @intCast(shift + 1)));
+        const volume: i32 = voice.volume;
+        var signed_sum: i32 = 0;
+        var remaining = steps;
+        while (remaining != 0) : (remaining -= 1) {
+            self.noiseShiftCgb(poly);
+            signed_sum += if ((self.lfsr & 1) != 0) volume else -volume;
+            voice.high = self.lfsr & 1 != 0;
+            voice.sample = if (voice.high) voice.volume else 0;
+        }
+        self.noise_sum += signed_sum;
+        self.noise_count += steps;
+        return;
+    }
+    const diff: i32 = @bitCast(now -% voice.last_update);
+    const ratio: u32 = poly & 7;
+    const divisor: u32 = if (ratio == 0) 1 else 2 * ratio;
+    const cycles: u32 = (divisor << @intCast((poly >> 4) & 15)) * 16;
+    if (diff < @as(i32, @intCast(cycles))) return;
+    const steps: u32 = @as(u32, @intCast(diff)) / cycles;
+    voice.last_update +%= steps * cycles;
+    const volume: i32 = voice.volume;
+    var signed_sum: i32 = 0;
+    var bit: u1 = 0;
+    var remaining = steps;
+    while (remaining != 0) : (remaining -= 1) {
+        bit = @truncate((self.lfsr ^ (self.lfsr >> 1)) & 1);
+        self.lfsr = (self.lfsr >> 1) | (@as(u16, bit) << 14);
+        if (poly & 8 != 0) self.lfsr = (self.lfsr & 0xffbf) | (@as(u16, bit) << 6);
+        signed_sum += if (bit == 0) volume else -volume;
+    }
+    self.noise_sum += signed_sum;
+    self.noise_count += steps;
+    voice.high = bit == 0;
+    voice.sample = if (voice.high) voice.volume else 0;
 }
 
 /// Copies up to `out.len` queued stereo frames into caller-owned `out` and

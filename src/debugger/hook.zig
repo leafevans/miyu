@@ -65,6 +65,29 @@ pub inline fn isArmed() bool {
     return active != 0;
 }
 
+/// A hook resolved for one bus at an instruction boundary. Timed buses cache
+/// this once per CPU step so each data access tests a local null instead of
+/// reloading the global armed count and re-checking the slot bus/callback. The
+/// debugger arms before `Core.step` and disarms after it, so the cached value
+/// is constant for the whole instruction.
+pub const Armed = struct {
+    ctx: *anyopaque,
+    callback: Callback,
+
+    pub inline fn note(self: Armed, address: u32, size: u8, is_write: bool, value: u32) void {
+        self.callback(self.ctx, .{ .address = address, .size = size, .is_write = is_write, .value = value });
+    }
+};
+
+/// Resolves the calling thread's armed hook for `bus`, or null when this bus
+/// has no observer. Callers outside an instruction should use `note` instead.
+pub inline fn capture(bus: *anyopaque) ?Armed {
+    if (active == 0) return null;
+    const cb = slot.callback orelse return null;
+    if (@intFromPtr(slot.bus) != @intFromPtr(bus)) return null;
+    return .{ .ctx = slot.ctx.?, .callback = cb };
+}
+
 test "hook ignores unrelated buses and disarms cleanly" {
     const State = struct {
         hits: usize = 0,
@@ -84,4 +107,25 @@ test "hook ignores unrelated buses and disarms cleanly" {
     disarm();
     note(&bus_a, 0x200, 4, true, 0);
     try std.testing.expectEqual(@as(usize, 2), state.hits);
+}
+
+test "captured hook fires only for its own bus and stays inert otherwise" {
+    const State = struct {
+        hits: usize = 0,
+        fn onAccess(ctx: *anyopaque, access: Access) void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            s.hits += access.value;
+        }
+    };
+    var state: State = .{};
+    var bus_a: u8 = 0;
+    var bus_b: u8 = 0;
+    try std.testing.expect(capture(&bus_a) == null);
+    arm(&bus_a, &state, State.onAccess);
+    const armed = capture(&bus_a).?;
+    try std.testing.expect(capture(&bus_b) == null);
+    armed.note(0x100, 1, false, 3);
+    try std.testing.expectEqual(@as(usize, 3), state.hits);
+    disarm();
+    try std.testing.expect(capture(&bus_a) == null);
 }

@@ -175,10 +175,45 @@ pub const Dma = struct {
         self.syncHdma55(bus);
     }
 
+    /// Conservative check for a mode 3 -> mode 0 edge inside a span of `dots`
+    /// PPU dots. Any span that might reach the end of the line or the end of
+    /// mode 3 returns true so an armed HDMA transfer can still start its block
+    /// on the exact edge; spans with no possible edge may advance the PPU in
+    /// one batch.
+    fn mode3EndPossible(video: anytype, dots: u8) bool {
+        if (video.lcdc & 0x80 == 0) return false;
+        return switch (video.mode) {
+            0, 1 => @as(u16, video.dot) + dots > 456,
+            2 => blk: {
+                const to_mode3: u16 = 80 -| video.dot;
+                if (dots <= to_mode3) break :blk false;
+                break :blk @as(u16, dots - to_mode3) >= 160;
+            },
+            3 => @as(u16, video.x) + dots >= 160,
+            else => true,
+        };
+    }
+
+    /// True when this DMA cannot copy a byte or start a block during `dots`
+    /// PPU dots: no block is in flight and any armed HBlank transfer has no
+    /// mode 3 -> mode 0 edge in the span. Callers can then advance the PPU by
+    /// the whole span instead of ticking dot by dot.
+    pub fn idleSpan(self: *const Dma, video: anytype, dots: u8) bool {
+        if (self.left != 0) return false;
+        if (self.hblank and self.steps != 0 and mode3EndPossible(video, dots)) return false;
+        return true;
+    }
+
     /// Advances HDMA by `dots` base-clock dots, ticking the PPU once per dot:
     /// copy one byte every other dot while a block is in flight; an armed
     /// HBlank transfer starts a block at each mode 3 -> mode 0 edge.
     pub fn tick(self: *Dma, bus: anytype, dots: u8) void {
+        if (self.idleSpan(&bus.video, dots)) {
+            // No HDMA byte or block start can land in this span: the PPU still
+            // advances once for the whole span, matching the per-dot ticks.
+            bus.io[15] |= bus.video.tick(dots);
+            return;
+        }
         for (0..dots) |_| {
             if (self.left != 0) {
                 self.half = !self.half;

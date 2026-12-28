@@ -3,6 +3,7 @@
 //! bytes through the caller's bus, and returns T-cycles from `step`. Opcode
 //! timing can lengthen when the bus inserts idle cycles.
 const Cpu = @This();
+const builtin = @import("builtin");
 const Z: u8 = 0x80;
 const N: u8 = 0x40;
 const H: u8 = 0x20;
@@ -60,7 +61,7 @@ pub fn initSgb2() Cpu {
     return .{ .a = 0xff, .f = 0, .bc = 0x0014, .de = 0, .hl = 0xc060 };
 }
 
-fn pair(self: *Cpu, p: u2) *u16 {
+inline fn pair(self: *Cpu, p: u2) *u16 {
     return switch (p) {
         0 => &self.bc,
         1 => &self.de,
@@ -69,45 +70,59 @@ fn pair(self: *Cpu, p: u2) *u16 {
     };
 }
 
-fn get(self: *Cpu, bus: anytype, r: u3) u8 {
-    return switch (r) {
-        6 => bus.read(self.hl),
-        7 => self.a,
-        else => @truncate(self.pair(@intCast(r >> 1)).* >> (if (r & 1 == 0) @as(u4, 8) else 0)),
-    };
+// Byte offsets of the 8-bit register file inside `Cpu` in hardware encoding
+// order B,C,D,E,H,L,(HL placeholder),A. The LD/ALU hot lanes index this table
+// instead of branching through a register switch; get/put below serve the
+// remaining general-register sites the same way.
+const little_endian = builtin.cpu.arch.endian() == .little;
+const byte_hi: usize = if (little_endian) 1 else 0;
+const byte_lo: usize = if (little_endian) 0 else 1;
+const reg_offset = [8]usize{
+    @offsetOf(Cpu, "bc") + byte_hi,
+    @offsetOf(Cpu, "bc") + byte_lo,
+    @offsetOf(Cpu, "de") + byte_hi,
+    @offsetOf(Cpu, "de") + byte_lo,
+    @offsetOf(Cpu, "hl") + byte_hi,
+    @offsetOf(Cpu, "hl") + byte_lo,
+    0,
+    @offsetOf(Cpu, "a"),
+};
+
+inline fn get(self: *Cpu, bus: anytype, r: u3) u8 {
+    if (r == 6) return bus.read(self.hl);
+    const bytes: [*]u8 = @ptrCast(self);
+    return bytes[reg_offset[r]];
 }
 
-fn put(self: *Cpu, bus: anytype, r: u3, v: u8) void {
-    switch (r) {
-        6 => bus.write(self.hl, v),
-        7 => self.a = v,
-        else => {
-            const rr = self.pair(@intCast(r >> 1));
-            rr.* = if (r & 1 == 0) word(v, @truncate(rr.*)) else (rr.* & 0xff00) | v;
-        },
+inline fn put(self: *Cpu, bus: anytype, r: u3, v: u8) void {
+    if (r == 6) {
+        bus.write(self.hl, v);
+        return;
     }
+    const bytes: [*]u8 = @ptrCast(self);
+    bytes[reg_offset[r]] = v;
 }
 
-fn word(hi: u8, lo: u8) u16 {
+inline fn word(hi: u8, lo: u8) u16 {
     return (@as(u16, hi) << 8) | lo;
 }
 
-fn signed(v: u8) u16 {
+inline fn signed(v: u8) u16 {
     return @bitCast(@as(i16, @as(i8, @bitCast(v))));
 }
 
-fn fetch(self: *Cpu, bus: anytype) u8 {
+inline fn fetch(self: *Cpu, bus: anytype) u8 {
     const v = bus.read(self.pc);
     self.pc +%= 1;
     return v;
 }
 
-fn immediate(self: *Cpu, bus: anytype) u16 {
+inline fn immediate(self: *Cpu, bus: anytype) u16 {
     const lo = self.fetch(bus);
     return word(self.fetch(bus), lo);
 }
 
-fn push(self: *Cpu, bus: anytype, v: u16) void {
+inline fn push(self: *Cpu, bus: anytype, v: u16) void {
     idle(bus);
     self.sp -%= 1;
     bus.write(self.sp, @truncate(v >> 8));
@@ -115,29 +130,29 @@ fn push(self: *Cpu, bus: anytype, v: u16) void {
     bus.write(self.sp, @truncate(v));
 }
 
-fn pop(self: *Cpu, bus: anytype) u16 {
+inline fn pop(self: *Cpu, bus: anytype) u16 {
     const lo = bus.read(self.sp);
     self.sp +%= 2;
     return word(bus.read(self.sp -% 1), lo);
 }
 
-fn flag(ok: bool, mask: u8) u8 {
+inline fn flag(ok: bool, mask: u8) u8 {
     return if (ok) mask else 0;
 }
 
-fn cond(self: Cpu, cc: u2) bool {
+inline fn cond(self: *Cpu, cc: u2) bool {
     const mask = if (cc < 2) Z else C;
     return (self.f & mask != 0) == (cc & 1 != 0);
 }
 
 // Buses that charge internal cycles expose `idle`; test buses may omit it.
-fn idle(bus: anytype) void {
+inline fn idle(bus: anytype) void {
     if (@hasDecl(@TypeOf(bus.*), "idle")) bus.idle();
 }
 
 // Live IF & IE, read without spending bus cycles. Used for HALT because an
 // interrupt can become pending during the HALT opcode's own fetch M-cycle.
-fn pendingInterrupts(bus: anytype) u8 {
+inline fn pendingInterrupts(bus: anytype) u8 {
     const irq_bus = if (@hasField(@TypeOf(bus.*), "irq_bus")) bus.irq_bus else bus;
     // Buses with direct interrupt-flag storage (the GB bus) answer from their
     // I/O state instead of routing two read-only bus transactions per step.
@@ -146,25 +161,34 @@ fn pendingInterrupts(bus: anytype) u8 {
     return if (requests & 31 == 0) 0 else requests & irq_bus.read(0xffff) & 31;
 }
 
-fn alu(self: *Cpu, op: u3, v: u8) void {
+inline fn alu(self: *Cpu, op: u3, v: u8) void {
     const a = self.a;
     switch (op) {
-        0...3, 7 => {
-            const sub = op >= 2;
-            const carry: u16 = @intFromBool((op == 1 or op == 3) and self.f & C != 0);
-            const rhs = v + carry;
-            const result = if (sub) a -% rhs else a + rhs;
-            const low: u8 = @truncate(result);
-            self.f = flag(low == 0, Z) | flag(sub, N) | flag((result ^ a ^ v) & 16 != 0, H) | flag(result > 255, C);
-            if (op != 7) self.a = low;
+        4 => {
+            const result = a & v;
+            self.a = result;
+            self.f = flag(result == 0, Z) | H;
         },
-        4...6 => {
-            self.a = switch (op) {
-                4 => a & v,
-                5 => a ^ v,
-                else => a | v,
-            };
-            self.f = flag(self.a == 0, Z) | flag(op == 4, H);
+        5 => {
+            const result = a ^ v;
+            self.a = result;
+            self.f = flag(result == 0, Z);
+        },
+        6 => {
+            const result = a | v;
+            self.a = result;
+            self.f = flag(result == 0, Z);
+        },
+        else => {
+            const sub = op == 2 or op == 3 or op == 7;
+            const carry: u16 = @intFromBool((op == 1 or op == 3) and self.f & C != 0);
+            const rhs = @as(u16, v) + carry;
+            const lhs = @as(u16, a);
+            const result = if (sub) lhs -% rhs else lhs + rhs;
+            const low: u8 = @truncate(result);
+            self.f = flag(low == 0, Z) | flag(sub, N) |
+                flag((result ^ lhs ^ @as(u16, v)) & 16 != 0, H) | flag(result > 255, C);
+            if (op != 7) self.a = low;
         },
     }
 }
@@ -178,7 +202,7 @@ fn daa(self: *Cpu) void {
     self.f = (self.f & N) | flag(carry, C) | flag(self.a == 0, Z);
 }
 
-fn rotate(self: *Cpu, op: u3, v: u8) u8 {
+inline fn rotate(self: *Cpu, op: u3, v: u8) u8 {
     const carry = (self.f & C) >> 4;
     const result = switch (op) {
         0 => (v << 1) | (v >> 7),
@@ -195,7 +219,7 @@ fn rotate(self: *Cpu, op: u3, v: u8) u8 {
     return result;
 }
 
-fn prefix(self: *Cpu, bus: anytype) u8 {
+inline fn prefix(self: *Cpu, bus: anytype) u8 {
     const op = self.fetch(bus);
     const r: u3 = @truncate(op);
     const bit: u3 = @truncate(op >> 3);
@@ -213,50 +237,76 @@ fn prefix(self: *Cpu, bus: anytype) u8 {
     return if (r == 6) 16 else 8;
 }
 
+// Interrupt dispatch is rare relative to instruction execution; keeping its
+// stack writes and IRQ-mask read out of line avoids bloating every `step`.
+noinline fn dispatchInterrupt(self: *Cpu, bus: anytype) u8 {
+    const irq_bus = if (@hasField(@TypeOf(bus.*), "irq_bus")) bus.irq_bus else bus;
+    self.ime = false;
+    self.enable_next = false;
+    self.halt_bug = false;
+    idle(bus);
+    idle(bus);
+    self.sp -%= 1;
+    bus.write(self.sp, @truncate(self.pc >> 8));
+    // IE can change through the high-byte push, cancelling or redirecting
+    // dispatch; the low byte is pushed too late.
+    const active = pendingInterrupts(bus);
+    self.sp -%= 1;
+    bus.write(self.sp, @truncate(self.pc));
+    self.pc = 0;
+    if (active != 0) {
+        const irq: u3 = @intCast(@ctz(active));
+        irq_bus.write(0xff0f, irq_bus.read(0xff0f) & ~(@as(u8, 1) << irq));
+        self.pc = 0x40 + @as(u16, irq) * 8;
+    }
+    return 20;
+}
+
+// HALT samples live IF/IE after its fetch. Keeping it out of the LD r,r' lane
+// keeps the common register-register path free of the HALT state machine.
+noinline fn halt(self: *Cpu, bus: anytype) u8 {
+    const live = pendingInterrupts(bus);
+    if (live != 0) {
+        if (self.ime) {
+            self.pc -%= 1;
+            self.halted = false;
+        } else {
+            self.halt_bug = true;
+        }
+    } else {
+        self.halted = true;
+    }
+    return 4;
+}
+
 /// Execute one instruction, HALT wait or interrupt dispatch, returning
 /// T-cycles. `error.IllegalOpcode` for undefined opcodes. Bus must expose
 /// `read`/`write`; `irq_bus`, `idle` and `stop` are optional.
 pub fn step(self: *Cpu, bus: anytype) !u8 {
-    const irq_bus = if (@hasField(@TypeOf(bus.*), "irq_bus")) bus.irq_bus else bus;
     // A pending interrupt only changes this step when it can dispatch (IME set)
     // or wake a halted CPU; otherwise the check below is a no-op.
     if (self.ime or self.halted) {
         const pending = pendingInterrupts(bus);
         if (pending != 0) {
+            @branchHint(.unlikely);
             self.halted = false;
-            if (self.ime) {
-                self.ime = false;
-                self.enable_next = false;
-                self.halt_bug = false;
-                idle(bus);
-                idle(bus);
-                self.sp -%= 1;
-                bus.write(self.sp, @truncate(self.pc >> 8));
-                // IE can change through the high-byte push, cancelling or
-                // redirecting dispatch; the low byte is pushed too late.
-                const active = pendingInterrupts(bus);
-                self.sp -%= 1;
-                bus.write(self.sp, @truncate(self.pc));
-                self.pc = 0;
-                if (active != 0) {
-                    const irq: u3 = @intCast(@ctz(active));
-                    irq_bus.write(0xff0f, irq_bus.read(0xff0f) & ~(@as(u8, 1) << irq));
-                    self.pc = 0x40 + @as(u16, irq) * 8;
-                }
-                return 20;
-            }
+            if (self.ime) return self.dispatchInterrupt(bus);
         }
     }
     if (self.halted) return 4;
     // EI's delayed IME takes effect before this instruction runs, so HALT sees
     // the new value; a dispatch above still decided using the old value. DI in
     // execute clears IME again, and EI itself only arms `enable_next`.
-    const enable = self.enable_next;
-    self.enable_next = false;
-    if (enable) self.ime = true;
+    if (self.enable_next) {
+        self.enable_next = false;
+        self.ime = true;
+    }
     const op = bus.read(self.pc);
-    if (!self.halt_bug) self.pc +%= 1;
-    self.halt_bug = false;
+    if (self.halt_bug) {
+        self.halt_bug = false;
+    } else {
+        self.pc +%= 1;
+    }
     return self.execute(bus, op);
 }
 
@@ -265,188 +315,203 @@ fn execute(self: *Cpu, bus: anytype, op: u8) !u8 {
     const z: u3 = @truncate(op);
     const p: u2 = @truncate(op >> 4);
     const cc: u2 = @truncate(y);
-    if (op < 0x40) switch (z) {
-        0 => switch (y) {
-            0 => return 4,
+    switch (op >> 6) {
+        0 => switch (z) {
+            0 => switch (y) {
+                0 => return 4,
+                1 => {
+                    const addr = self.immediate(bus);
+                    bus.write(addr, @truncate(self.sp));
+                    bus.write(addr +% 1, @truncate(self.sp >> 8));
+                    return 20;
+                },
+                2 => {
+                    // STOP has a padding byte but only one opcode fetch cycle.
+                    self.pc +%= 1;
+                    if (@hasDecl(@TypeOf(bus.*), "stop")) bus.stop() else self.halted = true;
+                    return 4;
+                },
+                else => {
+                    const delta = signed(self.fetch(bus));
+                    if (y != 3 and !self.cond(cc)) return 8;
+                    self.pc +%= delta;
+                    return 12;
+                },
+            },
             1 => {
-                const addr = self.immediate(bus);
-                bus.write(addr, @truncate(self.sp));
-                bus.write(addr +% 1, @truncate(self.sp >> 8));
-                return 20;
+                const rr = self.pair(p);
+                if (y & 1 == 0) {
+                    rr.* = self.immediate(bus);
+                    return 12;
+                }
+                const sum = @as(u32, self.hl) + rr.*;
+                self.f = (self.f & Z) | flag((self.hl ^ rr.* ^ sum) & 0x1000 != 0, H) | flag(sum > 0xffff, C);
+                self.hl = @truncate(sum);
+                return 8;
             },
             2 => {
-                // STOP has a padding byte but only one opcode fetch cycle.
-                self.pc +%= 1;
-                if (@hasDecl(@TypeOf(bus.*), "stop")) bus.stop() else self.halted = true;
-                return 4;
+                const addr = if (p < 2) self.pair(p).* else self.hl;
+                if (y & 1 == 0) bus.write(addr, self.a) else self.a = bus.read(addr);
+                if (p == 2) self.hl +%= 1;
+                if (p == 3) self.hl -%= 1;
+                return 8;
             },
-            else => {
-                const delta = signed(self.fetch(bus));
-                if (y != 3 and !self.cond(cc)) return 8;
-                self.pc +%= delta;
-                return 12;
+            3 => {
+                const rr = self.pair(p);
+                if (y & 1 == 0) rr.* +%= 1 else rr.* -%= 1;
+                return 8;
+            },
+            4, 5 => {
+                const v = self.get(bus, y);
+                const result = if (z == 4) v +% 1 else v -% 1;
+                self.f = (self.f & C) | flag(z == 5, N) | flag(result == 0, Z) | flag((result ^ v) & 16 != 0, H);
+                self.put(bus, y, result);
+                return if (y == 6) 12 else 4;
+            },
+            6 => {
+                const value = self.fetch(bus);
+                if (y == 6) {
+                    bus.write(self.hl, value);
+                    return 12;
+                }
+                const bytes: [*]u8 = @ptrCast(self);
+                bytes[reg_offset[y]] = value;
+                return 8;
+            },
+            7 => {
+                switch (y) {
+                    0...3 => {
+                        self.a = self.rotate(y, self.a);
+                        self.f &= C;
+                    },
+                    4 => self.daa(),
+                    5 => {
+                        self.a = ~self.a;
+                        self.f |= N | H;
+                    },
+                    6 => self.f = (self.f & Z) | C,
+                    7 => self.f = (self.f & (Z | C)) ^ C,
+                }
+                return 4;
             },
         },
         1 => {
-            const rr = self.pair(p);
-            if (y & 1 == 0) {
-                rr.* = self.immediate(bus);
-                return 12;
+            // 0x40-0x7f: LD r,r' and HALT (y=z=6). Register moves are a
+            // direct byte copy through the offset table; (HL) is the only
+            // memory operand.
+            const bytes: [*]u8 = @ptrCast(self);
+            if (y == 6) {
+                if (z == 6) {
+                    @branchHint(.unlikely);
+                    return self.halt(bus);
+                }
+                bus.write(self.hl, bytes[reg_offset[z]]);
+                return 8;
             }
-            const sum = @as(u32, self.hl) + rr.*;
-            self.f = (self.f & Z) | flag((self.hl ^ rr.* ^ sum) & 0x1000 != 0, H) | flag(sum > 0xffff, C);
-            self.hl = @truncate(sum);
-            return 8;
+            if (z == 6) {
+                bytes[reg_offset[y]] = bus.read(self.hl);
+                return 8;
+            }
+            bytes[reg_offset[y]] = bytes[reg_offset[z]];
+            return 4;
         },
         2 => {
-            const addr = if (p < 2) self.pair(p).* else self.hl;
-            if (y & 1 == 0) bus.write(addr, self.a) else self.a = bus.read(addr);
-            if (p == 2) self.hl +%= 1;
-            if (p == 3) self.hl -%= 1;
-            return 8;
-        },
-        3 => {
-            const rr = self.pair(p);
-            if (y & 1 == 0) rr.* +%= 1 else rr.* -%= 1;
-            return 8;
-        },
-        4, 5 => {
-            const v = self.get(bus, y);
-            const result = if (z == 4) v +% 1 else v -% 1;
-            self.f = (self.f & C) | flag(z == 5, N) | flag(result == 0, Z) | flag((result ^ v) & 16 != 0, H);
-            self.put(bus, y, result);
-            return if (y == 6) 12 else 4;
-        },
-        6 => {
-            self.put(bus, y, self.fetch(bus));
-            return if (y == 6) 12 else 8;
-        },
-        7 => {
-            switch (y) {
-                0...3 => {
-                    self.a = self.rotate(y, self.a);
-                    self.f &= C;
-                },
-                4 => self.daa(),
-                5 => {
-                    self.a = ~self.a;
-                    self.f |= N | H;
-                },
-                6 => self.f = (self.f & Z) | C,
-                7 => self.f = (self.f & (Z | C)) ^ C,
+            // 0x80-0xbf: ALU A,r / ALU A,(HL).
+            if (z == 6) {
+                self.alu(y, bus.read(self.hl));
+                return 8;
             }
+            const bytes: [*]u8 = @ptrCast(self);
+            self.alu(y, bytes[reg_offset[z]]);
             return 4;
         },
-    };
-    switch (op) {
-        0x76 => {
-            // HALT samples live IF/IE after its fetch. With IME enabled, leave
-            // PC on HALT so a pending interrupt pushes the HALT address and
-            // returns to it; without IME, pending IRQs trigger the HALT bug.
-            const live = pendingInterrupts(bus);
-            if (live != 0) {
-                if (self.ime) {
-                    self.pc -%= 1;
-                    self.halted = false;
-                } else {
-                    self.halt_bug = true;
-                }
-            } else {
-                self.halted = true;
-            }
-            return 4;
-        },
-        0x40...0x75, 0x77...0x7f => {
-            self.put(bus, y, self.get(bus, z));
-            return if (y == 6 or z == 6) 8 else 4;
-        },
-        0x80...0xbf => {
-            self.alu(y, self.get(bus, z));
-            return if (z == 6) 8 else 4;
-        },
-        0xc0, 0xc8, 0xd0, 0xd8 => {
-            if (!self.cond(cc)) return 8;
-            idle(bus);
-            self.pc = self.pop(bus);
-            return 20;
-        },
-        0xc9, 0xd9 => {
-            self.pc = self.pop(bus);
-            if (op == 0xd9) self.ime = true;
-            return 16;
-        },
-        0xc1, 0xd1, 0xe1, 0xf1 => {
-            const v = self.pop(bus);
-            if (p == 3) {
-                self.a = @truncate(v >> 8);
-                self.f = @truncate(v & 0xf0);
-            } else self.pair(p).* = v;
-            return 12;
-        },
-        0xc5, 0xd5, 0xe5, 0xf5 => {
-            self.push(bus, if (p == 3) word(self.a, self.f) else self.pair(p).*);
-            return 16;
-        },
-        0xc2, 0xca, 0xd2, 0xda, 0xc3, 0xc4, 0xcc, 0xd4, 0xdc, 0xcd => {
-            const addr = self.immediate(bus);
-            if (op != 0xc3 and op != 0xcd and !self.cond(cc)) return 12;
-            const call = z >= 4;
-            if (call) self.push(bus, self.pc);
-            self.pc = addr;
-            return if (call) 24 else 16;
-        },
-        0xc6, 0xce, 0xd6, 0xde, 0xe6, 0xee, 0xf6, 0xfe => {
-            self.alu(y, self.fetch(bus));
-            return 8;
-        },
-        0xc7, 0xcf, 0xd7, 0xdf, 0xe7, 0xef, 0xf7, 0xff => {
-            self.push(bus, self.pc);
-            self.pc = op & 0x38;
-            return 16;
-        },
-        0xcb => return self.prefix(bus),
-        0xe0, 0xf0, 0xe2, 0xf2, 0xea, 0xfa => {
-            const addr = switch (op & 15) {
-                0 => word(0xff, self.fetch(bus)),
-                2 => 0xff00 | (self.bc & 255),
-                else => self.immediate(bus),
-            };
-            if (op & 16 == 0) bus.write(addr, self.a) else self.a = bus.read(addr);
-            return switch (op & 15) {
-                0 => 12,
-                2 => 8,
-                else => 16,
-            };
-        },
-        0xe8, 0xf8 => {
-            const offset = signed(self.fetch(bus));
-            const result = self.sp +% offset;
-            const carries = self.sp ^ offset ^ result;
-            self.f = flag(carries & 16 != 0, H) | flag(carries & 256 != 0, C);
-            if (op == 0xf8) {
-                self.hl = result;
+        else => switch (op) {
+            0xc0, 0xc8, 0xd0, 0xd8 => {
+                if (!self.cond(cc)) return 8;
+                idle(bus);
+                self.pc = self.pop(bus);
+                return 20;
+            },
+            0xc9, 0xd9 => {
+                self.pc = self.pop(bus);
+                if (op == 0xd9) self.ime = true;
+                return 16;
+            },
+            0xc1, 0xd1, 0xe1, 0xf1 => {
+                const v = self.pop(bus);
+                if (p == 3) {
+                    self.a = @truncate(v >> 8);
+                    self.f = @truncate(v & 0xf0);
+                } else self.pair(p).* = v;
                 return 12;
-            }
-            self.sp = result;
-            return 16;
+            },
+            0xc5, 0xd5, 0xe5, 0xf5 => {
+                self.push(bus, if (p == 3) word(self.a, self.f) else self.pair(p).*);
+                return 16;
+            },
+            0xc2, 0xca, 0xd2, 0xda, 0xc3, 0xc4, 0xcc, 0xd4, 0xdc, 0xcd => {
+                const addr = self.immediate(bus);
+                if (op != 0xc3 and op != 0xcd and !self.cond(cc)) return 12;
+                const call = z >= 4;
+                if (call) self.push(bus, self.pc);
+                self.pc = addr;
+                return if (call) 24 else 16;
+            },
+            0xc6, 0xce, 0xd6, 0xde, 0xe6, 0xee, 0xf6, 0xfe => {
+                self.alu(y, self.fetch(bus));
+                return 8;
+            },
+            0xc7, 0xcf, 0xd7, 0xdf, 0xe7, 0xef, 0xf7, 0xff => {
+                self.push(bus, self.pc);
+                self.pc = op & 0x38;
+                return 16;
+            },
+            0xcb => return self.prefix(bus),
+            0xe0, 0xf0 => {
+                const addr = word(0xff, self.fetch(bus));
+                if (op == 0xe0) bus.write(addr, self.a) else self.a = bus.read(addr);
+                return 12;
+            },
+            0xe2, 0xf2 => {
+                const addr = 0xff00 | (self.bc & 255);
+                if (op == 0xe2) bus.write(addr, self.a) else self.a = bus.read(addr);
+                return 8;
+            },
+            0xea, 0xfa => {
+                const addr = self.immediate(bus);
+                if (op == 0xea) bus.write(addr, self.a) else self.a = bus.read(addr);
+                return 16;
+            },
+            0xe8, 0xf8 => {
+                const offset = signed(self.fetch(bus));
+                const result = self.sp +% offset;
+                const carries = self.sp ^ offset ^ result;
+                self.f = flag(carries & 16 != 0, H) | flag(carries & 256 != 0, C);
+                if (op == 0xf8) {
+                    self.hl = result;
+                    return 12;
+                }
+                self.sp = result;
+                return 16;
+            },
+            0xe9 => {
+                self.pc = self.hl;
+                return 4;
+            },
+            0xf9 => {
+                self.sp = self.hl;
+                return 8;
+            },
+            0xf3 => {
+                self.ime = false;
+                return 4;
+            },
+            0xfb => {
+                self.enable_next = true;
+                return 4;
+            },
+            else => return error.IllegalOpcode,
         },
-        0xe9 => {
-            self.pc = self.hl;
-            return 4;
-        },
-        0xf9 => {
-            self.sp = self.hl;
-            return 8;
-        },
-        0xf3 => {
-            self.ime = false;
-            return 4;
-        },
-        0xfb => {
-            self.enable_next = true;
-            return 4;
-        },
-        else => return error.IllegalOpcode,
     }
 }
 

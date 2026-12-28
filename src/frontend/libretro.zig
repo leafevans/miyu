@@ -143,8 +143,12 @@ const State = struct {
     /// failed read zeroes the buffer and must not be written back as if the
     /// frontend had edited it.
     save_ready: bool = false,
-    /// Direct battery view when the core keeps the battery contiguous (GBA):
-    /// SAVE_RAM points into the live core memory and needs no per-frame copy.
+    /// True once rtc_shadow mirrors a successful refresh of rtc_buf; avoids
+    /// comparing against uninitialised shadow bytes on the first refresh.
+    rtc_shadow_valid: bool = false,
+    /// Direct battery view when the raw battery is contiguous (all GBA save
+    /// kinds and GB carts except MBC6): SAVE_RAM points into live core memory
+    /// and needs no per-frame copy or write-back.
     save_ptr: ?[*]u8 = null,
     save_direct: bool = false,
     rumble_active: bool = false,
@@ -293,23 +297,35 @@ fn refreshBuffers(core: *api.Handle) void {
     }
     if (g.has_rtc) {
         if (api.miyu_write_save(core, g.rtc_buf[0..].ptr, g.rtc_len, nowSeconds()) == MIYU_OK) {
-            @memcpy(g.rtc_shadow[0..g.rtc_len], g.rtc_buf[0..g.rtc_len]);
+            // The RTC image only changes when the RTC ticks or the game saves;
+            // skip the full shadow copy on frames where it is unchanged.
+            if (!g.rtc_shadow_valid or
+                !std.mem.eql(u8, g.rtc_buf[0..g.rtc_len], g.rtc_shadow[0..g.rtc_len]))
+            {
+                @memcpy(g.rtc_shadow[0..g.rtc_len], g.rtc_buf[0..g.rtc_len]);
+                g.rtc_shadow_valid = true;
+            }
         } else {
             g.has_rtc = false;
             g.rtc_len = 0;
+            g.rtc_shadow_valid = false;
         }
+    } else {
+        g.rtc_shadow_valid = false;
     }
 }
 
 /// Applies frontend writes to SAVE_RAM/RTC buffers before a state-changing call.
 /// RTC memory is the full MIYU save image (battery + trailer); SAVE_RAM is raw
 /// battery. When both changed, the RTC image wins for the battery bytes.
-/// GBA carts expose the live battery pointer directly, so their SAVE_RAM writes
-/// are already in core memory; GB carts use a shadow buffer and commit it with
-/// `miyu_write_battery`. After an RTC image load only the non-direct path needs
-/// to re-read the battery shadow; the GBA direct pointer is already live.
+/// Carts whose raw battery is contiguous (all GBA save kinds and GB carts except
+/// MBC6) expose the live pointer directly, so SAVE_RAM writes are already in core
+/// memory. Only the non-direct GB MBC6 copy path commits its shadow buffer with
+/// `miyu_write_battery` and re-reads it after an RTC image load.
 fn syncBeforeRun(core: *api.Handle) void {
-    if (g.has_rtc and g.rtc_len > 0 and !std.mem.eql(u8, g.rtc_buf[0..g.rtc_len], g.rtc_shadow[0..g.rtc_len])) {
+    if (g.has_rtc and g.rtc_len > 0 and g.rtc_shadow_valid and
+        !std.mem.eql(u8, g.rtc_buf[0..g.rtc_len], g.rtc_shadow[0..g.rtc_len]))
+    {
         if (api.miyu_load_save(core, g.rtc_buf[0..].ptr, g.rtc_len, nowSeconds()) == MIYU_OK) {
             if (!g.save_direct and g.save_len > 0) {
                 g.save_ready = api.miyu_read_battery(core, g.save_buf[0..].ptr, g.save_len) == MIYU_OK;
@@ -356,6 +372,7 @@ fn unloadGame() void {
     g.rtc_len = 0;
     g.has_rtc = false;
     g.save_ready = false;
+    g.rtc_shadow_valid = false;
     g.save_ptr = null;
     g.save_direct = false;
     g.width = 0;

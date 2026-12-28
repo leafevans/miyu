@@ -819,7 +819,7 @@ pub fn read(self: *Self, addr: u16) u8 {
 /// Reads the bus as the CPU sees it at `pc`: OAM DMA blocking, boot ROM mapping
 /// and cartridge open-bus decay.
 pub fn readAt(self: *Self, addr: u16, pc: ?u16) u8 {
-    if (self.dma.blocked(self, addr, false)) {
+    if (self.dma.remaining != 0 and self.dma.blocked(self, addr, false)) {
         @branchHint(.unlikely);
         return 0xff;
     }
@@ -867,6 +867,34 @@ fn readMappedAt(self: *Self, addr: u16, pc: ?u16) u8 {
             else => true,
         };
         if (low_fixed) return self.finishCartRead(self.rom[addr], pc);
+    }
+    // Switchable high ROM window: plain bank mapping with the indexed byte in
+    // the image (no extra bank bits or board remapping). Wrapped/invalid banks
+    // still take the full path below.
+    if (addr >= 0x4000 and addr < 0x8000 and self.rom.len > 0x4000) {
+        const plain = switch (self.mapper) {
+            .mbc1, .mbc1m, .m161, .mmm01, .mbc6, .unlicensed => false,
+            else => true,
+        };
+        if (plain) {
+            const index = @as(usize, self.rom_bank) * 0x4000 + (addr & 0x3fff);
+            if (index < self.rom.len) return self.finishCartRead(self.rom[index], pc);
+        }
+    }
+    // Work/echo RAM and HRAM are plain reads apart from clearing the cartridge
+    // open-bus latch and the unlicensed MMC2 bank switch; keep them off the big
+    // address switch.
+    if (self.mapper != .unlicensed or self.unlicensed.kind != .sachen_mmc2) {
+        if (addr >= 0xc000 and addr < 0xfe00) {
+            @branchHint(.likely);
+            if (pc != null) self.cart_bus = 0xff;
+            const bank: usize = if (addr & 0x1000 == 0) 0 else @max(1, self.io[0x70]);
+            return self.wram[bank * 4096 + (addr & 4095)];
+        }
+        if (addr >= 0xff80) {
+            if (pc != null) self.cart_bus = 0xff;
+            return self.io[addr & 255];
+        }
     }
     // Reading outside the cart address space moves the active bus region off
     // the cart, dropping the latched cart bus value.
@@ -940,7 +968,7 @@ fn disableCgbMode(self: *Self) void {
 /// Writes to `addr` through the CPU bus, applying mapper, boot ROM and I/O
 /// side effects.
 pub fn write(self: *Self, addr: u16, v: u8) void {
-    if (self.dma.blocked(self, addr, true)) {
+    if (self.dma.remaining != 0 and self.dma.blocked(self, addr, true)) {
         @branchHint(.unlikely);
         return;
     }
@@ -958,6 +986,20 @@ pub fn write(self: *Self, addr: u16, v: u8) void {
     }
     if (self.mapper == .unlicensed and addr >= 0xc000 and addr < 0xe000 and self.unlicensed.kind == .sachen_mmc2)
         self.unlicensed.write(self.sram[0..self.ram_size], addr, v);
+    // Work/echo RAM and HRAM writes have no side effects once the MMC2 write
+    // (excluded above for its range) and FF50 are handled.
+    if (self.mapper != .unlicensed or self.unlicensed.kind != .sachen_mmc2) {
+        if (addr >= 0xc000 and addr < 0xfe00) {
+            @branchHint(.likely);
+            const bank: usize = if (addr & 0x1000 == 0) 0 else @max(1, self.io[0x70]);
+            self.wram[bank * 4096 + (addr & 4095)] = v;
+            return;
+        }
+        if (addr >= 0xff80) {
+            self.io[addr & 255] = v;
+            return;
+        }
+    }
     const reg = &self.io[addr & 255];
     switch (addr) {
         0...0x7fff => {
@@ -1030,9 +1072,13 @@ pub const Timed = struct {
     elapsed: u8 = 0,
     /// Live CPU PC for cart open-bus latching; null for direct/test uses.
     pc: ?*const u16 = null,
+    /// Debugger access hook resolved once for this instruction (the debugger
+    /// arms it for the whole `Core.step`), so each access tests a cached null
+    /// instead of the global armed count and slot bus/callback.
+    armed: ?hook.Armed = null,
 
     /// Spends one 4-T-cycle machine cycle on the bus and records it.
-    pub fn idle(t: *Timed) void {
+    pub inline fn idle(t: *Timed) void {
         t.irq_bus.tick(4);
         t.elapsed += 4;
     }
@@ -1040,11 +1086,43 @@ pub const Timed = struct {
     /// Reads through the bus after an idle cycle, landing the access at M-cycle end.
     pub fn read(t: *Timed, addr: u16) u8 {
         t.idle();
-        const value = t.irq_bus.readAt(addr, if (t.pc) |pc| pc.* else null);
+        const self = t.irq_bus;
+        const pc = if (t.pc) |p| p.* else null;
+        const value = blk: {
+            if (self.dma.remaining == 0) {
+                // Inline the hottest plain-memory cases so instruction fetches
+                // and WRAM/HRAM operands skip the readMappedAt call frame.
+                if (self.boot == null) {
+                    if (addr < 0x4000 and self.rom.len >= 0x4000) {
+                        const low_fixed = switch (self.mapper) {
+                            .mbc1, .mbc1m => !self.ram_mode,
+                            .m161, .mmm01, .unlicensed => false,
+                            else => true,
+                        };
+                        if (low_fixed) break :blk self.finishCartRead(self.rom[addr], pc);
+                    }
+                    if (addr >= 0xc000 and addr < 0xfe00 and
+                        (self.mapper != .unlicensed or self.unlicensed.kind != .sachen_mmc2))
+                    {
+                        if (pc != null) self.cart_bus = 0xff;
+                        const bank: usize = if (addr & 0x1000 == 0) 0 else @max(1, self.io[0x70]);
+                        break :blk self.wram[bank * 4096 + (addr & 4095)];
+                    }
+                    if (addr >= 0xff80 and
+                        (self.mapper != .unlicensed or self.unlicensed.kind != .sachen_mmc2))
+                    {
+                        if (pc != null) self.cart_bus = 0xff;
+                        break :blk self.io[addr & 255];
+                    }
+                }
+                break :blk self.readMappedAt(addr, pc);
+            }
+            break :blk self.readAt(addr, pc);
+        };
         // Instruction fetches also go through this path on GB (unlike the GBA
         // timed view); the debugger filters fetches by comparing this address
         // with the CPU's live PC, so keep reporting every access here.
-        hook.note(t.irq_bus, addr, 1, false, value);
+        if (t.armed) |a| a.note(addr, 1, false, value);
         return value;
     }
 
@@ -1056,13 +1134,13 @@ pub const Timed = struct {
             t.irq_bus.tick(3);
             t.irq_bus.write(addr, value);
             t.irq_bus.tick(1);
-            hook.note(t.irq_bus, addr, 1, true, value);
+            if (t.armed) |a| a.note(addr, 1, true, value);
             t.elapsed += 4;
             return;
         }
         t.idle();
         t.irq_bus.write(addr, value);
-        hook.note(t.irq_bus, addr, 1, true, value);
+        if (t.armed) |a| a.note(addr, 1, true, value);
     }
 
     /// Forwards STOP to the bus so it can model the speed switch or halt.
@@ -1137,7 +1215,7 @@ pub fn step(self: *Self, cpu: *Cpu) !u8 {
         self.tick(4);
         return @as(u8, 4) >> shift;
     }
-    var bus: Timed = .{ .irq_bus = self, .pc = &cpu.pc };
+    var bus: Timed = .{ .irq_bus = self, .pc = &cpu.pc, .armed = hook.capture(self) };
     const cycles = try cpu.step(&bus);
     // A halted wait step (CPU returns 4 without touching the bus) must still
     // advance the PPU but must not run HBlank HDMA blocks: HDMA cannot transfer
@@ -1149,18 +1227,38 @@ pub fn step(self: *Self, cpu: *Cpu) !u8 {
     return cycles >> shift;
 }
 
+/// Runs instructions until `budget` base-clock dots have elapsed, folding a
+/// halted VBlank wait through `idleFrame`. The machine frame loop calls this
+/// instead of its generic per-instruction wrapper; the host step-hook path
+/// still steps one instruction at a time so the hook observes each one.
+pub fn runUntil(self: *Self, cpu: *Cpu, cycles: *u64, budget: u64) !void {
+    const start = cycles.*;
+    while (cycles.* -% start < budget) {
+        if (cpu.halted) {
+            const dots = self.idleFrame(budget - (cycles.* -% start));
+            if (dots != 0) {
+                cycles.* +%= dots;
+                continue;
+            }
+        }
+        const elapsed = try self.step(cpu);
+        std.debug.assert(elapsed != 0);
+        cycles.* +%= elapsed;
+    }
+}
+
 /// Advances timer, serial, DMA and PPU by `cycles` T-cycles. At CGB double
 /// speed dots advance half as fast; remainder is kept in `half_dot`.
 pub inline fn tick(self: *Self, cycles: u8) void {
     if (!self.tickSimple(cycles, false)) self.tickCycles(cycles, false);
 }
 
-/// Compact fast path for the common bus tick: serial idle, timer off, no
-/// pending reload or OAM DMA, no DIV/APU edge in the span, idle HDMA, no RTC
-/// mapper and an ordinary PPU span. Keeps the hot 4-dot steps in a small
-/// function instead of paying the full tickCycles frame; anything else falls
-/// back to tickCycles unchanged. Returns true when the whole span was
-/// consumed.
+/// Compact fast path for the common bus tick: serial idle, timer span without
+/// a selected-clock falling edge, no pending reload or OAM DMA, no DIV/APU edge
+/// in the span, no HDMA block in flight or starting, no RTC mapper and an
+/// ordinary PPU span. Keeps the hot 4-dot steps in a small function instead of
+/// paying the full tickCycles frame; anything else falls back to tickCycles
+/// unchanged. Returns true when the whole span was consumed.
 inline fn tickSimple(self: *Self, cycles: u8, hdma_halted: bool) bool {
     if (cycles == 0 or self.serial.role == .master) return false;
     const speed_bit = self.speed();
@@ -1170,19 +1268,20 @@ inline fn tickSimple(self: *Self, cycles: u8, hdma_halted: bool) bool {
     const next: u16 = edge + cycles;
     if (next >= period or (edge ^ next) & (period >> 1) != 0) return false;
     if (self.audio_edge_pending) return false;
-    if (self.io[7] & 4 != 0 or self.timer.reload != 0 or self.dma.remaining != 0 or self.dma.delay != 0) return false;
-    // HBlank HDMA or an inactive HDMA5 skips the DMA block tick; active HDMA
-    // stays on the general path.
-    if (!hdma_halted and self.io[0x55] < 128) return false;
+    if (self.timer.reload != 0 or self.dma.remaining != 0 or self.dma.delay != 0 or
+        !self.timer.noEdgeSpan(&self.io, cycles)) return false;
+    const total = @as(u16, cycles) + self.half_dot;
+    const dots: u8 = @intCast(total >> speed_bit);
+    if (dots == 0) return false;
+    const v = &self.video;
+    // An armed HBlank transfer stays on the general path only when a block is
+    // in flight or a mode 3 -> 0 edge can start one inside this span.
+    if (!hdma_halted and self.io[0x55] < 128 and !self.dma.idleSpan(v, dots)) return false;
     switch (self.mapper) {
         .mbc3, .mbc3_rtc, .huc3, .tama5 => return false,
         else => {},
     }
-    const v = &self.video;
     if (v.lcdc & 0x80 == 0) return false;
-    const total = @as(u16, cycles) + self.half_dot;
-    const dots: u8 = @intCast(total >> speed_bit);
-    if (dots == 0) return false;
     const end_dot: u16 = v.dot + @as(u16, dots);
     const mode = v.mode;
     if (mode <= 1) {
@@ -1304,9 +1403,11 @@ inline fn tickBase(self: *Self, dots: u8, old_div: u16, advance: u16, speed_bit:
         self.tickBaseEdges(dots, edge, next, advance, half_period, period, speed_bit);
     }
     self.tickClock(dots);
-    if (hdma_halted or self.io[0x55] >= 128) {
-        // HBlank HDMA cannot run while the CPU is halted (or when no armed
-        // transfer needs it); the PPU still advances and can raise IRQs.
+    if (hdma_halted or self.io[0x55] >= 128 or self.dma.idleSpan(&self.video, dots)) {
+        // HBlank HDMA cannot run while the CPU is halted, when no armed
+        // transfer needs it, or when no block is in flight and no mode 3 -> 0
+        // edge can start one in this span; the PPU still advances and raises
+        // IRQs at the same dots.
         self.tickVideo(dots);
         return;
     }
@@ -1432,6 +1533,145 @@ test "zero-dot tickVideo folds pending IRQ without advancing mode 3" {
     try std.testing.expect(gb.video.dot == 100 and gb.video.x == 10 and !gb.video.window);
     try std.testing.expect(gb.video.fetch_wait == 0 and gb.video.fifo_left == 0);
     try std.testing.expect(gb.io[15] & 2 != 0 and gb.video.pending == 0);
+}
+
+test "timed bus caches the debugger hook across fast-lane accesses" {
+    var rom: [0x8000]u8 = @splat(0);
+    var gb = try Self.init(&rom, false);
+    const State = struct {
+        reads: usize = 0,
+        writes: usize = 0,
+        fn onAccess(ctx: *anyopaque, access: hook.Access) void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            if (access.is_write) s.writes += 1 else s.reads += 1;
+        }
+    };
+    var state: State = .{};
+    hook.arm(&gb, &state, State.onAccess);
+    defer hook.disarm();
+    var timed: Timed = .{ .irq_bus = &gb, .armed = hook.capture(&gb) };
+    _ = timed.read(0x0100); // low ROM fast lane
+    timed.write(0xc123, 0x5a); // work RAM fast lane
+    _ = timed.read(0xff80); // HRAM fast lane
+    try std.testing.expectEqual(@as(usize, 2), state.reads);
+    try std.testing.expectEqual(@as(usize, 1), state.writes);
+}
+
+test "fast bus lanes preserve banking, echo, HRAM and cart open-bus latch" {
+    var rom: [0x10000]u8 = @splat(0);
+    var gb = try Self.init(&rom, false);
+    for (0..0x4000) |i| rom[i] = @truncate((i >> 8) ^ i);
+    for (0..0x4000) |i| rom[0x4000 + i] = @truncate((i * 7) & 0xff);
+    try std.testing.expectEqual(rom[0x0123], gb.readAt(0x0123, null));
+    gb.rom_bank = 1;
+    try std.testing.expectEqual(rom[0x4567], gb.readAt(0x4567, null));
+    gb.rom_bank = 3;
+    try std.testing.expectEqual(rom[3 * 0x4000 + 0x0123], gb.readAt(0x4123, null));
+    // A bank beyond the image falls back to the power-of-two span wrap.
+    gb.rom_bank = 4;
+    try std.testing.expectEqual(rom[0x0123], gb.readAt(0x4123, null));
+    // Work RAM bank, echo mirror and HRAM.
+    gb.io[0x70] = 2;
+    gb.write(0xd123, 0xab);
+    try std.testing.expectEqual(@as(u8, 0xab), gb.read(0xd123));
+    try std.testing.expectEqual(@as(u8, 0xab), gb.read(0xf123));
+    gb.write(0xff80, 0x34);
+    try std.testing.expectEqual(@as(u8, 0x34), gb.read(0xff80));
+    // Cart reads latch the open-bus value with PC; non-cart fast reads drop it
+    // and direct reads without PC leave it untouched.
+    const pc: u16 = 0x0200;
+    try std.testing.expectEqual(rom[0x0123], gb.readAt(0x0123, pc));
+    try std.testing.expectEqual(rom[0x0123], gb.cart_bus);
+    try std.testing.expectEqual(pc, gb.cart_bus_pc);
+    _ = gb.readAt(0xc000, pc);
+    try std.testing.expectEqual(@as(u8, 0xff), gb.cart_bus);
+    _ = gb.readAt(0x0100, null);
+    try std.testing.expectEqual(@as(u8, 0xff), gb.cart_bus);
+}
+
+test "HDMA idle spans match dot-by-dot ticking" {
+    const rom: [0x8000]u8 = @splat(0);
+    const Scenario = struct { mode: u8, dot: u16, x: u8, dots: u8 };
+    for ([_]Scenario{
+        .{ .mode = 0, .dot = 100, .x = 0, .dots = 8 },
+        .{ .mode = 0, .dot = 452, .x = 0, .dots = 8 },
+        .{ .mode = 2, .dot = 40, .x = 0, .dots = 8 },
+        .{ .mode = 3, .dot = 120, .x = 100, .dots = 8 },
+        .{ .mode = 3, .dot = 180, .x = 158, .dots = 8 },
+    }) |sc| {
+        var fast = try Self.init(&rom, true);
+        var slow = try Self.init(&rom, true);
+        for ([_]*Self{ &fast, &slow }) |b| {
+            b.video.lcdc = 0x91;
+            b.video.mode = sc.mode;
+            b.video.dot = sc.dot;
+            b.video.x = sc.x;
+            b.video.line = 0;
+            b.video.fifo_left = 0;
+            b.io[0x55] = 0x02; // HBlank armed, three blocks left (2 after minus-one)
+            b.io[0x51] = 0xc0;
+            b.io[0x52] = 0x00;
+            b.io[0x53] = 0x80;
+            b.io[0x54] = 0x00;
+            b.dma.hblank = true;
+            b.dma.steps = 3;
+            b.dma.left = 0;
+            b.dma.half = false;
+            b.dma.on = false;
+        }
+        const idle = fast.dma.idleSpan(&fast.video, sc.dots);
+        fast.dma.tick(&fast, sc.dots);
+        for (0..sc.dots) |_| {
+            if (slow.dma.left != 0) {
+                slow.dma.half = !slow.dma.half;
+                if (!slow.dma.half) slow.dma.copyByte(&slow);
+            }
+            const mode = slow.video.mode;
+            slow.io[15] |= slow.video.tick(1);
+            if (mode == 3 and slow.video.mode == 0 and slow.dma.hblank and
+                slow.dma.left == 0 and slow.dma.steps != 0) slow.dma.startHdmaBlock();
+        }
+        try std.testing.expectEqual(slow.video.dot, fast.video.dot);
+        try std.testing.expectEqual(slow.video.mode, fast.video.mode);
+        try std.testing.expectEqual(slow.video.x, fast.video.x);
+        try std.testing.expectEqual(slow.video.line, fast.video.line);
+        try std.testing.expectEqual(slow.video.pending, fast.video.pending);
+        try std.testing.expectEqual(slow.video.fifo_left, fast.video.fifo_left);
+        try std.testing.expectEqual(slow.io[15], fast.io[15]);
+        try std.testing.expectEqual(slow.io[0x55], fast.io[0x55]);
+        try std.testing.expectEqual(slow.dma.left, fast.dma.left);
+        try std.testing.expectEqual(slow.dma.half, fast.dma.half);
+        try std.testing.expectEqual(slow.dma.steps, fast.dma.steps);
+        try std.testing.expectEqual(slow.dma.on, fast.dma.on);
+        try std.testing.expectEqual(slow.dma.hblank, fast.dma.hblank);
+        if (sc.mode == 3) {
+            try std.testing.expectEqual(sc.x + sc.dots < 160, idle);
+        }
+    }
+}
+
+test "tick fast path batches timer-on spans without a falling edge" {
+    const rom: [0x8000]u8 = @splat(0);
+    for ([_]u16{ 0x0000, 0x01fc, 0x03fc, 0x0400 }) |div| {
+        var fast = try Self.init(&rom, false);
+        var slow = try Self.init(&rom, false);
+        for ([_]*Self{ &fast, &slow }) |b| {
+            b.io[7] = 4; // TAC on, 4096 Hz (divider bit 9)
+            b.timer.divider = div;
+            b.video.lcdc = 0x91;
+            b.video.mode = 1;
+            b.video.dot = 100;
+            b.video.line = 150;
+        }
+        fast.tick(4);
+        slow.tickCycles(4, false);
+        try std.testing.expectEqual(slow.timer.divider, fast.timer.divider);
+        try std.testing.expectEqual(slow.io[5], fast.io[5]);
+        try std.testing.expectEqual(slow.timer.reload, fast.timer.reload);
+        try std.testing.expectEqual(slow.video.dot, fast.video.dot);
+        try std.testing.expectEqual(slow.video.mode, fast.video.mode);
+        try std.testing.expectEqual(slow.half_dot, fast.half_dot);
+    }
 }
 
 test {
