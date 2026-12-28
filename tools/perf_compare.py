@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import hashlib
+import json
 import os
 import statistics
 import struct
@@ -28,6 +29,74 @@ from typing import Any, Literal, TypeAlias, overload
 from test_libretro import FakeFrontend, configure, find_library
 
 Digest: TypeAlias = tuple[str, int, int]
+
+
+class MetricSpec:
+    """CPU timing source used by the benchmark loop.
+
+    time uses process CPU time (coarse on Windows: about 15.625 ms per
+    reading), cycles uses the Windows process cycle counter when available
+    (high resolution, comparable only with the same metric), and wall uses
+    the high-resolution wall clock (sensitive to preemption; use a pinned CPU).
+    """
+
+    def __init__(self, name: str, unit: str, reader: Any, factor: float) -> None:
+        self.name = name
+        self.unit = unit
+        self.reader = reader
+        self.factor = factor
+
+    def read(self) -> float:
+        return float(self.reader())
+
+    def per_frame(self, delta: float, frames: int) -> float:
+        return delta * self.factor / frames
+
+
+_process_cycle_time: Any = None
+_process_cycle_checked = False
+
+
+def _read_process_cycles() -> int | None:
+    """Return total CPU cycles consumed by this process, or None if unsupported."""
+
+    global _process_cycle_time, _process_cycle_checked
+    if os.name != "nt":
+        return None
+    if not _process_cycle_checked:
+        _process_cycle_checked = True
+        try:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+            fn = kernel32.QueryProcessCycleTime
+            fn.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64)]
+            fn.restype = ctypes.c_int
+            _process_cycle_time = fn
+        except (AttributeError, OSError):
+            _process_cycle_time = None
+    if _process_cycle_time is None:
+        return None
+    cycles = ctypes.c_uint64(0)
+    if not _process_cycle_time(ctypes.c_void_p(-1), ctypes.byref(cycles)):
+        return None
+    return int(cycles.value)
+
+
+def resolve_metric(name: str) -> MetricSpec:
+    """Build the requested metric, falling back to process time with a warning."""
+
+    if name == "wall":
+        return MetricSpec("wall", "ms wall/frame", time.perf_counter, 1000.0)
+    if name == "cycles":
+        probe = _read_process_cycles()
+        if probe is not None:
+            return MetricSpec("cycles", "cycles/frame", _read_process_cycles, 1.0)
+        print(
+            "warning: QueryProcessCycleTime is unavailable; "
+            "falling back to --metric time",
+            file=sys.stderr,
+        )
+    return MetricSpec("time", "ms CPU/frame", time.process_time, 1000.0)
 
 
 class PerfFrontend(FakeFrontend):
@@ -98,6 +167,61 @@ class PerfFrontend(FakeFrontend):
 
         audio = self.audio["batch_frames"] + self.audio["sample_frames"]
         return self._hash.hexdigest(), int(self.video["calls"]), int(audio)
+
+
+class Session:
+    """One loaded libretro core instance for repeated timed chunks."""
+
+    def __init__(self, lib: Any, rom: bytes, options: dict[str, str]) -> None:
+        self.lib = lib
+        self.front = PerfFrontend(lib, False)
+        self.loaded = False
+        lib.retro_init()
+        try:
+            if not self.front.load(rom, options):
+                raise RuntimeError("retro_load_game failed")
+            self.loaded = True
+        except BaseException:
+            lib.retro_deinit()
+            raise
+
+    def run(self, frames: int) -> None:
+        for _ in range(frames):
+            self.lib.retro_run()
+
+    def close(self) -> None:
+        try:
+            if self.loaded:
+                self.lib.retro_unload_game()
+        finally:
+            self.lib.retro_deinit()
+
+
+def apply_priority(level: str) -> None:
+    """Raise this benchmark thread's scheduling priority when requested."""
+
+    if level == "normal":
+        return
+    if os.name == "nt":
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetCurrentThread.restype = ctypes.c_void_p
+        kernel32.SetThreadPriority.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        kernel32.SetThreadPriority.restype = ctypes.c_int
+        kernel32.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        kernel32.SetPriorityClass.restype = ctypes.c_int
+        # HIGH_PRIORITY_CLASS | THREAD_PRIORITY_HIGHEST (2) / TIME_CRITICAL (15)
+        kernel32.SetPriorityClass(ctypes.c_void_p(-1), 0x80)
+        priority = 15 if level == "time-critical" else 2
+        if not kernel32.SetThreadPriority(kernel32.GetCurrentThread(), priority):
+            print(
+                f"warning: SetThreadPriority failed: {ctypes.get_last_error()}",
+                file=sys.stderr,
+            )
+    else:
+        try:
+            os.nice(-5 if level == "high" else -10)
+        except (AttributeError, OSError) as exc:
+            print(f"warning: cannot raise priority: {exc}", file=sys.stderr)
 
 
 def pin_cpu(cpu: int | None) -> None:
@@ -228,12 +352,15 @@ def run_once(
                 lib.retro_run()
             return 0.0, front.digest()
 
-        start = time.process_time()
+        metric: MetricSpec = getattr(args, "metric_spec", None) or resolve_metric(
+            "time"
+        )
+        start = metric.read()
         for _ in range(args.frames):
             lib.retro_run()
 
-        elapsed = time.process_time() - start
-        return elapsed * 1000.0 / args.frames, None
+        elapsed = metric.read() - start
+        return metric.per_frame(elapsed, args.frames), None
 
     finally:
         try:
@@ -241,6 +368,43 @@ def run_once(
                 lib.retro_unload_game()
         finally:
             lib.retro_deinit()
+
+
+def _run_chunked_round(
+    libs: dict[str, Any],
+    rom: bytes,
+    options: dict[str, str],
+    args: argparse.Namespace,
+    metric: MetricSpec,
+    chunk: int,
+    start_index: int,
+) -> dict[str, float]:
+    """Run one paired round with A/B chunks interleaved inside the round."""
+
+    sessions: dict[str, Session] = {}
+    try:
+        for key, lib in libs.items():
+            session = Session(lib, rom, options)
+            sessions[key] = session
+            session.run(args.warmup)
+        raw = {key: 0.0 for key in sessions}
+        done = 0
+        block_index = start_index
+        while done < args.frames:
+            frames = min(chunk, args.frames - done)
+            order = ("B", "A") if "B" in sessions and block_index % 2 else ("A", "B")
+            for key in order:
+                if key not in sessions:
+                    continue
+                start = metric.read()
+                sessions[key].run(frames)
+                raw[key] += (metric.read() - start) * metric.factor
+            done += frames
+            block_index += 1
+        return {key: raw[key] / args.frames for key in sessions}
+    finally:
+        for session in sessions.values():
+            session.close()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -255,7 +419,31 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--warmup", type=int, default=120)
     parser.add_argument("--repeats", type=int, default=9)
     parser.add_argument("--cpu", type=int, default=None, help="pin to CPU")
+    parser.add_argument(
+        "--priority",
+        choices=("normal", "high", "time-critical"),
+        default="high",
+        help="scheduling priority (default: high; time-critical for quiet hosts only)",
+    )
+    parser.add_argument(
+        "--chunk",
+        type=int,
+        default=30,
+        help="frames per interleaved A/B chunk in paired mode (default: 30; --metric time uses whole-frame chunks)",
+    )
     parser.add_argument("--model", default="gba", help="Miyu model option")
+    parser.add_argument(
+        "--metric",
+        choices=("time", "cycles", "wall"),
+        default="time",
+        help="CPU timing source (default: time; cycles is high-resolution on Windows)",
+    )
+    parser.add_argument(
+        "--json",
+        default=None,
+        metavar="PATH",
+        help="write samples, statistics and paired ratios as JSON",
+    )
     parser.add_argument(
         "--option",
         action="append",
@@ -288,6 +476,7 @@ def main() -> int:
         options[key.strip()] = value
 
     pin_cpu(args.cpu)
+    apply_priority(args.priority)
 
     rom_path = Path(args.rom)
     if not rom_path.is_file():
@@ -319,29 +508,66 @@ def main() -> int:
         print("VERIFY PASS" if same else "VERIFY FAIL")
         return 0 if same else 1
 
-    # Warm both cores before collecting samples.
-    for key, lib in libs.items():
-        run_once(lib, rom, options, args, False)
-        print(f"{key} warmup complete")
+    metric = resolve_metric(args.metric)
+    args.metric_spec = metric
+    unit = metric.unit
 
+    same_core = (
+        "B" in libs
+        and args.a is not None
+        and args.b is not None
+        and Path(args.a).resolve() == Path(args.b).resolve()
+    )
+    interleave = "B" in libs and not same_core
+    if same_core:
+        print(
+            "note: A and B are the same core file; using sequential sessions "
+            "(libretro core globals cannot be shared by two live instances)"
+        )
     values: dict[str, list[float]] = {key: [] for key in libs}
+    chunk = (
+        args.frames
+        if metric.name == "time" or not interleave
+        else max(1, min(args.chunk, args.frames))
+    )
 
-    # Alternate execution order to reduce host-load bias.
-    for i in range(args.repeats):
-        order = ("B", "A") if "B" in libs and i % 2 else ("A", "B")
-
-        for key in order:
-            if key not in libs:
-                continue
-
-            value, _ = run_once(libs[key], rom, options, args, False)
-            values[key].append(value)
-            print(
-                f"{i + 1:02d} {key} {value:.4f} ms CPU/frame",
-                flush=True,
+    if interleave:
+        # Interleave A/B chunks inside each round so frequency and host-load
+        # drift cancel within the pair instead of biasing whole sessions.
+        for i in range(args.repeats):
+            round_values = _run_chunked_round(
+                libs, rom, options, args, metric, chunk, i
             )
+            for key in libs:
+                value = round_values[key]
+                values[key].append(value)
+                shown = (
+                    f"{value:.0f} cycles/frame"
+                    if unit == "cycles/frame"
+                    else f"{value:.4f} {unit}"
+                )
+                print(f"{i + 1:02d} {key} {shown}", flush=True)
+    else:
+        # Warm every core before collecting samples.
+        for key, lib in libs.items():
+            run_once(lib, rom, options, args, False)
+            print(f"{key} warmup complete")
+        for i in range(args.repeats):
+            order = ("B", "A") if "B" in libs and i % 2 else ("A", "B")
+            for key in order:
+                if key not in libs:
+                    continue
+                value, _ = run_once(libs[key], rom, options, args, False)
+                values[key].append(value)
+                shown = (
+                    f"{value:.0f} cycles/frame"
+                    if unit == "cycles/frame"
+                    else f"{value:.4f} {unit}"
+                )
+                print(f"{i + 1:02d} {key} {shown}", flush=True)
 
     medians: dict[str, float] = {}
+    stats: dict[str, dict[str, float]] = {}
 
     print("\nBENCHMARK RESULTS")
     print("-" * 40)
@@ -349,19 +575,78 @@ def main() -> int:
     for key, samples in values.items():
         median = statistics.median(samples)
         medians[key] = median
+        stats[key] = {
+            "median": median,
+            "mean": statistics.mean(samples),
+            "stdev": statistics.stdev(samples) if len(samples) > 1 else 0.0,
+            "min": min(samples),
+            "max": max(samples),
+        }
 
-        print(f"{key} median: {median:.4f} ms CPU/frame")
-        print(f"{key} mean:   {statistics.mean(samples):.4f} ms CPU/frame")
+        if unit == "cycles/frame":
+            print(f"{key} median: {median:.0f} cycles/frame")
+            print(f"{key} mean:   {statistics.mean(samples):.0f} cycles/frame")
+        else:
+            print(f"{key} median: {median:.4f} {unit}")
+            print(f"{key} mean:   {statistics.mean(samples):.4f} {unit}")
         if len(samples) > 1:
-            print(f"{key} stdev:  {statistics.stdev(samples):.4f} ms")
+            if unit == "cycles/frame":
+                print(f"{key} stdev:  {statistics.stdev(samples):.0f} cycles/frame")
+            else:
+                print(f"{key} stdev:  {statistics.stdev(samples):.4f} ms")
 
+    pair_ratios: list[float] = []
     if "B" in libs:
         a_median = medians["A"]
         b_median = medians["B"]
+        pair_ratios = [b / a for a, b in zip(values["A"], values["B"]) if a > 0]
 
         if a_median > 0:
             ratio = b_median / a_median
             print(f"\nB/A {ratio:.3f} ({(ratio - 1) * 100:+.1f}%)")
+        if pair_ratios:
+            geometric = statistics.geometric_mean(pair_ratios)
+            print(
+                f"Paired B/A median: {statistics.median(pair_ratios):.4f} "
+                f"min: {min(pair_ratios):.4f} max: {max(pair_ratios):.4f} "
+                f"geomean: {geometric:.4f}"
+            )
+
+    if args.json:
+        core_paths = {"A": args.a or str(find_library(None))}
+        if args.b:
+            core_paths["B"] = args.b
+        payload: dict[str, Any] = {
+            "tool": "perf_compare",
+            "metric": metric.name,
+            "unit": unit,
+            "frames": args.frames,
+            "warmup": args.warmup,
+            "repeats": args.repeats,
+            "chunk": chunk,
+            "priority": args.priority,
+            "interleaved": interleave,
+            "rom": str(rom_path.resolve()),
+            "model": args.model,
+            "cores": {key: str(Path(core_paths[key]).resolve()) for key in libs},
+            "samples": values,
+            "stats": stats,
+        }
+        if pair_ratios:
+            payload["paired_ratios"] = {
+                "median": statistics.median(pair_ratios),
+                "min": min(pair_ratios),
+                "max": max(pair_ratios),
+                "geometric_mean": statistics.geometric_mean(pair_ratios),
+                "samples": pair_ratios,
+            }
+        json_path = Path(args.json)
+        json_path.parent.mkdir(parents=True, exist_ok=True)
+        json_path.write_text(
+            json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        print(f"JSON written: {json_path}")
 
     return 0
 
