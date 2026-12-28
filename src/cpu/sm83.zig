@@ -153,6 +153,9 @@ inline fn idle(bus: anytype) void {
 // Live IF & IE, read without spending bus cycles. Used for HALT because an
 // interrupt can become pending during the HALT opcode's own fetch M-cycle.
 inline fn pendingInterrupts(bus: anytype) u8 {
+    // A timed bus may still hold deferred plain-access cycles; bring the
+    // machine up to this boundary before sampling IF/IE.
+    if (@hasDecl(@TypeOf(bus.*), "flush")) bus.flush();
     const irq_bus = if (@hasField(@TypeOf(bus.*), "irq_bus")) bus.irq_bus else bus;
     // Buses with direct interrupt-flag storage (the GB bus) answer from their
     // I/O state instead of routing two read-only bus transactions per step.

@@ -1188,9 +1188,10 @@ test "SGB preference colors seed palette 0 until a game palette command arrives"
     try expect(bus.video.sgb.frame[40 * 256 + 48] == 0x7fff);
 }
 
-test "HALT batching ignores IE STAT only when the video STAT block enables no source" {
+test "HALT batching stops at the next PPU event edge" {
     const rom: [0x8000]u8 = @splat(0);
-    // IE bit 1 set but STAT enables no source: a VBlank-only HALT can batch.
+    // No enabled STAT source: a line-span batch is still bounded by the line
+    // transition, where a LYC/OAM/VBlank source can wake the CPU.
     var bus = try init(&rom, false);
     bus.io[15] = 0;
     bus.io[7] = 0;
@@ -1198,10 +1199,15 @@ test "HALT batching ignores IE STAT only when the video STAT block enables no so
     bus.io[0xff] = 2;
     bus.io[0x55] = 0xff;
     bus.video.pending = 0;
-    try expect(bus.idleFrame(100) > 0);
-    // Enabling HBlank STAT does create a possible STAT wake: no batching.
-    // STAT lives in the video block; the io[0x41] mirror is stale and must
-    // not hide that source (dmg-acid2 regressed when it did).
+    bus.video.mode = 0;
+    bus.video.dot = 100;
+    try expect(bus.idleFrame(100) == 100);
+    try expect(bus.video.dot == 200);
+    // Enabling HBlank STAT keeps the batch exact up to the line end and no
+    // further: the next call sees the line transition and stops/or continues
+    // from the new state instead of skipping past the potential wake. STAT
+    // lives in the video block; the io[0x41] mirror is stale and must not
+    // hide that source (dmg-acid2 regressed when it did).
     var bus2 = try init(&rom, false);
     bus2.io[15] = 0;
     bus2.io[7] = 0;
@@ -1210,7 +1216,22 @@ test "HALT batching ignores IE STAT only when the video STAT block enables no so
     bus2.io[0xff] = 2;
     bus2.io[0x55] = 0xff;
     bus2.video.pending = 0;
-    try expect(bus2.idleFrame(100) == 0);
+    bus2.video.mode = 0;
+    bus2.video.dot = 400;
+    try expect(bus2.idleFrame(100) == 56);
+    try expect(bus2.video.dot == 0 and bus2.video.line == 1);
+    // Mode 3 cannot finish sooner than its remaining pixels, so a halted
+    // batch during pixel output stops at that lower bound.
+    var bus3 = try init(&rom, false);
+    bus3.io[15] = 0;
+    bus3.io[7] = 0;
+    bus3.video.stat = 0;
+    bus3.io[0x55] = 0xff;
+    bus3.video.pending = 0;
+    bus3.video.mode = 3;
+    bus3.video.x = 150;
+    bus3.video.dot = 100;
+    try expect(bus3.idleFrame(100) == 8);
 }
 
 test "cartridge bus open-bus latch decays with PC distance" {

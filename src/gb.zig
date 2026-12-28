@@ -1076,49 +1076,93 @@ pub const Timed = struct {
     /// arms it for the whole `Core.step`), so each access tests a cached null
     /// instead of the global armed count and slot bus/callback.
     armed: ?hook.Armed = null,
+    /// T-cycles of plain-memory accesses/idle cycles not yet ticked. Plain
+    /// ROM/WRAM/HRAM accesses have no side effects and nothing in the machine
+    /// observes their memory while the clocks are behind, so they accumulate
+    /// here and `flush` advances the devices once per instruction (or before
+    /// the first access that can observe time or trigger DMA).
+    pending: u8 = 0,
+
+    /// True when plain accesses may be tick-deferred for this instruction.
+    inline fn canDefer(t: *const Timed) bool {
+        const self = t.irq_bus;
+        return t.armed == null and self.dma.remaining == 0 and self.dma.delay == 0 and
+            self.io[0x55] >= 128;
+    }
+
+    /// Advances the devices by any deferred plain-access cycles.
+    pub inline fn flush(t: *Timed) void {
+        const p = t.pending;
+        if (p != 0) {
+            t.pending = 0;
+            t.irq_bus.tick(p);
+        }
+    }
 
     /// Spends one 4-T-cycle machine cycle on the bus and records it.
     pub inline fn idle(t: *Timed) void {
+        if (t.canDefer()) {
+            t.pending += 4;
+            t.elapsed += 4;
+            return;
+        }
+        t.flush();
         t.irq_bus.tick(4);
         t.elapsed += 4;
     }
 
     /// Reads through the bus after an idle cycle, landing the access at M-cycle end.
     pub fn read(t: *Timed, addr: u16) u8 {
-        t.idle();
         const self = t.irq_bus;
         const pc = if (t.pc) |p| p.* else null;
-        const value = blk: {
-            if (self.dma.remaining == 0) {
-                // Inline the hottest plain-memory cases so instruction fetches
-                // and WRAM/HRAM operands skip the readMappedAt call frame.
-                if (self.boot == null) {
-                    if (addr < 0x4000 and self.rom.len >= 0x4000) {
-                        const low_fixed = switch (self.mapper) {
-                            .mbc1, .mbc1m => !self.ram_mode,
-                            .m161, .mmm01, .unlicensed => false,
-                            else => true,
-                        };
-                        if (low_fixed) break :blk self.finishCartRead(self.rom[addr], pc);
-                    }
-                    if (addr >= 0xc000 and addr < 0xfe00 and
-                        (self.mapper != .unlicensed or self.unlicensed.kind != .sachen_mmc2))
-                    {
-                        if (pc != null) self.cart_bus = 0xff;
-                        const bank: usize = if (addr & 0x1000 == 0) 0 else @max(1, self.io[0x70]);
-                        break :blk self.wram[bank * 4096 + (addr & 4095)];
-                    }
-                    if (addr >= 0xff80 and
-                        (self.mapper != .unlicensed or self.unlicensed.kind != .sachen_mmc2))
-                    {
-                        if (pc != null) self.cart_bus = 0xff;
-                        break :blk self.io[addr & 255];
+        if (t.canDefer() and self.boot == null and
+            (self.mapper != .unlicensed or self.unlicensed.kind != .sachen_mmc2))
+        {
+            if (addr < 0x4000 and self.rom.len >= 0x4000) {
+                const low_fixed = switch (self.mapper) {
+                    .mbc1, .mbc1m => !self.ram_mode,
+                    .m161, .mmm01, .unlicensed => false,
+                    else => true,
+                };
+                if (low_fixed) {
+                    const value = self.finishCartRead(self.rom[addr], pc);
+                    t.pending += 4;
+                    t.elapsed += 4;
+                    return value;
+                }
+            } else if (addr >= 0x4000 and addr < 0x8000 and self.rom.len > 0x4000) {
+                const plain = switch (self.mapper) {
+                    .mbc1, .mbc1m, .m161, .mmm01, .mbc6, .unlicensed => false,
+                    else => true,
+                };
+                if (plain) {
+                    const index = @as(usize, self.rom_bank) * 0x4000 + (addr & 0x3fff);
+                    if (index < self.rom.len) {
+                        const value = self.finishCartRead(self.rom[index], pc);
+                        t.pending += 4;
+                        t.elapsed += 4;
+                        return value;
                     }
                 }
-                break :blk self.readMappedAt(addr, pc);
+            } else if (addr >= 0xc000 and addr < 0xfe00) {
+                if (pc != null) self.cart_bus = 0xff;
+                const bank: usize = if (addr & 0x1000 == 0) 0 else @max(1, self.io[0x70]);
+                const value = self.wram[bank * 4096 + (addr & 4095)];
+                t.pending += 4;
+                t.elapsed += 4;
+                return value;
+            } else if (addr >= 0xff80) {
+                if (pc != null) self.cart_bus = 0xff;
+                const value = self.io[addr & 255];
+                t.pending += 4;
+                t.elapsed += 4;
+                return value;
             }
-            break :blk self.readAt(addr, pc);
-        };
+        }
+        t.flush();
+        self.tick(4);
+        t.elapsed += 4;
+        const value = if (self.dma.remaining == 0) self.readMappedAt(addr, pc) else self.readAt(addr, pc);
         // Instruction fetches also go through this path on GB (unlike the GBA
         // timed view); the debugger filters fetches by comparing this address
         // with the CPU's live PC, so keep reporting every access here.
@@ -1129,22 +1173,44 @@ pub const Timed = struct {
     /// Writes through the bus after an idle cycle; TAC writes straddle the divider
     /// edge instead, since the register latches on the final T-cycle.
     pub fn write(t: *Timed, addr: u16, value: u8) void {
+        const self = t.irq_bus;
+        if (t.canDefer() and
+            (self.mapper != .unlicensed or self.unlicensed.kind != .sachen_mmc2))
+        {
+            if (addr >= 0xc000 and addr < 0xfe00) {
+                const bank: usize = if (addr & 0x1000 == 0) 0 else @max(1, self.io[0x70]);
+                self.wram[bank * 4096 + (addr & 4095)] = value;
+                t.pending += 4;
+                t.elapsed += 4;
+                return;
+            }
+            if (addr >= 0xff80) {
+                self.io[addr & 255] = value;
+                t.pending += 4;
+                t.elapsed += 4;
+                return;
+            }
+        }
         // TAC gates the divider edge on the write's last T-cycle.
         if (addr == 0xff07) {
-            t.irq_bus.tick(3);
-            t.irq_bus.write(addr, value);
-            t.irq_bus.tick(1);
+            t.flush();
+            self.tick(3);
+            self.write(addr, value);
+            self.tick(1);
             if (t.armed) |a| a.note(addr, 1, true, value);
             t.elapsed += 4;
             return;
         }
-        t.idle();
-        t.irq_bus.write(addr, value);
+        t.flush();
+        self.tick(4);
+        t.elapsed += 4;
+        self.write(addr, value);
         if (t.armed) |a| a.note(addr, 1, true, value);
     }
 
     /// Forwards STOP to the bus so it can model the speed switch or halt.
     pub fn stop(t: *Timed) void {
+        t.flush();
         t.irq_bus.stop();
     }
 };
@@ -1171,25 +1237,58 @@ pub inline fn pendingIrq(self: *const Self) u8 {
     return self.io[15] & self.io[255] & 31;
 }
 
-/// Batch-advance only when VBlank is the sole possible wake source.
-/// Returns 0 if another source could fire within `budget`; else the skipped
-/// base-clock dots (caller adds them to its cycle count).
+/// Batch-advances a halted CPU up to the next possible wake event.
+/// Returns 0 when a wake source could already be pending, when the wait must
+/// be stepped precisely, or when the next event is too close to batch; else
+/// the skipped base-clock dots (caller adds them to its cycle count).
+///
+/// The span always stops at (and includes) the next point a PPU event can
+/// raise an interrupt: mode/line transitions, the CGB early OAM event, a LYC
+/// coincidence or the earliest dot mode 3 can finish. Timer, serial, DMA and
+/// HDMA activity stays on the exact per-step path. The tick body itself is
+/// cycle-exact for arbitrary spans, so batching does not change device state.
 pub fn idleFrame(self: *Self, budget: u64) u8 {
-    // IE bit 1 only enables the STAT source; it can't wake the CPU unless
-    // STAT also enables one (bits 6..3). Ignore the stale IE bit so a
-    // VBlank-only HALT loop still batches. STAT lives in `video.stat`; the
-    // `io` mirror is never written for LCD regs, so io[0x41] reads no source.
-    const stat_can_wake = self.io[255] & 2 != 0 and self.video.stat & 0x78 != 0;
     if (self.stopped or self.switch_wait != 0 or self.serial.remaining != 0 or self.io[7] & 4 != 0 or
         self.timer.reload != 0 or self.dma.remaining != 0 or self.dma.delay != 0 or self.dma.left != 0 or
-        self.io[0x55] < 128 or stat_can_wake or self.video.pending != 0 or
+        self.io[0x55] < 128 or self.video.pending != 0 or
         self.io[15] & self.io[255] & 31 != 0) return 0;
     const shift = self.speed();
-    const dots: u16 = @intCast(@min(budget, 456 - self.video.dot, @as(u16, 252) >> shift));
-    const cycles: u8 = @intCast((dots << shift) & 0xfc);
+    const max_dots: u16 = @intCast(@min(budget, @as(u16, 252) >> shift));
+    const v = &self.video;
+    var safe: u16 = max_dots;
+    if (v.lcdc & 0x80 != 0) {
+        // Dots we may advance without stepping past a possible IRQ edge; the
+        // event dot itself is included because `tick` raises it exactly there.
+        const event_dots: u16 = switch (v.mode) {
+            0 => blk: {
+                var d: u16 = 456 - v.dot;
+                if (v.dot < 4) d = @min(d, 4 - v.dot);
+                if (v.cgb_hw and v.line == 143 and v.dot < 452) d = @min(d, 452 - v.dot);
+                break :blk d;
+            },
+            1 => blk: {
+                var d: u16 = 456 - v.dot;
+                if (v.line == 153 and v.dot < 4) d = @min(d, 4 - v.dot);
+                break :blk d;
+            },
+            2 => blk: {
+                var d: u16 = 80 - v.dot;
+                if (v.dot < 4) d = @min(d, 4 - v.dot);
+                break :blk d;
+            },
+            // Mode 3 can emit at most one pixel per dot, so it cannot finish
+            // (and raise the first possible HBlank/STAT/VBlank edge) sooner.
+            else => 160 - @min(v.x, 160),
+        };
+        safe = @min(safe, event_dots);
+    }
+    if (safe == 0) return 0;
+    // One tick call takes whole 4-T-cycle machine cycles; do not cross the
+    // event or the next CPU wait step would see a different alignment.
+    const cycles: u16 = (safe << shift) & 0xfc;
     if (cycles < 8) return 0;
-    self.tick(cycles);
-    return cycles >> shift;
+    self.tick(@intCast(cycles));
+    return @intCast(cycles >> shift);
 }
 
 /// Advances one instruction or wait step, returning base-clock dots (not CPU
@@ -1217,12 +1316,17 @@ pub fn step(self: *Self, cpu: *Cpu) !u8 {
     }
     var bus: Timed = .{ .irq_bus = self, .pc = &cpu.pc, .armed = hook.capture(self) };
     const cycles = try cpu.step(&bus);
+    // Plain-memory accesses defer their device ticks to here so the whole
+    // instruction advances the machine once instead of once per M-cycle.
+    var rem: u8 = 0;
+    if (cycles > bus.elapsed) rem = cycles - bus.elapsed;
+    const total = bus.pending + rem;
+    bus.pending = 0;
     // A halted wait step (CPU returns 4 without touching the bus) must still
     // advance the PPU but must not run HBlank HDMA blocks: HDMA cannot transfer
     // while the CPU is halted and resumes when it wakes.
-    if (cycles > bus.elapsed) {
-        const rem = cycles - bus.elapsed;
-        if (!self.tickSimple(rem, cpu.halted)) self.tickCycles(rem, cpu.halted);
+    if (total != 0) {
+        if (!self.tickSimple(total, cpu.halted)) self.tickCycles(total, cpu.halted);
     }
     return cycles >> shift;
 }
