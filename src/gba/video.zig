@@ -164,6 +164,79 @@ fn greenSwap(row: *[240]u16) void {
 }
 
 /// Composes one uncached, non-blank line into `row`.
+/// True when any present OBJ pixel carries the semi-transparent flag.
+fn spriteSemiAny(sprites: *const [240]u32) bool {
+    const V = @Vector(8, u32);
+    const need: u32 = object.present_bit | (@as(u32, 1) << 18);
+    var acc: V = @splat(0);
+    var x: usize = 0;
+    while (x < 240) : (x += 8) {
+        const v: V = sprites[x..][0..8].*;
+        acc |= v & @as(V, @splat(need));
+    }
+    return @reduce(.Or, acc) == need;
+}
+
+/// True when a BG layer can be the topmost opaque BG at some pixel under the
+/// line's window mask. Unknown higher layers are ignored and a missing target
+/// row is treated as possible, so a false result is only returned when the
+/// layer is provably hidden.
+fn layerCanBeTop(layers: []const BgLayer, id: u3, masks: ?*const [240]u8, uniform: ?u8) bool {
+    var idx: usize = 0;
+    while (idx < layers.len) : (idx += 1) {
+        if (layers[idx].id == id) break;
+    }
+    if (idx == layers.len) return false;
+    const row = layers[idx].row orelse return true;
+    const L = @Vector(16, u16);
+    const Bytes = @Vector(16, u8);
+    const tag: L = @splat(cache.opaque_tag);
+    const zero: L = @splat(0);
+    const zero8: Bytes = @splat(0);
+    const bit: u8 = @as(u8, 1) << id;
+    if (uniform) |m| {
+        if (m & bit == 0) return false;
+    }
+    var x: usize = 0;
+    while (x < 240) : (x += 16) {
+        const mvec: ?Bytes = if (masks) |mp| mp[x..][0..16].* else null;
+        const ont: @Vector(16, bool) = if (mvec) |mv|
+            (mv & @as(Bytes, @splat(bit))) != zero8
+        else
+            @splat(true);
+        var blocked: @Vector(16, bool) = @splat(false);
+        for (layers[0..idx]) |above| {
+            if (above.row) |r| {
+                const on: @Vector(16, bool) = if (mvec) |mv|
+                    (mv & @as(Bytes, @splat(@as(u8, 1) << above.id))) != zero8
+                else
+                    @splat(true);
+                const v: L = r[x..][0..16].*;
+                blocked = blocked | (((v & tag) != zero) & on);
+            }
+        }
+        const tv: L = row[x..][0..16].*;
+        if (@reduce(.Or, ((tv & tag) != zero) & ont & !blocked)) return true;
+    }
+    return false;
+}
+
+/// True when BLDCNT's first targets can never be the topmost opaque pixel on
+/// this line (windows included) and no semi-transparent OBJ forces an implicit
+/// target, so every effects.mix call would return the top color unchanged.
+fn effectsIdentity(io: []const u8, layers: []const BgLayer, sprites: *const [240]u32, sprite_any: bool, masks: ?*const [240]u8, uniform: ?u8) bool {
+    const bldcnt = io[0x50];
+    const mode = effects.blendMode(io);
+    if (sprite_any and spriteSemiAny(sprites)) return false;
+    if (bldcnt & 0x10 != 0 and sprite_any) return false;
+    if (mode == 0) return true;
+    const targets: u8 = bldcnt & 0x0f;
+    var id: u3 = 0;
+    while (id < 4) : (id += 1) {
+        if (targets & (@as(u8, 1) << id) != 0 and layerCanBeTop(layers, id, masks, uniform)) return false;
+    }
+    return true;
+}
 fn compose(bus: anytype, y: usize, io: []const u8, mode: u8, active: u8, row: *[240]u16) void {
     const backdrop = effects.Layer{ .id = effects.backdrop_id, .color = cache.backdrop(bus) };
     // Fast path when no window is enabled, no OBJ is shown and BLDCNT selects
@@ -215,7 +288,7 @@ fn compose(bus: anytype, y: usize, io: []const u8, mode: u8, active: u8, row: *[
     }
     const sprites: *const [240]u32 = sprite_ptr;
     const uniform_mask = effects.uniformMask(io, y);
-    const no_effects = effects.disabled(io);
+    var no_effects = effects.disabled(io);
 
     // Text layers are rasterised once per scanline as tagged rows; unchanged
     // layers reuse the row kept from the last time this line needed them.
@@ -308,6 +381,8 @@ fn compose(bus: anytype, y: usize, io: []const u8, mode: u8, active: u8, row: *[
         // window bounds and masks hoisted out of the per-pixel loop.
         effects.maskRow(io, y, obj_window, &window, &masks);
     }
+    const line_masks: ?*const [240]u8 = if (uniform_mask == null) &masks else null;
+    if (!no_effects and effectsIdentity(io, layers[0..count], sprites, sprite_any, line_masks, uniform_mask)) no_effects = true;
     // With no color effect and no second target, the first opaque layer wins.
     if (no_effects) {
         if (uniform_mask) |mask| {

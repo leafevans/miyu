@@ -1478,6 +1478,7 @@ inline fn readRaw(iwram: []const u8, pc: u32) u32 {
 }
 
 inline fn fresh(cache: *const bcache.Cache, e: *const bcache.JitEntry) bool {
+    if (cache.code_epoch == e.code_epoch) return true;
     const base_line = bcache.wram_lines + ((e.pc & 0x7fff) >> 6);
     var lines: u32 = (@as(u32, e.pc & 63) + @as(u32, e.len) * 4 + 63) >> 6;
     if (lines == 0) lines = 1;
@@ -1552,7 +1553,7 @@ noinline fn compileBlock(cache: *bcache.Cache, iwram: []const u8, pc: u32, ewram
         cache.markCodeLine(l0);
         var gen: [bcache.jit_max_lines]u32 = @splat(0);
         gen[0] = cache.line_gen[l0];
-        e.* = .{ .pc = pc, .len = 0, .ewram_wait = ewram_wait, .rom_cfg = rom_cfg, .gen = gen, .code = null };
+        e.* = .{ .pc = pc, .len = 0, .ewram_wait = ewram_wait, .rom_cfg = rom_cfg, .code_epoch = cache.code_epoch, .gen = gen, .code = null };
         return null;
     }
     const last_pc = pc +% @as(u32, @intCast(n)) * 4 -% 1;
@@ -1595,6 +1596,7 @@ noinline fn compileBlock(cache: *bcache.Cache, iwram: []const u8, pc: u32, ewram
         .len = @intCast(n),
         .ewram_wait = ewram_wait,
         .rom_cfg = rom_cfg,
+        .code_epoch = cache.code_epoch,
         .max_cycles = @intCast(@min(max_cyc, 0xffff)),
         .gen = gen,
         .code = @ptrCast(code),

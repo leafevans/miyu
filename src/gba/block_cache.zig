@@ -97,6 +97,8 @@ pub const JitEntry = struct {
     /// block; a mismatch recompiles (and 0 disables direct ROM accesses).
     rom_cfg: u32 = 0,
     max_cycles: u16 = 0,
+    /// Code-write epoch snapshotted at compilation.
+    code_epoch: u32 = 0,
 };
 
 pub const Cache = struct {
@@ -110,6 +112,9 @@ pub const Cache = struct {
     /// baseline path must still retire after an SMC store. Zero re-enables cache
     /// lookup.
     smc_bypass: u8 = 0,
+    /// Bumped whenever a write invalidates a cached code line. JIT entries
+    /// remember the epoch so an unchanged epoch skips per-line freshness loads.
+    code_epoch: u32 = 0,
     /// Compiled ARM blocks live last so the interpreter/Thumb block cache's hot
     /// fields stay close to the front of the allocation.
     jit_entries: [jit_entry_count]JitEntry = @splat(.{}),
@@ -173,6 +178,7 @@ pub const Cache = struct {
         }
         if (hit) {
             self.smc_bypass = 2;
+            self.code_epoch +%= 1;
         }
         return hit;
     }
