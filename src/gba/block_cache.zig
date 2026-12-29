@@ -75,7 +75,6 @@ pub const Block = struct {
     tail0: u32 = 0,
     tail1: u32 = 0,
     ops: [max_ops]Op = @splat(.{}),
-    raw: [max_ops]u32 = @splat(0),
 };
 
 /// Number of direct-mapped compiled ARM blocks.
@@ -85,20 +84,21 @@ pub const jit_entry_count = 4096;
 /// bytes, so a block starting at the last word of a line still fits in four).
 pub const jit_max_lines = 4;
 
-/// One compiled ARM block: PC, instruction count, source line generations,
-/// cycle bound and the host entry point.
+/// One compiled ARM block: PC, instruction count, cycle bound and the host
+/// entry point. Source line generations live in `Cache.jit_gen` so the hot
+/// lookup only touches one 32-byte record.
 pub const JitEntry = struct {
     code: ?*const anyopaque = null,
-    gen: [jit_max_lines]u32 = @splat(0),
     pc: u32 = 0xffffffff,
-    len: u8 = 0,
-    ewram_wait: u8 = 0,
     /// Packed Game Pak wait states and cartridge window flags baked into the
     /// block; a mismatch recompiles (and 0 disables direct ROM accesses).
     rom_cfg: u32 = 0,
     max_cycles: u16 = 0,
+    len: u8 = 0,
+    ewram_wait: u8 = 0,
     /// Code-write epoch snapshotted at compilation.
     code_epoch: u32 = 0,
+    _pad: u64 = 0,
 };
 
 pub const Cache = struct {
@@ -110,6 +110,9 @@ pub const Cache = struct {
     /// remember the epoch so an unchanged epoch skips per-line freshness loads.
     code_epoch: u32 = 0,
     entries: [entry_count]Block = @splat(.{}),
+    /// Raw opcodes of compiled Thumb blocks, kept beside the hot Block array:
+    /// only the rare SMC prefetch-window rebuild reads them.
+    block_raw: [entry_count][max_ops]u32 = @splat(@splat(0)),
     /// Per-64-byte-line write generations (EWRAM lines first, then IWRAM).
     line_gen: [total_lines]u32 = @splat(0),
     /// Per-64-byte-line bitmask of bytes belonging to cached code. A store
@@ -119,6 +122,9 @@ pub const Cache = struct {
     /// Compiled ARM blocks live last so the interpreter/Thumb block cache's hot
     /// fields stay close to the front of the allocation.
     jit_entries: [jit_entry_count]JitEntry = @splat(.{}),
+    /// Source-line generations for the JIT blocks (cold: only read when the
+    /// global code epoch changed since compilation).
+    jit_gen: [jit_entry_count][jit_max_lines]u32 = @splat(@splat(0)),
     /// Per-cache executable code arena (host-transient; freed with the cache).
     jit_pool: ?[*]u8 = null,
     jit_pool_used: usize = 0,

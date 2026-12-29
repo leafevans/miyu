@@ -937,7 +937,7 @@ noinline fn compileCachedBlock(self: *Self, cache: *bcache.Cache, idx: usize, pc
         }
         const op = op_opt.?;
         tmp.ops[n] = op;
-        tmp.raw[n] = raw;
+        cache.block_raw[idx][n] = raw;
         n += 1;
         p += w;
         if (bcache.isBranch(op.tag)) break;
@@ -1327,8 +1327,9 @@ fn runCachedStraight(self: *Self, cpu: anytype, view: *Timing.View(Self), batch:
                 // two instructions already latched in the fetch pipe; rebuild that pipe
                 // from the block's old opcodes, then let baseline consume it before the
                 // cache is consulted again.
-                const cur_raw: u32 = if (i + 1 < b.len) b.raw[i + 1] else b.tail0;
-                const foll_raw: u32 = if (i + 2 < b.len) b.raw[i + 2] else if (i + 1 < b.len) b.tail0 else b.tail1;
+                const braw = &bc.block_raw[cachedBlockIdx(b.pc)];
+                const cur_raw: u32 = if (i + 1 < b.len) braw[i + 1] else b.tail0;
+                const foll_raw: u32 = if (i + 2 < b.len) braw[i + 2] else if (i + 1 < b.len) b.tail0 else b.tail1;
                 self.fetch_pipe = .{ .current = cur_raw, .following = foll_raw, .addr = next, .width = w, .valid = true };
                 bc.smc_bypass = 2;
                 if (span >= deadline) {
