@@ -2479,6 +2479,42 @@ pub inline fn write16(self: *Self, addr: u32, v: u16) void {
     }
     if (addr >> 25 == 7) return self.writeByte(addr, @truncate(v >> @as(u4, if (addr & 1 == 0) 0 else 8)));
     const a = addr & ~@as(u32, 1);
+    // The BG2/BG3 affine parameter and reference registers are 16-bit. A
+    // halfword store updates both bytes together and recomputes the affine
+    // reference once instead of through two generic byte-write dispatches.
+    if (a >= 0x04000020 and a <= 0x0400003e) {
+        const i = a & 0x3ff;
+        self.io[i] = @truncate(v);
+        self.io[i + 1] = @truncate(v >> 8);
+        if ((a >= 0x04000028 and a <= 0x0400002e) or (a >= 0x04000038 and a <= 0x0400003e)) {
+            self.affine.write(&self.io, i);
+        }
+        return;
+    }
+    // IE/IF/IME are also halfword registers; preserve the per-byte masks and
+    // the single IRQ propagation-delay restart their generic path performs.
+    if (a == 0x04000200) {
+        self.io[0x200] = @truncate(v);
+        self.io[0x201] = @as(u8, @truncate(v >> 8)) & 0x3f;
+        if (!self.irq_inflight and (self.irq_delay & irq_hold_bit) == 0) self.irq_delay = 7;
+        return;
+    }
+    if (a == 0x04000202) {
+        self.io[0x202] &= ~@as(u8, @truncate(v));
+        self.io[0x203] &= ~@as(u8, @truncate(v >> 8));
+        self.irq_gather &= ~v;
+        if (!self.irq_inflight and (self.irq_delay & irq_hold_bit) == 0) self.irq_delay = 7;
+        return;
+    }
+    if (a == 0x04000208) {
+        const old = self.io[0x208];
+        self.io[0x208] = @as(u8, @truncate(v)) & 1;
+        if (v & 1 != 0 and old & 1 == 0 and !self.irq_inflight and self.irqPending()) {
+            self.irq_delay = irq_count_mask | irq_hold_bit;
+        }
+        if (!self.irq_inflight and (self.irq_delay & irq_hold_bit) == 0) self.irq_delay = 7;
+        return;
+    }
     if (addr >> 24 == 6) {
         // Normal VRAM halfwords share one cache page and one invalidation.
         const offset = self.videoOffset(a) orelse {
