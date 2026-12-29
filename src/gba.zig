@@ -581,21 +581,23 @@ pub inline fn noteCodeWrite(self: *Self, addr: u32, size: u32) void {
 /// True when a store to `[addr, addr+size)` can hit a line holding known code.
 pub inline fn codeLineHit(self: *Self, addr: u32, size: u32) bool {
     const cache = self.block_cache orelse return false;
-    if (cache.lineHasCode(addr)) return true;
-    if (size > 1 and cache.lineHasCode(addr +% size - 1)) return true;
-    return false;
+    return cache.codeHit(addr, size);
 }
 
-/// Marks the two prefetched instructions ahead of `pc` as code so a store
-/// into their lines is detected as self-modifying code.
+/// Marks the instruction at `pc` and the two prefetched ARM words ahead of it
+/// as code bytes so stores into them are detected as self-modifying code.
 pub inline fn noteFastCode(self: *Self, pc: u32) void {
     const cache = self.block_cache orelse return;
-    // ARM words are four-byte aligned: pc..pc+8 stay in pc's 64-byte line
-    // unless pc sits in its last two slots.
-    if (bcache.Cache.lineIndex(pc)) |line| cache.markCodeLine(line);
-    if ((pc & 63) >= 56) {
-        if (bcache.Cache.lineIndex(pc +% 8)) |line| cache.markCodeLine(line);
+    const first = bcache.Cache.lineIndex(pc) orelse return;
+    const lo: u6 = @intCast(pc & 63);
+    if (lo <= 52) {
+        cache.code_mask[first] |= @as(u64, 0xfff) << lo;
+        return;
     }
+    cache.code_mask[first] |= ~@as(u64, 0) << lo;
+    const last = bcache.Cache.lineIndex(pc +% 11) orelse return;
+    const hi: u6 = @intCast((pc +% 11) & 63);
+    cache.code_mask[last] |= (@as(u64, 1) << @intCast(@as(u7, hi) + 1)) - 1;
 }
 
 /// If a store during this instruction hit a marked code line, publish the
@@ -952,9 +954,9 @@ noinline fn compileCachedBlock(self: *Self, cache: *bcache.Cache, idx: usize, pc
             const l0 = bcache.Cache.lineIndex(pc) orelse return null;
             const l1 = bcache.Cache.lineIndex(pc +% 2 * w - 1) orelse return null;
             if (l1 < l0 or l1 - l0 > 1) return null;
+            cache.markCode(pc, 2 * w);
             var l = l0;
             while (l <= l1) : (l += 1) {
-                cache.markCodeLine(l);
                 b.gen[l - l0] = cache.line_gen[l];
             }
         }
@@ -982,9 +984,9 @@ noinline fn compileCachedBlock(self: *Self, cache: *bcache.Cache, idx: usize, pc
         const l0 = bcache.Cache.lineIndex(pc) orelse return null;
         const l1 = bcache.Cache.lineIndex(last) orelse return null;
         if (l1 < l0 or l1 - l0 > 2) return null;
+        cache.markCode(pc, (@as(u32, @intCast(n)) + 2) * w);
         var l = l0;
         while (l <= l1) : (l += 1) {
-            cache.markCodeLine(l);
             tmp.gen[l - l0] = cache.line_gen[l];
         }
     }

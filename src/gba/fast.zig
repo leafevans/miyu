@@ -785,7 +785,11 @@ fn runArmSpaceImpl(comptime space: ArmSpace, comptime allow_jit: bool, bus: anyt
                     rom_load = true;
                 }
                 const wb_eff = (wb or !pre) and !(is_load and rd == rn);
-                const smc_candidate = !is_load and bus.codeLineHit(addr, width);
+                // A store that overlaps the two prefetched instructions ahead
+                // of this one (pc+4 and pc+8) must retire the old fetch window
+                // even when those bytes are not otherwise marked as code.
+                const prefetch_hit = addr < pc +% 12 and addr +% width > pc +% 4;
+                const smc_candidate = !is_load and (bus.codeLineHit(addr, width) or prefetch_hit);
                 var store_next: u32 = 0;
                 var store_follow: u32 = 0;
                 if (smc_candidate) {
@@ -1216,7 +1220,8 @@ fn runArmSpaceImpl(comptime space: ArmSpace, comptime allow_jit: bool, bus: anyt
         const wb_eff = (wb or !pre) and !(load and rd == rn);
         var store_next: u32 = 0;
         var store_follow: u32 = 0;
-        const smc_candidate = ram and is_store and bus.codeLineHit(addr, width);
+        const prefetch_hit = addr < pc +% 12 and addr +% width > pc +% 4;
+        const smc_candidate = ram and is_store and (bus.codeLineHit(addr, width) or prefetch_hit);
         if (smc_candidate) {
             store_next = if (queue_n != 0) q0 else readRam32(bus, pc +% 4) orelse break;
             store_follow = readRam32(bus, pc +% 8) orelse break;

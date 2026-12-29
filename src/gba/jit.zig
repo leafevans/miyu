@@ -930,8 +930,7 @@ fn maxCycles(ins: Instr) u32 {
 }
 
 noinline fn jitCodeLineHit(cache: *const bcache.Cache, addr: u32, size: u32) callconv(.c) u32 {
-    const hit = cache.lineHasCode(addr) or (size > 1 and cache.lineHasCode(addr +% size - 1));
-    return @intFromBool(hit);
+    return @intFromBool(cache.codeHit(addr, size));
 }
 
 noinline fn jitMulCarry32(multiplicand: u32, multiplier: u32, accum: u32) callconv(.c) u32 {
@@ -1550,7 +1549,7 @@ noinline fn compileBlock(cache: *bcache.Cache, iwram: []const u8, pc: u32, ewram
     if (n == 0) {
         // Remember that this PC has no compilable instruction until its code
         // line is written again.
-        cache.markCodeLine(l0);
+        cache.markCode(pc, 4);
         var gen: [bcache.jit_max_lines]u32 = @splat(0);
         gen[0] = cache.line_gen[l0];
         e.* = .{ .pc = pc, .len = 0, .ewram_wait = ewram_wait, .rom_cfg = rom_cfg, .code_epoch = cache.code_epoch, .gen = gen, .code = null };
@@ -1586,9 +1585,9 @@ noinline fn compileBlock(cache: *bcache.Cache, iwram: []const u8, pc: u32, ewram
     const code = allocCode(cache, em.n) orelse return null;
     @memcpy(code[0..em.n], em.buf[0..em.n]);
     var gen: [bcache.jit_max_lines]u32 = @splat(0);
+    cache.markCode(pc, @as(u32, @intCast(n)) * 4);
     var li = l0;
     while (li <= l1) : (li += 1) {
-        cache.markCodeLine(li);
         gen[li - l0] = cache.line_gen[li];
     }
     e.* = .{
@@ -1757,7 +1756,7 @@ fn refMem(cpu: *Cpu, iwram: []u8, ewram: []u8, cache: *const bcache.Cache, info:
             2 => 1,
             else => unreachable,
         };
-        if (cache.lineHasCode(addr) or (sw > 1 and cache.lineHasCode(addr +% sw - 1))) return .{ .cycles = 0, .pc = pc };
+        if (cache.codeHit(addr, sw)) return .{ .cycles = 0, .pc = pc };
     }
     const w4 = info.code == 0 or info.code == 4;
     const cycles: u32 = (if (info.load) @as(u32, 3) else 2) + (if (region == 2) (if (w4) 2 * ewram_wait + 1 else ewram_wait) else 0);

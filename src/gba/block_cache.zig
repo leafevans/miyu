@@ -102,12 +102,6 @@ pub const JitEntry = struct {
 };
 
 pub const Cache = struct {
-    entries: [entry_count]Block = @splat(.{}),
-    /// Per-64-byte-line write generations (EWRAM lines first, then IWRAM).
-    line_gen: [total_lines]u32 = @splat(0),
-    /// Bitmap of lines that have ever held cached code; writes to other lines
-    /// skip generation bumping and prefetch-pipe staleness accounting.
-    code_lines: [total_lines / 8]u8 = @splat(0),
     /// Instructions remaining in the old two-slot prefetch pipe that the
     /// baseline path must still retire after an SMC store. Zero re-enables cache
     /// lookup.
@@ -115,6 +109,13 @@ pub const Cache = struct {
     /// Bumped whenever a write invalidates a cached code line. JIT entries
     /// remember the epoch so an unchanged epoch skips per-line freshness loads.
     code_epoch: u32 = 0,
+    entries: [entry_count]Block = @splat(.{}),
+    /// Per-64-byte-line write generations (EWRAM lines first, then IWRAM).
+    line_gen: [total_lines]u32 = @splat(0),
+    /// Per-64-byte-line bitmask of bytes belonging to cached code. A store
+    /// only invalidates a line when it overlaps actual code bytes, so data
+    /// sharing a line with code never forces an SMC fallback.
+    code_mask: [total_lines]u64 = @splat(0),
     /// Compiled ARM blocks live last so the interpreter/Thumb block cache's hot
     /// fields stay close to the front of the allocation.
     jit_entries: [jit_entry_count]JitEntry = @splat(.{}),
@@ -151,36 +152,77 @@ pub const Cache = struct {
         };
     }
 
-    pub inline fn lineHasCode(self: *const Cache, addr: u32) bool {
-        const idx = lineIndex(addr) orelse return false;
-        return (self.code_lines[idx >> 3] >> @as(u3, @intCast(idx & 7))) & 1 != 0;
+    inline fn rangeBits(lo: u6, hi: u6) u64 {
+        const width: u7 = @as(u7, hi) - @as(u7, lo) + 1;
+        const base: u64 = if (width >= 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(width)) - 1;
+        return base << lo;
     }
 
-    pub inline fn markCodeLine(self: *Cache, idx: usize) void {
-        self.code_lines[idx >> 3] |= @as(u8, 1) << @as(u3, @intCast(idx & 7));
+    /// True when any byte of `[addr, addr+size)` belongs to known code.
+    pub inline fn codeHit(self: *const Cache, addr: u32, size: u32) bool {
+        const first = lineIndex(addr) orelse return false;
+        const last_addr = addr +% size -% 1;
+        const lo: u6 = @intCast(addr & 63);
+        const hi: u6 = @intCast(last_addr & 63);
+        // One-line fast path: most RAM lines never hold code at all.
+        if (lo <= hi) {
+            const m = self.code_mask[first];
+            if (m == 0) return false;
+            return m & rangeBits(lo, hi) != 0;
+        }
+        const last = lineIndex(last_addr) orelse return false;
+        if (self.code_mask[first] >> lo != 0) return true;
+        return self.code_mask[last] & rangeBits(0, hi) != 0;
+    }
+
+    /// Marks the exact bytes `[addr, addr+size)` as code.
+    pub inline fn markCode(self: *Cache, addr: u32, size: u32) void {
+        const first = lineIndex(addr) orelse return;
+        const last_addr = addr +% size -% 1;
+        const last = lineIndex(last_addr) orelse first;
+        const lo: u6 = @intCast(addr & 63);
+        const hi: u6 = @intCast(last_addr & 63);
+        var line = first;
+        var start: u6 = lo;
+        while (true) {
+            const end_bit: u6 = if (line == last) hi else 63;
+            self.code_mask[line] |= rangeBits(start, end_bit);
+            if (line == last) break;
+            line += 1;
+            start = 0;
+        }
     }
 
     /// Called on every RAM write before the bytes land. Returns true if the
-    /// write hits a line with cached code, so the old prefetch window must
-    /// retire before the cache is used again.
+    /// write overlaps cached code bytes, bumping the generations of exactly
+    /// the code lines it touched so the old prefetch window retires first.
     pub inline fn touchWrite(self: *Cache, addr: u32, size: u32) bool {
         const first = lineIndex(addr) orelse return false;
-        var hit = false;
-        if (self.lineHasCode(addr)) {
+        const last_addr = addr +% size -% 1;
+        const lo: u6 = @intCast(addr & 63);
+        const hi: u6 = @intCast(last_addr & 63);
+        if (lo <= hi) {
+            // One-line fast path: a line that never held code cannot be
+            // invalidated, which covers almost every RAM store.
+            const m = self.code_mask[first];
+            if (m == 0 or m & rangeBits(lo, hi) == 0) return false;
             self.line_gen[first] +%= 1;
-            hit = true;
+        } else {
+            const last = lineIndex(last_addr) orelse return false;
+            var hit = false;
+            if (self.code_mask[first] >> lo != 0) {
+                self.line_gen[first] +%= 1;
+                hit = true;
+            }
+            if (self.code_mask[last] & rangeBits(0, hi) != 0) {
+                self.line_gen[last] +%= 1;
+                hit = true;
+            }
+            if (!hit) return false;
         }
-        const last_addr = addr +% size - 1;
-        const last = lineIndex(last_addr) orelse first;
-        if (last != first and self.lineHasCode(last_addr)) {
-            self.line_gen[last] +%= 1;
-            hit = true;
-        }
-        if (hit) {
-            self.smc_bypass = 2;
-            self.code_epoch +%= 1;
-        }
-        return hit;
+        self.smc_bypass = 2;
+        self.code_epoch +%= 1;
+        return true;
     }
 };
 
@@ -310,6 +352,39 @@ test "Thumb decode covers the common ALU, memory and branch forms" {
     try eq(@as(u32, 5), ldm.imm);
 }
 
+test "byte-precise code masks ignore data sharing a 64-byte line" {
+    var cache: Cache = .{};
+    const code = 0x03000000;
+    cache.markCode(code, 4);
+    try std.testing.expect(cache.codeHit(code, 4));
+    try std.testing.expect(cache.codeHit(code + 3, 1));
+    try std.testing.expect(!cache.codeHit(code + 4, 4));
+    // Data in the same 64-byte line is not code: stores neither bump the
+    // generation nor start an SMC bypass window.
+    const data = 0x03000010;
+    const iw_line = wram_lines;
+    try std.testing.expect(cache.touchWrite(data, 4) == false);
+    try std.testing.expectEqual(@as(u32, 0), cache.line_gen[iw_line]);
+    try std.testing.expectEqual(@as(u32, 0), cache.code_epoch);
+    try std.testing.expectEqual(@as(u8, 0), cache.smc_bypass);
+    // A store overlapping the marked code bytes invalidates the line.
+    try std.testing.expect(cache.touchWrite(code + 2, 2));
+    try std.testing.expectEqual(@as(u32, 1), cache.line_gen[iw_line]);
+    try std.testing.expectEqual(@as(u32, 1), cache.code_epoch);
+    try std.testing.expectEqual(@as(u8, 2), cache.smc_bypass);
+}
+
+test "code masks cover ranges that cross a line boundary" {
+    var cache: Cache = .{};
+    // 0x3e..0x41 spans the end of line 0 and start of line 1.
+    cache.markCode(0x0300003e, 4);
+    try std.testing.expect(cache.codeHit(0x0300003e, 2));
+    try std.testing.expect(cache.codeHit(0x03000040, 2));
+    try std.testing.expect(!cache.codeHit(0x0300003c, 2));
+    try std.testing.expect(cache.touchWrite(0x03000040, 1));
+    try std.testing.expectEqual(@as(u32, 0), cache.line_gen[wram_lines]);
+    try std.testing.expectEqual(@as(u32, 1), cache.line_gen[wram_lines + 1]);
+}
 test "invalidateRom drops ROM blocks and keeps RAM block generations" {
     var cache: Cache = .{};
     cache.entries[3] = .{ .pc = 0x08000000, .ram = false, .thumb = true, .len = 2 };
