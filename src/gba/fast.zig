@@ -1437,6 +1437,13 @@ inline fn thumbEntryOk(bus: anytype, cpu: anytype, pc_in: u32) bool {
 
 /// Thumb counterpart of `runArm`: steady ROM execution with local timing.
 pub fn runThumb(bus: anytype, cpu: anytype, cyc: *u64, batch: *Timing.Batch, dl: u16, pc_in: u32, io_span: *u16, dl_out: *u16) Result {
+    // Only Game Pak ROM regions execute here; the cached-block path owns RAM
+    // Thumb code. Reject other regions before the full entry gate and setup.
+    const region0 = pc_in >> 24;
+    if (region0 < 8 or region0 > 12) {
+        const guard0: u32 = @min(@as(u32, dl), 0xff00);
+        return if (batch.pending >= guard0) .budget else .fallthrough;
+    }
     const timing = &bus.timing;
     if (!thumbEntryOk(bus, cpu, pc_in)) return .fallthrough;
     const rom = bus.rom;
