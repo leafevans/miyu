@@ -889,6 +889,7 @@ inline fn cachedFetch(self: *Self, pc: u32, width: u32) u32 {
 }
 
 fn cachedBlockFresh(cache: *const bcache.Cache, b: *const bcache.Block) bool {
+    if (cache.code_epoch == b.code_epoch) return true;
     const w: u32 = if (b.thumb) 2 else 4;
     const last = b.pc +% ((@as(u32, b.len) + 2) * w) - 1;
     const l0 = bcache.Cache.lineIndex(b.pc) orelse return false;
@@ -950,6 +951,7 @@ noinline fn compileCachedBlock(self: *Self, cache: *bcache.Cache, idx: usize, pc
         b.ram = ram;
         b.idle_loop = self.idle.loop_addr;
         b.idle_extra = self.idle.extra_count;
+        b.code_epoch = cache.code_epoch;
         if (ram) {
             const l0 = bcache.Cache.lineIndex(pc) orelse return null;
             const l1 = bcache.Cache.lineIndex(pc +% 2 * w - 1) orelse return null;
@@ -977,6 +979,7 @@ noinline fn compileCachedBlock(self: *Self, cache: *bcache.Cache, idx: usize, pc
     tmp.ram = ram;
     tmp.idle_loop = self.idle.loop_addr;
     tmp.idle_extra = self.idle.extra_count;
+    tmp.code_epoch = cache.code_epoch;
     tmp.tail0 = tail0;
     tmp.tail1 = tail1;
     if (ram) {

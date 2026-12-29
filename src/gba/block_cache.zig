@@ -68,6 +68,9 @@ pub const Block = struct {
     thumb: bool = false,
     ram: bool = false,
     len: u8 = 0,
+    /// Code-write epoch snapshotted at compilation; an unchanged epoch skips
+    /// the per-line generation checks in `cachedBlockFresh`.
+    code_epoch: u32 = 0,
     /// Generation snapshots for the 1..3 64-byte lines covering ops + two tails.
     gen: [3]u32 = @splat(0),
     /// Raw opcodes of the two instructions after the block, used to rebuild the
