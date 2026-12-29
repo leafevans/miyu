@@ -214,6 +214,9 @@ pub inline fn word(bus: anytype, a: u32) u32 {
 
 // Transfer codes follow Thumb register-offset encodings.
 pub inline fn transfer(s: *Cpu, bus: anytype, kind: u3, d: u32, a: u32) u8 {
+    // The generic bus type expands write16/write32 inline; keep the comptime
+    // branch budget high enough for the direct-RAM write fast paths.
+    @setEvalBranchQuota(10000);
     const x = if (d == 15) s.r[15] +% 8 else s.r[d];
     switch (kind) {
         0 => bus.write32(a, x),

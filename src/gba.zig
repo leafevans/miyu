@@ -2212,6 +2212,16 @@ fn clampWindowH(io: *[0x400]u8, i: usize) void {
 }
 
 fn writeByte(self: *Self, addr: u32, v: u8) void {
+    const wr_region_b = addr >> 24;
+    if (wr_region_b == 2 or wr_region_b == 3) {
+        self.noteCodeWrite(addr, 1);
+        if (wr_region_b == 3) {
+            self.iwram[addr & 0x7fff] = v;
+        } else {
+            self.ewram[addr & 0x3ffff] = v;
+        }
+        return;
+    }
     if (addr >= 0x04000800 and addr < 0x04000804) {
         // Halfword stores to 0x802 go through write16; these are byte lanes.
         if (addr == 0x04000800) {
@@ -2417,6 +2427,19 @@ pub fn write8(self: *Self, addr: u32, v: u8) void {
 /// registers (KEYCNT, DISPSTAT/LYC, EXWAITCNT) apply both bytes together.
 pub inline fn write16(self: *Self, addr: u32, v: u16) void {
     if (!self.dma.cpu_write) self.fetch_pipe.valid = false;
+    // Ordinary RAM halfword stores bypass the generic byte-write dispatch;
+    // the only side effect is the cached-code line invalidation.
+    const wr_region = addr >> 24;
+    if (wr_region == 2 or wr_region == 3) {
+        const a = addr & ~@as(u32, 1);
+        self.noteCodeWrite(a, 2);
+        if (wr_region == 3) {
+            std.mem.writeInt(u16, self.iwram[(a & 0x7ffe)..][0..2], v, .little);
+        } else {
+            std.mem.writeInt(u16, self.ewram[(a & 0x3fffe)..][0..2], v, .little);
+        }
+        return;
+    }
     if ((addr & ~@as(u32, 1)) == 0x04000004) {
         // DISPSTAT and LYC are one comparator input pair: latch both bytes
         // before comparing so a halfword store evaluates only the new LYC.
@@ -2560,6 +2583,21 @@ fn debugWrite16(self: *Self, addr: u32, v: u16) void {
 /// timing. Save-bus addresses use a single byte store in the addressed lane.
 pub inline fn write32(self: *Self, addr: u32, v: u32) void {
     if (!self.dma.cpu_write) self.fetch_pipe.valid = false;
+    // Word stores to ordinary RAM are a single aligned access with one
+    // cached-code range check instead of two halfword/byte dispatches.
+    const wr_region = addr >> 24;
+    if (wr_region == 2 or wr_region == 3) {
+        if (wr_region == 3) {
+            const a = addr & 0x7ffc;
+            self.noteCodeWrite(a, 4);
+            std.mem.writeInt(u32, self.iwram[a..][0..4], v, .little);
+        } else {
+            const a = addr & 0x3fffc;
+            self.noteCodeWrite(a, 4);
+            std.mem.writeInt(u32, self.ewram[a..][0..4], v, .little);
+        }
+        return;
+    }
     if (addr >> 25 == 7) return self.writeByte(addr, @truncate(v >> @as(u5, @intCast((addr & 3) * 8))));
     if (addr == 0x040000a0 or addr == 0x040000a4) {
         self.audio.writeFifoWord(if (addr == 0x040000a4) 1 else 0, v);
