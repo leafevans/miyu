@@ -767,6 +767,31 @@ test "mode switch back to text re-rasterizes the BG2 row after an affine frame" 
     try std.testing.expectEqual(@as(u16, 0x001f), a.pixels[0]);
 }
 
+test "effects identity respects windows and semi-transparent objects" {
+    const std = @import("std");
+    var row_bg0: [240]u16 = @splat(cache.opaque_tag | 0x001f);
+    var row_bg1: [240]u16 = @splat(cache.opaque_tag | 0x03e0);
+    var sprites: [240]u32 = @splat(0);
+    const layers = [_]BgLayer{
+        .{ .id = 0, .priority = 0, .row = &row_bg0 },
+        .{ .id = 1, .priority = 1, .row = &row_bg1 },
+    };
+    var io: [0x56]u8 = @splat(0);
+    io[0x50] = 0x42; // alpha mode, BG1 is a first target
+    try std.testing.expect(effectsIdentity(&io, &layers, &sprites, false, null, 0x3f));
+    var masks: [240]u8 = @splat(0x3f);
+    masks[5] &= ~@as(u8, 1); // WIN disables BG0 at x=5; BG1 becomes top
+    try std.testing.expect(!effectsIdentity(&io, &layers, &sprites, false, &masks, null));
+    // A uniform mask that disables the first target can never blend.
+    try std.testing.expect(effectsIdentity(&io, &layers, &sprites, false, null, 0x3d));
+    sprites[7] = object.present_bit | (@as(u32, 1) << 18) | 0x1f;
+    try std.testing.expect(!effectsIdentity(&io, &layers, &sprites, true, null, 0x3f));
+    sprites[7] = 0;
+    io[0x50] = 0x10; // OBJ is a first target
+    sprites[7] = object.present_bit | 0x1f;
+    try std.testing.expect(!effectsIdentity(&io, &layers, &sprites, true, null, 0x3f));
+}
+
 test "green-swapped line refreshes the palette mirror after a state load" {
     const std = @import("std");
     const Core = @import("../core.zig").Core;
