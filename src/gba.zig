@@ -712,7 +712,7 @@ pub fn runUntil(self: *Self, cpu: anytype, cycles: *u64, budget: u64) !void {
             }
         }
         if (self.needsService(cpu)) {
-            if (try self.servicePending(cpu)) |elapsed| {
+            if (try self.servicePendingImpl(cpu, true)) |elapsed| {
                 self.tick(elapsed);
                 cycles.* +%= elapsed;
                 continue;
@@ -734,58 +734,79 @@ pub fn runUntil(self: *Self, cpu: anytype, cycles: *u64, budget: u64) !void {
 fn runInstructions(self: *Self, cpu: anytype, cycles: *u64, batch: *Timing.Batch, deadline: u16, single: bool, comptime thumb: bool) !void {
     batch.barrier = false;
     var view: Timing.View(Self) = .{ .bus = self, .batch = batch };
-    if (!single and self.idle.probe_active == false and
-        self.idle.override_addr == Idle.none and self.timing.timing_debt == 0 and self.irq_gather == 0)
-    {
-        if (try self.runStraight(cpu, cycles, batch, deadline, &view, thumb)) return;
-    }
-    while (true) {
-        // Logical cycle at this instruction boundary; Idle measures the natural
-        // poll period/phase from these stamps to wake VCOUNT parks in phase.
-        if (self.idle.beforeFast(cpu.r[15], &cpu.r, cycles.*) == .halt) {
-            batch.sync(self);
-            self.halted = true;
-            self.idle.park(self.dot, registers.cycles_per_line);
-            break;
-        }
-        self.traceInstruction(cpu.r[15], cycles.*, cpu.cpsr);
-        view.beginInstruction();
-        var smc_before: u8 = 0;
-        if (self.block_cache) |cache| smc_before = cache.smc_bypass;
-        const pc = cpu.r[15];
-        const elapsed = self.executeCpu(cpu, &view, thumb) catch |err| {
-            batch.sync(self);
-            return err;
-        };
-        cycles.* +%= elapsed;
-        if (smc_before != 0) {
-            if (self.block_cache) |cache| {
-                if (!self.fetch_pipe.valid) cache.smc_bypass = 0 else cache.smc_bypass -= 1;
-            }
-        }
-        self.idle.afterFast(pc, cpu.r[15]);
-        const irq_committed = self.irq_gather != 0;
-        self.commitIrqGather();
-        const due = elapsed - view.synced;
-        const span = @as(u16, batch.pending) + due;
-        if (batch.barrier or single or (irq_committed and self.irqPending()) or self.timing.timing_debt != 0 or
-            self.waitClearable(cpu) or (cpu.cpsr & 0x20 != 0) != thumb or span >= deadline)
+    outer: while (true) {
+        if (!single and self.idle.probe_active == false and
+            self.idle.override_addr == Idle.none and self.timing.timing_debt == 0 and self.irq_gather == 0)
         {
-            // No MMIO/IRQ: deadline already covers every peripheral edge, so
-            // only an instruction overrun needs another lookup.
-            if (!single and !batch.barrier and span >= deadline) {
-                self.advance(deadline);
-                if (span > deadline) self.tick(span - deadline);
-            } else if (span <= 255) {
-                if (span != 0) self.tick(@intCast(span));
-            } else {
-                batch.sync(self);
-                self.tick(due);
-            }
-            batch.pending = 0;
-            break;
+            if (try self.runStraight(cpu, cycles, batch, deadline, &view, thumb)) return;
         }
-        batch.pending += due;
+        while (true) {
+            // Logical cycle at this instruction boundary; Idle measures the natural
+            // poll period/phase from these stamps to wake VCOUNT parks in phase.
+            if (self.idle.beforeFast(cpu.r[15], &cpu.r, cycles.*) == .halt) {
+                batch.sync(self);
+                self.halted = true;
+                self.idle.park(self.dot, registers.cycles_per_line);
+                return;
+            }
+            self.traceInstruction(cpu.r[15], cycles.*, cpu.cpsr);
+            view.beginInstruction();
+            var smc_before: u8 = 0;
+            if (self.block_cache) |cache| smc_before = cache.smc_bypass;
+            const pc = cpu.r[15];
+            var exit_elapsed: ?u8 = null;
+            if (comptime !trace_supported) {
+                if (!thumb and pc == 0x28) exit_elapsed = try self.fastIrqExit(cpu);
+            }
+            const elapsed = exit_elapsed orelse (self.executeCpu(cpu, &view, thumb) catch |err| {
+                batch.sync(self);
+                return err;
+            });
+            cycles.* +%= elapsed;
+            if (smc_before != 0) {
+                if (self.block_cache) |cache| {
+                    if (!self.fetch_pipe.valid) cache.smc_bypass = 0 else cache.smc_bypass -= 1;
+                }
+            }
+            if (exit_elapsed != null) {
+                self.idle.afterFast(0x30, cpu.r[15]);
+            } else {
+                self.idle.afterFast(pc, cpu.r[15]);
+            }
+            const irq_committed = self.irq_gather != 0;
+            self.commitIrqGather();
+            const due = elapsed - view.synced;
+            const span = @as(u16, batch.pending) + due;
+            if (batch.barrier or single or (irq_committed and self.irqPending()) or self.timing.timing_debt != 0 or
+                self.waitClearable(cpu) or (cpu.cpsr & 0x20 != 0) != thumb or span >= deadline)
+            {
+                // No MMIO/IRQ: deadline already covers every peripheral edge, so
+                // only an instruction overrun needs another lookup.
+                if (!single and !batch.barrier and span >= deadline) {
+                    self.advance(deadline);
+                    if (span > deadline) self.tick(span - deadline);
+                } else if (span <= 255) {
+                    if (span != 0) self.tick(@intCast(span));
+                } else {
+                    batch.sync(self);
+                    self.tick(due);
+                }
+                batch.pending = 0;
+                return;
+            }
+            batch.pending += due;
+            // A vector or other out-of-region instruction can jump into code the
+            // straight-line fast paths cover (notably the BIOS IRQ vector returning
+            // to an IWRAM handler). Retry them instead of staying in baseline
+            // interpretation until the next event barrier.
+            const next = cpu.r[15];
+            const insn_step: u32 = if (thumb) 2 else 4;
+            const from_vector = pc == 0x24 or pc == 0x30;
+            if (!single and from_vector and next != pc +% insn_step) {
+                const nr = next >> 24;
+                if (nr == 2 or nr == 3 or (nr >= 8 and nr <= 13)) continue :outer;
+            }
+        }
     }
 }
 
@@ -1826,10 +1847,88 @@ fn advanceTransferFast(self: *Self, t: *bios.Transfer) ?u8 {
     return @intCast(@min(cycles, 255));
 }
 
+/// Firmware-less IRQ entry stub shortcut. The synthetic BIOS vector at
+/// 0x18 runs `push {r0-r3,r12,lr}; mov r0,#0x04000000; mov lr,pc;
+/// ldr pc,[r0,#-4]` before dispatching to the IWRAM handler pointer. That is
+/// four baseline instructions on every interrupt (dozens per frame in
+/// HBlank-heavy games), so fold them into one exact state transition.
+noinline fn fastIrqEntry(self: *Self, cpu: anytype) ?u8 {
+    if (comptime trace_supported) return null;
+    if (self.firmware != null) return null;
+    if (cpu.cpsr & 0x20 != 0) return null;
+    const sp = cpu.r[13];
+    if ((sp >> 24) != 3 or sp < 0x03000018 or sp > 0x03008000) return null;
+    const handler = self.read32(0x03fffffc) & 0xfffffffc;
+    const hr = handler >> 24;
+    if (!(hr == 2 or hr == 3 or (hr >= 8 and hr <= 13))) return null;
+    const stack = sp - 24;
+    self.write32(stack, cpu.r[0]);
+    self.write32(stack + 4, cpu.r[1]);
+    self.write32(stack + 8, cpu.r[2]);
+    self.write32(stack + 12, cpu.r[3]);
+    self.write32(stack + 16, cpu.r[12]);
+    self.write32(stack + 20, cpu.r[14]);
+    cpu.r[13] = stack;
+    cpu.r[0] = 0x04000000;
+    cpu.r[14] = 0x28;
+    cpu.r[15] = handler;
+    self.fetch_pipe.valid = false;
+    self.timing.prefetch_credit = 0;
+    self.timing.next_fetch = 0x2c;
+    self.timing.pipeline_active = true;
+    const refill = self.timing.refill(handler, 4, true);
+    self.cpu_fallthrough = 0x28;
+    self.cpu_thumb = false;
+    self.bios_prefetch = 0xe25ef004;
+    return @intCast(@min(@as(u32, 14) + refill, 255));
+}
+
+/// Firmware-less IRQ return stub shortcut: `pop {r0-r3,r12,lr}; sub lr,#4;
+/// movs pc,lr` at 0x28..0x30. Runs only for an IRQ-mode frame with an IWRAM
+/// stack and folds the three baseline instructions into one exact transition.
+noinline fn fastIrqExit(self: *Self, cpu: anytype) !?u8 {
+    if (comptime trace_supported) return null;
+    if (self.firmware != null) return null;
+    if (cpu.cpsr & 0x20 != 0) return null;
+    if ((cpu.cpsr & 0x1f) != 0x12) return null;
+    if (self.idle.probe_active or self.idle.override_addr != Idle.none) return null;
+    const sp = cpu.r[13];
+    if ((sp >> 24) != 3 or sp < 0x03000000 or sp > 0x03007fe8) return null;
+    const r0 = self.read32(sp);
+    const r1 = self.read32(sp + 4);
+    const r2 = self.read32(sp + 8);
+    const r3 = self.read32(sp + 12);
+    const r12 = self.read32(sp + 16);
+    const lr = self.read32(sp + 20);
+    cpu.r[13] = sp + 24;
+    cpu.r[0] = r0;
+    cpu.r[1] = r1;
+    cpu.r[2] = r2;
+    cpu.r[3] = r3;
+    cpu.r[12] = r12;
+    cpu.r[14] = lr -% 4;
+    self.fetch_pipe.valid = false;
+    self.timing.prefetch_credit = 0;
+    self.timing.next_fetch = 0x38;
+    self.timing.pipeline_active = true;
+    try ArmOps.movsPc(cpu, cpu.r[14]);
+    const target = cpu.r[15];
+    const width: u32 = if (cpu.cpsr & 0x20 != 0) 2 else 4;
+    const same_fallthrough = (cpu.cpsr & 0x20 == 0) and target == 0x34;
+    const refill = self.timing.refill(target, width, !same_fallthrough);
+    self.cpu_fallthrough = 0x34;
+    self.cpu_thumb = false;
+    self.bios_prefetch = 0xe55ec002;
+    return @intCast(@min(@as(u32, 12) + refill, 255));
+}
 /// Handles what must run between instructions: timing debt, DMA, queued BIOS
 /// transfer, IntrWait wake, or IRQ. Returns cycles to charge before the next
 /// step, or null when the CPU may run normally.
 pub fn servicePending(self: *Self, cpu: anytype) !?u8 {
+    return self.servicePendingImpl(cpu, false);
+}
+
+fn servicePendingImpl(self: *Self, cpu: anytype, fast_irq: bool) !?u8 {
     if (self.timing.timing_debt != 0) {
         const span = @min(self.timing.timing_debt, 255);
         self.timing.timing_debt -= span;
@@ -1973,7 +2072,13 @@ pub fn servicePending(self: *Self, cpu: anytype) !?u8 {
     // abandoned fetch at the return address at entry; requests that became
     // pending during execution already paid their fetch inside `irq_delay`.
     const entry: u8 = if (!waking and timer_irq) (if (ime_pending) 2 + self.timing.nextFetchCost(ret_pc, 4) else 5) else 3;
-    return entry + self.timing.refill(cpu.r[15], 4, false);
+    const vector_refill = self.timing.refill(cpu.r[15], 4, false);
+    if (fast_irq) {
+        if (self.fastIrqEntry(cpu)) |stub| {
+            return @intCast(@min(@as(u16, entry) + vector_refill + stub, 255));
+        }
+    }
+    return entry + vector_refill;
 }
 
 inline fn irqPending(self: *const Self) bool {

@@ -317,6 +317,15 @@ inline fn hasSpsr(cpsr: u32) bool {
     return mode != 0x10 and mode != 0x1f;
 }
 
+/// Restores CPSR from SPSR and branches to `value`, matching the ARM
+/// `movs pc, lr` exception-return path in the decoder.
+pub fn movsPc(s: *Cpu, value: u32) !void {
+    const saved = (try s.spsr()).*;
+    s.r[15] = value;
+    try s.switchStatus(saved);
+    s.r[15] &= if (s.cpsr & T != 0) @as(u32, 0xfffffffe) else 0xfffffffc;
+}
+
 fn switchStatus(s: *Cpu, value: u32) !void {
     const old = try bank(s.cpsr);
     const next = try bank(value);

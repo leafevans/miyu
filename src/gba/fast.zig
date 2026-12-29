@@ -1876,10 +1876,12 @@ pub fn runThumb(bus: anytype, cpu: anytype, cyc: *u64, batch: *Timing.Batch, dl:
                 dc = 1;
                 const rd: usize = if (grp == 9 or grp == 18 or grp == 19) (raw >> 8) & 7 else raw & 7;
                 if (io_seq or rom_seq) {
-                    if (pending != 0) bus.tick(@intCast(pending));
-                    batch.pending = 0;
-                    batch.barrier = true;
-                    pending = 0;
+                    if (!rom_seq) {
+                        if (pending != 0) bus.tick(@intCast(pending));
+                        batch.pending = 0;
+                        batch.barrier = true;
+                        pending = 0;
+                    }
                     if (addr >= 0x04000100 and addr < 0x04000110) {
                         // Counters sample aligned reads two clocks before completion;
                         // writes (handled by the baseline) commit at the data beat.
@@ -2079,7 +2081,17 @@ pub fn runThumb(bus: anytype, cpu: anytype, cyc: *u64, batch: *Timing.Batch, dl:
             // instruction and re-enter the straight-line loop with a fresh
             // deadline when the machine is still quiet.
             const remaining = total - io_at;
-            if (remaining != 0) bus.tick(@intCast(remaining));
+            if (rom_seq) {
+                // A direct ROM load is a pure read: settle the cycles before and
+                // after it in one tick so the access cannot observe a split
+                // clock, while keeping the same total time and event order.
+                const settled: u32 = @as(u32, pending) + remaining;
+                if (settled > 0xffff) {
+                    if (pending != 0) bus.tick(@intCast(pending));
+                    if (remaining != 0) bus.tick(@intCast(remaining));
+                } else if (settled != 0) bus.tick(@intCast(settled));
+                batch.barrier = true;
+            } else if (remaining != 0) bus.tick(@intCast(remaining));
             pending = 0;
             batch.pending = 0;
             pc = next;
