@@ -82,7 +82,6 @@ fn putWord(rom: []u8, offset: usize, word: u32) void {
 
 test "prepareRom patches GBA and GB images only on a matching platform" {
     const a = std.testing.allocator;
-
     // GBA raw addr:value ROM patch: 0x08000100 -> file offset 0x100, one byte.
     var gba_set: miyu.Cheats = .{};
     _ = try miyu.CheatFiles.loadIntoAlloc(a, &gba_set, "# Patch\n08000100:42\n");
@@ -97,7 +96,6 @@ test "prepareRom patches GBA and GB images only on a matching platform" {
     const gba_on_gb = try prepareRom(a, &gba_rom, &gba_set, .gb);
     try std.testing.expect(!gba_on_gb.patched);
     try std.testing.expectEqual(@as(u8, 0xaa), gba_on_gb.rom[0x100]);
-
     // GB Game Genie patch: aa0-01b writes 0xaa at 0x4001.
     var gb_set: miyu.Cheats = .{};
     _ = try miyu.CheatFiles.loadIntoAlloc(a, &gb_set, "# Genie\naa0-01b\n");
@@ -111,7 +109,6 @@ test "prepareRom patches GBA and GB images only on a matching platform" {
     const gb_on_gba = try prepareRom(a, &gb_rom, &gb_set, .gba);
     try std.testing.expect(!gb_on_gba.patched);
     try std.testing.expectEqual(@as(u8, 0), gb_on_gba.rom[0x4001]);
-
     // Runtime-only cheats don't trigger a copy.
     var write_only: miyu.Cheats = .{};
     _ = try miyu.CheatFiles.loadIntoAlloc(a, &write_only, "# Write\n82000000 FFFF\n");
@@ -128,7 +125,6 @@ test "CLI cheat hook applies a hooked set only when runFrame reaches the PC" {
     var hook: CheatHook = .{ .cheats = &cheats };
     try std.testing.expect(hook.matches(0x08000100));
     try std.testing.expect(!hook.matches(0x08000000));
-
     // Hit: branch entry -> hooked PC, then loop there.
     var hit_rom: [0x200]u8 = @splat(0);
     putWord(&hit_rom, 0x000, 0xea00003e); // b 0x08000100
@@ -139,7 +135,6 @@ test "CLI cheat hook applies a hooked set only when runFrame reaches the PC" {
     hit.setStepHook(.{ .context = &hook, .callback = CheatHook.run });
     _ = try hit.runFrame();
     try std.testing.expectEqual(@as(u16, 0xffff), hit.gba.bus.read16(0x02000000));
-
     // Miss: loop at entry, so hooked PC is never reached this frame.
     var miss_rom: [0x200]u8 = @splat(0);
     putWord(&miss_rom, 0x000, 0xeafffffe); // b .
@@ -161,7 +156,6 @@ test "prepared GBA ROM patch changes executed code" {
     putWord(&base, 0x08, 0xe5810000); // str r0, [r1]
     putWord(&base, 0x0c, 0xeafffffe); // b .
     putWord(&base, 0x10, 0x02000000);
-
     // The original image runs the unpatched immediate.
     var empty: miyu.Cheats = .{};
     const plain = try prepareRom(a, &base, &empty, .gba);
@@ -171,7 +165,6 @@ test "prepared GBA ROM patch changes executed code" {
     plain_core.* = try miyu.Core.init(.gba, plain.rom);
     _ = try plain_core.runFrame();
     try std.testing.expectEqual(@as(u32, 0x11), plain_core.gba.bus.read32(0x02000000));
-
     // The prepared copy executes the patched immediate.
     const prepared = try prepareRom(a, &base, &cheats, .gba);
     defer if (prepared.patched) a.free(prepared.rom);

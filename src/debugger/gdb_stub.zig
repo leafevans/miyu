@@ -669,7 +669,6 @@ test "GDB breakpoint packets reject trailing junk without changing the list" {
     var stub = GdbStub.init(&dbg);
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(testing.allocator);
-
     // Malformed add packets reply E01 and install nothing: a continue with a
     // 100-step budget finds no breakpoint and produces no stop reply.
     for ([_][]const u8{ "Z0,800000cjunk", "Z0,800000c,2junk", "Z0,800000c,", "Z0,800000c,zz", "Z0,800000c,,2", "Z0,800000c,2," }) |bad| {
@@ -683,7 +682,6 @@ test "GDB breakpoint packets reject trailing junk without changing the list" {
     try testing.expect(stub.running);
     try stub.interrupt(testing.allocator, &out);
     try testing.expectEqualSlices(u8, "S02", payloadOf(&out));
-
     // A valid breakpoint is installed; malformed remove packets leave it in
     // place (the next continue still stops there) and a valid z0 removes it.
     try stub.handle(testing.allocator, "Z0,800000c,2", &out);
@@ -695,7 +693,6 @@ test "GDB breakpoint packets reject trailing junk without changing the list" {
     try stub.handle(testing.allocator, "c", &out);
     try stub.poll(testing.allocator, &out, 100);
     try testing.expectEqualSlices(u8, "S05", payloadOf(&out));
-
     try stub.handle(testing.allocator, "z0,800000c,2", &out);
     try testing.expectEqualSlices(u8, "OK", payloadOf(&out));
     try stub.handle(testing.allocator, "c", &out);
@@ -715,14 +712,12 @@ test "GDB frame codec validates checksums and skips escaped terminators" {
     corrupt[1] ^= 1;
     try testing.expect(decodeFrame(corrupt) == null);
     try testing.expect(scanFrame(corrupt).?.valid == false);
-
     // `}` escapes the following byte; the escaped '#' is data, not the end.
     const binary_payload = "X02000000,2:}#";
     const bin = try encodeFrame(testing.allocator, binary_payload);
     defer testing.allocator.free(bin);
     try testing.expectEqualSlices(u8, binary_payload, decodeFrame(bin).?.payload);
     try testing.expectEqual(bin.len, decodeFrame(bin).?.consumed);
-
     // A non-hex checksum is a complete bad frame, not an incomplete one: it is
     // consumed so a transport can NAK/discard it instead of stalling the stream.
     const bad_hex = scanFrame("$p0#zz").?;
@@ -740,7 +735,6 @@ test "GDB qSupported/no-ack, vCont, X writes and memory map" {
     var stub = GdbStub.init(&dbg);
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(testing.allocator);
-
     // Raw stub (no transport): no no-ack advertising, but vCont/memory-map are live.
     try stub.handle(testing.allocator, "qSupported", &out);
     try testing.expect(std.mem.indexOf(u8, payloadOf(&out), "QStartNoAckMode") == null);
@@ -748,7 +742,6 @@ test "GDB qSupported/no-ack, vCont, X writes and memory map" {
     try testing.expect(std.mem.indexOf(u8, payloadOf(&out), "qXfer:memory-map:read+") != null);
     try testing.expect(std.mem.indexOf(u8, payloadOf(&out), "qXfer:features:read+") != null);
     try testing.expect(std.mem.indexOf(u8, payloadOf(&out), "watch") == null);
-
     // TCP transport sets no_ack_supported before dispatching qSupported.
     stub.no_ack_supported = true;
     try stub.handle(testing.allocator, "qSupported", &out);
@@ -756,7 +749,6 @@ test "GDB qSupported/no-ack, vCont, X writes and memory map" {
     try stub.handle(testing.allocator, "QStartNoAckMode", &out);
     try testing.expectEqualSlices(u8, "OK", payloadOf(&out));
     try testing.expect(stub.no_ack_mode);
-
     try stub.handle(testing.allocator, "vCont?", &out);
     try testing.expectEqualSlices(u8, "vCont;c;s", payloadOf(&out));
     try stub.handle(testing.allocator, "vCont;t", &out);
@@ -769,7 +761,6 @@ test "GDB qSupported/no-ack, vCont, X writes and memory map" {
     try stub.interrupt(testing.allocator, &out);
     try testing.expectEqualSlices(u8, "S02", payloadOf(&out));
     try testing.expect(!stub.running);
-
     // X binary write: '#', '$', '}' and '*' must arrive escaped as } + byte^0x20.
     try stub.handle(testing.allocator, "X02000000,4:}\x03}\x04}]}\x0a", &out);
     try testing.expectEqualSlices(u8, "OK", payloadOf(&out));
@@ -780,7 +771,6 @@ test "GDB qSupported/no-ack, vCont, X writes and memory map" {
     try testing.expectEqualSlices(u8, "E01", payloadOf(&out));
     try stub.handle(testing.allocator, "m02000000,4", &out);
     try testing.expectEqualSlices(u8, "23247d2a", payloadOf(&out));
-
     // Watchpoint packets Z2/Z3/Z4 set and remove; other types stay unsupported.
     try stub.handle(testing.allocator, "Z2,02000000,4", &out);
     try testing.expectEqualSlices(u8, "OK", payloadOf(&out));
@@ -826,7 +816,6 @@ test "GDB qSupported/no-ack, vCont, X writes and memory map" {
         try testing.expectEqualSlices(u8, "OK", payloadOf(&out));
     }
     try testing.expectEqual(@as(usize, 0), dbg.watchpointCount());
-
     // Memory map: chunked reads use m/l markers; whole map contains all regions.
     try stub.handle(testing.allocator, "qXfer:memory-map:read::0,20", &out);
     const first = payloadOf(&out);
@@ -842,7 +831,6 @@ test "GDB qSupported/no-ack, vCont, X writes and memory map" {
     try testing.expectEqualSlices(u8, "l", payloadOf(&out));
     try stub.handle(testing.allocator, "qXfer:features:read:target.xml:0,10", &out);
     try testing.expectEqual(@as(u8, 'm'), payloadOf(&out)[0]);
-
     try stub.handle(testing.allocator, "qfThreadInfo", &out);
     try testing.expectEqualSlices(u8, "m1", payloadOf(&out));
     try stub.handle(testing.allocator, "qsThreadInfo", &out);
@@ -863,7 +851,6 @@ test "GDB G, M and X packets validate fully before changing CPU or memory" {
     var stub = GdbStub.init(&dbg);
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(testing.allocator);
-
     // `G` carries r0..r15 followed by CPSR, matching the `g` reply.
     var packet: [1 + 17 * 8]u8 = undefined;
     packet[0] = 'G';
@@ -875,7 +862,6 @@ test "GDB G, M and X packets validate fully before changing CPU or memory" {
     try testing.expectEqualSlices(u8, "OK", payloadOf(&out));
     for (0..16) |reg| try testing.expectEqual(@as(u32, @intCast(reg + 1)), core.gba.cpu.r[reg]);
     try testing.expectEqual(@as(u32, 0x6000001f), core.gba.cpu.cpsr);
-
     // A bad CPSR digit, a short packet or a trailing byte replies E01 and leaves
     // every register (including the ones that preceded the error) untouched.
     const saved_regs = core.gba.cpu.r;
@@ -900,7 +886,6 @@ test "GDB G, M and X packets validate fully before changing CPU or memory" {
     try testing.expectEqualSlices(u8, "E01", payloadOf(&out));
     try testing.expectEqualSlices(u32, &saved_regs, &core.gba.cpu.r);
     try testing.expectEqual(saved_cpsr, core.gba.cpu.cpsr);
-
     // M decodes the whole hex payload before poking: a bad later nibble or a
     // short/long payload leaves the existing bytes intact.
     try stub.handle(testing.allocator, "M02000000,4:01020304", &out);
@@ -918,7 +903,6 @@ test "GDB G, M and X packets validate fully before changing CPU or memory" {
         try stub.handle(testing.allocator, "m02000000,4", &out);
         try testing.expectEqualSlices(u8, "01020304", payloadOf(&out));
     }
-
     // Hex fields wider than 32 bits are rejected rather than wrapped, and
     // trailing junk on read/xfer arguments fails the request.
     for ([_][]const u8{ "p100000000", "p0junk", "P0=1junk", "m100000000,1", "m02000000,2zz", "Z2,100000000,4", "qXfer:memory-map:read::0g,10", "qXfer:memory-map:read::0,10x" }) |malformed| {
@@ -941,7 +925,6 @@ test "GDB Z2/Z3/Z4 watchpoint stop replies use watch/rwatch/awatch" {
     var stub = GdbStub.init(&dbg);
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(testing.allocator);
-
     // Write watchpoint (Z2): stops on `str` with T05watch:<addr>;.
     try stub.handle(testing.allocator, "Z2,02000000,4", &out);
     try testing.expectEqualSlices(u8, "OK", payloadOf(&out));
@@ -954,7 +937,6 @@ test "GDB Z2/Z3/Z4 watchpoint stop replies use watch/rwatch/awatch" {
     try testing.expect(!stub.running);
     try stub.handle(testing.allocator, "p0", &out);
     try testing.expectEqualSlices(u8, "0000002a", payloadOf(&out));
-
     // z2 removes the write watchpoint: continuing over the loop no longer stops.
     try stub.handle(testing.allocator, "z2,02000000,4", &out);
     try testing.expectEqualSlices(u8, "OK", payloadOf(&out));
@@ -964,7 +946,6 @@ test "GDB Z2/Z3/Z4 watchpoint stop replies use watch/rwatch/awatch" {
     try testing.expect(stub.running);
     try stub.interrupt(testing.allocator, &out);
     try testing.expectEqualSlices(u8, "S02", payloadOf(&out));
-
     // Read watchpoint (Z3): the `str` does not stop; the `ldr` does.
     core = try Core.init(.gba, &rom);
     dbg = Debugger.init(&core);
@@ -975,7 +956,6 @@ test "GDB Z2/Z3/Z4 watchpoint stop replies use watch/rwatch/awatch" {
     try stub.poll(testing.allocator, &out, 100);
     try testing.expectEqualSlices(u8, "T05rwatch:02000000;", payloadOf(&out));
     try testing.expect(dbg.watch_hit_kind.? == .read);
-
     // Access watchpoint (Z4): the first access is the write.
     core = try Core.init(.gba, &rom);
     dbg = Debugger.init(&core);
@@ -986,7 +966,6 @@ test "GDB Z2/Z3/Z4 watchpoint stop replies use watch/rwatch/awatch" {
     try stub.poll(testing.allocator, &out, 100);
     try testing.expectEqualSlices(u8, "T05awatch:02000000;", payloadOf(&out));
     try testing.expect(dbg.watch_hit_kind.? == .access);
-
     // A watchpoint range in the middle of a word access reports the first
     // touched byte, and addresses are lowercase hex without leading zeros.
     core = try Core.init(.gba, &rom);
@@ -997,7 +976,6 @@ test "GDB Z2/Z3/Z4 watchpoint stop replies use watch/rwatch/awatch" {
     try stub.handle(testing.allocator, "c", &out);
     try stub.poll(testing.allocator, &out, 100);
     try testing.expectEqualSlices(u8, "T05watch:02000002;", payloadOf(&out));
-
     // z3 removes the read watchpoint: after the stop at `ldr`, continuing over
     // the loop no longer stops. Removing it twice still returns OK.
     core = try Core.init(.gba, &rom);
@@ -1107,7 +1085,6 @@ fn testClientRun(ctx: *TestClient) !void {
     const stream = ctx.stream;
     var raw: [16384]u8 = undefined;
     var acks: usize = 0;
-
     // Plain ACK mode handshake first.
     try testClientSendFrame(io, stream, "qSupported:multiprocess+;swbreak+;hwbreak+");
     var reply = try testClientReadFrame(io, stream, &raw, &acks);
@@ -1115,7 +1092,6 @@ fn testClientRun(ctx: *TestClient) !void {
     try testing.expect(std.mem.indexOf(u8, reply, "QStartNoAckMode+") != null);
     try testing.expect(std.mem.indexOf(u8, reply, "vContSupported+") != null);
     try testing.expect(std.mem.indexOf(u8, reply, "qXfer:memory-map:read+") != null);
-
     // A bad checksum in ACK mode gets NAKed; resending the same request then succeeds.
     // (Once no-ack mode is active the server drops bad frames silently: no NAK.)
     var bad = [_]u8{ '$', 'p', '0', '#', '0', '0' };
@@ -1129,31 +1105,25 @@ fn testClientRun(ctx: *TestClient) !void {
     reply = try testClientReadFrame(io, stream, &raw, &acks);
     try testing.expectEqual(@as(usize, 1), acks);
     try testing.expectEqualStrings("00000000", reply);
-
     // No-ack handshake: the server ACKs the command, replies OK, then goes quiet.
     try testClientSendFrame(io, stream, "QStartNoAckMode");
     reply = try testClientReadFrame(io, stream, &raw, &acks);
     try testing.expectEqual(@as(usize, 1), acks);
     try testing.expectEqualStrings("OK", reply);
-
     try testClientSendFrame(io, stream, "vCont?");
     reply = try testClientReadFrame(io, stream, &raw, &acks);
     try testing.expectEqual(@as(usize, 0), acks);
     try testing.expectEqualStrings("vCont;c;s", reply);
-
     try testClientSendFrame(io, stream, "Z0,8000004,2");
     reply = try testClientReadFrame(io, stream, &raw, &acks);
     try testing.expectEqualStrings("OK", reply);
-
     // Continue: the pump steps the target until the breakpoint at 0x08000004.
     try testClientSendFrame(io, stream, "vCont;c:1");
     reply = try testClientReadFrame(io, stream, &raw, &acks);
     try testing.expectEqualStrings("S05", reply);
-
     try testClientSendFrame(io, stream, "p0");
     reply = try testClientReadFrame(io, stream, &raw, &acks);
     try testing.expectEqualStrings("0000002a", reply);
-
     // Binary write with escaped bytes, then read it back.
     try testClientSendFrame(io, stream, "X02000000,4:}\x03}\x04}]}\x0a");
     reply = try testClientReadFrame(io, stream, &raw, &acks);
@@ -1161,17 +1131,14 @@ fn testClientRun(ctx: *TestClient) !void {
     try testClientSendFrame(io, stream, "m02000000,4");
     reply = try testClientReadFrame(io, stream, &raw, &acks);
     try testing.expectEqualStrings("23247d2a", reply);
-
     try testClientSendFrame(io, stream, "vCont;s:1");
     reply = try testClientReadFrame(io, stream, &raw, &acks);
     try testing.expectEqualStrings("S05", reply);
-
     try testClientSendFrame(io, stream, "qXfer:memory-map:read::0,4000");
     reply = try testClientReadFrame(io, stream, &raw, &acks);
     try testing.expect(reply.len > 20 and reply[0] == 'l');
     try testing.expect(std.mem.indexOf(u8, reply, "<memory type=\"ram\" start=\"0x02000000\" length=\"0x00040000\"/>") != null);
     try testing.expect(std.mem.endsWith(u8, reply, "</memory-map>"));
-
     // Detach: OK reply, then the server closes the connection cleanly.
     try testClientSendFrame(io, stream, "D");
     reply = try testClientReadFrame(io, stream, &raw, &acks);
@@ -1183,19 +1150,16 @@ test "GDB TCP server loopback handshake, no-ack, vCont, X and memory map" {
     var server = try Server.init(testing.allocator, io, 0);
     defer server.deinit();
     try testing.expect(server.port() != 0);
-
     const rom = [_]u8{ 0x2a, 0x00, 0xa0, 0xe3, 0x01, 0x10, 0xa0, 0xe3, 0x01, 0x00, 0x80, 0xe0, 0xfe, 0xff, 0xff, 0xea };
     var core = try @import("../core.zig").Core.init(.gba, &rom);
     var dbg = Debugger.init(&core);
     var stub = GdbStub.init(&dbg);
-
     const address: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(server.port()) };
     const stream = try address.connect(io, .{ .mode = .stream });
     var client: TestClient = .{ .io = io, .stream = stream };
     const client_thread = try std.Thread.spawn(.{}, testClientWorker, .{&client});
     var joined = false;
     defer if (!joined) client_thread.join();
-
     try server.accept();
     var result: Server.PumpResult = .idle;
     var iterations: usize = 0;

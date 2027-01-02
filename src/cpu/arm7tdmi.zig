@@ -994,6 +994,7 @@ pub inline fn stepMode(s: *Cpu, bus: anytype, comptime is_thumb: bool) !u8 {
 const TestBus = struct {
     data: [256]u8 = @splat(0),
     prefetch_value: u32 = 0,
+
     pub fn openBusValue(b: *TestBus) u32 {
         return b.prefetch_value;
     }

@@ -273,7 +273,6 @@ test "slot import leaves the live core's AGB Print ring untouched" {
     const live_buffer = ring.buffer.?;
     var slots = init(a);
     defer slots.deinit();
-
     // Snapshot without a ring: importing it must not release the live ring.
     try slots.save(core, 0, 0);
     const ring_snapshot = try slots.exportData(a, 0);
@@ -290,7 +289,6 @@ test "slot import leaves the live core's AGB Print ring untouched" {
     try slots.importData(core, 2, plain_state);
     try std.testing.expect(ring.allocated and ring.buffer == live_buffer);
     try std.testing.expectEqual(@as(?u16, 0x6948), ring.load16(0x08fd0010));
-
     // Snapshot with a different ring: importing must not overwrite the live one.
     const other = try a.create(Core);
     defer {

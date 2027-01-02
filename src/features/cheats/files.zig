@@ -961,7 +961,6 @@ test "native PC-hit codes merge across sets and hook-only sets are retained" {
     try std.testing.expectEqual(@as(?u32, 0x08000300), merged.hook_pc);
     try std.testing.expectEqual(@as(usize, 1), merged.count);
     try std.testing.expectEqual(@as(usize, 0), merged.extra_hook_len);
-
     // Distinct hooks from two sets become a primary hook plus an extra range.
     var two = try parse(a, "# First\n10000100 0000\n82000000 FFFF\n!PARv3 raw\n# Second\nC4000200 00000000\n02000004:87654321\n");
     defer two.deinit();
@@ -975,7 +974,6 @@ test "native PC-hit codes merge across sets and hook-only sets are retained" {
     try std.testing.expectEqual(@as(u32, 0x08000200), both.extra_hooks[0].start);
     try std.testing.expectEqual(@as(u32, 0x08000200), both.extra_hooks[0].end);
     try std.testing.expectEqual(@as(usize, 2), both.count);
-
     // A host hook range plus a native hook in one set: a disjoint hook is a
     // clear conflict, while a native hook inside the range is accepted.
     try std.testing.expectError(error.MultipleHooks, parse(a, "# Bad\n!hook 08000400\n10000100 0000\n"));

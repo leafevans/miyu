@@ -73,7 +73,6 @@ pub const Transfer = struct {
             const s = &port.gba.bus.sio;
             if (s.rcnt & 0x80 != 0 or s.config & 0x30 != 0x20) break false;
         } else true;
-
         if (!ready or host.control & 0x80 == 0) {
             self.deadline = null;
         } else if (self.deadline == null) {
@@ -85,7 +84,6 @@ pub const Transfer = struct {
                 s.multi = @splat(0xff);
             }
         }
-
         // Publish only after every machine crosses the deadline.
         const publish = if (self.deadline) |deadline| std.mem.min(u64, elapsed) >= deadline else false;
         if (publish) self.deadline = null;

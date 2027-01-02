@@ -475,7 +475,6 @@ test "cartDevices GPIO clocks and samples" {
     pins = (pins & ~@as(u8, 0x0f)) | 4;
     g.readPins(&pins, 0x0f);
     try std.testing.expectEqual(@as(u8, 0), pins & 8);
-
     g = .{ .gyro = true, .gyro_rate = 0xa4c1 };
     const expected: u16 = 0xa4c1;
     var word: u16 = 0;

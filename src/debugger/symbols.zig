@@ -552,7 +552,6 @@ test "ELF64 malformed headers and section bounds are rejected" {
     var image: [elf64_len]u8 = undefined;
     var buf: [elf64_len]u8 = undefined;
     const good = buildElf64(&image, false, false);
-
     // Unsupported or truncated identification.
     try expectInvalidElf(good[0..0]);
     try expectInvalidElf(good[0..63]);
@@ -569,7 +568,6 @@ test "ELF64 malformed headers and section bounds are rejected" {
     try expectInvalidElf(&buf);
     buf[5] = 0;
     try expectInvalidElf(&buf);
-
     // Section table offset, entry size and count.
     _ = copyInto(good, &buf);
     write64(&buf, 0x28, 0); // no section table
@@ -590,7 +588,6 @@ test "ELF64 malformed headers and section bounds are rejected" {
     write16(&buf, 0x3c, 0); // extended count, but section 0 says zero
     write64(&buf, 0x200 + 32, 0);
     try expectInvalidElf(&buf);
-
     // Symtab link and entry size.
     _ = copyInto(good, &buf);
     write32(&buf, 0x200 + 128 + 40, 3); // sh_link out of range
@@ -601,7 +598,6 @@ test "ELF64 malformed headers and section bounds are rejected" {
     _ = copyInto(good, &buf);
     write32(&buf, 0x200 + 128 + 4, 1); // no SHT_SYMTAB at all
     try expectInvalidElf(&buf);
-
     // Section payload ranges outside the file.
     _ = copyInto(good, &buf);
     write64(&buf, 0x200 + 128 + 24, 0x2b0); // symtab runs past EOF
@@ -636,7 +632,6 @@ test "ELF32 truncation and malformed headers are rejected" {
     _ = copyInto(good, &buf);
     buf[0] = 0;
     try expectInvalidElf(&buf);
-
     _ = copyInto(good, &buf);
     write32(&buf, 0x20, 0); // no section table
     try expectInvalidElf(&buf);
@@ -653,7 +648,6 @@ test "ELF32 truncation and malformed headers are rejected" {
     write16(&buf, 0x30, 0); // extended count, but section 0 says zero
     write32(&buf, 0x100 + 20, 0);
     try expectInvalidElf(&buf);
-
     _ = copyInto(good, &buf);
     write32(&buf, 0x100 + 80 + 24, 3); // sh_link out of range
     try expectInvalidElf(&buf);
@@ -784,19 +778,16 @@ test "loadAny auto-detects ELF and text symbol maps" {
     var a = try Symbols.loadAny(testing.allocator, elf64);
     defer a.deinit(testing.allocator);
     try testing.expectEqualStrings("main", a.nameAt(0x08000000).?);
-
     var image32: [0x180]u8 = undefined;
     const elf32 = buildElf32(&image32);
     var b = try Symbols.loadAny(testing.allocator, elf32);
     defer b.deinit(testing.allocator);
     try testing.expectEqualStrings("main", b.nameAt(0x08000000).?);
     try testing.expectEqualStrings("loop", b.nameAt(0x08000010).?);
-
     var c = try Symbols.loadAny(testing.allocator, "08000000 main\ncounter = 0x03001234\n");
     defer c.deinit(testing.allocator);
     try testing.expectEqualStrings("main", c.nameAt(0x08000000).?);
     try testing.expectEqualStrings("counter", c.nameAt(0x03001234).?);
-
     // ELF magic never falls back to text parsing.
     try testing.expectError(error.InvalidElf, Symbols.loadAny(testing.allocator, "\x7fELF garbage"));
     try testing.expectError(error.NoSymbols, Symbols.loadAny(testing.allocator, "not an elf or map"));

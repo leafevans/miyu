@@ -136,7 +136,6 @@ pub const ClockMapper = struct {
             if (self.mode < 2) rom.* = p[0] | (p[1] << 4);
             if (self.mode != 7) return 0xff;
         } else if (self.mode != 0xc and self.mode != 0xd) return 0xf1;
-
         // Port 7 strobes the selected operation. Ports C/D return its nibbles.
         const slot = ((p[6] & 1) << 4) | p[7];
         const op = p[6] >> 1;

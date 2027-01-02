@@ -187,7 +187,6 @@ pub fn decode(allocator: std.mem.Allocator, data: []const u8) !Image {
     if (consumed < 6 or consumed > idat.items.len) return error.InvalidPng;
     const stored_adler = std.mem.readInt(u32, idat.items[consumed - 4 ..][0..4], .big);
     if (std.hash.Adler32.hash(raw) != stored_adler) return error.InvalidPng;
-
     const zero = try allocator.alloc(u8, row_bytes);
     defer allocator.free(zero);
     @memset(zero, 0);
@@ -223,7 +222,6 @@ pub fn decode(allocator: std.mem.Allocator, data: []const u8) !Image {
             else => return error.InvalidPng,
         }
     }
-
     const count: usize = @as(usize, hdr.width) * hdr.height;
     const rgba = try allocator.alloc(u8, count * 4);
     errdefer allocator.free(rgba);
@@ -295,7 +293,6 @@ fn encodeRaw(allocator: std.mem.Allocator, width: u32, height: u32, color_type: 
     try deflater.finish();
     const zdata = try compressed.toOwnedSlice();
     defer allocator.free(zdata);
-
     var result: std.ArrayList(u8) = .empty;
     errdefer result.deinit(allocator);
     try result.appendSlice(allocator, &signature);
@@ -366,7 +363,6 @@ test "PNG RGB and RGBA round trips recover pixels" {
     var rgb_out: [12]u8 = undefined;
     try rgb_img.rgb24(&rgb_out);
     try std.testing.expectEqualSlices(u8, &rgb, &rgb_out);
-
     const rgba = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
     const rgba_png = try encode(a, &rgba, 3, 1, .rgba);
     defer a.free(rgba_png);
@@ -398,7 +394,6 @@ test "PNG decodes grayscale, palette+alpha and grayscale+alpha" {
     var gray = try decode(a, gray_png);
     defer gray.deinit();
     try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 255, 255, 255, 255, 255 }, gray.pixels);
-
     const pal = [_]u8{ 255, 0, 0, 0, 255, 0 };
     const trns = [_]u8{128};
     const pal_raw = [_]u8{ 0, 0, 1 }; // 2x1: palette[0], palette[1]
@@ -407,7 +402,6 @@ test "PNG decodes grayscale, palette+alpha and grayscale+alpha" {
     var pal_img = try decode(a, pal_png);
     defer pal_img.deinit();
     try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 128, 0, 255, 0, 255 }, pal_img.pixels);
-
     const ga_raw = [_]u8{ 0, 90, 200 };
     const ga_png = try encodeRaw(a, 1, 1, 4, &ga_raw, null, null);
     defer a.free(ga_png);
@@ -516,7 +510,6 @@ test "PNG verifies zlib Adler-32 and classifies tRNS and header errors" {
     corrupt[idat.body_start + idat.body_len - 1] ^= 1;
     fixChunkCrc(corrupt, idat);
     try std.testing.expectError(error.InvalidPng, decode(a, corrupt));
-
     // Valid tRNS chunks for grayscale/RGB are unsupported features, not invalid
     // data; wrong lengths and tRNS on RGBA are malformed.
     const gray_trns = try encodeRaw(a, 1, 1, 0, &.{ 0, 5 }, null, &.{ 0, 5 });
@@ -534,7 +527,6 @@ test "PNG verifies zlib Adler-32 and classifies tRNS and header errors" {
     const rgba_trns = try encodeRaw(a, 1, 1, 6, &.{ 0, 1, 2, 3, 4 }, null, &.{ 0, 1 });
     defer a.free(rgba_trns);
     try std.testing.expectError(error.InvalidPng, decode(a, rgba_trns));
-
     // Nonexistent color types and interlace methods are malformed; only
     // interlace method 1 (Adam7) is a valid unsupported feature.
     const bad_color = try makeHeaderVariant(a, good, 8, 5, 0);

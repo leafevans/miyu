@@ -376,21 +376,18 @@ test "server frame scanner waits for complete frames and handles escapes" {
     try testing.expect(scanned.valid);
     try testing.expectEqualStrings("qSupported", scanned.payload);
     try testing.expectEqual(frame.len, scanned.consumed);
-
     // Escaped '#' inside binary data does not terminate the frame.
     const bin = testEncode("X0,2:}#", &buf);
     const bin_scanned = scanFrame(bin).?;
     try testing.expect(bin_scanned.valid);
     try testing.expectEqualSlices(u8, "X0,2:}#", bin_scanned.payload);
     try testing.expectEqual(bin.len, bin_scanned.consumed);
-
     // Bad checksum: same consumed length, valid == false so the pump can NAK.
     var bad = buf;
     bad[1] ^= 1;
     const bad_scanned = scanFrame(bad[0..bin.len]).?;
     try testing.expect(!bad_scanned.valid);
     try testing.expectEqual(bin.len, bad_scanned.consumed);
-
     // Non-hex checksum bytes still form a complete bad frame (not "wait for
     // more data"), so the pump can NAK it and continue with the next packet.
     const nonhex = scanFrame("$p0#zz").?;

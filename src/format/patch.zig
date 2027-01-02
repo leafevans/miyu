@@ -22,7 +22,6 @@ pub fn apply(allocator: std.mem.Allocator, rom: []const u8, patch: []const u8) !
         _ = try ips(patch[5..], rom.len, out);
         return out;
     }
-
     const reversible = std.mem.startsWith(u8, patch, "UPS1");
     if (!reversible and !std.mem.startsWith(u8, patch, "BPS1")) return error.UnsupportedPatch;
     if (patch.len < 16) return error.InvalidPatch;
@@ -38,7 +37,6 @@ pub fn apply(allocator: std.mem.Allocator, rom: []const u8, patch: []const u8) !
     const actual = crc(rom);
     const forward = source == rom.len and source_crc == actual;
     if (!forward and !(reversible and target == rom.len and target_crc == actual)) return error.SourceMismatch;
-
     const out = try allocator.alloc(u8, if (forward) target else source);
     errdefer allocator.free(out);
     if (reversible) {

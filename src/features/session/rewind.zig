@@ -51,7 +51,6 @@ pub fn push(self: *Self, core: *const Core) !void {
     const snapshot = try core.saveState(self.allocator);
     errdefer self.allocator.free(snapshot);
     if (snapshot.len > self.budget) return error.RewindBudgetTooSmall;
-
     const room = self.budget - snapshot.len;
     if (self.newest.len != 0 and room >= @sizeOf(Delta)) {
         const bytes = try diffSnapshots(self.allocator, self.newest, snapshot);
@@ -224,7 +223,6 @@ test "MBC6 flash changes are rewound with the large snapshot" {
     // Room for one full snapshot plus a few small deltas.
     var history = try init(a, base.len + @sizeOf(Delta) + 4096);
     defer history.deinit();
-
     try history.push(core); // A0: erased flash
     flash[0x0123] = 0x11;
     try history.push(core); // A
@@ -234,7 +232,6 @@ test "MBC6 flash changes are rewound with the large snapshot" {
     flash[0x0123] = 0x44;
     try history.push(core); // C
     try std.testing.expect(history.delta_bytes > 0 and history.delta_bytes < 4096);
-
     // pop() restores the newest checkpoint first, then its predecessors.
     try history.pop(core); // C: 0x44 / last 0x33
     try std.testing.expectEqual(@as(u8, 0x44), flash[0x0123]);
