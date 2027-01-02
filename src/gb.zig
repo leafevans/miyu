@@ -331,7 +331,8 @@ pub fn typeHasRam(kind: u8) bool {
 }
 
 /// Creates a bus for `rom` without firmware (borrows the slice). Errors:
-/// `InvalidRom` if < 0x150 bytes, `UnsupportedMapper` on unknown header mapper.
+/// `InvalidRom` if < 0x150 bytes. Unknown header mapper types fall back to
+/// MBC5 (matching mGBA's default case) instead of failing the load.
 pub fn init(rom: []const u8, cgb: bool) !Self {
     return initWithMapper(rom, cgb, null);
 }
@@ -432,7 +433,9 @@ pub noinline fn initWithModesIntoMbc(self: *Self, rom: []const u8, cgb_hw: bool,
             0x22 => .mbc7,
             0xfc => .camera,
             0xff => .huc1,
-            else => return error.UnsupportedMapper,
+            // Unknown mapper types fall back to MBC5 like mGBA's default case
+            // so bootleg/hack carts still boot.
+            else => .mbc5,
         };
     }
     self.* = .{
@@ -1780,4 +1783,19 @@ test "tick fast path batches timer-on spans without a falling edge" {
 
 test {
     _ = @import("gb/tests.zig");
+}
+
+test "unknown cartridge mapper type falls back to MBC5" {
+    var rom: [0x8000]u8 = @splat(0);
+    rom[0x147] = 0x99; // unknown header mapper type
+    rom[0x148] = 0;
+    rom[0x149] = 0x02; // 8 KiB RAM
+    var bus = try Self.init(&rom, false);
+    try std.testing.expectEqual(Mapper.mbc5, bus.mapper);
+    try std.testing.expectEqual(@as(usize, 0x2000), bus.ram_size);
+    // MBC5 RAM enable works through the low nibble as usual.
+    bus.write(0x0000, 0x0a);
+    try std.testing.expect(bus.ram_enabled);
+    bus.write(0xa000, 0x5a);
+    try std.testing.expectEqual(@as(u8, 0x5a), bus.read(0xa000));
 }

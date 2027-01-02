@@ -73,7 +73,7 @@ CLI 共 **38 个选项**：
 
 ### C ABI
 
-`zig build` 安装带版本号的 C ABI v1（第一阶段 + 增量第二阶段 API）：`zig-out/include/miyu.h`、共享库 `miyu`（Windows 为 `zig-out/bin/miyu.dll`；其他平台为 `zig-out/lib/libmiyu.so` 或 `libmiyu.dylib`）与静态库 `miyu_static`（`zig-out/lib/miyu_static.lib` 或 `libmiyu_static.a`）。不透明 `miyu_core` 句柄覆盖生命周期、ROM/BIOS 加载、帧输出、按键、PCM 音频、存档类型、电池/存档镜像、RTC、`MIYU` 快照（v3，兼容读取 v1/v2）、e-Reader 与宿主设备输入及日志回调。句柄为单线程使用；失败的加载、存档与快照加载保留之前的机器/状态。所有权、缓冲区大小与错误契约见 [include/miyu.h](include/miyu.h)。
+`zig build` 安装带版本号的 C ABI v1（第一阶段 + 增量 API）：`zig-out/include/miyu.h`、共享库 `miyu`（Windows 为 `zig-out/bin/miyu.dll`；其他平台为 `zig-out/lib/libmiyu.so` 或 `libmiyu.dylib`）与静态库 `miyu_static`（`zig-out/lib/miyu_static.lib` 或 `libmiyu_static.a`）。不透明 `miyu_core` 句柄覆盖生命周期、ROM/BIOS 加载、帧输出、按键、PCM 音频、存档类型、电池/存档镜像、RTC、`MIYU` 快照（v3，兼容读取 v1/v2）、运行期金手指、客户机内存块枚举、启动到入口（`miyu_boot_to_entry`）、GBP/idle/对向输入/GB 调色板等宿主流控、e-Reader 与宿主设备输入及日志回调。句柄为单线程使用；失败的加载、存档与快照加载保留之前的机器/状态。所有权、缓冲区大小与错误契约见 [include/miyu.h](include/miyu.h)。
 
 ```c
 #include "miyu.h"
@@ -89,7 +89,7 @@ miyu_destroy(core);
 
 ### libretro 核心
 
-`zig build` 安装无头 libretro 核心（Windows 为 `miyu_libretro.dll`；其他平台为 `libmiyu_libretro.so`/`libmiyu_libretro.dylib`）及 `zig-out/share/retroarch/info/miyu_libretro.info`。覆盖生命周期与 ROM 加载、XRGB8888/RGB565 视频、48 kHz 立体声音频、端口 0 手柄与震动、电池/RTC 内存、`MIYU` 快照（v3，兼容读取 v1/v2）、画面几何与旧版 core 选项。RetroArch 安装步骤、ABI 子集、选项表、内存语义与限制见 [前端适配层](docs/frontend.md)。已在 Windows 的 RetroArch 1.22.2 上用 GBA 内容验证；GB/GBC 内容及其他宿主由无头前端覆盖。
+`zig build` 安装无头 libretro 核心（Windows 为 `miyu_libretro.dll`；其他平台为 `libmiyu_libretro.so`/`libmiyu_libretro.dylib`）及 `zig-out/share/retroarch/info/miyu_libretro.info`。覆盖生命周期与 ROM 加载、XRGB8888/RGB565 视频、48 kHz 立体声音频、端口 0 手柄与震动/位掩码输入、电池/RTC 内存、`MIYU` 快照（v3，兼容读取 v1/v2）、画面几何；提供 core options v2（及旧版回退）、系统目录 BIOS 查找与跳过启动、运行期金手指、memory maps 与成就声明、光照/倾斜/陀螺仪传感器、低通滤波、帧跳过与可热切换选项。RetroArch 安装步骤、ABI 子集、选项表、内存语义与限制见 [前端适配层](docs/frontend.md)。已在 Windows 的 RetroArch 1.22.2 上用 GBA 内容验证；GB/GBC 内容及其他宿主由无头前端覆盖。
 
 ### Zig 库
 
@@ -105,7 +105,7 @@ Miyu 建模的是可玩且确定性模拟所需的硬件行为，而非所有模
 
 - **GB / GBC / SGB：** SM83、常见 mapper 与存档芯片、SGB 边框/调色板/音频、相机与打印机、RTC、DMG 配色预设与修订型号。未含：完整 SPC700/DSP 级 S-APU、PSG 幅度 bit-exact、亚 M-cycle 时序及部分 APU/RTC 边角。
 - **GBA：** ARM7TDMI/Thumb、HLE 与真实 BIOS、模式 0–5、DMA/定时器/IRQ、存档、RTC、传感器与倾斜、GPIO/外设、e-Reader。未含：SOUNDBIAS sweep/过渡细节、部分 HBlank/Misc/SIO 时序边角、GameCube JoyBus TCP 与无线。
-- **宿主/工具：** Zig API、CLI、C ABI v1、libretro 核心；Lua 5.4 子集；调试器/GDB；作弊与钩子；PNG/WAV/AVI，以及经外部编码器的可选 MP4/WebM。没有：Python 绑定、交互式 CLI 调试器、反向执行、事件/AV-stream 回调或内存/寄存器/图层枚举。
+- **宿主/工具：** Zig API、CLI、C ABI v1、libretro 核心；Lua 5.4 子集；调试器/GDB；作弊与钩子；PNG/WAV/AVI，以及经外部编码器的可选 MP4/WebM。没有：Python 绑定、交互式 CLI 调试器、反向执行、事件/AV-stream 回调或寄存器/图层/声道枚举（客户机内存块已通过 C ABI/libretro memory maps 暴露）。
 
 完整能力表、格式契约、测试命令与已知限制见[验证与格式](docs/verification.md)。
 

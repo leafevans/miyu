@@ -13,6 +13,8 @@ const MapperKind = @import("cartridge/unlicensed.zig").Kind;
 const GbMappers = @import("cartridge/mappers.zig");
 const SaveKind = @import("gba/save.zig").Kind;
 const DmgPalette = @import("gb/video.zig").DmgPalette;
+const GbColorPresets = @import("gb/color_presets.zig");
+const Cheats = @import("features/cheats/cheats.zig");
 const EReaderScan = @import("gba/ereader/scan.zig");
 const Png = @import("format/png.zig");
 const Log = @import("host/log.zig");
@@ -50,6 +52,8 @@ const STATUS_INVALID_REGION: c_int = 23;
 const STATUS_IMAGE_TOO_SMALL: c_int = 24;
 const STATUS_CARD_QUEUE_FULL: c_int = 25;
 const STATUS_INVALID_LOG_LEVEL: c_int = 26;
+const STATUS_INVALID_CHEAT: c_int = 27;
+const STATUS_BOOT_TIMEOUT: c_int = 28;
 
 const LogCallback = *const fn (
     context: ?*anyopaque,
@@ -85,6 +89,8 @@ pub const Handle = struct {
     log_callback: ?LogCallback = null,
     log_context: ?*anyopaque = null,
     log_level: Log.Level = .info,
+    /// Runtime cheat set owned by the handle; host-local (not snapshotted).
+    cheats: Cheats = .{},
     last_error: [192]u8 = @splat(0),
     last_error_len: usize = 0,
 
@@ -144,6 +150,92 @@ fn replaceCore(h: *Handle, next: *Core, rom: []u8, firmware: ?[]u8, flash: ?*[Gb
     h.rom = rom;
     h.firmware = firmware;
     h.flash = flash;
+    // A newly loaded machine starts without host cheats; the old core is gone.
+    h.cheats = .{};
+}
+
+/// Per-instruction step hook for PC-activated cheat sets.
+fn cheatStepHook(context: *anyopaque, core: *Core) void {
+    const h: *Handle = @ptrCast(@alignCast(context));
+    if (h.cheats.matchesPc(core.pc())) h.cheats.apply(core);
+}
+
+/// Installs or removes the PC-hook for the handle's cheat set. Frame-applied
+/// sets are run from miyu_run_frame instead.
+fn bindCheatHook(h: *Handle) void {
+    const c = h.core orelse return;
+    if (h.cheats.hook_pc != null) {
+        c.setStepHook(.{ .context = h, .callback = cheatStepHook });
+    } else {
+        c.setStepHook(null);
+    }
+}
+
+const MEM_CONST: u32 = 1 << 0;
+const MEM_SYSTEM_RAM: u32 = 1 << 1;
+const MEM_VIDEO_RAM: u32 = 1 << 2;
+const MEM_SAVE_RAM: u32 = 1 << 3;
+const MAX_MEMORY_BLOCKS = 16;
+
+/// C ABI layout matching `miyu_memory_block` in include/miyu.h.
+const MemoryBlockC = extern struct {
+    ptr: ?[*]const u8 = null,
+    start: u32 = 0,
+    length: u32 = 0,
+    select: u32 = 0,
+    flags: u32 = 0,
+};
+
+fn addBlock(out: *[MAX_MEMORY_BLOCKS]MemoryBlockC, n: *usize, ptr: [*]const u8, len: usize, start: u32, select: u32, flags: u32) void {
+    if (len == 0 or n.* >= out.len) return;
+    out[n.*] = .{ .ptr = ptr, .start = start, .length = @intCast(len), .select = select, .flags = flags };
+    n.* += 1;
+}
+
+fn collectMemoryBlocks(c: *Core, out: *[MAX_MEMORY_BLOCKS]MemoryBlockC) usize {
+    var n: usize = 0;
+    switch (c.*) {
+        .gba => |*m| {
+            const bus = &m.bus;
+            addBlock(out, &n, @ptrCast(&bus.iwram), bus.iwram.len, 0x03000000, 0xff000000, MEM_SYSTEM_RAM);
+            addBlock(out, &n, @ptrCast(&bus.ewram), bus.ewram.len, 0x02000000, 0xff000000, MEM_SYSTEM_RAM);
+            addBlock(out, &n, @ptrCast(&bus.vram), bus.vram.len, 0x06000000, 0xff000000, MEM_VIDEO_RAM);
+            addBlock(out, &n, @ptrCast(&bus.palette), bus.palette.len, 0x05000000, 0xff000000, MEM_VIDEO_RAM);
+            addBlock(out, &n, @ptrCast(&bus.oam), bus.oam.len, 0x07000000, 0xff000000, MEM_VIDEO_RAM);
+            addBlock(out, &n, @ptrCast(&bus.io), bus.io.len, 0x04000000, 0, 0);
+            if (bus.rom.len != 0) {
+                addBlock(out, &n, @ptrCast(bus.rom.ptr), bus.rom.len, 0x08000000, 0, MEM_CONST);
+                addBlock(out, &n, @ptrCast(bus.rom.ptr), bus.rom.len, 0x0a000000, 0, MEM_CONST);
+                addBlock(out, &n, @ptrCast(bus.rom.ptr), bus.rom.len, 0x0c000000, 0, MEM_CONST);
+            }
+            if (bus.firmware) |fw| addBlock(out, &n, @ptrCast(fw.ptr), fw.len, 0x00000000, 0, MEM_CONST);
+            const save = bus.save.bytes();
+            addBlock(out, &n, @ptrCast(save.ptr), save.len, 0x0e000000, 0, MEM_SAVE_RAM);
+            return n;
+        },
+        .gb => |*m| {
+            const bus = &m.bus;
+            const rom = bus.rom;
+            if (rom.len != 0) {
+                const lo = @min(rom.len, 0x4000);
+                addBlock(out, &n, @ptrCast(rom.ptr), lo, 0x0000, 0, MEM_CONST);
+                if (rom.len > 0x4000) {
+                    const hi = @min(rom.len - 0x4000, 0x4000);
+                    addBlock(out, &n, @ptrCast(rom.ptr + 0x4000), hi, 0x4000, 0, MEM_CONST);
+                }
+            }
+            addBlock(out, &n, @ptrCast(&bus.video.vram[0]), 0x2000, 0x8000, 0, MEM_VIDEO_RAM);
+            addBlock(out, &n, @ptrCast(&bus.wram[0]), 0x2000, 0xc000, 0, MEM_SYSTEM_RAM);
+            if (bus.cgb_hw) addBlock(out, &n, bus.wram[0x2000..].ptr, 0x6000, 0x10000, 0, MEM_SYSTEM_RAM);
+            addBlock(out, &n, @ptrCast(&bus.video.oam), bus.video.oam.len, 0xfe00, 0, MEM_VIDEO_RAM);
+            addBlock(out, &n, @ptrCast(&bus.io), 0x80, 0xff00, 0, 0);
+            addBlock(out, &n, bus.io[0x80..].ptr, 0x80, 0xff80, 0, MEM_SYSTEM_RAM);
+            if (bus.ram_size != 0) {
+                addBlock(out, &n, @ptrCast(&bus.sram[0]), @min(bus.ram_size, 0x2000), 0xa000, 0, MEM_SAVE_RAM);
+            }
+            return n;
+        },
+    }
 }
 
 /// Attaches an erased (0xff) MBC6 flash buffer to a freshly built
@@ -220,12 +312,21 @@ fn mapLogLevel(value: c_int) ?Log.Level {
     };
 }
 
+fn mapIdleMode(value: c_int) ?Core.IdleMode {
+    return switch (value) {
+        0 => .auto,
+        1 => .known,
+        2 => .off,
+        else => null,
+    };
+}
 fn logCategoryFor(status: c_int) Log.Category {
     return switch (status) {
         STATUS_INVALID_SAVE_SIZE, STATUS_INVALID_SAVE_KIND, STATUS_SAVE_OVERRIDE, STATUS_INVALID_SAVE_DATA => .save,
         STATUS_RTC_UNAVAILABLE, STATUS_INVALID_RTC_TIME, STATUS_INVALID_RTC_OFFSET => .rtc,
         STATUS_EXPECTED_EREADER, STATUS_INVALID_CARD, STATUS_INVALID_PNG, STATUS_UNSUPPORTED_PNG, STATUS_INVALID_REGION, STATUS_IMAGE_TOO_SMALL, STATUS_CARD_QUEUE_FULL => .ereader,
         STATUS_INVALID_LOG_LEVEL => .system,
+        STATUS_INVALID_CHEAT => .cheats,
         else => .core,
     };
 }
@@ -312,6 +413,8 @@ pub export fn miyu_status_string(status: c_int) callconv(.c) [*:0]const u8 {
         STATUS_IMAGE_TOO_SMALL => "image too small",
         STATUS_CARD_QUEUE_FULL => "e-Reader card queue full",
         STATUS_INVALID_LOG_LEVEL => "invalid log level",
+        STATUS_INVALID_CHEAT => "invalid cheat code",
+        STATUS_BOOT_TIMEOUT => "boot timeout",
         else => "unknown status",
     };
 }
@@ -441,6 +544,7 @@ pub export fn miyu_reset(core: ?*Handle, unix_seconds: i64) callconv(.c) c_int {
         if (err == error.OutOfMemory) return h.fail(STATUS_OUT_OF_MEMORY, "reset failed: {s}", .{@errorName(err)});
         return h.fail(STATUS_EMULATION, "reset failed: {s}", .{@errorName(err)});
     };
+    bindCheatHook(h);
     return STATUS_OK;
 }
 
@@ -448,6 +552,7 @@ pub export fn miyu_run_frame(core: ?*Handle) callconv(.c) c_int {
     const h = core orelse return STATUS_INVALID_ARGUMENT;
     h.clearError();
     const c = h.requireCore() orelse return h.fail(STATUS_NOT_LOADED, "no ROM loaded", .{});
+    if (h.cheats.count != 0 and h.cheats.hook_pc == null) h.cheats.apply(c);
     _ = c.runFrame() catch |err| return h.fail(STATUS_EMULATION, "run frame failed: {s}", .{@errorName(err)});
     return STATUS_OK;
 }
@@ -811,6 +916,129 @@ pub export fn miyu_set_dmg_palette(core: ?*Handle, colors: ?[*]const u16) callco
     c.setDmgPalette(palette) catch |err| {
         if (err == error.InvalidModel) return h.fail(STATUS_INVALID_MODEL, "DMG palette requires a GB-family machine", .{});
         return h.fail(STATUS_EMULATION, "set DMG palette failed: {s}", .{@errorName(err)});
+    };
+    return STATUS_OK;
+}
+
+pub export fn miyu_cheat_clear(core: ?*Handle) callconv(.c) c_int {
+    const h = core orelse return STATUS_INVALID_ARGUMENT;
+    h.clearError();
+    h.cheats = .{};
+    bindCheatHook(h);
+    return STATUS_OK;
+}
+
+pub export fn miyu_cheat_add(core: ?*Handle, code_ptr: ?[*:0]const u8) callconv(.c) c_int {
+    const h = core orelse return STATUS_INVALID_ARGUMENT;
+    h.clearError();
+    _ = h.requireCore() orelse return h.fail(STATUS_NOT_LOADED, "no ROM loaded", .{});
+    const code = code_ptr orelse return h.fail(STATUS_INVALID_ARGUMENT, "cheat code is null", .{});
+    const text = std.mem.span(code);
+    if (text.len == 0) return h.fail(STATUS_INVALID_CHEAT, "cheat code is empty", .{});
+    const tmp = allocator.create(Cheats) catch return h.fail(STATUS_OUT_OF_MEMORY, "out of memory parsing cheat", .{});
+    defer allocator.destroy(tmp);
+    tmp.* = .{};
+    var lines = std.mem.tokenizeAny(u8, text, "\r\n");
+    var any = false;
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t");
+        if (line.len == 0) continue;
+        tmp.addAuto(line) catch |err| {
+            return h.fail(STATUS_INVALID_CHEAT, "cheat decode failed: {s}", .{@errorName(err)});
+        };
+        any = true;
+    }
+    if (!any) return h.fail(STATUS_INVALID_CHEAT, "cheat code has no lines", .{});
+    if (!tmp.complete()) return h.fail(STATUS_INVALID_CHEAT, "incomplete multi-line cheat code", .{});
+    if (tmp.hasRomPatches()) return h.fail(STATUS_INVALID_CHEAT, "static ROM-patch cheats must be applied before load", .{});
+    h.cheats.appendSet(tmp) catch |err| {
+        return h.fail(STATUS_INVALID_CHEAT, "cheat set rejected: {s}", .{@errorName(err)});
+    };
+    bindCheatHook(h);
+    return STATUS_OK;
+}
+
+pub export fn miyu_memory_block_count(core: ?*const Handle) callconv(.c) usize {
+    const h = core orelse return 0;
+    const c = h.core orelse return 0;
+    var blocks: [MAX_MEMORY_BLOCKS]MemoryBlockC = undefined;
+    return collectMemoryBlocks(c, &blocks);
+}
+
+pub export fn miyu_memory_block_get(core: ?*const Handle, index: usize, out: ?*MemoryBlockC) callconv(.c) c_int {
+    const h: *Handle = @constCast(core orelse return STATUS_INVALID_ARGUMENT);
+    h.clearError();
+    const c = h.core orelse return h.fail(STATUS_NOT_LOADED, "no ROM loaded", .{});
+    const dst = out orelse return h.fail(STATUS_INVALID_ARGUMENT, "memory block output is null", .{});
+    var blocks: [MAX_MEMORY_BLOCKS]MemoryBlockC = undefined;
+    const n = collectMemoryBlocks(c, &blocks);
+    if (index >= n) return h.fail(STATUS_INVALID_ARGUMENT, "memory block index {d} out of range", .{index});
+    dst.* = blocks[index];
+    return STATUS_OK;
+}
+
+pub export fn miyu_boot_to_entry(core: ?*Handle, max_cycles: u64) callconv(.c) c_int {
+    const h = core orelse return STATUS_INVALID_ARGUMENT;
+    h.clearError();
+    const c = h.requireCore() orelse return h.fail(STATUS_NOT_LOADED, "no ROM loaded", .{});
+    var elapsed: u64 = 0;
+    while (true) {
+        const done = switch (c.*) {
+            .gba => |*m| m.cpu.r[15] == 0x08000000,
+            .gb => |*m| m.cpu.pc == 0x100 and m.bus.boot == null,
+        };
+        if (done) return STATUS_OK;
+        if (elapsed >= max_cycles) break;
+        const cycles = c.step() catch |err| return h.fail(STATUS_EMULATION, "boot step failed: {s}", .{@errorName(err)});
+        elapsed += cycles;
+    }
+    return h.fail(STATUS_BOOT_TIMEOUT, "boot did not reach entry within {d} cycles", .{max_cycles});
+}
+
+pub export fn miyu_set_gbp_detection(core: ?*Handle, enabled: c_int) callconv(.c) c_int {
+    const h = core orelse return STATUS_INVALID_ARGUMENT;
+    h.clearError();
+    const c = h.requireCore() orelse return h.fail(STATUS_NOT_LOADED, "no ROM loaded", .{});
+    c.setGbpDetection(enabled != 0);
+    return STATUS_OK;
+}
+
+pub export fn miyu_set_idle_optimization(core: ?*Handle, mode_raw: c_int) callconv(.c) c_int {
+    const h = core orelse return STATUS_INVALID_ARGUMENT;
+    h.clearError();
+    const c = h.requireCore() orelse return h.fail(STATUS_NOT_LOADED, "no ROM loaded", .{});
+    const mode = mapIdleMode(mode_raw) orelse return h.fail(STATUS_INVALID_ARGUMENT, "invalid idle mode {d}", .{mode_raw});
+    c.setIdleOptimization(mode);
+    return STATUS_OK;
+}
+
+pub export fn miyu_set_allow_opposing_directions(core: ?*Handle, enabled: c_int) callconv(.c) c_int {
+    const h = core orelse return STATUS_INVALID_ARGUMENT;
+    h.clearError();
+    const c = h.requireCore() orelse return h.fail(STATUS_NOT_LOADED, "no ROM loaded", .{});
+    c.setAllowOpposingDirections(enabled != 0);
+    return STATUS_OK;
+}
+
+pub export fn miyu_gb_palette_count() callconv(.c) usize {
+    return GbColorPresets.presets.len;
+}
+
+pub export fn miyu_gb_palette_name(index: usize) callconv(.c) ?[*:0]const u8 {
+    if (index >= GbColorPresets.presets.len) return null;
+    return @ptrCast(GbColorPresets.presets[index].name.ptr);
+}
+
+pub export fn miyu_set_gb_palette(core: ?*Handle, name_ptr: ?[*:0]const u8) callconv(.c) c_int {
+    const h = core orelse return STATUS_INVALID_ARGUMENT;
+    h.clearError();
+    const c = h.requireCore() orelse return h.fail(STATUS_NOT_LOADED, "no ROM loaded", .{});
+    const name_z = name_ptr orelse return h.fail(STATUS_INVALID_ARGUMENT, "palette name is null", .{});
+    const name = std.mem.span(name_z);
+    c.setDmgColorsByName(name) catch |err| {
+        if (err == error.InvalidPalette) return h.fail(STATUS_INVALID_ARGUMENT, "unknown GB palette: {s}", .{name});
+        if (err == error.InvalidModel) return h.fail(STATUS_INVALID_MODEL, "GB palette requires a GB-family machine", .{});
+        return h.fail(STATUS_EMULATION, "set GB palette failed: {s}", .{@errorName(err)});
     };
     return STATUS_OK;
 }
@@ -1368,4 +1596,155 @@ test "C ABI logging callbacks filter levels and map categories" {
     try testing.expectEqual(@as(c_int, STATUS_OK), miyu_load_rom(h, &rom, rom.len, 1, 0));
     try testing.expectEqual(@as(usize, 1), second.count);
     try testing.expectEqual(@as(usize, 8), log.count);
+}
+
+fn findMemoryBlock(h: *Handle, start: u32) ?MemoryBlockC {
+    var i: usize = 0;
+    while (i < miyu_memory_block_count(h)) : (i += 1) {
+        var block: MemoryBlockC = undefined;
+        if (miyu_memory_block_get(h, i, &block) != STATUS_OK) return null;
+        if (block.start == start) return block;
+    }
+    return null;
+}
+
+test "C ABI memory blocks enumerate GBA and GB regions" {
+    const h = miyu_create() orelse return error.OutOfMemory;
+    defer miyu_destroy(h);
+    try testing.expectEqual(@as(usize, 0), miyu_memory_block_count(h));
+    var out: MemoryBlockC = undefined;
+    try testing.expectEqual(@as(c_int, STATUS_NOT_LOADED), miyu_memory_block_get(h, 0, &out));
+    try testing.expectEqualStrings("invalid cheat code", std.mem.span(miyu_status_string(STATUS_INVALID_CHEAT)));
+    try testing.expectEqualStrings("boot timeout", std.mem.span(miyu_status_string(STATUS_BOOT_TIMEOUT)));
+
+    var gb_rom = testRom();
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_load_rom(h, &gb_rom, gb_rom.len, 1, 0));
+    try testing.expect(miyu_memory_block_count(h) >= 6);
+    const rom0 = findMemoryBlock(h, 0x0000) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u32, 0x4000), rom0.length);
+    try testing.expect((rom0.flags & MEM_CONST) != 0);
+    const wram = findMemoryBlock(h, 0xc000) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u32, 0x2000), wram.length);
+    try testing.expect((wram.flags & MEM_SYSTEM_RAM) != 0);
+    const hram = findMemoryBlock(h, 0xff80) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u32, 0x80), hram.length);
+    try testing.expect(findMemoryBlock(h, 0x8000) != null);
+    try testing.expectEqual(@as(c_int, STATUS_INVALID_ARGUMENT), miyu_memory_block_get(h, 999, &out));
+    try testing.expectEqual(@as(c_int, STATUS_INVALID_ARGUMENT), miyu_memory_block_get(h, 0, null));
+
+    var gba_rom = testGbaRtcRom();
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_load_rom(h, &gba_rom, gba_rom.len, 6, 0));
+    const ewram = findMemoryBlock(h, 0x02000000) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u32, 0x40000), ewram.length);
+    try testing.expectEqual(@as(u32, 0xff000000), ewram.select);
+    const vram = findMemoryBlock(h, 0x06000000) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u32, 0x18000), vram.length);
+    try testing.expect((vram.flags & MEM_VIDEO_RAM) != 0);
+    try testing.expect(findMemoryBlock(h, 0x08000000) != null);
+    try testing.expect(findMemoryBlock(h, 0x0a000000) != null);
+    try testing.expect(findMemoryBlock(h, 0x0c000000) != null);
+    try testing.expect(findMemoryBlock(h, 0x0e000000) != null);
+}
+
+test "C ABI cheats apply per frame, use hooks atomically and clear on load" {
+    const h = miyu_create() orelse return error.OutOfMemory;
+    defer miyu_destroy(h);
+    var rom = testRom();
+    try testing.expectEqual(@as(c_int, STATUS_NOT_LOADED), miyu_cheat_add(h, "C000:42"));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_cheat_clear(h));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_load_rom(h, &rom, rom.len, 1, 0));
+    const wram = findMemoryBlock(h, 0xc000) orelse return error.TestUnexpectedResult;
+    const raw = @constCast(wram.ptr.?);
+    try testing.expectEqual(@as(c_int, STATUS_INVALID_CHEAT), miyu_cheat_add(h, "not-a-cheat"));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_cheat_add(h, "C000:42"));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_run_frame(h));
+    try testing.expectEqual(@as(u8, 0x42), raw[0]);
+    // A failed add is atomic: the previously accepted write still applies.
+    try testing.expectEqual(@as(c_int, STATUS_INVALID_CHEAT), miyu_cheat_add(h, "C000:43\nzzzz"));
+    raw[0] = 0;
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_run_frame(h));
+    try testing.expectEqual(@as(u8, 0x42), raw[0]);
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_cheat_clear(h));
+    raw[0] = 0;
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_run_frame(h));
+    try testing.expectEqual(@as(u8, 0x00), raw[0]);
+    // Static ROM patches are rejected after load.
+    var gba_rom: [0x200]u8 = @splat(0);
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_load_rom(h, &gba_rom, gba_rom.len, 6, 0));
+    try testing.expectEqual(@as(c_int, STATUS_INVALID_CHEAT), miyu_cheat_add(h, "08000100:42"));
+    // A successful new load clears the old cheat set.
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_cheat_add(h, "C000:55"));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_load_rom(h, &rom, rom.len, 1, 0));
+    const wram2 = findMemoryBlock(h, 0xc000) orelse return error.TestUnexpectedResult;
+    const raw2 = @constCast(wram2.ptr.?);
+    raw2[0] = 0;
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_run_frame(h));
+    try testing.expectEqual(@as(u8, 0x00), raw2[0]);
+}
+
+test "C ABI PC-hook cheats fire only at the hooked PC" {
+    const h = miyu_create() orelse return error.OutOfMemory;
+    defer miyu_destroy(h);
+    var rom: [0x200]u8 = @splat(0);
+    std.mem.writeInt(u32, rom[0x000..0x004], 0xea00003e, .little); // b 0x08000100
+    std.mem.writeInt(u32, rom[0x100..0x104], 0xeafffffe, .little); // b .
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_load_rom(h, &rom, rom.len, 6, 0));
+    const ewram = findMemoryBlock(h, 0x02000000) orelse return error.TestUnexpectedResult;
+    const raw = @constCast(ewram.ptr.?);
+    raw[0] = 0;
+    raw[1] = 0;
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_cheat_add(h, "10000100 0000\n82000000 FFFF"));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_run_frame(h));
+    try testing.expectEqual(@as(u16, 0xffff), std.mem.readInt(u16, raw[0..2], .little));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_cheat_clear(h));
+    raw[0] = 0;
+    raw[1] = 0;
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_run_frame(h));
+    try testing.expectEqual(@as(u16, 0), std.mem.readInt(u16, raw[0..2], .little));
+}
+
+test "C ABI boot_to_entry, host controls and GB palette enumeration" {
+    const h = miyu_create() orelse return error.OutOfMemory;
+    defer miyu_destroy(h);
+    var gb_rom = testRom();
+    var fw: [0x100]u8 = @splat(0);
+    fw[0] = 0x3e; // ld a,1
+    fw[1] = 0x01;
+    fw[2] = 0xc3; // jp 0x00fe (finish at the last two boot bytes)
+    fw[3] = 0xfe;
+    fw[4] = 0x00;
+    fw[0xfe] = 0xe0; // ldh (0x50),a -> unmap; next fetch is cart 0x0100
+    fw[0xff] = 0x50;
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_boot_rom(h, &gb_rom, gb_rom.len, &fw, fw.len, 1, 0));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_boot_to_entry(h, 1000));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_boot_rom(h, &gb_rom, gb_rom.len, &fw, fw.len, 1, 0));
+    try testing.expectEqual(@as(c_int, STATUS_BOOT_TIMEOUT), miyu_boot_to_entry(h, 0));
+    // Host controls.
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_set_gbp_detection(h, 1));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_set_idle_optimization(h, 0));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_set_idle_optimization(h, 1));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_set_idle_optimization(h, 2));
+    try testing.expectEqual(@as(c_int, STATUS_INVALID_ARGUMENT), miyu_set_idle_optimization(h, 9));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_set_allow_opposing_directions(h, 0));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_set_keys(h, 0x30));
+    try testing.expectEqual(@as(u16, 0), miyu_get_keys(h));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_set_allow_opposing_directions(h, 1));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_set_keys(h, 0x30));
+    try testing.expectEqual(@as(u16, 0x30), miyu_get_keys(h));
+    // Palette enumeration and apply.
+    try testing.expectEqual(@as(usize, 48), miyu_gb_palette_count());
+    try testing.expectEqualStrings("Grayscale", std.mem.span(miyu_gb_palette_name(0).?));
+    try testing.expect(miyu_gb_palette_name(48) == null);
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_set_gb_palette(h, "DMG Green"));
+    try testing.expectEqual(@as(c_int, STATUS_INVALID_ARGUMENT), miyu_set_gb_palette(h, "No Such Palette"));
+    var gba_rom: [0x200]u8 = @splat(0);
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_load_rom(h, &gba_rom, gba_rom.len, 6, 0));
+    try testing.expectEqual(@as(c_int, STATUS_INVALID_MODEL), miyu_set_gb_palette(h, "DMG Green"));
+    // GBA minimal firmware: ldr pc, [pc, #-4] ; .word 0x08000000
+    var fw16: [0x4000]u8 = @splat(0);
+    std.mem.writeInt(u32, fw16[0..4], 0xe51ff004, .little);
+    std.mem.writeInt(u32, fw16[4..8], 0x08000000, .little);
+    var gba_rom2: [0x200]u8 = @splat(0);
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_boot_rom(h, &gba_rom2, gba_rom2.len, &fw16, fw16.len, 6, 0));
+    try testing.expectEqual(@as(c_int, STATUS_OK), miyu_boot_to_entry(h, 100000));
 }

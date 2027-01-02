@@ -53,6 +53,10 @@ fn firmwareModelForCrc(crc: u32) ?Model {
         0xe8ef5318 => .cgb0,
         0xe95dc95d => .cgbe,
         0xffd6b0f1, 0x570337ea => .agb,
+        // Bootleg console BIOSes recognised by mGBA (DMG-compatible except
+        // KongFeng GBBC, which is CGB-compatible).
+        0x66cc6d94, 0x908ba8de, 0x783e69c2 => .gb,
+        0x69236128 => .gbc,
         else => null,
     };
 }
@@ -152,6 +156,12 @@ test "BIOS CRC32 checksums identify DMG/SGB/CGB/AGB revisions and families" {
     try std.testing.expectEqual(@as(?Model, .cgb0), firmwareModelForCrc(0xe8ef5318));
     try std.testing.expectEqual(@as(?Model, .cgbe), firmwareModelForCrc(0xe95dc95d));
     try std.testing.expectEqual(@as(?Model, .agb), firmwareModelForCrc(0xffd6b0f1));
+    // Bootleg BIOS checksums (FORTUNE/GAMEFIGHTER/MAXSTATION DMG-compatible,
+    // KONGFENG GBBC CGB-compatible).
+    try std.testing.expectEqual(@as(?Model, .gb), firmwareModelForCrc(0x66cc6d94));
+    try std.testing.expectEqual(@as(?Model, .gb), firmwareModelForCrc(0x908ba8de));
+    try std.testing.expectEqual(@as(?Model, .gb), firmwareModelForCrc(0x783e69c2));
+    try std.testing.expectEqual(@as(?Model, .gbc), firmwareModelForCrc(0x69236128));
     try std.testing.expect(firmwareModelForCrc(0) == null);
     const zeros256: [256]u8 = @splat(0);
     try std.testing.expect(firmwareModelByChecksum(&zeros256) == null);

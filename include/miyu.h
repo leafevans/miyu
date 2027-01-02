@@ -59,7 +59,9 @@ typedef enum miyu_status {
     MIYU_ERROR_INVALID_REGION = 23,
     MIYU_ERROR_IMAGE_TOO_SMALL = 24,
     MIYU_ERROR_CARD_QUEUE_FULL = 25,
-    MIYU_ERROR_INVALID_LOG_LEVEL = 26
+    MIYU_ERROR_INVALID_LOG_LEVEL = 26,
+    MIYU_ERROR_INVALID_CHEAT = 27,
+    MIYU_ERROR_BOOT_TIMEOUT = 28
 } miyu_status;
 
 /* Machine model at load time. Values are ABI-stable. */
@@ -120,6 +122,31 @@ typedef enum miyu_save_kind {
 #define MIYU_KEY_DOWN (1u << 7)
 #define MIYU_KEY_R (1u << 8)
 #define MIYU_KEY_L (1u << 9)
+
+/* GBA idle-loop policy, matching mGBA's idleOptimization option semantics. */
+typedef enum miyu_idle_mode {
+    MIYU_IDLE_AUTO = 0,  /* detect idle loops automatically */
+    MIYU_IDLE_KNOWN = 1, /* use the per-game known address; no auto-detection */
+    MIYU_IDLE_OFF = 2    /* never park on idle loops */
+} miyu_idle_mode;
+
+/* Memory-block flags returned by miyu_memory_block_get(). */
+typedef enum miyu_memory_flag {
+    MIYU_MEMORY_CONST = 1u << 0,
+    MIYU_MEMORY_SYSTEM_RAM = 1u << 1,
+    MIYU_MEMORY_VIDEO_RAM = 1u << 2,
+    MIYU_MEMORY_SAVE_RAM = 1u << 3
+} miyu_memory_flag;
+
+/* A borrowed guest-memory region. `ptr` points at the first byte of `start`
+ * (`length` bytes); `select` is an address mirror mask (0 = none). */
+typedef struct miyu_memory_block {
+    const uint8_t *ptr;
+    uint32_t start;
+    uint32_t length;
+    uint32_t select;
+    uint32_t flags;
+} miyu_memory_block;
 
 /* Opaque machine handle. */
 typedef struct miyu_core miyu_core;
@@ -203,6 +230,47 @@ size_t miyu_drain_audio(miyu_core *core, int16_t *out, size_t frames);
 
 /* Last error text for `core` (empty string when none; NULL handle returns ""). */
 const char *miyu_last_error(const miyu_core *core);
+
+/*
+ * Runtime cheats. `miyu_cheat_add` accepts newline-separated GBA or GB code
+ * lines (auto-detected); each call is atomic: any malformed, mixed-platform,
+ * oversized or static-ROM-patch code returns INVALID_CHEAT and leaves the
+ * active set unchanged. Requires a loaded machine. `miyu_cheat_clear` empties
+ * the set (OK even when unloaded). Cheats persist across miyu_reset, are
+ * cleared when a different ROM is loaded, and are not part of snapshots.
+ */
+miyu_status miyu_cheat_clear(miyu_core *core);
+miyu_status miyu_cheat_add(miyu_core *core, const char *code);
+
+/*
+ * Guest memory blocks for frontends/debuggers. Blocks are ordered per
+ * platform and stable until the next successful load/boot or destroy;
+ * miyu_reset keeps the backing arrays but callers must re-query. `count`
+ * returns 0 when unloaded; an out-of-range index or NULL out returns
+ * INVALID_ARGUMENT. Regions that change layout at runtime (GBX, MBC6 flash)
+ * are not enumerated.
+ */
+size_t miyu_memory_block_count(const miyu_core *core);
+miyu_status miyu_memory_block_get(const miyu_core *core, size_t index, miyu_memory_block *out);
+
+/*
+ * Runs the boot firmware until the cartridge entry point (GBA PC 0x08000000;
+ * GB PC 0x100 with the boot ROM unmapped), or until `max_cycles` have
+ * elapsed (BOOT_TIMEOUT, state left as-is). Requires a loaded machine.
+ */
+miyu_status miyu_boot_to_entry(miyu_core *core, uint64_t max_cycles);
+
+/* Host controls. All are host-local and not serialized into snapshots. */
+miyu_status miyu_set_gbp_detection(miyu_core *core, int enabled);
+miyu_status miyu_set_idle_optimization(miyu_core *core, miyu_idle_mode mode);
+miyu_status miyu_set_allow_opposing_directions(miyu_core *core, int enabled);
+
+/* Built-in GB palette presets (4 DMG tints + 44 CGB/SGB presets). Names are
+ * static; miyu_set_gb_palette needs a GB-family machine (GBA -> INVALID_MODEL)
+ * and rejects unknown names with INVALID_ARGUMENT. */
+size_t miyu_gb_palette_count(void);
+const char *miyu_gb_palette_name(size_t index);
+miyu_status miyu_set_gb_palette(miyu_core *core, const char *name);
 
 /*
  * Save type and battery/snapshot persistence. GBA save kind must be set before

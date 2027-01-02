@@ -13,7 +13,7 @@ import struct
 import threading
 from pathlib import Path
 
-from common import find_zig_out, gba_red_rom
+from common import find_zig_out, gba_red_rom, workspace_tempdir
 
 
 def find_library(explicit):
@@ -93,6 +93,65 @@ class RetroRumbleInterface(ctypes.Structure):
     _fields_ = [("set_rumble_state", ctypes.c_void_p)]
 
 
+class RetroMemoryDescriptor(ctypes.Structure):
+    _fields_ = [
+        ("flags", ctypes.c_uint64),
+        ("ptr", ctypes.c_void_p),
+        ("offset", ctypes.c_size_t),
+        ("start", ctypes.c_size_t),
+        ("select", ctypes.c_size_t),
+        ("disconnect", ctypes.c_size_t),
+        ("len", ctypes.c_size_t),
+        ("addrspace", ctypes.c_char_p),
+    ]
+
+
+class RetroMemoryMap(ctypes.Structure):
+    _fields_ = [
+        ("descriptors", ctypes.POINTER(RetroMemoryDescriptor)),
+        ("num_descriptors", ctypes.c_uint),
+    ]
+
+
+class RetroCoreOptionValue(ctypes.Structure):
+    _fields_ = [("value", ctypes.c_char_p), ("label", ctypes.c_char_p)]
+
+
+class RetroCoreOptionV2Category(ctypes.Structure):
+    _fields_ = [
+        ("key", ctypes.c_char_p),
+        ("desc", ctypes.c_char_p),
+        ("info", ctypes.c_char_p),
+    ]
+
+
+class RetroCoreOptionV2Definition(ctypes.Structure):
+    _fields_ = [
+        ("key", ctypes.c_char_p),
+        ("desc", ctypes.c_char_p),
+        ("desc_categorized", ctypes.c_char_p),
+        ("info", ctypes.c_char_p),
+        ("info_categorized", ctypes.c_char_p),
+        ("category_key", ctypes.c_char_p),
+        ("values", RetroCoreOptionValue * 128),
+        ("default_value", ctypes.c_char_p),
+    ]
+
+
+class RetroCoreOptionsV2(ctypes.Structure):
+    _fields_ = [
+        ("categories", ctypes.POINTER(RetroCoreOptionV2Category)),
+        ("definitions", ctypes.POINTER(RetroCoreOptionV2Definition)),
+    ]
+
+
+class RetroSensorInterface(ctypes.Structure):
+    _fields_ = [
+        ("set_sensor_state", ctypes.c_void_p),
+        ("get_sensor_input", ctypes.c_void_p),
+    ]
+
+
 ENV_FUNC = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_uint, ctypes.c_void_p)
 VIDEO_FUNC = ctypes.CFUNCTYPE(
     None, ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint, ctypes.c_size_t
@@ -106,6 +165,10 @@ INPUT_STATE_FUNC = ctypes.CFUNCTYPE(
 RUMBLE_FUNC = ctypes.CFUNCTYPE(
     ctypes.c_bool, ctypes.c_uint, ctypes.c_int, ctypes.c_uint16
 )
+SENSOR_SET_STATE_FUNC = ctypes.CFUNCTYPE(
+    ctypes.c_bool, ctypes.c_uint, ctypes.c_int, ctypes.c_uint
+)
+SENSOR_GET_INPUT_FUNC = ctypes.CFUNCTYPE(ctypes.c_float, ctypes.c_uint, ctypes.c_uint)
 
 
 def make_gb_battery_rom():
@@ -162,6 +225,59 @@ def make_gba_rtc_rom():
     return bytes(rom)
 
 
+def make_gba_keyinput_rom():
+    """GBA ROM that copies KEYINPUT (0x04000130) into EWRAM[0..2] every frame."""
+    rom = bytearray(0x200)
+    words = [
+        0xE59F0010,  # ldr r0, [pc, #16] -> 0x18: KEYINPUT
+        0xE59F2010,  # ldr r2, [pc, #16] -> 0x1C: EWRAM
+        0xE1D010B0,  # ldrh r1, [r0]
+        0xE1C210B0,  # strh r1, [r2]
+        0xEAFFFFFC,  # b 0x08
+        0xE1A00000,  # nop
+        0x04000130,  # KEYINPUT
+        0x02000000,  # EWRAM
+    ]
+    for i, word in enumerate(words):
+        struct.pack_into("<I", rom, i * 4, word)
+    return bytes(rom)
+
+
+def make_gba_bios(marker=False):
+    """Synthetic 16 KiB GBA BIOS that jumps (or marks EWRAM first) to the ROM."""
+    bios = bytearray(0x4000)
+    if marker:
+        # EWRAM[0] = 0x1234, then ldr pc, =0x08000000.
+        words = [
+            0xE59F0014,  # ldr r0, [pc, #20] -> 0x1C: 0x02000000
+            0xE59F1014,  # ldr r1, [pc, #20] -> 0x20: 0x00001234
+            0xE5801000,  # str r1, [r0]
+            0xE59FF010,  # ldr pc, [pc, #16] -> 0x24: 0x08000000
+            0xE1A00000,
+            0xE1A00000,
+            0xE1A00000,
+            0x02000000,
+            0x00001234,
+            0x08000000,
+        ]
+        for i, word in enumerate(words):
+            struct.pack_into("<I", bios, i * 4, word)
+    else:
+        # ldr pc, [pc, #-4] with the ROM entry address right after it.
+        struct.pack_into("<II", bios, 0, 0xE51FF004, 0x08000000)
+    return bytes(bios)
+
+
+def descriptor_at(front, start):
+    for desc in front.memory_maps:
+        if desc["start"] == start:
+            return desc
+    raise AssertionError(
+        f"no memory descriptor at {start:#x}: "
+        f"{[hex(d['start']) for d in front.memory_maps]}"
+    )
+
+
 class FakeFrontend:
     def __init__(self, lib):
         self.lib = lib
@@ -176,6 +292,24 @@ class FakeFrontend:
         self.rumble_queries = 0
         self.rumble_events = []
         self.rumble_cb = RUMBLE_FUNC(self._rumble)
+        self.core_options_version = 2
+        self.v2_options = {}
+        self.v2_option_categories = {}
+        self.v2_option_calls = 0
+        self.system_dir = None
+        self.bitmasks = False
+        self.sensor_enabled = False
+        self.sensor_values = {}
+        self.sensor_state_calls = []
+        self.sensor_input_calls = []
+        self.sensor_input_values = []
+        self.memory_maps = []
+        self.memory_map_updates = 0
+        self.achievements_supported = False
+        self.achievement_updates = 0
+        self.variable_update = False
+        self._system_dir_buffer = None
+        self._system_dir_text = None
         self.pressed = set()
         self.input_poll_calls = 0
         self.input_state_calls = []
@@ -199,6 +333,8 @@ class FakeFrontend:
         self.audio_batch_cb = AUDIO_BATCH_FUNC(self._audio_batch)
         self.input_poll_cb = INPUT_POLL_FUNC(self._input_poll)
         self.input_state_cb = INPUT_STATE_FUNC(self._input_state)
+        self.sensor_set_state_cb = SENSOR_SET_STATE_FUNC(self._sensor_set_state)
+        self.sensor_get_input_cb = SENSOR_GET_INPUT_FUNC(self._sensor_get_input)
         self.env_cb = ENV_FUNC(self._environment)
         self.lib.retro_set_environment(ctypes.cast(self.env_cb, ctypes.c_void_p))
         self.lib.retro_set_video_refresh(ctypes.cast(self.video_cb, ctypes.c_void_p))
@@ -225,6 +361,17 @@ class FakeFrontend:
             text = ctypes.string_at(message.msg).decode() if message.msg else ""
             self.messages.append(text)
             return True
+        if cmd == 9:  # GET_SYSTEM_DIRECTORY
+            if self.system_dir is None:
+                return False
+            text = str(self.system_dir)
+            if self._system_dir_buffer is None or self._system_dir_text != text:
+                self._system_dir_buffer = ctypes.create_string_buffer(text.encode())
+                self._system_dir_text = text
+            ctypes.cast(data, ctypes.POINTER(ctypes.c_void_p))[0] = ctypes.addressof(
+                self._system_dir_buffer
+            )
+            return True
         if cmd == 10:  # SET_PIXEL_FORMAT
             fmt = ctypes.c_int.from_address(data).value
             self.pixel_formats.append(fmt)
@@ -244,7 +391,7 @@ class FakeFrontend:
             if key in self.options:
                 value = self.options[key]
                 buf = self.option_buffers.get(key)
-                if buf is None:
+                if buf is None or buf.value != value.encode():
                     buf = ctypes.create_string_buffer(value.encode())
                     self.option_buffers[key] = buf
                 var.value = ctypes.addressof(buf)
@@ -261,12 +408,107 @@ class FakeFrontend:
                 self.variables[key] = value
             return True
         if cmd == 17:  # GET_VARIABLE_UPDATE
-            ctypes.c_bool.from_address(data).value = False
+            ctypes.c_bool.from_address(data).value = self.variable_update
+            self.variable_update = False
             return True
         if cmd == 23:  # GET_RUMBLE_INTERFACE
             self.rumble_queries += 1
             iface = ctypes.cast(data, ctypes.POINTER(RetroRumbleInterface)).contents
             iface.set_rumble_state = ctypes.cast(self.rumble_cb, ctypes.c_void_p).value
+            return True
+        if cmd == (25 | 0x10000):  # GET_SENSOR_INTERFACE
+            if not self.sensor_enabled:
+                return False
+            iface = ctypes.cast(data, ctypes.POINTER(RetroSensorInterface)).contents
+            iface.set_sensor_state = ctypes.cast(
+                self.sensor_set_state_cb, ctypes.c_void_p
+            ).value
+            iface.get_sensor_input = ctypes.cast(
+                self.sensor_get_input_cb, ctypes.c_void_p
+            ).value
+            return True
+        if cmd == (36 | 0x10000):  # SET_MEMORY_MAPS
+            mm = ctypes.cast(data, ctypes.POINTER(RetroMemoryMap)).contents
+            entries = []
+            for i in range(mm.num_descriptors):
+                desc = mm.descriptors[i]
+                entries.append(
+                    {
+                        "flags": int(desc.flags),
+                        "ptr": desc.ptr,
+                        "offset": int(desc.offset),
+                        "start": int(desc.start),
+                        "select": int(desc.select),
+                        "disconnect": int(desc.disconnect),
+                        "len": int(desc.len),
+                        "addrspace": (
+                            desc.addrspace.decode() if desc.addrspace else None
+                        ),
+                    }
+                )
+            self.memory_maps = entries
+            self.memory_map_updates += 1
+            return True
+        if cmd == (42 | 0x10000):  # SET_SUPPORT_ACHIEVEMENTS
+            self.achievements_supported = bool(ctypes.c_bool.from_address(data).value)
+            self.achievement_updates += 1
+            return True
+        if cmd == (51 | 0x10000):  # GET_INPUT_BITMASKS
+            return self.bitmasks
+        if cmd == 52:  # GET_CORE_OPTIONS_VERSION
+            ctypes.c_uint.from_address(data).value = self.core_options_version
+            return True
+        if cmd == 67:  # SET_CORE_OPTIONS_V2
+            opts = ctypes.cast(data, ctypes.POINTER(RetroCoreOptionsV2)).contents
+            categories = {}
+            if opts.categories:
+                index = 0
+                while True:
+                    cat = opts.categories[index]
+                    if not cat.key:
+                        break
+                    categories[cat.key.decode()] = {
+                        "desc": cat.desc.decode() if cat.desc else None,
+                        "info": cat.info.decode() if cat.info else None,
+                    }
+                    index += 1
+            options = {}
+            if opts.definitions:
+                index = 0
+                while True:
+                    definition = opts.definitions[index]
+                    if not definition.key:
+                        break
+                    values = []
+                    for value_index in range(128):
+                        value = definition.values[value_index]
+                        if not value.value:
+                            break
+                        values.append(
+                            (
+                                value.value.decode(),
+                                value.label.decode() if value.label else None,
+                            )
+                        )
+                    options[definition.key.decode()] = {
+                        "desc": (definition.desc.decode() if definition.desc else None),
+                        "info": (definition.info.decode() if definition.info else None),
+                        "category": (
+                            definition.category_key.decode()
+                            if definition.category_key
+                            else None
+                        ),
+                        "values": values,
+                        "default": (
+                            definition.default_value.decode()
+                            if definition.default_value
+                            else None
+                        ),
+                    }
+                    index += 1
+            self.v2_option_categories = categories
+            self.v2_options = options
+            self.v2_option_calls += 1
             return True
         if cmd == 37:  # SET_GEOMETRY
             geometry = ctypes.cast(data, ctypes.POINTER(RetroGameGeometry)).contents
@@ -308,9 +550,27 @@ class FakeFrontend:
 
     def _input_state(self, port, device, index, identifier):
         self.input_state_calls.append((port, device, index, identifier))
+        if identifier == 256:
+            if not self.bitmasks:
+                return 0
+            mask = 0
+            for key in self.pressed:
+                if 0 <= key < 16:
+                    mask |= 1 << key
+            return ctypes.c_int16(mask).value
         if port == 0 and device == 1 and index == 0 and identifier in self.pressed:
             return 1
         return 0
+
+    def _sensor_set_state(self, port, action, rate):
+        self.sensor_state_calls.append((port, action, rate))
+        return True
+
+    def _sensor_get_input(self, port, identifier):
+        value = float(self.sensor_values.get(identifier, 0.0))
+        self.sensor_input_calls.append((port, identifier))
+        self.sensor_input_values.append((port, identifier, value))
+        return value
 
     def _rumble(self, port, effect, strength):
         self.rumble_events.append((port, effect, strength))
@@ -333,6 +593,9 @@ class FakeFrontend:
         self.audio_data = bytearray()
         self.input_poll_calls = 0
         self.input_state_calls = []
+        self.sensor_state_calls = []
+        self.sensor_input_calls = []
+        self.sensor_input_values = []
         self.messages = []
         self.pixel_formats = []
         self.input_descriptors = []
@@ -451,14 +714,105 @@ def main():
     assert lib.retro_serialize_size() == 0
     assert not front.load(b"", {})  # empty ROM rejected before init/load state
     lib.retro_init()
-    assert front.variables == {
+    expected_defaults = {
         "miyu_model": "auto",
         "miyu_save_kind": "auto",
         "miyu_rtc_mode": "emulated",
         "miyu_rtc_utc_offset": "0",
         "miyu_pixel_format": "xrgb8888",
         "miyu_sgb_border": "enabled",
-    }, front.variables
+        "miyu_use_bios": "enabled",
+        "miyu_skip_bios": "disabled",
+        "miyu_gb_colors": "Grayscale",
+        "miyu_audio_low_pass_filter": "disabled",
+        "miyu_audio_low_pass_range": "60",
+        "miyu_allow_opposing_directions": "no",
+        "miyu_solar_sensor_level": "0",
+        "miyu_force_gbp": "OFF",
+        "miyu_idle_optimization": "Remove Known",
+        "miyu_frameskip": "0",
+    }
+    # Legacy SET_VARIABLES strings are "Label; default|value|...".
+    assert set(front.variables) == set(expected_defaults), front.variables
+    for key, default in expected_defaults.items():
+        label, separator, choices = front.variables[key].partition("; ")
+        assert separator and label, front.variables[key]
+        assert choices.split("|")[0] == default, (key, front.variables[key])
+    assert "miyu_gb_colors_preset" not in front.variables
+    assert len(front.variables["miyu_gb_colors"].split("; ", 1)[1].split("|")) == 48
+
+    # ---- Core options v2 metadata and v0/v1 legacy fallback ----
+    assert len(front.v2_options) == 16, sorted(front.v2_options)
+    assert set(front.v2_options) == set(expected_defaults)
+    assert set(front.v2_option_categories) == {
+        "system",
+        "video",
+        "audio",
+        "input",
+        "performance",
+    }, front.v2_option_categories
+    for key, default in expected_defaults.items():
+        option = front.v2_options[key]
+        assert option["default"] == default, (key, option)
+        assert option["desc"], (key, option)
+        assert option["category"] in front.v2_option_categories, (key, option)
+    assert front.v2_options["miyu_gb_colors"]["values"][0][0] == "Grayscale"
+    assert len(front.v2_options["miyu_gb_colors"]["values"]) == 48
+    model_values = [entry[0] for entry in front.v2_options["miyu_model"]["values"]]
+    assert model_values == [
+        "auto",
+        "gb",
+        "gbc",
+        "gbc_auto",
+        "sgb",
+        "sgb2",
+        "scgb",
+        "agb",
+        "mgb",
+        "dmg0",
+        "cgb0",
+        "cgbe",
+        "gba",
+    ], model_values
+    assert [
+        entry[0] for entry in front.v2_options["miyu_idle_optimization"]["values"]
+    ] == [
+        "Remove Known",
+        "Detect and Remove",
+        "Don't Remove",
+    ]
+    assert [entry[0] for entry in front.v2_options["miyu_frameskip"]["values"]] == [
+        str(i) for i in range(11)
+    ]
+    assert len(front.v2_options["miyu_audio_low_pass_range"]["values"]) == 19
+    assert [
+        entry[0] for entry in front.v2_options["miyu_solar_sensor_level"]["values"]
+    ] == [
+        "sensor",
+        "0",
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6",
+        "7",
+        "8",
+        "9",
+        "10",
+    ]
+    # A v0/v1 frontend still receives the legacy flat variables table.
+    v2_calls_before = front.v2_option_calls
+    front.core_options_version = 0
+    front.variables.clear()
+    lib.retro_set_environment(ctypes.cast(front.env_cb, ctypes.c_void_p))
+    assert front.v2_option_calls == v2_calls_before
+    assert set(front.variables) == set(expected_defaults), front.variables
+    front.core_options_version = 2
+    front.variables.clear()
+    lib.retro_set_environment(ctypes.cast(front.env_cb, ctypes.c_void_p))
+    assert front.v2_option_calls == v2_calls_before + 1
+    assert set(front.variables) == set(expected_defaults), front.variables
     lib.retro_run()  # no-op without a game
     lib.retro_reset()  # no-op without a game
     assert lib.retro_get_region() == 0
@@ -482,6 +836,8 @@ def main():
         7: b"Right",
         10: b"L",
         11: b"R",
+        14: b"Darken Solar Sensor",
+        15: b"Brighten Solar Sensor",
     }, ids
     assert front.rumble_queries >= 1
     assert lib.retro_get_memory_size(0) == 8192
@@ -762,6 +1118,253 @@ def main():
         assert bytes(ctypes.string_at(save_ptr, len(marker))) == marker
         assert bytes(ctypes.string_at(rtc_ptr, len(marker))) == marker
         lib.retro_unload_game()
+
+    # ---- Memory maps, achievements, and runtime cheats ----
+    front.reset_video_audio()
+    front.memory_maps = []
+    front.achievements_supported = False
+    assert front.load(gb_rom, {"miyu_use_bios": "disabled"})
+    assert front.memory_maps
+    gb_maps = {desc["start"]: desc for desc in front.memory_maps}
+    for start in (0x0000, 0x4000, 0x8000, 0xC000, 0xFE00, 0xFF00, 0xFF80, 0xA000):
+        assert start in gb_maps, sorted(hex(start) for start in gb_maps)
+    assert all(desc["ptr"] for desc in front.memory_maps)
+    assert gb_maps[0x8000]["len"] == 0x2000
+    assert gb_maps[0xC000]["len"] == 0x2000
+    assert gb_maps[0xC000]["flags"] & (1 << 2)  # SYSTEM_RAM
+    assert gb_maps[0x8000]["flags"] & (1 << 4)  # VIDEO_RAM
+    assert gb_maps[0x0000]["flags"] & (1 << 0)  # CONST
+    assert gb_maps[0xA000]["flags"] & (1 << 3)  # SAVE_RAM
+    assert front.achievements_supported is True
+    gb_reset_updates = front.memory_map_updates
+    lib.retro_reset()
+    assert front.memory_map_updates == gb_reset_updates + 1
+    assert {desc["start"] for desc in front.memory_maps} >= {
+        0x0000,
+        0x8000,
+        0xC000,
+    }
+    lib.retro_unload_game()
+
+    front.reset_video_audio()
+    front.memory_maps = []
+    front.achievements_supported = False
+    assert front.load(red_rom, {"miyu_use_bios": "disabled"}, path="red.gba")
+    gba_maps = {desc["start"]: desc for desc in front.memory_maps}
+    assert gba_maps[0x02000000]["len"] == 0x40000
+    assert gba_maps[0x02000000]["flags"] & (1 << 2)
+    assert gba_maps[0x03000000]["len"] == 0x8000
+    assert gba_maps[0x06000000]["len"] == 0x18000
+    assert gba_maps[0x06000000]["flags"] & (1 << 4)
+    assert gba_maps[0x08000000]["len"] == len(red_rom)
+    assert gba_maps[0x08000000]["flags"] & (1 << 0)
+    assert gba_maps[0x0E000000]["flags"] & (1 << 3)
+    assert front.achievements_supported is True
+    gba_reset_updates = front.memory_map_updates
+    lib.retro_reset()
+    assert front.memory_map_updates == gba_reset_updates + 1
+    assert {desc["start"] for desc in front.memory_maps} >= {
+        0x02000000,
+        0x06000000,
+        0x08000000,
+    }
+
+    # GBA runtime cheat (CodeBreaker 8+4) writes through the EWRAM descriptor.
+    ewram_ptr = descriptor_at(front, 0x02000000)["ptr"]
+    ctypes.memset(ewram_ptr, 0, 4)
+    lib.retro_cheat_set(0, True, b"82000000 FFFF")
+    lib.retro_run()
+    assert ctypes.string_at(ewram_ptr, 2) == b"\xff\xff", ctypes.string_at(
+        ewram_ptr, 4
+    ).hex()
+    # Static ROM-patch cheats are rejected and leave the active set unchanged.
+    front.messages = []
+    lib.retro_cheat_set(0, True, b"08000100:42")
+    assert any(
+        "ROM" in message or "cheat" in message.lower() for message in front.messages
+    ), front.messages
+    ctypes.memset(ewram_ptr, 0, 4)
+    lib.retro_run()
+    assert ctypes.string_at(ewram_ptr, 2) == b"\xff\xff"
+    # retro_cheat_reset clears the active runtime cheat.
+    lib.retro_cheat_reset()
+    ctypes.memset(ewram_ptr, 0, 4)
+    lib.retro_run()
+    assert ctypes.string_at(ewram_ptr, 4) == b"\x00\x00\x00\x00"
+    lib.retro_unload_game()
+
+    # GB runtime cheat writes through the WRAM descriptor.
+    front.reset_video_audio()
+    assert front.load(gb_rom, {"miyu_use_bios": "disabled"})
+    wram_ptr = descriptor_at(front, 0xC000)["ptr"]
+    ctypes.memset(wram_ptr, 0, 2)
+    lib.retro_cheat_set(0, True, b"C000:42")
+    lib.retro_run()
+    assert ctypes.string_at(wram_ptr, 1) == b"\x42", ctypes.string_at(wram_ptr, 2).hex()
+    lib.retro_cheat_reset()
+    lib.retro_unload_game()
+
+    # ---- Bitmask input via KEYINPUT, and live allow-opposing update ----
+    key_rom = make_gba_keyinput_rom()
+    front.pressed = set()
+    front.bitmasks = True
+    lib.retro_set_environment(ctypes.cast(front.env_cb, ctypes.c_void_p))
+    front.reset_video_audio()
+    assert front.load(
+        key_rom,
+        {"miyu_use_bios": "disabled", "miyu_allow_opposing_directions": "yes"},
+        path="keys.gba",
+    )
+    ewram_ptr = descriptor_at(front, 0x02000000)["ptr"]
+    all_keys = {8, 0, 2, 3, 7, 6, 4, 5, 11, 10}
+    front.pressed = set(all_keys)
+    front.input_state_calls = []
+    lib.retro_run()
+    assert front.input_state_calls, front.input_state_calls
+    assert all(call[3] == 256 for call in front.input_state_calls), (
+        front.input_state_calls
+    )
+    assert len(front.input_state_calls) == 1, front.input_state_calls
+    # KEYINPUT is active-low: pressing every mapped key clears bits 0..9.
+    assert struct.unpack_from("<H", ctypes.string_at(ewram_ptr, 2))[0] == 0x0000
+    front.pressed = set()
+    lib.retro_run()
+    assert struct.unpack_from("<H", ctypes.string_at(ewram_ptr, 2))[0] == 0x03FF
+    front.pressed = {8}  # libretro A -> KEYINPUT bit 0
+    lib.retro_run()
+    assert struct.unpack_from("<H", ctypes.string_at(ewram_ptr, 2))[0] == 0x03FE
+    lib.retro_unload_game()
+    front.bitmasks = False
+    lib.retro_set_environment(ctypes.cast(front.env_cb, ctypes.c_void_p))
+    front.pressed = set()
+
+    front.reset_video_audio()
+    assert front.load(key_rom, {"miyu_use_bios": "disabled"}, path="keys.gba")
+    ewram_ptr = descriptor_at(front, 0x02000000)["ptr"]
+    front.pressed = {6, 7}  # libretro Left + Right
+    lib.retro_run()
+    assert struct.unpack_from("<H", ctypes.string_at(ewram_ptr, 2))[0] == 0x03FF
+    front.options["miyu_allow_opposing_directions"] = "yes"
+    front.variable_update = True
+    lib.retro_run()
+    assert not front.variable_update
+    # With opposing directions allowed, KEYINPUT clears Right (bit 4) and Left (bit 5).
+    assert struct.unpack_from("<H", ctypes.string_at(ewram_ptr, 2))[0] == 0x03CF, (
+        ctypes.string_at(ewram_ptr, 2).hex()
+    )
+    lib.retro_unload_game()
+    front.pressed = set()
+
+    # ---- Frameskip: skip video only; audio and simulation continue ----
+    front.reset_video_audio()
+    assert front.load(gb_rom, {"miyu_use_bios": "disabled", "miyu_frameskip": "1"})
+    audio_per_frame = []
+    for _ in range(4):
+        before = front.audio["batch_frames"]
+        lib.retro_run()
+        audio_per_frame.append(front.audio["batch_frames"] - before)
+    assert front.video["calls"] == 4, front.video
+    assert front.video["null_calls"] == 2, front.video
+    assert all(frames > 0 for frames in audio_per_frame), audio_per_frame
+    lib.retro_unload_game()
+
+    # Live frameskip change takes effect without reloading the ROM.
+    front.reset_video_audio()
+    assert front.load(gb_rom, {"miyu_use_bios": "disabled"})
+    lib.retro_run()
+    assert front.video["null_calls"] == 0, front.video
+    front.options["miyu_frameskip"] = "1"
+    front.reset_video_audio()
+    front.variable_update = True
+    lib.retro_run()  # applies frameskip=1, renders this frame and arms the counter
+    assert front.video["calls"] == 1 and front.video["null_calls"] == 0, front.video
+    lib.retro_run()  # skipped frame is reported as a NULL video refresh
+    assert front.video["calls"] == 2 and front.video["null_calls"] == 1, front.video
+    lib.retro_unload_game()
+
+    # ---- Sensors: enable, per-frame reads, and disable on unload ----
+    front.sensor_enabled = True
+    front.sensor_values = {0: 0.5, 1: -0.5, 5: 0.25, 6: 4.0}
+    front.reset_video_audio()
+    assert front.load(
+        red_rom,
+        {"miyu_use_bios": "disabled", "miyu_solar_sensor_level": "sensor"},
+        path="sensor.gba",
+    )
+    assert front.sensor_state_calls == [(0, 0, 60), (0, 2, 60), (0, 4, 60)], (
+        front.sensor_state_calls
+    )
+    front.sensor_input_calls = []
+    front.sensor_input_values = []
+    lib.retro_run()
+    assert {identifier for _, identifier in front.sensor_input_calls} == {
+        0,
+        1,
+        5,
+        6,
+    }, front.sensor_input_calls
+    assert len(front.sensor_input_calls) == 4, front.sensor_input_calls
+    read_values = {
+        identifier: value for _, identifier, value in front.sensor_input_values
+    }
+    assert read_values == {0: 0.5, 1: -0.5, 5: 0.25, 6: 4.0}, read_values
+    lib.retro_unload_game()
+    assert (0, 1, 60) in front.sensor_state_calls, front.sensor_state_calls
+    assert (0, 3, 60) in front.sensor_state_calls, front.sensor_state_calls
+    assert (0, 5, 60) in front.sensor_state_calls, front.sensor_state_calls
+
+    # Missing sensor interface is a no-op.
+    front.sensor_enabled = False
+    front.reset_video_audio()
+    assert front.load(red_rom, {"miyu_use_bios": "disabled"}, path="sensor.gba")
+    lib.retro_run()
+    assert front.sensor_state_calls == [], front.sensor_state_calls
+    lib.retro_unload_game()
+
+    # ---- BIOS lookup, skip_bios, and HLE fallback ----
+    with workspace_tempdir("libretro-bios-") as bios_dir:
+        bios_path = bios_dir / "gba_bios.bin"
+        bios_path.write_bytes(make_gba_bios(marker=False))
+        front.system_dir = str(bios_dir)
+        front.reset_video_audio()
+        assert front.load(
+            red_rom,
+            {"miyu_use_bios": "enabled", "miyu_skip_bios": "enabled"},
+            path="red.gba",
+        )
+        assert not any("BIOS" in message for message in front.messages), front.messages
+        lib.retro_run()
+        assert front.video["data"][:4] == b"\x00\x00\xff\xff"
+        lib.retro_unload_game()
+
+        # With skip_bios at its default (disabled) the BIOS starts from 0: a
+        # marker BIOS writes EWRAM[0] before jumping to the cartridge entry.
+        bios_path.write_bytes(make_gba_bios(marker=True))
+        front.reset_video_audio()
+        assert front.load(red_rom, {"miyu_use_bios": "enabled"}, path="red.gba")
+        assert not any("BIOS" in message for message in front.messages), front.messages
+        ewram_ptr = descriptor_at(front, 0x02000000)["ptr"]
+        ctypes.memset(ewram_ptr, 0, 4)
+        lib.retro_run()
+        assert struct.unpack_from("<I", ctypes.string_at(ewram_ptr, 4))[0] == 0x1234, (
+            ctypes.string_at(ewram_ptr, 4).hex()
+        )
+        assert front.video["data"][:4] == b"\x00\x00\xff\xff"
+        lib.retro_unload_game()
+
+        # An empty system directory falls back to HLE boot with one message.
+        bios_path.unlink()
+        front.reset_video_audio()
+        assert front.load(red_rom, {"miyu_use_bios": "enabled"}, path="red.gba")
+        bios_messages = [message for message in front.messages if "BIOS" in message]
+        assert len(bios_messages) == 1, front.messages
+        ewram_ptr = descriptor_at(front, 0x02000000)["ptr"]
+        ctypes.memset(ewram_ptr, 0, 4)
+        lib.retro_run()
+        assert struct.unpack_from("<I", ctypes.string_at(ewram_ptr, 4))[0] == 0
+        assert front.video["data"][:4] == b"\x00\x00\xff\xff"
+        lib.retro_unload_game()
+        front.system_dir = None
 
     # ---- Error paths are reported via SET_MESSAGE ----
     front.reset_video_audio()

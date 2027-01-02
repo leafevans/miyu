@@ -579,6 +579,19 @@ pub fn apply(self: *const Self, core: *Core) void {
     engine.apply(self, core);
 }
 
+/// True when `pc` lies in the primary hook range or any merged extra range.
+/// A null `hook_end` makes the primary hook an exact PC.
+pub fn matchesPc(self: *const Self, pc: u32) bool {
+    if (self.hook_pc) |start| {
+        const end = self.hook_end orelse start;
+        if (pc >= start and pc <= end) return true;
+    }
+    for (self.extra_hooks[0..self.extra_hook_len]) |hook| {
+        if (pc >= hook.start and pc <= hook.end) return true;
+    }
+    return false;
+}
+
 test "GBA conditional ROM patches evaluate ROM conditions and skip runtime-dependent ones" {
     var rom: [0x200]u8 = @splat(0);
     rom[0x100] = 0xaa;
@@ -733,7 +746,6 @@ fn teaEncrypt(a: *u32, b: *u32, k: crypto.Key) void {
 
 test "native PC-hit codes install an exact host hook without adding operations" {
     var set: Self = .{};
-
     // CodeBreaker type 1: exact hook in the ROM0 window.
     try set.load(.codebreaker, "10000100 0000");
     try std.testing.expectEqual(@as(?u32, 0x08000100), set.hook_pc);
@@ -743,14 +755,12 @@ test "native PC-hit codes install an exact host hook without adding operations" 
     try set.load(.codebreaker, "12ab0100 0000\n82000000 FFFF");
     try std.testing.expectEqual(@as(?u32, 0x08ab0100), set.hook_pc);
     try std.testing.expectEqual(@as(usize, 1), set.count);
-
     // GameShark 0xF: raw hook line, then an encrypted one through the cipher.
     try set.load(.gameshark_raw, "F0000100 00000000");
     try std.testing.expectEqual(@as(?u32, 0x08000100), set.hook_pc);
     try std.testing.expectEqual(@as(usize, 0), set.count);
     try set.load(.gameshark_raw, "F2ab0100 00000000");
     try std.testing.expectEqual(@as(?u32, 0x08ab0100), set.hook_pc);
-
     // PARv3 0xC4: raw hook master line; bit 0 and bit 25 are masked off.
     try set.load(.action_replay_raw, "C4AB0101 00000000");
     try std.testing.expectEqual(@as(?u32, 0x08ab0100), set.hook_pc);
@@ -804,7 +814,6 @@ test "AR auto-detection uses the full decoded value width" {
 
 test "encrypted GameShark and Action Replay PC-hit codes reach the hook" {
     var line: [64]u8 = undefined;
-
     var a: u32 = 0xf0000100;
     var b: u32 = 0;
     teaEncrypt(&a, &b, crypto.gameshark_key);
@@ -812,7 +821,6 @@ test "encrypted GameShark and Action Replay PC-hit codes reach the hook" {
     try gs.load(.gameshark, try std.fmt.bufPrint(&line, "{x:0>8} {x:0>8}", .{ a, b }));
     try std.testing.expectEqual(@as(?u32, 0x08000100), gs.hook_pc);
     try std.testing.expectEqual(@as(usize, 0), gs.count);
-
     a = 0xc4000200;
     b = 0;
     teaEncrypt(&a, &b, crypto.action_replay_key);
@@ -826,19 +834,16 @@ test "native hook codes reject a second conflicting hook" {
     var set: Self = .{};
     try std.testing.expectError(error.MultipleHooks, set.load(.codebreaker, "10000100 0000\n10000200 0000"));
     try std.testing.expectEqual(@as(?u32, null), set.hook_pc);
-
     // Repeating the same address is accepted and can be combined with codes.
     try set.load(.codebreaker, "10000100 0000\n10000100 0000\n82000000 FFFF");
     try std.testing.expectEqual(@as(?u32, 0x08000100), set.hook_pc);
     try std.testing.expectEqual(@as(usize, 1), set.count);
-
     // Another format's hook conflicts unless it names the same PC.
     try std.testing.expectError(error.MultipleHooks, set.add(.gameshark_raw, "F0000200 00000000"));
     try std.testing.expectEqual(@as(?u32, 0x08000100), set.hook_pc);
     try std.testing.expectEqual(@as(usize, 1), set.count);
     try set.add(.gameshark_raw, "F0000100 00000000");
     try std.testing.expectEqual(@as(?u32, 0x08000100), set.hook_pc);
-
     // A native hook inside an existing host range is covered by that range;
     // a disjoint hook or a changed range is a conflict.
     var host: Self = .{};
@@ -864,7 +869,6 @@ test "appendSet keeps hook-only sets platform-neutral and deduplicates hook rang
     try gb.appendSet(&gb_hook);
     try std.testing.expectEqual(@as(usize, 1), gb.count);
     try std.testing.expectEqual(@as(usize, 0), gb.extra_hook_len);
-
     // Repeating an extra range from another set reuses the existing range
     // instead of consuming another slot of the eight-hook budget.
     var first: Self = .{};

@@ -30,6 +30,8 @@ INVALID_PNG = 21
 INVALID_REGION = 23
 CARD_QUEUE_FULL = 25
 INVALID_LOG_LEVEL = 26
+INVALID_CHEAT = 27
+BOOT_TIMEOUT = 28
 LOG_LEVEL_ERROR = 0
 LOG_LEVEL_INFO = 2
 LOG_CATEGORY_CORE = 0
@@ -67,6 +69,16 @@ class EReaderOptions(ctypes.Structure):
         ("region_height", ctypes.c_uint32),
         ("threshold", ctypes.c_uint32),
         ("ink_percent", ctypes.c_uint32),
+    ]
+
+
+class MemoryBlock(ctypes.Structure):
+    _fields_ = [
+        ("ptr", ctypes.c_void_p),
+        ("start", ctypes.c_uint32),
+        ("length", ctypes.c_uint32),
+        ("select", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
     ]
 
 
@@ -439,6 +451,78 @@ def main():
         assert lib.miyu_set_sgb_border(core, 0) == MIYU_OK
         assert lib.miyu_rumble(core) in (0, 1)
         assert lib.miyu_set_dmg_palette(core, colors) == INVALID_MODEL
+
+        # Memory blocks, runtime cheats, host controls and GB palette presets.
+        assert lib.miyu_load_rom(core, rom, len(rom), 1, 0) == MIYU_OK
+        lib.miyu_memory_block_count.argtypes = [ctypes.c_void_p]
+        lib.miyu_memory_block_count.restype = ctypes.c_size_t
+        lib.miyu_memory_block_get.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.POINTER(MemoryBlock),
+        ]
+        lib.miyu_memory_block_get.restype = ctypes.c_int
+        lib.miyu_cheat_add.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        lib.miyu_cheat_add.restype = ctypes.c_int
+        lib.miyu_cheat_clear.argtypes = [ctypes.c_void_p]
+        lib.miyu_cheat_clear.restype = ctypes.c_int
+        lib.miyu_gb_palette_count.restype = ctypes.c_size_t
+        lib.miyu_gb_palette_name.argtypes = [ctypes.c_size_t]
+        lib.miyu_gb_palette_name.restype = ctypes.c_char_p
+        lib.miyu_set_gb_palette.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        lib.miyu_set_gb_palette.restype = ctypes.c_int
+        lib.miyu_set_allow_opposing_directions.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+        ]
+        lib.miyu_set_allow_opposing_directions.restype = ctypes.c_int
+        lib.miyu_set_idle_optimization.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        lib.miyu_set_idle_optimization.restype = ctypes.c_int
+        lib.miyu_set_gbp_detection.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        lib.miyu_set_gbp_detection.restype = ctypes.c_int
+        lib.miyu_boot_to_entry.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+        lib.miyu_boot_to_entry.restype = ctypes.c_int
+        assert lib.miyu_set_gb_palette(core, b"No Such Palette") == INVALID_ARGUMENT
+        assert lib.miyu_set_gb_palette(core, b"DMG Green") == MIYU_OK
+        assert lib.miyu_gb_palette_count() == 48
+        assert lib.miyu_gb_palette_name(0) == b"Grayscale"
+        assert lib.miyu_gb_palette_name(48) is None
+        block_count = lib.miyu_memory_block_count(core)
+        assert block_count > 0, block_count
+        wram_ptr = None
+        for index in range(block_count):
+            block = MemoryBlock()
+            assert (
+                lib.miyu_memory_block_get(core, index, ctypes.byref(block)) == MIYU_OK
+            )
+            assert block.ptr and block.length > 0
+            if block.start == 0xC000:
+                assert block.length == 0x2000
+                assert block.flags & 2  # MIYU_MEMORY_SYSTEM_RAM
+                wram_ptr = block.ptr
+        assert wram_ptr, block_count
+        out_of_range = MemoryBlock()
+        assert (
+            lib.miyu_memory_block_get(core, 999, ctypes.byref(out_of_range))
+            == INVALID_ARGUMENT
+        )
+        assert lib.miyu_cheat_add(core, b"not a code") == INVALID_CHEAT
+        assert lib.miyu_cheat_add(core, b"C000:42") == MIYU_OK
+        ctypes.memset(wram_ptr, 0, 1)
+        assert lib.miyu_run_frame(core) == MIYU_OK
+        assert ctypes.string_at(wram_ptr, 1) == b"\x42"
+        assert lib.miyu_cheat_clear(core) == MIYU_OK
+        ctypes.memset(wram_ptr, 0, 1)
+        assert lib.miyu_run_frame(core) == MIYU_OK
+        assert ctypes.string_at(wram_ptr, 1) == b"\x00"
+        assert lib.miyu_set_allow_opposing_directions(core, 0) == MIYU_OK
+        assert lib.miyu_set_allow_opposing_directions(core, 1) == MIYU_OK
+        assert lib.miyu_set_idle_optimization(core, 0) == MIYU_OK
+        assert lib.miyu_set_idle_optimization(core, 1) == MIYU_OK
+        assert lib.miyu_set_idle_optimization(core, 2) == MIYU_OK
+        assert lib.miyu_set_idle_optimization(core, 99) == INVALID_ARGUMENT
+        assert lib.miyu_set_gbp_detection(core, 1) == MIYU_OK
+        assert lib.miyu_boot_to_entry(core, 0) == MIYU_OK
 
         # Logging callback: context, level filter, categories and last_error parity.
         LOG_CALLBACK = ctypes.CFUNCTYPE(

@@ -73,7 +73,7 @@ Sidecars load when the matching flag is absent: same-stem `.ips`/`.ups`/`.bps`, 
 
 ### C ABI
 
-`zig build` installs the versioned C ABI v1 (phase 1 plus additive phase-2 APIs): `zig-out/include/miyu.h`, shared `miyu` (`miyu.dll` under `zig-out/bin/` on Windows; `libmiyu.so` or `libmiyu.dylib` under `zig-out/lib/` elsewhere) and static `miyu_static` (`miyu_static.lib` or `libmiyu_static.a` under `zig-out/lib/`). The opaque `miyu_core` handle covers lifecycle, ROM/BIOS loading, frames, keys, PCM audio, save kinds, battery/save images, RTC, `MIYU` snapshots (v3; v1/v2 remain readable), e-Reader and host device input, and logging callbacks. Handles are single-threaded; failed loads, saves and snapshot loads keep the previous machine/state. Ownership, buffer-size and error contracts are in [include/miyu.h](include/miyu.h).
+`zig build` installs the versioned C ABI v1 (phase 1 plus additive APIs): `zig-out/include/miyu.h`, shared `miyu` (`miyu.dll` under `zig-out/bin/` on Windows; `libmiyu.so` or `libmiyu.dylib` under `zig-out/lib/` elsewhere) and static `miyu_static` (`miyu_static.lib` or `libmiyu_static.a` under `zig-out/lib/`). The opaque `miyu_core` handle covers lifecycle, ROM/BIOS loading, frames, keys, PCM audio, save kinds, battery/save images, RTC, `MIYU` snapshots (v3; v1/v2 remain readable), runtime cheats, guest memory-block enumeration, boot-to-entry (`miyu_boot_to_entry`), host controls (GBP/idle/opposing input/GB palettes), e-Reader and host device input, and logging callbacks. Handles are single-threaded; failed loads, saves and snapshot loads keep the previous machine/state. Ownership, buffer-size and error contracts are in [include/miyu.h](include/miyu.h).
 
 ```c
 #include "miyu.h"
@@ -89,7 +89,7 @@ miyu_destroy(core);
 
 ### libretro core
 
-`zig build` installs the headless libretro core (`miyu_libretro.dll` on Windows; `libmiyu_libretro.so`/`libmiyu_libretro.dylib` elsewhere) and `zig-out/share/retroarch/info/miyu_libretro.info`. It covers lifecycle and ROM loading, XRGB8888/RGB565 video, 48 kHz stereo audio, port-0 joypad with rumble, battery/RTC memory, `MIYU` snapshots (v3; v1/v2 remain readable), geometry and legacy core options. See [Frontend adapter](docs/frontend.md) for RetroArch setup, the ABI subset, option table, memory semantics and limits. The core has been validated in RetroArch 1.22.2 on Windows with GBA content; GB/GBC content and other hosts are covered by the headless frontend.
+`zig build` installs the headless libretro core (`miyu_libretro.dll` on Windows; `libmiyu_libretro.so`/`libmiyu_libretro.dylib` elsewhere) and `zig-out/share/retroarch/info/miyu_libretro.info`. It covers lifecycle and ROM loading, XRGB8888/RGB565 video, 48 kHz stereo audio, port-0 joypad with rumble/bitmask input, battery/RTC memory, `MIYU` snapshots (v3; v1/v2 remain readable) and geometry, plus core options v2 (with legacy fallback), system-directory BIOS lookup and skip-boot, runtime cheats, memory maps with achievement support, accelerometer/gyro/illuminance sensors, the low-pass audio filter, frameskip and hot-switchable options. See [Frontend adapter](docs/frontend.md) for RetroArch setup, the ABI subset, option table, memory semantics and limits. The core has been validated in RetroArch 1.22.2 on Windows with GBA content; GB/GBC content and other hosts are covered by the headless frontend.
 
 ### Zig library
 
@@ -105,7 +105,7 @@ Miyu models the hardware it needs for playable, deterministic emulation, not eve
 
 - **GB / GBC / SGB:** SM83, the common mappers and save chips, SGB border/palettes/audio, camera and printer, RTC, DMG colour presets and revision models. Missing: full SPC700/DSP-level S-APU, bit-exact PSG amplitude, sub-M-cycle timing and some APU/RTC edges.
 - **GBA:** ARM7TDMI/Thumb, HLE and real BIOS, modes 0–5, DMA/timers/IRQ, saves, RTC, sensors and tilt, GPIO/accessories, e-Reader. Missing: SOUNDBIAS sweep/transition detail, some HBlank/Misc/SIO timing edges, GameCube JoyBus TCP and wireless.
-- **Host/tooling:** Zig API, CLI, C ABI v1, libretro core; Lua 5.4 subset; debugger/GDB; cheats and hooks; PNG/WAV/AVI and optional MP4/WebM through an external encoder. Not present: Python bindings, interactive CLI debugger, reverse execution, event/AV-stream callbacks or memory/register/layer enumeration.
+- **Host/tooling:** Zig API, CLI, C ABI v1, libretro core; Lua 5.4 subset; debugger/GDB; cheats and hooks; PNG/WAV/AVI and optional MP4/WebM through an external encoder. Not present: Python bindings, interactive CLI debugger, reverse execution, event/AV-stream callbacks or register/layer/channel enumeration (guest memory blocks are exposed through the C ABI and libretro memory maps).
 
 The full capability table, format contracts, test commands and known limitations are in [Verification and formats](docs/verification.md).
 

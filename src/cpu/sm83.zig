@@ -283,8 +283,9 @@ noinline fn halt(self: *Cpu, bus: anytype) u8 {
 }
 
 /// Execute one instruction, HALT wait or interrupt dispatch, returning
-/// T-cycles. `error.IllegalOpcode` for undefined opcodes. Bus must expose
-/// `read`/`write`; `irq_bus`, `idle` and `stop` are optional.
+/// T-cycles. Undefined opcodes hang the CPU (IME cleared, PC left on the
+/// opcode byte, 4 T-cycles per step), matching hardware/mGBA behavior. Bus
+/// must expose `read`/`write`; `irq_bus`, `idle` and `stop` are optional.
 pub fn step(self: *Cpu, bus: anytype) !u8 {
     // A pending interrupt only changes this step when it can dispatch (IME set)
     // or wake a halted CPU; otherwise the check below is a no-op.
@@ -305,12 +306,28 @@ pub fn step(self: *Cpu, bus: anytype) !u8 {
         self.ime = true;
     }
     const op = bus.read(self.pc);
+    if (isIllegalOpcode(op)) {
+        // Hang forever: clear IME, leave PC on the illegal opcode and keep
+        // consuming 4 T-cycles per step so clocks and PPU keep running.
+        self.ime = false;
+        self.halt_bug = false;
+        return 4;
+    }
     if (self.halt_bug) {
         self.halt_bug = false;
     } else {
         self.pc +%= 1;
     }
     return self.execute(bus, op);
+}
+
+/// Undefined SM83 opcodes. Executing one hangs the CPU rather than failing the
+/// host frame.
+pub fn isIllegalOpcode(op: u8) bool {
+    return switch (op) {
+        0xd3, 0xdb, 0xdd, 0xe3, 0xe4, 0xeb, 0xec, 0xed, 0xf4, 0xfc, 0xfd => true,
+        else => false,
+    };
 }
 
 fn execute(self: *Cpu, bus: anytype, op: u8) !u8 {
@@ -513,7 +530,7 @@ fn execute(self: *Cpu, bus: anytype, op: u8) !u8 {
                 self.enable_next = true;
                 return 4;
             },
-            else => return error.IllegalOpcode,
+            else => return error.IllegalOpcode, // unreachable: step filters undefined opcodes
         },
     }
 }
@@ -536,7 +553,15 @@ test "all base and CB opcodes decode, with separate BIT (HL) timing" {
         bus.mem[0x100] = @intCast(i);
         bus.mem[0x101] = 0;
         switch (i) {
-            0xd3, 0xdb, 0xdd, 0xe3, 0xe4, 0xeb, 0xec, 0xed, 0xf4, 0xfc, 0xfd => try @import("std").testing.expectError(error.IllegalOpcode, cpu.step(&bus)),
+            0xd3, 0xdb, 0xdd, 0xe3, 0xe4, 0xeb, 0xec, 0xed, 0xf4, 0xfc, 0xfd => {
+                // Undefined opcodes hang: PC stays on the byte, IME clears, and
+                // every step keeps consuming 4 T-cycles.
+                cpu.ime = true;
+                try expect(try cpu.step(&bus) == 4);
+                try expect(cpu.pc == 0x100 and !cpu.ime);
+                try expect(try cpu.step(&bus) == 4);
+                try expect(cpu.pc == 0x100);
+            },
             else => try expect(try cpu.step(&bus) >= 4),
         }
         cpu = init(true);

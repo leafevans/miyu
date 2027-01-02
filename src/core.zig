@@ -15,6 +15,7 @@ const Gb = @import("gb.zig");
 const Snapshot = @import("snapshot.zig");
 const GbaRtc = @import("gba/rtc.zig");
 const GbaIdle = @import("gba/idle.zig").Idle;
+const GbaOverrides = @import("gba/overrides.zig");
 const Png = @import("format/png.zig");
 const GbHardware = Gb.HardwareModel;
 const GbMapper = Gb.GbMbc;
@@ -104,6 +105,14 @@ pub const StepHook = struct {
     callback: *const fn (*anyopaque, *Core) void,
 };
 
+/// Cancels opposing direction pairs (Left+Right, Up+Down) in a Miyu key mask.
+fn filterOpposing(mask: u16) u16 {
+    var out = mask & 0x3ff;
+    if (out & 0x30 == 0x30) out &= ~@as(u16, 0x30);
+    if (out & 0xc0 == 0xc0) out &= ~@as(u16, 0xc0);
+    return out;
+}
+
 /// Pairs a CPU with its bus in lockstep; `period` is the nominal dots per frame.
 fn Machine(comptime Cpu: type, comptime Bus: type, comptime period: u32) type {
     return struct {
@@ -112,6 +121,9 @@ fn Machine(comptime Cpu: type, comptime Bus: type, comptime period: u32) type {
         cycles: u64 = 0,
         /// Host-only execution hook; never serialized into snapshots.
         step_hook: ?StepHook = null,
+        /// Host-local input policy: when false, opposing direction pairs
+        /// (Left+Right / Up+Down) cancel before reaching the key matrix.
+        allow_opposing: bool = true,
 
         /// Runs one instruction or wait step, returning elapsed cycles; CPU and
         /// bus errors propagate.
@@ -145,6 +157,8 @@ fn Machine(comptime Cpu: type, comptime Bus: type, comptime period: u32) type {
 pub const Core = union(enum) {
     gb: GameBoy,
     gba: GameBoyAdvance,
+    /// Idle-loop policy selected by a host (mGBA's idleOptimization option).
+    pub const IdleMode = enum { auto, known, off };
 
     // Local alias avoids the ambiguity between this nested name and the
     // top-level `core.GbMbc` export inside method signatures.
@@ -727,6 +741,31 @@ pub const Core = union(enum) {
         }
     }
 
+    /// Selects the GBA idle-loop policy like mGBA's `idleOptimization` option.
+    /// `auto` keeps miyu's automatic detection, `known` uses the per-game
+    /// address table (no auto-detection when absent), and `off` disables idle
+    /// parking entirely. Host-local; selectors survive `Core.reset`.
+    pub fn setIdleOptimization(self: *Core, mode: IdleMode) void {
+        switch (self.*) {
+            .gb => {},
+            .gba => |*m| {
+                const address: u32 = switch (mode) {
+                    .auto => GbaIdle.none,
+                    .known => if (GbaOverrides.find(m.bus.rom)) |entry|
+                        (entry.idle_loop orelse GbaIdle.disabled)
+                    else
+                        GbaIdle.disabled,
+                    .off => GbaIdle.disabled,
+                };
+                if (address == GbaIdle.none) {
+                    m.bus.idle.configure(null);
+                } else {
+                    m.bus.idle.configure(address);
+                }
+            },
+        }
+    }
+
     /// Sets host tilt readings. GBA uses 12-bit values centred at 0x3a0;
     /// GB/MBC7 uses the 16-bit values read live at 0xa020-0xa05f, centred at
     /// 0x81d0 (mid-scale; no host call leaves the no-sensor fallback). No-op
@@ -909,8 +948,16 @@ pub const Core = union(enum) {
     /// (bits above 9 ignored; R/L do nothing on GB).
     pub fn setKeys(self: *Core, mask: u16) void {
         switch (self.*) {
-            .gb => |*m| m.bus.setKeys(@truncate(mask)),
-            .gba => |*m| m.bus.setKeys(mask & 0x3ff),
+            .gb => |*m| m.bus.setKeys(@truncate(if (m.allow_opposing) mask else filterOpposing(mask))),
+            .gba => |*m| m.bus.setKeys(if (m.allow_opposing) mask & 0x3ff else filterOpposing(mask)),
+        }
+    }
+
+    /// Host-local input policy (not snapshotted): when disabled, a held
+    /// Left+Right or Up+Down pair is cancelled before reaching the machine.
+    pub fn setAllowOpposingDirections(self: *Core, enabled: bool) void {
+        switch (self.*) {
+            inline else => |*m| m.allow_opposing = enabled,
         }
     }
 
@@ -1773,4 +1820,56 @@ test "failed MBC6 battery access leaves SRAM and caller buffers untouched" {
     try std.testing.expectError(error.MissingFlashBuffer, core.loadSave(save, 0));
     try std.testing.expectEqual(@as(u8, 0x55), core.gb.bus.sram[0]);
     try std.testing.expectEqual(@as(u8, 0x66), core.gb.bus.sram[0x7fff]);
+}
+
+test "allow opposing directions filters held direction pairs" {
+    const a = std.testing.allocator;
+    var rom: [0x200]u8 = @splat(0);
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    try core.initInto(.gba, &rom, null);
+    defer core.deinit();
+    core.setKeys(0x30);
+    try std.testing.expectEqual(@as(u16, 0x30), core.keys());
+    core.setAllowOpposingDirections(false);
+    core.setKeys(0x30);
+    try std.testing.expectEqual(@as(u16, 0), core.keys());
+    core.setKeys(0xc0);
+    try std.testing.expectEqual(@as(u16, 0), core.keys());
+    core.setKeys(0x10);
+    try std.testing.expectEqual(@as(u16, 0x10), core.keys());
+    core.setAllowOpposingDirections(true);
+    core.setKeys(0x30);
+    try std.testing.expectEqual(@as(u16, 0x30), core.keys());
+}
+
+test "idle optimization modes select known loops or disable parking" {
+    const a = std.testing.allocator;
+    var rom: [0x200]u8 = @splat(0);
+    @memcpy(rom[0xac..0xb0], "BPEE"); // Emerald override, idleLoop 0x80008c6
+    const core = try a.create(Core);
+    defer a.destroy(core);
+    try core.initInto(.gba, &rom, null);
+    defer core.deinit();
+    core.setIdleOptimization(.known);
+    try std.testing.expectEqual(@as(u32, 0x80008c6), core.gba.bus.idle.loop_addr);
+    try std.testing.expectEqual(@as(u32, 0x80008c6), core.gba.bus.idle.override_addr);
+    core.setIdleOptimization(.auto);
+    try std.testing.expectEqual(GbaIdle.none, core.gba.bus.idle.override_addr);
+    core.setIdleOptimization(.off);
+    try std.testing.expectEqual(GbaIdle.disabled, core.gba.bus.idle.override_addr);
+    // A game with no known idle loop is not auto-detected under `known`.
+    var other: [0x200]u8 = @splat(0);
+    @memcpy(other[0xac..0xb0], "BPRE");
+    const second = try a.create(Core);
+    defer a.destroy(second);
+    try second.initInto(.gba, &other, null);
+    defer second.deinit();
+    second.setIdleOptimization(.known);
+    try std.testing.expectEqual(GbaIdle.disabled, second.gba.bus.idle.override_addr);
+    // Host-local settings survive reset.
+    second.setAllowOpposingDirections(false);
+    try second.reset(a, 0);
+    try std.testing.expect(!second.gba.allow_opposing);
+    try std.testing.expectEqual(GbaIdle.disabled, second.gba.bus.idle.override_addr);
 }

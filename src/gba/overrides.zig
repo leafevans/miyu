@@ -25,6 +25,9 @@ pub const Entry = struct {
     code: [4]u8,
     save: Save = .auto,
     hardware: Hardware = .{},
+    /// Known idle-loop address for the default "Remove Known" idle policy;
+    /// data carried over from mGBA `src/gba/overrides.c` (MPL-2.0).
+    idle_loop: ?u32 = null,
 };
 
 /// Sorted by game code so lookup stops early. Entries with no save or hardware
@@ -33,15 +36,17 @@ pub const entries = [_]Entry{
     .{ .code = .{ '2', 'G', 'B', 'P' }, .save = .sram, .hardware = .{ .rumble = true } },
     .{ .code = .{ 'A', '2', 'Y', 'E' }, .save = .none },
     .{ .code = .{ 'A', '3', 'A', 'E' }, .save = .eeprom8k },
-    .{ .code = .{ 'A', '3', 'A', 'J' }, .save = .eeprom8k },
-    .{ .code = .{ 'A', '3', 'A', 'P' }, .save = .eeprom8k },
-    .{ .code = .{ 'A', 'A', '2', 'E' }, .save = .eeprom8k },
-    .{ .code = .{ 'A', 'A', '2', 'J' }, .save = .eeprom8k },
+    .{ .code = .{ 'A', '3', 'A', 'E' }, .save = .eeprom8k, .idle_loop = 0x8002b9c },
+    .{ .code = .{ 'A', '3', 'A', 'J' }, .save = .eeprom8k, .idle_loop = 0x8002b9c },
+    .{ .code = .{ 'A', '3', 'A', 'P' }, .save = .eeprom8k, .idle_loop = 0x8002b9c },
+    .{ .code = .{ 'A', 'A', '2', 'E' }, .save = .eeprom8k, .idle_loop = 0x800052e },
+    .{ .code = .{ 'A', 'A', '2', 'J' }, .save = .eeprom8k, .idle_loop = 0x800052e },
+    .{ .code = .{ 'A', 'A', '2', 'P' }, .save = .auto, .idle_loop = 0x800052e },
     .{ .code = .{ 'A', 'C', '8', 'E' }, .save = .eeprom8k },
     .{ .code = .{ 'A', 'C', '8', 'J' }, .save = .eeprom8k },
     .{ .code = .{ 'A', 'C', '8', 'P' }, .save = .eeprom8k },
-    .{ .code = .{ 'A', 'F', 'X', 'E' }, .save = .flash64 },
-    .{ .code = .{ 'A', 'G', 'F', 'E' }, .save = .flash64 },
+    .{ .code = .{ 'A', 'F', 'X', 'E' }, .save = .flash64, .idle_loop = 0x8000428 },
+    .{ .code = .{ 'A', 'G', 'F', 'E' }, .save = .flash64, .idle_loop = 0x801353a },
     .{ .code = .{ 'A', 'I', '2', 'E' }, .save = .none },
     .{ .code = .{ 'A', 'I', '2', 'P' }, .save = .none },
     .{ .code = .{ 'A', 'L', 'F', 'E' }, .save = .eeprom8k },
@@ -51,17 +56,17 @@ pub const entries = [_]Entry{
     .{ .code = .{ 'A', 'L', 'U', 'E' }, .save = .eeprom8k },
     .{ .code = .{ 'A', 'L', 'U', 'P' }, .save = .eeprom8k },
     .{ .code = .{ 'A', 'R', '8', 'E' }, .save = .eeprom8k },
-    .{ .code = .{ 'A', 'R', 'E', 'E' }, .save = .sram },
+    .{ .code = .{ 'A', 'R', 'E', 'E' }, .save = .sram, .idle_loop = 0x800032e },
     .{ .code = .{ 'A', 'R', 'O', 'P' }, .save = .eeprom8k },
     .{ .code = .{ 'A', 'S', 'L', 'E' }, .save = .none },
     .{ .code = .{ 'A', 'S', 'L', 'F' }, .save = .none },
-    .{ .code = .{ 'A', 'W', '2', 'E' }, .save = .flash64 },
-    .{ .code = .{ 'A', 'W', '2', 'P' }, .save = .flash64 },
-    .{ .code = .{ 'A', 'W', 'R', 'E' }, .save = .flash64 },
-    .{ .code = .{ 'A', 'W', 'R', 'P' }, .save = .flash64 },
-    .{ .code = .{ 'A', 'X', '4', 'E' }, .save = .flash128 },
-    .{ .code = .{ 'A', 'X', '4', 'J' }, .save = .flash128 },
-    .{ .code = .{ 'A', 'X', '4', 'P' }, .save = .flash128 },
+    .{ .code = .{ 'A', 'W', '2', 'E' }, .save = .flash64, .idle_loop = 0x8036e08 },
+    .{ .code = .{ 'A', 'W', '2', 'P' }, .save = .flash64, .idle_loop = 0x803719c },
+    .{ .code = .{ 'A', 'W', 'R', 'E' }, .save = .flash64, .idle_loop = 0x8038810 },
+    .{ .code = .{ 'A', 'W', 'R', 'P' }, .save = .flash64, .idle_loop = 0x8038810 },
+    .{ .code = .{ 'A', 'X', '4', 'E' }, .save = .flash128, .idle_loop = 0x800072a },
+    .{ .code = .{ 'A', 'X', '4', 'J' }, .save = .flash128, .idle_loop = 0x800072a },
+    .{ .code = .{ 'A', 'X', '4', 'P' }, .save = .flash128, .idle_loop = 0x800072a },
     .{ .code = .{ 'A', 'X', 'P', 'D' }, .save = .flash128, .hardware = .{ .rtc = true } },
     .{ .code = .{ 'A', 'X', 'P', 'E' }, .save = .flash128, .hardware = .{ .rtc = true } },
     .{ .code = .{ 'A', 'X', 'P', 'F' }, .save = .flash128, .hardware = .{ .rtc = true } },
@@ -76,7 +81,7 @@ pub const entries = [_]Entry{
     .{ .code = .{ 'A', 'X', 'V', 'J' }, .save = .flash128, .hardware = .{ .rtc = true } },
     .{ .code = .{ 'A', 'X', 'V', 'P' }, .save = .flash128, .hardware = .{ .rtc = true } },
     .{ .code = .{ 'A', 'X', 'V', 'S' }, .save = .flash128, .hardware = .{ .rtc = true } },
-    .{ .code = .{ 'A', 'Z', 'C', 'E' }, .save = .sram },
+    .{ .code = .{ 'A', 'Z', 'C', 'E' }, .save = .sram, .idle_loop = 0x80004e8 },
     .{ .code = .{ 'B', '2', '4', 'E' }, .save = .flash128 },
     .{ .code = .{ 'B', '2', '4', 'P' }, .save = .flash128 },
     .{ .code = .{ 'B', 'D', 'B', 'E' }, .save = .eeprom8k },
@@ -88,13 +93,13 @@ pub const entries = [_]Entry{
     .{ .code = .{ 'B', 'L', 'J', 'J' }, .save = .flash64, .hardware = .{ .rtc = true } },
     .{ .code = .{ 'B', 'L', 'J', 'K' }, .save = .flash64, .hardware = .{ .rtc = true } },
     .{ .code = .{ 'B', 'L', 'V', 'J' }, .save = .flash64, .hardware = .{ .rtc = true } },
-    .{ .code = .{ 'B', 'P', 'E', 'D' }, .save = .flash128, .hardware = .{ .rtc = true } },
-    .{ .code = .{ 'B', 'P', 'E', 'E' }, .save = .flash128, .hardware = .{ .rtc = true } },
-    .{ .code = .{ 'B', 'P', 'E', 'F' }, .save = .flash128, .hardware = .{ .rtc = true } },
-    .{ .code = .{ 'B', 'P', 'E', 'I' }, .save = .flash128, .hardware = .{ .rtc = true } },
-    .{ .code = .{ 'B', 'P', 'E', 'J' }, .save = .flash128, .hardware = .{ .rtc = true } },
-    .{ .code = .{ 'B', 'P', 'E', 'P' }, .save = .flash128, .hardware = .{ .rtc = true } },
-    .{ .code = .{ 'B', 'P', 'E', 'S' }, .save = .flash128, .hardware = .{ .rtc = true } },
+    .{ .code = .{ 'B', 'P', 'E', 'D' }, .save = .flash128, .hardware = .{ .rtc = true }, .idle_loop = 0x80008c6 },
+    .{ .code = .{ 'B', 'P', 'E', 'E' }, .save = .flash128, .hardware = .{ .rtc = true }, .idle_loop = 0x80008c6 },
+    .{ .code = .{ 'B', 'P', 'E', 'F' }, .save = .flash128, .hardware = .{ .rtc = true }, .idle_loop = 0x80008c6 },
+    .{ .code = .{ 'B', 'P', 'E', 'I' }, .save = .flash128, .hardware = .{ .rtc = true }, .idle_loop = 0x80008c6 },
+    .{ .code = .{ 'B', 'P', 'E', 'J' }, .save = .flash128, .hardware = .{ .rtc = true }, .idle_loop = 0x80008c6 },
+    .{ .code = .{ 'B', 'P', 'E', 'P' }, .save = .flash128, .hardware = .{ .rtc = true }, .idle_loop = 0x80008c6 },
+    .{ .code = .{ 'B', 'P', 'E', 'S' }, .save = .flash128, .hardware = .{ .rtc = true }, .idle_loop = 0x80008c6 },
     .{ .code = .{ 'B', 'P', 'G', 'D' }, .save = .flash128 },
     .{ .code = .{ 'B', 'P', 'G', 'E' }, .save = .flash128 },
     .{ .code = .{ 'B', 'P', 'G', 'F' }, .save = .flash128 },
@@ -110,7 +115,7 @@ pub const entries = [_]Entry{
     .{ .code = .{ 'B', 'P', 'R', 'P' }, .save = .flash128 },
     .{ .code = .{ 'B', 'P', 'R', 'S' }, .save = .flash128 },
     .{ .code = .{ 'B', 'R', '4', 'J' }, .save = .flash64, .hardware = .{ .rtc = true } },
-    .{ .code = .{ 'B', 'S', 'M', 'E' }, .save = .eeprom8k },
+    .{ .code = .{ 'B', 'S', 'M', 'E' }, .save = .eeprom8k, .idle_loop = 0x8000290 },
     .{ .code = .{ 'B', 'U', 'H', 'J' }, .save = .eeprom8k },
     .{ .code = .{ 'K', 'H', 'P', 'J' }, .save = .eeprom8k, .hardware = .{ .tilt = true } },
     .{ .code = .{ 'K', 'Y', 'G', 'E' }, .save = .eeprom8k, .hardware = .{ .tilt = true } },
@@ -187,6 +192,13 @@ test "override table selects known save and hardware combinations" {
     @memcpy(rom[0xac..0xb0], "RZWE");
     const twisted = find(&rom).?;
     try std.testing.expect(twisted.hardware.gyro and twisted.hardware.rumble);
+    // Known idle-loop addresses travel with the game-code entry.
+    @memcpy(rom[0xac..0xb0], "BPEE");
+    try std.testing.expectEqual(@as(?u32, 0x80008c6), find(&rom).?.idle_loop);
+    @memcpy(rom[0xac..0xb0], "AA2P");
+    try std.testing.expectEqual(@as(?u32, 0x800052e), find(&rom).?.idle_loop);
+    @memcpy(rom[0xac..0xb0], "BPRE");
+    try std.testing.expectEqual(@as(?u32, null), find(&rom).?.idle_loop);
     @memcpy(rom[0xac..0xb0], "ZZZZ");
     try std.testing.expect(find(&rom) == null);
 }

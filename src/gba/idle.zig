@@ -9,6 +9,9 @@ const std = @import("std");
 pub const Idle = struct {
     /// Sentinel for "no explicit loop addr" (spans 32-bit PC space).
     pub const none: u32 = 0xffffffff;
+    /// Sentinel loop address meaning "no idle handling at all": it differs
+    /// from `none` so auto-detection stays off, and cannot match a 24-bit PC.
+    pub const disabled: u32 = 0xfffffffe;
     /// Max auto-detected loops remembered at once (e.g. an outer
     /// VBlank wait + inner scanline wait in one polling routine).
     pub const max_loops = 4;

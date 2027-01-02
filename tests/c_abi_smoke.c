@@ -232,6 +232,44 @@ int main(void) {
     CHECK(miyu_set_sgb_border(core, 0) == MIYU_OK);
     CHECK(miyu_set_dmg_palette(core, colors) == MIYU_ERROR_INVALID_MODEL);
 
+    /* Memory blocks, runtime cheats and host controls. */
+    CHECK(miyu_load_rom(core, rom, sizeof rom, MIYU_MODEL_GB, MIYU_MAPPER_AUTO) == MIYU_OK);
+    CHECK(miyu_memory_block_count(core) > 0);
+    uint8_t *wram = NULL;
+    size_t block_count = miyu_memory_block_count(core);
+    for (size_t i = 0; i < block_count; i++) {
+        miyu_memory_block block;
+        CHECK(miyu_memory_block_get(core, i, &block) == MIYU_OK);
+        CHECK(block.ptr != NULL && block.length > 0);
+        if (block.start == 0xC000u) {
+            CHECK(block.length == 0x2000u);
+            CHECK((block.flags & MIYU_MEMORY_SYSTEM_RAM) != 0);
+            wram = (uint8_t *)(uintptr_t)block.ptr;
+        }
+    }
+    CHECK(wram != NULL);
+    CHECK(miyu_cheat_add(core, "not a code") == MIYU_ERROR_INVALID_CHEAT);
+    CHECK(miyu_cheat_add(core, "C000:42") == MIYU_OK);
+    wram[0] = 0;
+    CHECK(miyu_run_frame(core) == MIYU_OK);
+    CHECK(wram[0] == 0x42);
+    CHECK(miyu_cheat_clear(core) == MIYU_OK);
+    wram[0] = 0;
+    CHECK(miyu_run_frame(core) == MIYU_OK);
+    CHECK(wram[0] == 0);
+    CHECK(miyu_gb_palette_count() == 48);
+    CHECK(miyu_gb_palette_name(0) != NULL && strcmp(miyu_gb_palette_name(0), "Grayscale") == 0);
+    CHECK(miyu_gb_palette_name(48) == NULL);
+    CHECK(miyu_set_gb_palette(core, "DMG Green") == MIYU_OK);
+    CHECK(miyu_set_gb_palette(core, "No Such Palette") == MIYU_ERROR_INVALID_ARGUMENT);
+    CHECK(miyu_set_allow_opposing_directions(core, 0) == MIYU_OK);
+    CHECK(miyu_set_allow_opposing_directions(core, 1) == MIYU_OK);
+    CHECK(miyu_set_idle_optimization(core, MIYU_IDLE_KNOWN) == MIYU_OK);
+    CHECK(miyu_set_idle_optimization(core, MIYU_IDLE_OFF) == MIYU_OK);
+    CHECK(miyu_set_idle_optimization(core, MIYU_IDLE_AUTO) == MIYU_OK);
+    CHECK(miyu_set_gbp_detection(core, 1) == MIYU_OK);
+    CHECK(miyu_boot_to_entry(core, 0) == MIYU_OK);
+
     /* Log callback: INFO load records, ERROR failures, level filter and context. */
     struct log_collector log = {0};
     CHECK(miyu_set_log_callback(core, on_log, &log) == MIYU_OK);
